@@ -10,7 +10,7 @@ TMP_DIR=$(mktemp -d /tmp/derp_hardening_XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=================================================================="
-echo "=== DerpLang Hardening Verification Suite (Completed: G1, G2)  ==="
+echo "=== DerpLang Hardening Verification Suite (G1, G2, G3)  ==="
 echo "=================================================================="
 
 echo ""
@@ -197,7 +197,34 @@ grep -q 'goto bb_' "$TMP_DIR/g2_mir.c"
 grep -q '^bb_[0-9]\+:' "$TMP_DIR/g2_mir.c"
 echo "  PASS: bootstrap/check.derp has ZERO duplicate linear/borrow passes; MIR drives both dataflow analyses and C23 basic-block codegen!"
 
-echo ""
-echo "=================================================================="
-echo "=== ALL HARDENING GATES PASSED (G1, G2 COMPLETE!)              ==="
-echo "=================================================================="
+echo ">>> [G3] Independent MIR execution"
+miri_failures=("$ROOT"/tests/miri_fail/*.derp)
+(( ${#miri_failures[@]} >= 8 ))
+for f in "${miri_failures[@]}"; do
+    expected=$(sed -n '1s|^// expect-error: ||p' "$f")
+    [[ "$expected" == "MIRI-UB: "* ]]
+    "$STAGE2" check "$f" > /dev/null
+    if PATH="" "$STAGE2" miri "$f" > "$TMP_DIR/miri.out" 2>&1; then
+        echo "FAIL: miri accepted $f"
+        exit 1
+    fi
+    grep -F "$expected" "$TMP_DIR/miri.out"
+done
+for f in "$ROOT/tests/pass/miri_memory.derp" "$ROOT/tests/pass/mir_cfg.derp" \
+         "$ROOT/tests/pass/ergonomics_w6.derp" "$ROOT/std/tests.derp" \
+         "$ROOT/tests/pass/systems_features.derp" "$ROOT/tests/pass/v2_ergonomics_ffi_policy.derp"; do
+    "$STAGE2" emit-c --test "$f" -o "$TMP_DIR/miri-reference.c"
+    clang -std=c23 -fwrapv -fno-strict-aliasing -fsanitize=address,undefined \
+        -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+        "$TMP_DIR/miri-reference.c" -o "$TMP_DIR/miri-reference"
+    UBSAN_OPTIONS=halt_on_error=1 ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/miri-reference" > "$TMP_DIR/reference.out"
+    PATH="" "$STAGE2" miri --test "$f" > "$TMP_DIR/miri.out"
+    diff -u "$TMP_DIR/reference.out" "$TMP_DIR/miri.out"
+done
+"$STAGE2" emit-c "$ROOT/tests/pass/miri_memory.derp" -o "$TMP_DIR/miri-main.c"
+clang -std=c23 -fwrapv -fno-strict-aliasing -fsanitize=address,undefined -fno-sanitize-recover=all \
+    "$TMP_DIR/miri-main.c" -o "$TMP_DIR/miri-main"
+"$TMP_DIR/miri-main" > "$TMP_DIR/reference.out"
+PATH="" "$STAGE2" miri "$ROOT/tests/pass/miri_memory.derp" > "$TMP_DIR/miri.out"
+diff -u "$TMP_DIR/reference.out" "$TMP_DIR/miri.out"
+echo "All G1–G3 hardening gates passed"
