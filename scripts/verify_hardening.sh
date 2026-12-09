@@ -10,7 +10,7 @@ TMP_DIR=$(mktemp -d /tmp/derp_hardening_XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=================================================================="
-echo "=== DerpLang Hardening Verification Suite (Completed: G1)      ==="
+echo "=== DerpLang Hardening Verification Suite (Completed: G1, G2)  ==="
 echo "=================================================================="
 
 echo ""
@@ -125,6 +125,79 @@ for triple in x86_64-unknown-none-elf aarch64-unknown-none-elf; do
 done
 
 echo ""
+echo ">>> [G2.1] MIR CFG Positive Test Suite (Stage 2 --sanitize, Clang -O2 UBSan, GCC -O2 UBSan)"
+echo "  2a. Stage 2 derpc test tests/pass/mir_cfg.derp --sanitize (ASan + UBSan + LSan)"
+ASAN_OPTIONS=detect_leaks=1 "$STAGE2" test "$ROOT/tests/pass/mir_cfg.derp" --sanitize
+
+echo "  2b. Stage 2 emit-c -> clang -std=c23 -O2 -fsanitize=undefined"
+"$STAGE2" emit-c "$ROOT/tests/pass/mir_cfg.derp" --test -o "$TMP_DIR/g2_mir.c"
+clang -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g2_mir.c" -o "$TMP_DIR/g2_mir_clang"
+"$TMP_DIR/g2_mir_clang"
+
+echo "  2c. Stage 2 emit-c -> gcc -std=c23 -O2 -fsanitize=undefined"
+gcc -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g2_mir.c" -o "$TMP_DIR/g2_mir_gcc"
+"$TMP_DIR/g2_mir_gcc"
+
+echo ""
+echo ">>> [G2.2] MIR CFG Negative Adversarial Gate (7 tests/fail/mir_*.derp)"
+MIR_FAIL_COUNT=0
+for f in "$ROOT"/tests/fail/mir_*.derp; do
+    exp=$(head -n 1 "$f" | sed -n 's|// expect-error: *||p')
+    set +e
+    out=$("$STAGE2" check "$f" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -q "$exp"; then
+        echo "FAIL: Stage 2 MIR checker did not reject $f with $exp (rc=$rc):"
+        echo "$out"
+        exit 1
+    fi
+    echo "  PASS [$exp] $(basename "$f")"
+    MIR_FAIL_COUNT=$((MIR_FAIL_COUNT + 1))
+done
+if [ "$MIR_FAIL_COUNT" -lt 6 ]; then
+    echo "FAIL: expected >= 6 tests/fail/mir_*.derp, found $MIR_FAIL_COUNT"
+    exit 1
+fi
+echo "  PASS: $MIR_FAIL_COUNT/$MIR_FAIL_COUNT adversarial MIR negative tests rejected with exact DLxxxx codes!"
+
+echo ""
+echo ">>> [G2.3] derpc dump-mir CFG Inspection Gate"
+"$STAGE2" dump-mir "$ROOT/tests/pass/mir_cfg.derp" > "$TMP_DIR/mir_cfg.mir"
+grep -q '^    bb0: {$' "$TMP_DIR/mir_cfg.mir"
+grep -q 'branch ' "$TMP_DIR/mir_cfg.mir"
+grep -q 'goto -> bb' "$TMP_DIR/mir_cfg.mir"
+grep -q 'DeferPush(' "$TMP_DIR/mir_cfg.mir"
+grep -q 'ErrDeferPush(' "$TMP_DIR/mir_cfg.mir"
+grep -q 'DeferExec(' "$TMP_DIR/mir_cfg.mir"
+grep -q 'StorageLive(' "$TMP_DIR/mir_cfg.mir"
+grep -q 'StorageDead(' "$TMP_DIR/mir_cfg.mir"
+grep -q 'BorrowShared' "$TMP_DIR/mir_cfg.mir"
+grep -q 'return;' "$TMP_DIR/mir_cfg.mir"
+echo "  PASS: derpc dump-mir emitted valid typed CFG ($(wc -l < "$TMP_DIR/mir_cfg.mir") lines, blocks/places/defers/borrows/terminators verified)"
+
+echo ""
+echo ">>> [G2.4] Anti-Cheating Single-Truth Architecture Audit"
+if grep -qE 'DL3001|DL3002|DL3003|DL3004|DL3101|DL3102|DL3103|DL3104' "$ROOT/bootstrap/check.derp"; then
+    echo "FAIL: duplicate AST linear/borrow diagnostics found in bootstrap/check.derp!"
+    exit 1
+fi
+grep -q 'DL3001' "$ROOT/bootstrap/mir.derp"
+grep -q 'DL3002' "$ROOT/bootstrap/mir.derp"
+grep -q 'DL3003' "$ROOT/bootstrap/mir.derp"
+grep -q 'DL3101' "$ROOT/bootstrap/mir.derp"
+grep -q 'DL3102' "$ROOT/bootstrap/mir.derp"
+grep -q 'DL3103' "$ROOT/bootstrap/mir.derp"
+grep -q 'DL3104' "$ROOT/bootstrap/mir.derp"
+grep -q 'goto bb_' "$TMP_DIR/g2_mir.c"
+grep -q '^bb_[0-9]\+:' "$TMP_DIR/g2_mir.c"
+echo "  PASS: bootstrap/check.derp has ZERO duplicate linear/borrow passes; MIR drives both dataflow analyses and C23 basic-block codegen!"
+
+echo ""
 echo "=================================================================="
-echo "=== ALL HARDENING GATES PASSED (G1 COMPLETE!)                  ==="
+echo "=== ALL HARDENING GATES PASSED (G1, G2 COMPLETE!)              ==="
 echo "=================================================================="

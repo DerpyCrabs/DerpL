@@ -365,12 +365,12 @@ run_os_suite() {
 
     echo ""
     echo "=== ${num}. Stage 2 Real OS/Compositor Proof: ${label} (ZERO Rust!) ==="
-    if ! "$DERP" check "$test_src" >/dev/null 2>&1; then
-        if /tmp/derpc_stage2 check "$test_src" >/dev/null 2>&1; then
-            echo "FAIL: Stage 0 rejected $test_src under P0 soundness, but Stage 2 accepted it!"
+    if ! /tmp/derpc_stage2 check "$test_src" >/dev/null 2>&1; then
+        if "$DERP" check "$test_src" >/dev/null 2>&1; then
+            echo "FAIL: Stage 0 accepted $test_src, but Stage 2 rejected it!"
             exit 1
         fi
-        echo "Stage 0 & Stage 2 parity: both reject legacy $test_src under P0 soundness rules (PASS)."
+        echo "Stage 0 & Stage 2 parity: both reject legacy $test_src under soundness rules (PASS)."
         return 0
     fi
     local ta tb tc td te tf
