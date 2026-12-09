@@ -10,7 +10,7 @@ TMP_DIR=$(mktemp -d /tmp/derp_hardening_XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=================================================================="
-echo "=== DerpLang Hardening Verification Suite (G1, G2, G3)  ==="
+echo "=== DerpLang Hardening Verification Suite (G1, G2, G3, G4) ==="
 echo "=================================================================="
 
 echo ""
@@ -234,7 +234,9 @@ for f in \
     "$ROOT/std/tests.derp" \
     "$ROOT/tests/pass/miri_memory.derp" \
     "$ROOT/tests/pass/mir_cfg.derp" \
+    "$ROOT/tests/pass/ergonomics_w4.derp" \
     "$ROOT/tests/pass/ergonomics_w6.derp" \
+    "$ROOT/tests/pass/fuzz_regressions.derp" \
     "$ROOT/tests/pass/linear_defer_errdefer.derp" \
     "$ROOT/tests/pass/multi_mod_app.derp" \
     "$ROOT/tests/pass/trust_expr_and_raw_slice.derp" \
@@ -295,4 +297,32 @@ done
 echo "  PASS: Stage 2 derpc miri itself has 0 ASan/UBSan/LSan errors across std/tests, miri_memory, and all ${#miri_failures[@]} UB aborts!"
 
 echo ""
-echo "All G1-G3 hardening gates passed"
+echo ">>> [G4] 4-Way Differential Fuzzer & Soundness Mutator (tools/fuzz/)"
+echo "  4a. G4 fuzzer-discovered compiler bug regression tests (positive + negative)"
+ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$ROOT/tests/pass/fuzz_regressions.derp" --sanitize
+PATH="" "$DERPC_BIN" miri --test "$ROOT/tests/pass/fuzz_regressions.derp"
+for f in "$ROOT"/tests/fail/fuzz_*.derp; do
+    exp=$(head -n 1 "$f" | sed -n 's|// expect-error: *||p')
+    set +e
+    out=$("$DERPC_BIN" check "$f" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -q "$exp"; then
+        echo "FAIL: Stage 2 did not reject $f with $exp (rc=$rc):"
+        echo "$out"
+        exit 1
+    fi
+    echo "  PASS [$exp] $(basename "$f")"
+done
+
+echo "  4b. Mandatory mutation kill-test (verify_fuzzer_effectiveness.py: all injected bugs <= 200 iters)"
+python3 "$ROOT/tools/fuzz/verify_fuzzer_effectiveness.py" --derpc "$DERPC_BIN" --std-dir "$ROOT/std" --max-iters 200
+
+echo "  4c. 2,000 consecutive 4-way differential fuzz runs (miri == clang -O0 ASan/UBSan/LSan == clang -O3 == gcc -O2)"
+python3 "$ROOT/tools/fuzz/diff_fuzz.py" --count 2000 --derpc "$DERPC_BIN" --std-dir "$ROOT/std"
+
+echo "  4d. 1,000 consecutive adversarial soundness mutations (0 soundness escapes)"
+python3 "$ROOT/tools/fuzz/soundness_fuzz.py" --count 1000 --derpc "$DERPC_BIN" --std-dir "$ROOT/std"
+
+echo ""
+echo "All G1-G4 hardening gates passed"

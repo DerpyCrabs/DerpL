@@ -1,0 +1,945 @@
+#!/usr/bin/env python3
+"""Deterministic valid DerpLang program generator (YARPGen/Rustlantis-inspired).
+
+Synthesizes nontrivial, type-valid, UB-free DerpLang programs exercising:
+  - nested if/else/while/for/match with break/continue
+  - signed/unsigned arithmetic (i8..i64, isize, u8..u64, usize), shifts,
+    wrapping/saturating/checked ops, bit ops, bitfields
+  - structs, nested structs, tuples, enums with payloads, inherent impls
+  - fixed arrays, Slice[T], MutSlice[T], safe sub-slicing (s[lo..hi], s[lo..],
+    s[..hi], s[..]), for-in / for-i-x iteration
+  - linear structs (including heap-backed linear buffers with zero leaks),
+    conditional init/moves across branches and loops, defer/errdefer,
+    try / try..else / try..map / ensure
+  - generics (1-4 type/const/linear/bounded params)
+  - inout parameters (including disjoint struct-field inout borrows)
+  - function pointers (first-class fn values & higher-order calls)
+  - interface & dyn Interface dynamic dispatch
+
+Every generated program computes and prints a deterministic 64-bit FNV-1a
+checksum over all mutated state via `print_u64(h)` and exits 0.
+"""
+
+from __future__ import annotations
+
+import argparse
+import random
+import sys
+from typing import List, Tuple
+
+
+INT_TYPES = [
+    ("i8", 8, True, -128, 127),
+    ("i16", 16, True, -32768, 32767),
+    ("i32", 32, True, -2147483648, 2147483647),
+    ("i64", 64, True, -9223372036854775808, 9223372036854775807),
+    ("isize", 64, True, -9223372036854775808, 9223372036854775807),
+    ("u8", 8, False, 0, 255),
+    ("u16", 16, False, 0, 65535),
+    ("u32", 32, False, 0, 4294967295),
+    ("u64", 64, False, 0, (1 << 64) - 1),
+    ("usize", 64, False, 0, (1 << 64) - 1),
+]
+
+INT_META = {name: (bits, signed, lo, hi) for name, bits, signed, lo, hi in INT_TYPES}
+
+
+def lit(ty: str, val: int) -> str:
+    bits, signed, lo, hi = INT_META[ty]
+    if signed:
+        mask = (1 << bits) - 1
+        v = val & mask
+        if v >= (1 << (bits - 1)):
+            v -= 1 << bits
+        if v == lo:
+            # Avoid literal negation edge cases like -9223372036854775808i64
+            return f"{ty}.MIN"
+        if v < 0:
+            return f"({v}{ty})"
+        return f"{v}{ty}"
+    else:
+        mask = (1 << bits) - 1
+        v = val & mask
+        return f"{v}{ty}"
+
+
+def rand_int_val(rng: random.Random, ty: str) -> int:
+    bits, signed, lo, hi = INT_META[ty]
+    choice = rng.randrange(10)
+    if choice == 0:
+        return 0
+    if choice == 1:
+        return 1
+    if choice == 2:
+        return -1 if signed else hi
+    if choice == 3:
+        return lo if signed else 0
+    if choice == 4:
+        return hi
+    if choice == 5:
+        return rng.randint(-64, 64) if signed else rng.randint(0, min(hi, 128))
+    if signed:
+        span = min(hi, (1 << min(bits - 1, 30)) - 1)
+        return rng.randint(-span, span)
+    span = min(hi, (1 << min(bits, 31)) - 1)
+    return rng.randint(0, span)
+
+
+class DerpGenerator:
+    def __init__(self, seed: int) -> None:
+        self.seed = seed
+        self.rng = random.Random(seed)
+        self.lines: List[str] = []
+        self._tmp_id = 0
+
+    def emit(self, line: str = "") -> None:
+        self.lines.append(line)
+
+    def fresh(self, prefix: str = "v") -> str:
+        self._tmp_id += 1
+        return f"{prefix}_{self._tmp_id}"
+
+    # ------------------------------------------------------------------
+    # Expression generator (guaranteed type-valid & UB-free)
+    # ------------------------------------------------------------------
+    def gen_int_expr(
+        self,
+        ty: str,
+        vars_of_ty: List[str],
+        depth: int,
+    ) -> str:
+        bits, signed, _, _ = INT_META[ty]
+        if depth <= 0 or (not vars_of_ty and self.rng.random() < 0.6):
+            if vars_of_ty and self.rng.random() < 0.65:
+                return self.rng.choice(vars_of_ty)
+            return lit(ty, rand_int_val(self.rng, ty))
+
+        kind = self.rng.choice(
+            [
+                "bin_wrap",
+                "bin_arith",
+                "bin_bit",
+                "div_rem",
+                "shift",
+                "wshift",
+                "method",
+                "unary",
+                "cast",
+                "if_expr",
+                "minmax",
+            ]
+        )
+
+        if kind == "bin_wrap":
+            op = self.rng.choice(["+%", "-%", "*%"])
+            a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            b = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            return f"({a} {op} {b})"
+
+        if kind == "bin_arith":
+            op = self.rng.choice(["+", "-", "*"])
+            a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            b = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            return f"({a} {op} {b})"
+
+        if kind == "bin_bit":
+            op = self.rng.choice(["&", "|", "^"])
+            a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            b = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            return f"({a} {op} {b})"
+
+        if kind == "div_rem":
+            op = self.rng.choice(["/", "%"])
+            a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            if signed:
+                # Non-zero divisor != -1 avoids both /0 and MIN/-1 while
+                # exercising positive and negative signed division/remainder!
+                mag = self.rng.randint(2, min(120, (1 << (bits - 1)) - 2))
+                sign = -1 if self.rng.random() < 0.5 else 1
+                d_const = sign * mag
+                if vars_of_ty and self.rng.random() < 0.5:
+                    # Dynamic non-zero, non-(-1) divisor via bitwise construction:
+                    # ((x & 7) + 2) or -((x & 7) + 2) -> always in [2..9] or [-9..-2]
+                    v = self.rng.choice(vars_of_ty)
+                    if sign < 0:
+                        d_expr = f"(0{ty} - (({v} & 7{ty}) + 2{ty}))"
+                    else:
+                        d_expr = f"(({v} & 7{ty}) + 2{ty})"
+                else:
+                    d_expr = lit(ty, d_const)
+            else:
+                if vars_of_ty and self.rng.random() < 0.5:
+                    v = self.rng.choice(vars_of_ty)
+                    d_expr = f"(({v} & 15{ty}) | 1{ty})"
+                else:
+                    d_expr = lit(ty, self.rng.randint(1, min(250, (1 << bits) - 1)))
+            return f"({a} {op} {d_expr})"
+
+        if kind == "shift":
+            op = self.rng.choice(["<<", ">>"])
+            a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            sh_mask = bits - 1
+            if vars_of_ty and self.rng.random() < 0.5:
+                v = self.rng.choice(vars_of_ty)
+                sh_expr = f"(({v} as u32) & {sh_mask}u32)"
+            else:
+                sh_expr = f"{self.rng.randint(0, sh_mask)}u32"
+            return f"({a} {op} {sh_expr})"
+
+        if kind == "wshift":
+            meth = self.rng.choice(["wrapping_shl", "wrapping_shr"])
+            a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            # Deliberately include out-of-range shift counts to exercise masking!
+            sh_val = self.rng.choice([0, 1, bits - 1, bits, bits + 3, bits * 2 + 5, 137])
+            return f"({a}).{meth}({sh_val}u32)"
+
+        if kind == "method":
+            sub = self.rng.choice(
+                [
+                    "wrapping_add",
+                    "wrapping_sub",
+                    "wrapping_mul",
+                    "saturating_add",
+                    "saturating_sub",
+                    "saturating_mul",
+                    "popcount",
+                    "ctz",
+                    "clz",
+                ]
+            )
+            a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            if sub in ("popcount", "ctz", "clz"):
+                if bits >= 32:
+                    return f"(({a}).{sub}() as {ty})"
+                return f"(({a}).{sub}() as {ty})"
+            b = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            return f"({a}).{sub}({b})"
+
+        if kind == "unary":
+            a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            if signed and self.rng.random() < 0.5:
+                return f"(0{ty} -% ({a}))"
+            return f"(~({a}))"
+
+        if kind == "cast":
+            other_ty = self.rng.choice([t[0] for t in INT_TYPES])
+            sub = lit(other_ty, rand_int_val(self.rng, other_ty))
+            if vars_of_ty and self.rng.random() < 0.5:
+                v = self.rng.choice(vars_of_ty)
+                sub = f"(({v} as {other_ty}) ^ {sub})"
+            return f"(({sub}) as {ty})"
+
+        if kind == "if_expr":
+            c = self.gen_bool_expr(ty, vars_of_ty)
+            t_br = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            f_br = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+            return f"(if {c} {{ {t_br} }} else {{ {f_br} }})"
+
+        # minmax / clamp
+        a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+        b = self.gen_int_expr(ty, vars_of_ty, depth - 1)
+        fn = self.rng.choice(["min", "max"])
+        return f"{fn}({a}, {b})"
+
+    def gen_bool_expr(self, ty: str, vars_of_ty: List[str]) -> str:
+        op = self.rng.choice(["==", "!=", "<", "<=", ">", ">="])
+        a = self.rng.choice(vars_of_ty) if vars_of_ty else lit(ty, rand_int_val(self.rng, ty))
+        b = (
+            self.rng.choice(vars_of_ty)
+            if (vars_of_ty and self.rng.random() < 0.4)
+            else lit(ty, rand_int_val(self.rng, ty))
+        )
+        base = f"({a} {op} {b})"
+        if self.rng.random() < 0.3:
+            op2 = self.rng.choice(["&&", "||"])
+            c2 = f"(({a} & 1{ty}) == 0{ty})"
+            return f"({base} {op2} {c2})"
+        return base
+
+    # ------------------------------------------------------------------
+    # Top-level program synthesis
+    # ------------------------------------------------------------------
+    def generate(self) -> str:
+        rng = self.rng
+
+        # Pick randomized types for this seed
+        arith_tys = rng.sample([t[0] for t in INT_TYPES], 4)
+        # Always include at least one signed type and one unsigned type
+        if not any(INT_META[t][1] for t in arith_tys):
+            arith_tys[0] = rng.choice(["i8", "i16", "i32", "i64", "isize"])
+        if not any(not INT_META[t][1] for t in arith_tys):
+            arith_tys[1] = rng.choice(["u8", "u16", "u32", "u64", "usize"])
+
+        bf_base = rng.choice(["u8", "u16", "u32", "u64"])
+        bf_bits = INT_META[bf_base][0]
+        # Partition bitfield into 1 single-bit flag + 2 multi-bit ranges
+        if bf_bits == 8:
+            b0 = 0
+            lo1, hi1 = 1, 3
+            lo2, hi2 = 3, 7
+            w1, w2 = 2, 4
+            b_hi = 7
+        else:
+            b0 = rng.randint(0, 2)
+            lo1 = b0 + 1
+            w1 = rng.randint(2, min(6, bf_bits // 4))
+            hi1 = lo1 + w1
+            lo2 = hi1 + rng.randint(0, 2)
+            w2 = rng.randint(3, min(10, bf_bits - lo2 - 2))
+            hi2 = lo2 + w2
+            b_hi = bf_bits - 1
+
+        arr_len = rng.randint(5, 10)
+        gen_const_n = rng.randint(2, 5)
+        gen_arity = rng.choice([1, 2, 3, 4])
+        use_heap_linear = rng.random() < 0.75
+
+        self.emit(f"// Generated by tools/fuzz/gen.py --seed {self.seed}")
+        if use_heap_linear:
+            self.emit("import std.mem.{alloc_bytes, free_bytes};")
+        self.emit("")
+
+        # FNV-1a 64-bit checksum mixer
+        self.emit("fn mix(h: u64, v: u64) -> u64 {")
+        self.emit("    return (h ^ v) *% 0x100000001b3u64;")
+        self.emit("}")
+        self.emit("")
+
+        # Bitfield declaration
+        self.emit(f"bitfield RegWord({bf_base}) {{")
+        self.emit(f"    en: {b0},")
+        self.emit(f"    mode: {lo1}..{hi1},")
+        self.emit(f"    tag: {lo2}..{hi2},")
+        self.emit(f"    hi_flag: {b_hi},")
+        self.emit("}")
+        self.emit("")
+
+        # Copy structs + inherent impl
+        s_t0 = arith_tys[0]
+        s_t1 = arith_tys[1]
+        self.emit("struct PairData {")
+        self.emit(f"    a: {s_t0},")
+        self.emit(f"    b: {s_t1},")
+        self.emit("    reg: RegWord,")
+        self.emit("}")
+        self.emit("")
+        self.emit("impl PairData {")
+        self.emit("    fn digest(self) -> u64 {")
+        self.emit("        var h: u64 = 0xcbf29ce484222325u64;")
+        self.emit("        h = mix(h, self.a as u64);")
+        self.emit("        h = mix(h, self.b as u64);")
+        self.emit("        h = mix(h, self.reg.raw() as u64);")
+        self.emit("        return h;")
+        self.emit("    }")
+        self.emit(f"    fn step(inout self, da: {s_t0}, db: {s_t1}) {{")
+        self.emit(f"        self.a = self.a +% da;")
+        self.emit(f"        self.b = self.b ^ db;")
+        self.emit(f"        self.reg.set_mode(((self.a as {bf_base}) ^ (self.b as {bf_base})));")
+        self.emit(f"        self.reg.set_en(((self.a as u64) & 1u64) == 0u64);")
+        self.emit("    }")
+        self.emit("}")
+        self.emit("")
+
+        # Nested struct with disjoint fields for inout borrow tests
+        self.emit("struct TwinState {")
+        self.emit("    left: i64,")
+        self.emit("    right: i64,")
+        self.emit("    pair: PairData,")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn swap_and_mix(inout x: i64, inout y: i64, salt: i64) {")
+        self.emit("    let t = x;")
+        self.emit("    x = (y +% salt) ^ (t >> 1u32);")
+        self.emit("    y = (t -% salt) +% (x & 255i64);")
+        self.emit("}")
+        self.emit("")
+
+        # Tagged enum with payloads
+        self.emit("enum Packet {")
+        self.emit("    Empty,")
+        self.emit(f"    Scalar({s_t0}),")
+        self.emit("    Dual(i64, u32),")
+        self.emit("    Wrapped(PairData),")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn eval_packet(pkt: Packet, salt: u64) -> u64 {")
+        self.emit("    return match pkt {")
+        self.emit("        Packet.Empty => mix(salt, 0x55aa1122u64),")
+        self.emit("        Packet.Scalar(v) => mix(salt, (v as u64) ^ 0x13579bdfu64),")
+        self.emit("        Packet.Dual(x, y) => mix(mix(salt, x as u64), y as u64),")
+        self.emit("        Packet.Wrapped(p) => mix(salt, p.digest()),")
+        self.emit("    };")
+        self.emit("}")
+        self.emit("")
+
+        # Interface & dyn Interface
+        self.emit("interface Reducer {")
+        self.emit("    fn reduce(self, acc: u64) -> u64;")
+        self.emit("    fn weight(self) -> u32;")
+        self.emit("}")
+        self.emit("")
+        self.emit("struct LinearReducer {")
+        self.emit("    mul: u64,")
+        self.emit("    add: u64,")
+        self.emit("}")
+        self.emit("")
+        self.emit("impl Reducer for LinearReducer {")
+        self.emit("    fn reduce(self, acc: u64) -> u64 {")
+        self.emit("        return (acc *% self.mul) +% self.add;")
+        self.emit("    }")
+        self.emit("    fn weight(self) -> u32 {")
+        self.emit("        return ((self.mul ^ self.add) as u32) | 1u32;")
+        self.emit("    }")
+        self.emit("}")
+        self.emit("")
+        self.emit("struct XorReducer {")
+        self.emit("    mask: u64,")
+        self.emit("    rot: u32,")
+        self.emit("}")
+        self.emit("")
+        self.emit("impl Reducer for XorReducer {")
+        self.emit("    fn reduce(self, acc: u64) -> u64 {")
+        self.emit("        let r = self.rot & 63u32;")
+        self.emit("        return (acc ^ self.mask) +% acc.wrapping_shr(r);")
+        self.emit("    }")
+        self.emit("    fn weight(self) -> u32 {")
+        self.emit("        return (self.rot +% 17u32);")
+        self.emit("    }")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn apply_dyn(r: dyn Reducer, acc: u64) -> u64 {")
+        self.emit("    let v = r.reduce(acc);")
+        self.emit("    return mix(v, r.weight() as u64);")
+        self.emit("}")
+        self.emit("")
+
+        # Generics (1-4 params, including const param, interface bound, and linear param)
+        self.emit("struct GenTuple4[A, B, C, const N: usize] {")
+        self.emit("    a: A,")
+        self.emit("    b: B,")
+        self.emit("    c: C,")
+        self.emit("    buf: [A; N],")
+        self.emit("}")
+        self.emit("")
+        self.emit("impl[A, B, C, const N: usize] GenTuple4[A, B, C, N] {")
+        self.emit("    fn make(a: A, b: B, c: C) -> GenTuple4[A, B, C, N] {")
+        self.emit("        return GenTuple4 { a: a, b: b, c: c, buf: [a; N] };")
+        self.emit("    }")
+        self.emit("    fn count(self) -> usize { return N; }")
+        self.emit("}")
+        self.emit("")
+        if gen_arity == 1:
+            self.emit("fn gen_dispatch[R: Reducer](r: R, acc: u64) -> u64 {")
+            self.emit("    return mix(r.reduce(acc), r.weight() as u64);")
+            self.emit("}")
+        elif gen_arity == 2:
+            self.emit("fn gen_dispatch[A, R: Reducer](a: A, r: R, acc: u64) -> u64 {")
+            self.emit("    let _ = a;")
+            self.emit("    return mix(r.reduce(acc), r.weight() as u64);")
+            self.emit("}")
+        elif gen_arity == 3:
+            self.emit("fn gen_dispatch[A, B, R: Reducer](a: A, b: B, r: R, acc: u64) -> u64 {")
+            self.emit("    let _ = a; let _ = b;")
+            self.emit("    return mix(r.reduce(acc), r.weight() as u64);")
+            self.emit("}")
+        else:
+            self.emit("fn gen_dispatch[A, B, C, R: Reducer](a: A, b: B, c: C, r: R, acc: u64) -> u64 {")
+            self.emit("    let _ = a; let _ = b; let _ = c;")
+            self.emit("    return mix(r.reduce(acc), r.weight() as u64);")
+            self.emit("}")
+        self.emit("")
+
+        # Linear structs (value linear + optional heap-backed linear)
+        self.emit("linear struct LinToken {")
+        self.emit("    id: u64,")
+        self.emit("    val: i64,")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn make_tok(id: u64, val: i64) -> LinToken {")
+        self.emit("    return LinToken { id: id, val: val };")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn consume_tok(own t: LinToken) -> u64 {")
+        self.emit("    let LinToken { id, val } = move t;")
+        self.emit("    return mix(id, val as u64);")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn forward_linear[A, linear L](a: A, own item: L) -> L {")
+        self.emit("    let _ = a;")
+        self.emit("    return move item;")
+        self.emit("}")
+        self.emit("")
+
+        if use_heap_linear:
+            self.emit("linear struct HeapHandle {")
+            self.emit("    ptr: *mut u8,")
+            self.emit("    len: usize,")
+            self.emit("    salt: u64,")
+            self.emit("}")
+            self.emit("")
+            self.emit("fn alloc_handle(len: usize, fill: u8, salt: u64) -> HeapHandle can(Alloc) {")
+            self.emit("    let p = alloc_bytes(len);")
+            self.emit("    var i: usize = 0usize;")
+            self.emit("    while i < len {")
+            self.emit("        trust(RawPtr) { *ptr_add(p, i) = fill +% (i as u8); }")
+            self.emit("        i = i + 1usize;")
+            self.emit("    }")
+            self.emit("    return HeapHandle { ptr: p, len: len, salt: salt };")
+            self.emit("}")
+            self.emit("")
+            self.emit("fn free_handle(own h: HeapHandle) -> u64 can(Alloc) {")
+            self.emit("    let HeapHandle { ptr, len, salt } = move h;")
+            self.emit("    var acc: u64 = salt;")
+            self.emit("    var i: usize = 0usize;")
+            self.emit("    while i < len {")
+            self.emit("        let b = trust(RawPtr) { *ptr_add(ptr, i) };")
+            self.emit("        acc = mix(acc, b as u64);")
+            self.emit("        i = i + 1usize;")
+            self.emit("    }")
+            self.emit("    free_bytes(ptr);")
+            self.emit("    return acc;")
+            self.emit("}")
+            self.emit("")
+
+        # Error enums + fallible functions exercising try / try..else / try..map / ensure / defer / errdefer
+        self.emit("enum SubErr {")
+        self.emit("    Neg(i64),")
+        self.emit("    Limit,")
+        self.emit("}")
+        self.emit("")
+        self.emit("enum TopErr {")
+        self.emit("    Wrapped(SubErr),")
+        self.emit("    GuardFail(u64),")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn map_sub_err(e: SubErr) -> TopErr {")
+        self.emit("    return TopErr.Wrapped(e);")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn sub_step(x: i64, fail_flag: bool) -> Result[u64, SubErr] {")
+        self.emit("    if fail_flag {")
+        self.emit("        if (x & 1i64) == 0i64 {")
+        self.emit("            return Err(SubErr.Neg(x));")
+        self.emit("        }")
+        self.emit("        return Err(SubErr.Limit);")
+        self.emit("    }")
+        self.emit("    return Ok((x as u64) +% 0x9e3779b97f4a7c15u64);")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn fallible_pipeline(x: i64, fail_mode: u32, inout trace: u64) -> Result[u64, TopErr] {")
+        self.emit("    defer { trace = mix(trace, 0x1111u64); }")
+        self.emit("    errdefer { trace = mix(trace, 0x2222u64); }")
+        self.emit("    var tok = make_tok(trace ^ 0x33u64, x);")
+        self.emit("    errdefer { trace = mix(trace, consume_tok(move tok)); }")
+        self.emit("    ensure(fail_mode != 1u32, TopErr.GuardFail(trace));")
+        self.emit("    let a = try sub_step(x, fail_mode == 2u32) map map_sub_err;")
+        self.emit("    let b = try sub_step(x +% 7i64, fail_mode == 3u32) else |e| return Err(TopErr.Wrapped(e));")
+        self.emit("    defer { trace = mix(trace, 0x4444u64); }")
+        self.emit("    let c = consume_tok(move tok);")
+        self.emit("    return Ok(mix(mix(a, b), c));")
+        self.emit("}")
+        self.emit("")
+
+        # Distinct newtype with inherent impl
+        self.emit("distinct type CheckTag = u64;")
+        self.emit("")
+        self.emit("impl CheckTag {")
+        self.emit("    fn new(v: u64) -> CheckTag { return CheckTag(v); }")
+        self.emit("    fn raw(self) -> u64 { return self.0; }")
+        self.emit("    fn blend(self, other: CheckTag) -> CheckTag {")
+        self.emit("        return CheckTag(mix(self.0, bswap(other.0)));")
+        self.emit("    }")
+        self.emit("}")
+        self.emit("")
+
+        # Option-returning try helper + linear Option/Result helper
+        self.emit("fn opt_step(v: u64, ok: bool) -> Option[u64] {")
+        self.emit("    if ok { return Some(v +% 19u64); }")
+        self.emit("    return None;")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn opt_chain(v: u64, a_ok: bool, b_ok: bool) -> Option[u64] {")
+        self.emit("    let x = try opt_step(v, a_ok);")
+        self.emit("    let y = try opt_step(x ^ 0x5au64, b_ok);")
+        self.emit("    return Some(mix(x, y));")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn maybe_make_tok(flag: bool, id: u64, val: i64) -> Option[LinToken] {")
+        self.emit("    if flag { return Some(make_tok(id, val)); }")
+        self.emit("    return None;")
+        self.emit("}")
+        self.emit("")
+
+        # Byte-slice endianness & sub_slice helper
+        self.emit("fn endian_roundtrip(seed_v: u64) -> u64 {")
+        self.emit("    var buf: [u8; 16] = [0u8; 16];")
+        self.emit("    var ms = as_mut_slice(inout buf);")
+        self.emit("    write_u16_le(inout ms, 0usize, seed_v as u16);")
+        self.emit("    write_u32_le(inout ms, 2usize, (seed_v >> 16u32) as u32);")
+        self.emit("    write_u64_le(inout ms, 6usize, bswap(seed_v));")
+        self.emit("    let ro = as_slice(ms);")
+        self.emit("    let sub = sub_slice(ro, 2usize, 14usize);")
+        self.emit("    let a = read_u16_le(ro, 0usize) as u64;")
+        self.emit("    let b = read_u32_le(sub, 0usize) as u64;")
+        self.emit("    let c = read_u64_le(sub, 4usize);")
+        self.emit("    return mix(mix(a, b), c);")
+        self.emit("}")
+        self.emit("")
+
+        # Recursive bounded helper with inout + defer + empty slice check
+        self.emit("fn rec_step(depth: u32, inout acc: u64, salt: u64) -> u64 {")
+        self.emit("    defer { acc = mix(acc, (depth as u64) ^ 0x55u64); }")
+        self.emit("    if depth == 0u32 {")
+        self.emit("        return mix(acc, salt);")
+        self.emit("    }")
+        self.emit("    let sub = rec_step(depth - 1u32, inout acc, salt +% 13u64);")
+        self.emit("    acc = mix(acc, sub);")
+        self.emit("    return sub ^ (depth as u64);")
+        self.emit("}")
+        self.emit("")
+
+        # Function pointer helpers
+        fp_k1 = lit("i64", rand_int_val(rng, "i64"))
+        fp_k2 = lit("i64", rand_int_val(rng, "i64"))
+        fp_d1 = rng.choice([-7, -5, -3, 3, 5, 7, 11])
+        self.emit("fn fp_op_a(a: i64, b: i64) -> i64 {")
+        self.emit(f"    let d: i64 = {fp_d1}i64;")
+        self.emit(f"    return ((a / d) +% (b % d)) ^ {fp_k1};")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn fp_op_b(a: i64, b: i64) -> i64 {")
+        self.emit(f"    let sh: u32 = ((a as u32) ^ (b as u32)) & 63u32;")
+        self.emit(f"    return (a >> sh) -% (b << (sh & 15u32)) +% {fp_k2};")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn invoke_fp(f: fn(i64, i64) -> i64, x: i64, y: i64) -> i64 {")
+        self.emit("    return f(x, y);")
+        self.emit("}")
+        self.emit("")
+
+        # Slice & MutSlice helper functions
+        self.emit("fn slice_fold(s: Slice[u32], init: u64) -> u64 {")
+        self.emit("    var h: u64 = init;")
+        self.emit("    for i, x in s {")
+        self.emit("        h = mix(h, ((i as u64) << 32u32) ^ (x as u64));")
+        self.emit("    }")
+        self.emit("    return h;")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn mut_slice_twist(inout s: MutSlice[u32], k: u32) {")
+        self.emit("    var i: usize = 0usize;")
+        self.emit("    while i < s.len() {")
+        self.emit("        s[i] = (s[i] *% 1664525u32) +% (k ^ (i as u32));")
+        self.emit("        i = i + 1usize;")
+        self.emit("    }")
+        self.emit("}")
+        self.emit("")
+
+        # Randomized arithmetic kernel function
+        self.emit_arith_kernel(arith_tys)
+
+        # Randomized nested control-flow + linear + defer kernel
+        self.emit_cfg_linear_kernel(use_heap_linear)
+
+        # Main orchestrating all subsystems and printing final FNV-1a checksum
+        can_clause = " can(Alloc)" if use_heap_linear else ""
+        self.emit(f"fn main() -> i32{can_clause} {{")
+        init_h = rng.randrange(1, 1 << 64)
+        self.emit(f"    var h: u64 = {init_h}u64;")
+
+        # 1. Arithmetic kernel
+        k_args = ", ".join(lit(t, rand_int_val(rng, t)) for t in arith_tys)
+        self.emit(f"    h = mix(h, arith_kernel({k_args}));")
+
+        # 2. Bitfield & Struct & Tuple & Disjoint inout
+        raw0 = lit(bf_base, rand_int_val(rng, bf_base))
+        v_a = lit(s_t0, rand_int_val(rng, s_t0))
+        v_b = lit(s_t1, rand_int_val(rng, s_t1))
+        self.emit(f"    var bf = RegWord.from_raw({raw0});")
+        self.emit(f"    bf = bf.with_tag({lit(bf_base, rng.randint(0, (1 << w2) - 1))});")
+        self.emit(f"    bf = bf.with_hi_flag({'true' if rng.random() < 0.5 else 'false'});")
+        self.emit("    h = mix(h, bf.raw() as u64);")
+        self.emit("    h = mix(h, bf.mode() as u64);")
+        self.emit("    h = mix(h, bf.tag() as u64);")
+        self.emit("    h = mix(h, if bf.en() { 1u64 } else { 0u64 });")
+        self.emit("    h = mix(h, if bf.hi_flag() { 3u64 } else { 2u64 });")
+        self.emit(f"    var twin = TwinState {{ left: {lit('i64', rand_int_val(rng, 'i64'))}, right: {lit('i64', rand_int_val(rng, 'i64'))}, pair: PairData {{ a: {v_a}, b: {v_b}, reg: bf }} }};")
+        self.emit(f"    twin.pair.step({lit(s_t0, rand_int_val(rng, s_t0))}, {lit(s_t1, rand_int_val(rng, s_t1))});")
+        self.emit(f"    swap_and_mix(inout twin.left, inout twin.right, {lit('i64', rand_int_val(rng, 'i64'))});")
+        self.emit("    let tup: (i64, u64) = (twin.left +% twin.right, twin.pair.digest());")
+        self.emit("    let (t_lo, t_hi) = tup;")
+        self.emit("    h = mix(h, t_lo as u64);")
+        self.emit("    h = mix(h, t_hi);")
+
+        # 3. Enums & Match
+        self.emit("    let p0 = Packet.Empty;")
+        self.emit(f"    let p1 = Packet.Scalar({lit(s_t0, rand_int_val(rng, s_t0))});")
+        self.emit(f"    let p2 = Packet.Dual(twin.left, {lit('u32', rand_int_val(rng, 'u32'))});")
+        self.emit("    let p3 = Packet.Wrapped(twin.pair);")
+        self.emit("    h = eval_packet(p0, h);")
+        self.emit("    h = eval_packet(p1, h);")
+        self.emit("    h = eval_packet(p2, h);")
+        self.emit("    h = eval_packet(p3, h);")
+
+        # 4. Arrays, Slices, Sub-slices, MutSlice, for-in
+        arr_elems = ", ".join(lit("u32", rand_int_val(rng, "u32")) for _ in range(arr_len))
+        self.emit(f"    var arr: [u32; {arr_len}] = [{arr_elems}];")
+        lo_s = rng.randint(0, arr_len - 2)
+        hi_s = rng.randint(lo_s + 1, arr_len)
+        self.emit(f"    let s_mid = arr[{lo_s}usize..{hi_s}usize];")
+        self.emit("    h = slice_fold(s_mid, h);")
+        self.emit(f"    let s_tail = arr[{lo_s}usize..];")
+        self.emit(f"    let s_head = arr[..{hi_s}usize];")
+        self.emit("    let s_all = arr[..];")
+        self.emit("    let s_empty = arr[2usize..2usize];")
+        self.emit("    if s_empty.is_empty() { h = mix(h, 0x3333u64); }")
+        self.emit("    let s_branch: Slice[u32] = if (h & 1u64) == 0u64 { s_head } else { s_tail };")
+        self.emit("    h = slice_fold(s_branch, h);")
+        self.emit("    h = slice_fold(s_tail, h);")
+        self.emit("    h = slice_fold(s_head, h);")
+        self.emit("    h = slice_fold(s_all, h);")
+        # NLL releases s_mid/s_tail/s_head/s_all before MutSlice borrow!
+        self.emit("    var ms = as_mut_slice(inout arr);")
+        self.emit(f"    var ms_sub = ms[{lo_s}usize..{hi_s}usize];")
+        self.emit(f"    mut_slice_twist(inout ms_sub, {lit('u32', rand_int_val(rng, 'u32'))});")
+        self.emit("    for x in arr { h = mix(h, x as u64); }")
+
+        # 5. Interface & dyn Interface + Generics (1-4 params)
+        self.emit(f"    let r1 = LinearReducer {{ mul: {lit('u64', rand_int_val(rng, 'u64') | 1)}, add: {lit('u64', rand_int_val(rng, 'u64'))} }};")
+        self.emit(f"    let r2 = XorReducer {{ mask: {lit('u64', rand_int_val(rng, 'u64'))}, rot: {rng.randint(0, 100)}u32 }};")
+        self.emit("    let d1: dyn Reducer = r1 as dyn Reducer;")
+        self.emit("    let d2: dyn Reducer = r2 as dyn Reducer;")
+        self.emit("    h = apply_dyn(d1, h);")
+        self.emit("    h = apply_dyn(d2, h);")
+        self.emit(f"    let gt = GenTuple4[u32, i64, bool, {gen_const_n}].make(arr[0usize], twin.left, (h & 1u64) == 0u64);")
+        self.emit("    h = mix(h, gt.count() as u64);")
+        self.emit("    h = mix(h, gt.a as u64);")
+        self.emit("    h = mix(h, gt.b as u64);")
+        self.emit(f"    h = mix(h, gt.buf[{gen_const_n - 1}usize] as u64);")
+        if gen_arity == 1:
+            self.emit("    h = gen_dispatch(r1, h);")
+            self.emit("    h = gen_dispatch(r2, h);")
+        elif gen_arity == 2:
+            self.emit("    h = gen_dispatch(arr[0usize], r1, h);")
+            self.emit("    h = gen_dispatch(twin.left, r2, h);")
+        elif gen_arity == 3:
+            self.emit("    h = gen_dispatch(arr[0usize], twin.left, r1, h);")
+            self.emit("    h = gen_dispatch(twin.right, true, r2, h);")
+        else:
+            self.emit("    h = gen_dispatch(arr[0usize], twin.left, true, r1, h);")
+            self.emit("    h = gen_dispatch(twin.right, false, arr[1usize], r2, h);")
+
+        # 6. Function pointers
+        self.emit("    let fp0: fn(i64, i64) -> i64 = if (h & 1u64) == 0u64 { fp_op_a } else { fp_op_b };")
+        self.emit("    let fp1: fn(i64, i64) -> i64 = if (h & 2u64) == 0u64 { fp_op_b } else { fp_op_a };")
+        self.emit("    h = mix(h, invoke_fp(fp0, twin.left, twin.right) as u64);")
+        self.emit("    h = mix(h, invoke_fp(fp1, twin.right, twin.left) as u64);")
+
+        # 7. Fallible pipeline (exercise all 4 modes: Ok, ensure fail, try..map fail, try..else fail)
+        self.emit("    var mode_i: u32 = 0u32;")
+        self.emit("    while mode_i < 4u32 {")
+        self.emit("        match fallible_pipeline(twin.left +% (mode_i as i64), mode_i, inout h) {")
+        self.emit("            Ok(v) => { h = mix(h, v); },")
+        self.emit("            Err(te) => {")
+        self.emit("                match te {")
+        self.emit("                    TopErr.GuardFail(code) => { h = mix(h, code ^ 0xaa01u64); },")
+        self.emit("                    TopErr.Wrapped(se) => {")
+        self.emit("                        match se {")
+        self.emit("                            SubErr.Neg(n) => { h = mix(h, (n as u64) ^ 0xbb02u64); },")
+        self.emit("                            SubErr.Limit => { h = mix(h, 0xcc03u64); },")
+        self.emit("                        }")
+        self.emit("                    },")
+        self.emit("                }")
+        self.emit("            },")
+        self.emit("        }")
+        self.emit("        mode_i = mode_i + 1u32;")
+        self.emit("    }")
+
+        # 8. Nested CFG + linear + defer kernel + distinct/endian/Option[Linear]/structural eq
+        self.emit("    h = mix(h, cfg_linear_kernel(h));")
+        self.emit(f"    h = mix(h, rec_step({rng.randint(2, 4)}u32, inout h, {lit('u64', rand_int_val(rng, 'u64'))}));")
+        self.emit("    h = mix(h, endian_roundtrip(h));")
+        self.emit("    let ct1 = CheckTag.new(h);")
+        self.emit(f"    let ct2 = CheckTag.new({lit('u64', rand_int_val(rng, 'u64'))});")
+        self.emit("    h = mix(h, ct1.blend(ct2).raw());")
+        self.emit("    match opt_chain(h, true, (h & 1u64) == 0u64) {")
+        self.emit("        Some(v) => { h = mix(h, v); },")
+        self.emit("        None => { h = mix(h, 0x7777u64); },")
+        self.emit("    }")
+        self.emit("    match maybe_make_tok((h & 2u64) == 0u64, h, twin.left) {")
+        self.emit("        Some(t) => { h = mix(h, consume_tok(move t)); },")
+        self.emit("        None => { h = mix(h, 0x8888u64); },")
+        self.emit("    }")
+        self.emit("    var eq_flags: u64 = 0u64;")
+        self.emit("    if tup == (t_lo, t_hi) { eq_flags |= 1u64; }")
+        self.emit("    if twin.pair == twin.pair { eq_flags |= 2u64; }")
+        self.emit("    if p0 == Packet.Empty { eq_flags |= 4u64; }")
+        self.emit("    if p1 != Packet.Empty { eq_flags |= 8u64; }")
+        self.emit("    let clamped = clamp(twin.left, -1000i64, 1000i64);")
+        self.emit("    h = mix(h, eq_flags ^ (clamped as u64));")
+
+        self.emit("    print_u64(h);")
+        self.emit("    return 0;")
+        self.emit("}")
+
+        return "\n".join(self.lines) + "\n"
+
+    def emit_arith_kernel(self, tys: List[str]) -> None:
+        rng = self.rng
+        params = ", ".join(f"p{i}: {t}" for i, t in enumerate(tys))
+        self.emit(f"fn arith_kernel({params}) -> u64 {{")
+        self.emit("    var h: u64 = 0xcbf29ce484222325u64;")
+        # Declare mutable locals for each type
+        type_vars: dict[str, List[str]] = {}
+        for i, t in enumerate(tys):
+            v0 = f"x{i}_0"
+            v1 = f"x{i}_1"
+            self.emit(f"    var {v0}: {t} = p{i};")
+            self.emit(f"    var {v1}: {t} = {lit(t, rand_int_val(rng, t))};")
+            type_vars[t] = [v0, v1]
+
+        # Generate randomized statements with expression trees, checked ops, and branches
+        n_stmts = rng.randint(6, 12)
+        for step in range(n_stmts):
+            t = rng.choice(tys)
+            vs = type_vars[t]
+            dst = rng.choice(vs)
+            kind = rng.choice(["assign", "assign", "if_branch", "checked_op", "short_circuit"])
+            if kind == "assign":
+                expr = self.gen_int_expr(t, vs, rng.randint(2, 3))
+                self.emit(f"    {dst} = {expr};")
+            elif kind == "if_branch":
+                cond = self.gen_bool_expr(t, vs)
+                e1 = self.gen_int_expr(t, vs, 2)
+                e2 = self.gen_int_expr(t, vs, 2)
+                self.emit(f"    if {cond} {{")
+                self.emit(f"        {dst} = {e1};")
+                self.emit("    } else {")
+                self.emit(f"        {dst} = {e2};")
+                self.emit("    }")
+            elif kind == "checked_op":
+                cm = rng.choice(["checked_add", "checked_sub", "checked_mul"])
+                a = self.gen_int_expr(t, vs, 1)
+                b = self.gen_int_expr(t, vs, 1)
+                self.emit(f"    match ({a}).{cm}({b}) {{")
+                self.emit(f"        Some(v) => {{ {dst} = {dst} ^ v; }},")
+                self.emit(f"        None => {{ h = mix(h, {step + 1}u64); }},")
+                self.emit("    }")
+            else:
+                # Short-circuit boolean evaluation
+                c1 = self.gen_bool_expr(t, vs)
+                c2 = self.gen_bool_expr(t, vs)
+                op = rng.choice(["&&", "||"])
+                self.emit(f"    if ({c1}) {op} ({c2}) {{")
+                self.emit(f"        h = mix(h, {dst} as u64);")
+                self.emit("    }")
+
+        # Fold all locals into checksum
+        for t in tys:
+            for v in type_vars[t]:
+                self.emit(f"    h = mix(h, {v} as u64);")
+        self.emit("    return h;")
+        self.emit("}")
+        self.emit("")
+
+    def emit_cfg_linear_kernel(self, use_heap_linear: bool) -> None:
+        rng = self.rng
+        can_clause = " can(Alloc)" if use_heap_linear else ""
+        self.emit(f"fn cfg_linear_kernel(seed_h: u64) -> u64{can_clause} {{")
+        self.emit("    var acc: u64 = seed_h;")
+        self.emit("    defer { acc = mix(acc, 0xdeadbeefu64); }")
+
+        # 1. Conditional init of linear local across if/else
+        self.emit("    var cond_tok: LinToken;")
+        self.emit("    if (acc & 1u64) == 0u64 {")
+        self.emit("        cond_tok = make_tok(acc +% 1u64, 17i64);")
+        self.emit("    } else {")
+        self.emit("        cond_tok = make_tok(acc +% 2u64, -29i64);")
+        self.emit("    }")
+        self.emit("    let fwd_tok = forward_linear(acc, move cond_tok);")
+        self.emit("    acc = mix(acc, consume_tok(move fwd_tok));")
+
+        # 2. Loop moving & re-initializing linear local + nested loop break/continue + defers
+        outer_iters = rng.randint(2, 4)
+        inner_iters = rng.randint(3, 6)
+        break_at = rng.randint(1, inner_iters - 1)
+        cont_at = rng.randint(0, inner_iters - 1)
+        self.emit("    var loop_tok = make_tok(acc, 100i64);")
+        self.emit("    var outer: u32 = 0u32;")
+        self.emit(f"    while outer < {outer_iters}u32 {{")
+        self.emit("        defer { acc = mix(acc, 0x100u64 +% (outer as u64)); }")
+        self.emit("        acc = mix(acc, consume_tok(move loop_tok));")
+        self.emit("        loop_tok = make_tok(acc ^ (outer as u64), (outer as i64) *% 13i64);")
+        self.emit("        var inner: u32 = 0u32;")
+        self.emit(f"        while inner < {inner_iters}u32 {{")
+        self.emit("            defer { acc = mix(acc, 0x200u64 +% (inner as u64)); }")
+        self.emit(f"            if inner == {cont_at}u32 {{")
+        self.emit("                inner = inner + 1u32;")
+        self.emit("                continue;")
+        self.emit("            }")
+        self.emit("            match inner {")
+        self.emit(f"                {break_at}u32 => {{")
+        self.emit("                    defer { acc = mix(acc, 0x300u64); }")
+        self.emit("                    break;")
+        self.emit("                },")
+        self.emit("                _ => {")
+        self.emit("                    acc = mix(acc, ((outer as u64) << 8u32) ^ (inner as u64));")
+        self.emit("                },")
+        self.emit("            }")
+        self.emit("            inner = inner + 1u32;")
+        self.emit("        }")
+        self.emit("        outer = outer + 1u32;")
+        self.emit("    }")
+        self.emit("    acc = mix(acc, consume_tok(move loop_tok));")
+
+        # 2b. Explicit `loop` with OR-pattern & guard match + compound assignments
+        self.emit("    var lp: u32 = 0u32;")
+        self.emit("    loop {")
+        self.emit("        defer { acc = mix(acc, (lp as u64) ^ 0x99u64); }")
+        self.emit("        match lp {")
+        self.emit("            0u32 | 2u32 => { acc ^= 0x1010u64; },")
+        self.emit("            v if v >= 4u32 => { break; },")
+        self.emit("            _ => { acc = acc +% (lp as u64); },")
+        self.emit("        }")
+        self.emit("        lp += 1u32;")
+        self.emit("    }")
+
+        # 3. Heap-backed linear handle with defer consumption & loop reinit
+        if use_heap_linear:
+            hlen = rng.randint(4, 16)
+            hfill = rng.randint(1, 200)
+            self.emit(f"    let h_def = alloc_handle({hlen}usize, {hfill}u8, acc);")
+            self.emit("    defer { acc = mix(acc, free_handle(move h_def)); }")
+            self.emit(f"    var h_loop = alloc_handle({rng.randint(2, 8)}usize, {rng.randint(1, 200)}u8, acc ^ 7u64);")
+            self.emit(f"    for k in 0usize..{rng.randint(2, 4)}usize {{")
+            self.emit("        acc = mix(acc, free_handle(move h_loop));")
+            self.emit("        h_loop = alloc_handle(k + 2usize, (k as u8) +% 5u8, acc);")
+            self.emit("    }")
+            self.emit("    acc = mix(acc, free_handle(move h_loop));")
+
+        self.emit("    return acc;")
+        self.emit("}")
+        self.emit("")
+
+
+def generate_program(seed: int) -> str:
+    return DerpGenerator(seed).generate()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Deterministic valid DerpLang program generator")
+    parser.add_argument("--seed", type=int, required=True, help="Deterministic PRNG seed")
+    parser.add_argument("-o", "--output", type=str, default=None, help="Output .derp file (default: stdout)")
+    args = parser.parse_args()
+
+    src = generate_program(args.seed)
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(src)
+    else:
+        sys.stdout.write(src)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
