@@ -10,7 +10,7 @@ TMP_DIR=$(mktemp -d /tmp/derp_hardening_XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=================================================================="
-echo "=== DerpLang Hardening Verification Suite (G1, G2, G3, G4) ==="
+echo "=== DerpLang Hardening Verification Suite (G1, G2, G3, G4, G5) ==="
 echo "=================================================================="
 
 echo ""
@@ -325,4 +325,201 @@ echo "  4d. 1,000 consecutive adversarial soundness mutations (0 soundness escap
 python3 "$ROOT/tools/fuzz/soundness_fuzz.py" --count 1000 --derpc "$DERPC_BIN" --std-dir "$ROOT/std"
 
 echo ""
-echo "All G1-G4 hardening gates passed"
+echo ">>> [G5] Real SMT / Z3 Static Contract Verification (derpc verify & --verify-elide-checks)"
+
+echo "  5a. Positive SMT proofs + independent /usr/bin/z3 -smt2 --dump-smt audit (binary search & NVMe ring queue)"
+for vtest in \
+    "$ROOT/tests/pass/verify_binary_search.derp" \
+    "$ROOT/tests/pass/verify_nvme_ring.derp"
+do
+    vbase=$(basename "$vtest" .derp)
+    smt_dir="$TMP_DIR/smt_${vbase}"
+    "$DERPC_BIN" verify "$vtest" --dump-smt "$smt_dir"
+    smt_count=0
+    for smt_f in "$smt_dir"/*.smt2; do
+        [ -f "$smt_f" ] || continue
+        verdict=$(/usr/bin/z3 -smt2 -T:5 "$smt_f")
+        if [ "$verdict" != "unsat" ]; then
+            echo "FAIL: independent /usr/bin/z3 on $smt_f returned '$verdict' (expected unsat)"
+            exit 1
+        fi
+        smt_count=$((smt_count + 1))
+    done
+    if [ "$smt_count" -lt 10 ]; then
+        echo "FAIL: expected >= 10 dumped .smt2 files for $vbase, got $smt_count"
+        exit 1
+    fi
+    echo "  PASS [z3-independent] ${vbase}: $smt_count/$smt_count dumped .smt2 VCs independently verified unsat by /usr/bin/z3"
+done
+
+echo "  5b. Package manifest (derp.toml) verification & runtime + MIRI parity on verified suites"
+mkdir -p "$TMP_DIR/verify_pkg"
+cp "$ROOT/tests/pass/verify_binary_search.derp" "$TMP_DIR/verify_pkg/main.derp"
+printf '[package]\nname = "verify_pkg"\nentry = "main.derp"\n' > "$TMP_DIR/verify_pkg/derp.toml"
+"$DERPC_BIN" verify "$TMP_DIR/verify_pkg/derp.toml"
+for vtest in \
+    "$ROOT/tests/pass/verify_binary_search.derp" \
+    "$ROOT/tests/pass/verify_nvme_ring.derp" \
+    "$ROOT/tests/pass/verify_elide_checks.derp"
+do
+    ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$vtest" --sanitize
+    ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$vtest" --sanitize --verify-elide-checks
+    PATH="" "$DERPC_BIN" miri --test "$vtest"
+done
+
+echo "  5c. Negative verification suite (tests/verify_fail/*.derp, >= 6 tests, DL5001 + concrete counterexamples + Z3 sat audit)"
+VERIFY_FAIL_COUNT=0
+for f in "$ROOT"/tests/verify_fail/*.derp; do
+    vbase=$(basename "$f" .derp)
+    "$DERPC_BIN" check "$f" > /dev/null
+    smt_dir="$TMP_DIR/smt_fail_${vbase}"
+    set +e
+    out=$("$DERPC_BIN" verify "$f" --dump-smt "$smt_dir" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL: derpc verify unexpectedly ACCEPTED $f"
+        echo "$out"
+        exit 1
+    fi
+    if ! printf '%s' "$out" | grep -q 'error\[DL5001\]:'; then
+        echo "FAIL: derpc verify on $f did not emit DL5001:"
+        echo "$out"
+        exit 1
+    fi
+    if ! printf '%s' "$out" | grep -q 'counterexample: '; then
+        echo "FAIL: derpc verify on $f did not emit concrete counterexample:"
+        echo "$out"
+        exit 1
+    fi
+    sat_hits=0
+    for smt_f in "$smt_dir"/*.smt2; do
+        [ -f "$smt_f" ] || continue
+        verdict=$(/usr/bin/z3 -smt2 -T:5 "$smt_f")
+        if [ "$verdict" = "sat" ]; then
+            sat_hits=$((sat_hits + 1))
+        fi
+    done
+    if [ "$sat_hits" -lt 1 ]; then
+        echo "FAIL: independent /usr/bin/z3 found 0 sat .smt2 files for $f"
+        exit 1
+    fi
+    # Validate concrete counterexample mathematically violates the property!
+    python3 - "$vbase" "$out" << 'PYEOF'
+import re, sys
+name, out = sys.argv[1], sys.argv[2]
+lines = [l for l in out.splitlines() if "error[DL5001]:" in l and "counterexample:" in l]
+assert lines, f"no DL5001 counterexample line in {name}: {out}"
+def parse_ce(line):
+    ce = line.split("counterexample:", 1)[1].strip()
+    vals = {}
+    for part in ce.split(","):
+        k, v = part.strip().split("=", 1)
+        k, v = k.strip(), v.strip()
+        if v == "true": vals[k] = True
+        elif v == "false": vals[k] = False
+        else: vals[k] = int(v)
+    return vals
+if name == "div_by_zero":
+    ce = parse_ce(lines[0])
+    assert ce["b"] == 0, f"expected b == 0, got {ce}"
+elif name == "i64_div_min_neg1":
+    ce = parse_ce(lines[0])
+    assert ce["a"] == -(1 << 63) and ce["b"] == -1, f"expected i64.MIN / -1, got {ce}"
+elif name == "shift_oob":
+    ce = parse_ce(lines[0])
+    assert ce["sh"] >= 64, f"expected sh >= 64, got {ce}"
+elif name == "u32_add_wrap":
+    ens_lines = [l for l in lines if "ensures" in l]
+    assert ens_lines, f"expected ensures failure in {out}"
+    ce = parse_ce(ens_lines[0])
+    a, b = ce["a"], ce["b"]
+    assert a > 0 and b > 0 and ((a + b) & 0xffffffff) < a, f"not a u32 wraparound: {ce}"
+elif name == "u32_wrapping_add_ensures":
+    ce = parse_ce(lines[0])
+    x, y = ce["x"], ce["y"]
+    assert x > 0 and y > 0 and ((x + y) & 0xffffffff) <= x, f"not a u32 wraparound: {ce}"
+elif name == "caller_violates_requires":
+    ce = parse_ce(lines[0])
+    assert ce["d"] == 0 or ce["d"] > 100, f"d does not violate callee requires: {ce}"
+elif name == "off_by_one_loop":
+    oob_lines = [l for l in lines if "out of bounds" in l]
+    assert oob_lines, f"expected OOB VC failure: {out}"
+    ce = parse_ce(oob_lines[0])
+    assert ce["i"] >= ce["s.len"], f"expected i >= s.len, got {ce}"
+elif name == "broken_loop_invariant":
+    ce = parse_ce(lines[0])
+    assert ce["i"] < ce["n"] and ce["acc"] == ce["i"], f"invalid inductive counterexample: {ce}"
+PYEOF
+    echo "  PASS [DL5001 + verified CE + z3 sat] $(basename "$f")"
+    VERIFY_FAIL_COUNT=$((VERIFY_FAIL_COUNT + 1))
+done
+if [ "$VERIFY_FAIL_COUNT" -lt 6 ]; then
+    echo "FAIL: expected >= 6 tests/verify_fail/*.derp, found $VERIFY_FAIL_COUNT"
+    exit 1
+fi
+echo "  PASS: $VERIFY_FAIL_COUNT/$VERIFY_FAIL_COUNT negative verification tests rejected with DL5001 and validated counterexamples!"
+
+echo "  5d. Proof-driven check-elision audit (--verify-elide-checks: 0 dl_bounds_check on proven binary search, >= 1 retained on unproven)"
+"$DERPC_BIN" emit-c "$ROOT/tests/pass/verify_elide_checks.derp" --test -o "$TMP_DIR/g5_elide_off.c"
+"$DERPC_BIN" emit-c "$ROOT/tests/pass/verify_elide_checks.derp" --test --verify-elide-checks -o "$TMP_DIR/g5_elide_on.c"
+extract_fn_body() {
+    awk -v name="$1" 'index($0, name "(") > 0 && $0 ~ /^static / && $0 ~ /\{$/ { f=1 } f { print } /^}$/ { if (f) exit }' "$2"
+}
+off_bs=$(extract_fn_body dl_fn_m0_proven_binary_search "$TMP_DIR/g5_elide_off.c" | grep -c 'dl_bounds_check' || true)
+on_bs=$(extract_fn_body dl_fn_m0_proven_binary_search "$TMP_DIR/g5_elide_on.c" | grep -c 'dl_bounds_check' || true)
+on_unp=$(extract_fn_body dl_fn_m0_unproven_index "$TMP_DIR/g5_elide_on.c" | grep -c 'dl_bounds_check' || true)
+off_ds=$(extract_fn_body dl_fn_m0_proven_div_shift "$TMP_DIR/g5_elide_off.c" | grep -cE 'dl_div_|dl_shl_' || true)
+on_ds=$(extract_fn_body dl_fn_m0_proven_div_shift "$TMP_DIR/g5_elide_on.c" | grep -cE 'dl_div_|dl_shl_' || true)
+on_uds=$(extract_fn_body dl_fn_m0_unproven_div_shift "$TMP_DIR/g5_elide_on.c" | grep -cE 'dl_div_|dl_shl_' || true)
+if [ "$off_bs" -lt 1 ] || [ "$on_bs" -ne 0 ] || [ "$on_unp" -lt 1 ] || [ "$off_ds" -lt 2 ] || [ "$on_ds" -ne 0 ] || [ "$on_uds" -lt 2 ]; then
+    echo "FAIL: check-elision audit mismatch: off_bs=$off_bs on_bs=$on_bs on_unp=$on_unp off_ds=$off_ds on_ds=$on_ds on_uds=$on_uds"
+    exit 1
+fi
+clang -std=c23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g5_elide_on.c" -o "$TMP_DIR/g5_elide_clang"
+ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/g5_elide_clang"
+gcc -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g5_elide_on.c" -o "$TMP_DIR/g5_elide_gcc"
+"$TMP_DIR/g5_elide_gcc"
+echo "  PASS: check-elision verified (proven_binary_search: $off_bs -> $on_bs dl_bounds_check; unproven_index: $on_unp retained; proven_div_shift: $off_ds -> $on_ds; unproven_div_shift: $on_uds retained; Clang+GCC UBSan clean)"
+
+echo "  5e. Negative compile-fail gate for invariant(...) syntax (DL2002)"
+for f in \
+    "$ROOT/tests/fail/invariant_outside_loop.derp" \
+    "$ROOT/tests/fail/invariant_non_bool.derp"
+do
+    exp=$(head -n 1 "$f" | sed -n 's|// expect-error: *||p')
+    set +e
+    out=$("$DERPC_BIN" check "$f" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -q "$exp"; then
+        echo "FAIL: Stage 2 did not reject $f with $exp (rc=$rc):"
+        echo "$out"
+        exit 1
+    fi
+    echo "  PASS [$exp] $(basename "$f")"
+done
+
+echo "  5f. Sanitizer self-audit of Stage 2 derpc verify (ASan/UBSan/LSan, 0 host leaks)"
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" verify "$ROOT/tests/pass/verify_binary_search.derp" --dump-smt "$TMP_DIR/asan_smt" > /dev/null
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" verify "$ROOT/tests/verify_fail/i64_div_min_neg1.derp" > "$TMP_DIR/asan_vfail.out" 2>&1 && {
+    echo "FAIL: ASan derpc verify unexpectedly accepted i64_div_min_neg1.derp"
+    exit 1
+} || true
+if grep -qE 'AddressSanitizer|LeakSanitizer|runtime error:' "$TMP_DIR/asan_vfail.out"; then
+    echo "FAIL: ASan/LSan/UBSan error inside derpc verify:"
+    cat "$TMP_DIR/asan_vfail.out"
+    exit 1
+fi
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" emit-c "$ROOT/tests/pass/verify_elide_checks.derp" --test --verify-elide-checks -o "$TMP_DIR/asan_elide.c"
+echo "  PASS: Stage 2 derpc verify & --verify-elide-checks have 0 ASan/UBSan/LSan host errors!"
+
+echo ""
+echo "All G1-G5 hardening gates passed"
