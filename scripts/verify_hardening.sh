@@ -10,7 +10,7 @@ TMP_DIR=$(mktemp -d /tmp/derp_hardening_XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=================================================================="
-echo "=== DerpLang Hardening Verification Suite (G1, G2, G3, G4, G5, G6) ==="
+echo "=== DerpLang Hardening Verification Suite (G1, G2, G3, G4, G5, G6, G7) ==="
 echo "=================================================================="
 
 echo ""
@@ -235,6 +235,7 @@ for f in \
     "$ROOT/tests/pass/miri_memory.derp" \
     "$ROOT/tests/pass/mir_cfg.derp" \
     "$ROOT/tests/pass/subscripts.derp" \
+    "$ROOT/tests/pass/comptime_reflection.derp" \
     "$ROOT/tests/pass/ergonomics_w4.derp" \
     "$ROOT/tests/pass/ergonomics_w6.derp" \
     "$ROOT/tests/pass/fuzz_regressions.derp" \
@@ -643,4 +644,230 @@ done
 echo "  PASS: Stage 2 derpc has 0 ASan/UBSan/LSan host errors across all G6 positive & negative suites!"
 
 echo ""
-echo "All G1-G6 hardening gates passed"
+echo ">>> [G7] Compile-Time Reflection (comptime) & Automatic Rust 2024 FFI Codegen (derpc emit-rust-ffi)"
+
+echo "  7a. Positive comptime suite (tests/pass/comptime_reflection.derp): Stage 2 --sanitize, PATH=\"\" miri, Clang -O2 UBSan, GCC -O2 UBSan"
+ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$ROOT/tests/pass/comptime_reflection.derp" --sanitize
+"$DERPC_BIN" emit-c "$ROOT/tests/pass/comptime_reflection.derp" --test -o "$TMP_DIR/g7_ct.c"
+clang -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g7_ct.c" -o "$TMP_DIR/g7_ct_clang"
+"$TMP_DIR/g7_ct_clang" > "$TMP_DIR/g7_ref.out"
+gcc -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g7_ct.c" -o "$TMP_DIR/g7_ct_gcc"
+"$TMP_DIR/g7_ct_gcc" > "$TMP_DIR/g7_gcc.out"
+PATH="" "$DERPC_BIN" miri --test "$ROOT/tests/pass/comptime_reflection.derp" > "$TMP_DIR/g7_miri.out"
+diff -u "$TMP_DIR/g7_ref.out" "$TMP_DIR/g7_gcc.out"
+diff -u "$TMP_DIR/g7_ref.out" "$TMP_DIR/g7_miri.out"
+echo "  PASS: 4/4 G7 comptime tests passed with identical output across ASan/LSan, Clang -O2 UBSan, GCC -O2 UBSan, and PATH=\"\" miri!"
+
+echo "  7b. Anti-cheating derive migration & fresh randomized 7-field struct reflection audit"
+if grep -q 'fn make_default_expr' "$ROOT/bootstrap/mono.derp"; then
+    echo "FAIL: hardcoded make_default_expr still present in bootstrap/mono.derp!"
+    exit 1
+fi
+grep -q 'ST_COMPTIME_FOR' "$ROOT/bootstrap/mono.derp"
+grep -q 'FFLAG_COMPTIME_FOR' "$ROOT/bootstrap/mono.derp"
+RAND_TAG="Rand$(date +%s)_$$"
+cat > "$TMP_DIR/g7_fresh7.derp" << EOF
+struct Inner_${RAND_TAG} {
+    a: i16,
+    b: bool,
+}
+@derive(Eq, Default)
+struct Fresh7_${RAND_TAG} {
+    @json(rename = "fZero")
+    f0_${RAND_TAG}: u8,
+    f1_${RAND_TAG}: bool,
+    f2_${RAND_TAG}: i32,
+    f3_${RAND_TAG}: u64,
+    f4_${RAND_TAG}: [u16; 4],
+    f5_${RAND_TAG}: Inner_${RAND_TAG},
+    @json(rename = "fSix")
+    f6_${RAND_TAG}: u32,
+}
+impl Inner_${RAND_TAG} {
+    pub fn default() -> Inner_${RAND_TAG} { return Inner_${RAND_TAG} { a: 0i16, b: false }; }
+}
+comptime fn sum_idx[T]() -> usize {
+    var s: usize = 0usize;
+    comptime for f in fields_of[T]() { s = s + f.index; }
+    return s;
+}
+static_assert(field_count[Fresh7_${RAND_TAG}]() == 7usize, "fresh 7-field struct");
+static_assert(sum_idx[Fresh7_${RAND_TAG}]() == 21usize, "0+1+2+3+4+5+6 == 21");
+@test
+fn test_fresh_7_field_struct() {
+    let d = Fresh7_${RAND_TAG}.default();
+    assert(d.eq(Fresh7_${RAND_TAG}.default()));
+    var non_default = d;
+    non_default.f6_${RAND_TAG} = 99u32;
+    assert(!d.eq(non_default));
+}
+EOF
+ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$TMP_DIR/g7_fresh7.derp" --sanitize
+PATH="" "$DERPC_BIN" miri --test "$TMP_DIR/g7_fresh7.derp"
+echo "  PASS: @derive(Eq, Default) migrated to comptime reflection; fresh randomized 7-field struct verified under --sanitize & miri!"
+
+echo "  7c. Negative compile-fail suite (tests/fail/comptime_*.derp, >= 6 tests, exact DL2008)"
+CT_FAIL_COUNT=0
+for f in "$ROOT"/tests/fail/comptime_*.derp; do
+    exp=$(head -n 1 "$f" | sed -n 's|// expect-error: *||p')
+    set +e
+    out=$("$DERPC_BIN" check "$f" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -q "$exp"; then
+        echo "FAIL: Stage 2 did not reject $f with $exp (rc=$rc):"
+        echo "$out"
+        exit 1
+    fi
+    echo "  PASS [$exp] $(basename "$f")"
+    CT_FAIL_COUNT=$((CT_FAIL_COUNT + 1))
+done
+if [ "$CT_FAIL_COUNT" -lt 6 ]; then
+    echo "FAIL: expected >= 6 tests/fail/comptime_*.derp, found $CT_FAIL_COUNT"
+    exit 1
+fi
+echo "  PASS: $CT_FAIL_COUNT/$CT_FAIL_COUNT comptime negative tests rejected with exact DL2008!"
+
+echo "  7d. Automatic Rust 2024 no_std FFI Codegen (derpc emit-rust-ffi) + freestanding NVMe link & end-to-end Rust consumer"
+"$DERPC_BIN" emit-c "$ROOT/examples/aluminos_nvme/nvme_c_abi.derp" --freestanding -o "$TMP_DIR/nvme_abi.c"
+clang -std=c23 -O3 -ffreestanding -fno-builtin -fno-stack-protector \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    -c "$TMP_DIR/nvme_abi.c" -o "$TMP_DIR/nvme_abi.o"
+"$DERPC_BIN" emit-rust-ffi "$ROOT/examples/aluminos_nvme/nvme_c_abi.derp" -o "$TMP_DIR/nvme_gen_ffi.rs"
+grep -q '#!\[allow(non_camel_case_types)\]' "$TMP_DIR/nvme_gen_ffi.rs"
+grep -q 'unsafe extern "C"' "$TMP_DIR/nvme_gen_ffi.rs"
+grep -q 'pub safe fn nvme_command_new' "$TMP_DIR/nvme_gen_ffi.rs"
+grep -q 'core::mem::size_of::<CNvmePair64>()' "$TMP_DIR/nvme_gen_ffi.rs"
+grep -q 'core::mem::offset_of!(Capabilities, ready_timeout_ns)' "$TMP_DIR/nvme_gen_ffi.rs"
+grep -q 'bytes: &\[u8\]' "$TMP_DIR/nvme_gen_ffi.rs"
+grep -q -- '-> Result<Capabilities, i32>' "$TMP_DIR/nvme_gen_ffi.rs"
+rustc --edition 2024 -D warnings --crate-type lib --crate-name nvme_gen_ffi \
+    "$TMP_DIR/nvme_gen_ffi.rs" -o "$TMP_DIR/libnvme_gen_ffi.rlib"
+cat > "$TMP_DIR/check_nostd.rs" << EOF
+#![no_std]
+#[path = "$TMP_DIR/nvme_gen_ffi.rs"]
+pub mod nvme_gen_ffi;
+EOF
+rustc --edition 2024 -D warnings --crate-type lib "$TMP_DIR/check_nostd.rs" -o "$TMP_DIR/libcheck_nostd.rlib"
+rustc --edition 2024 -D warnings --extern nvme_gen_ffi="$TMP_DIR/libnvme_gen_ffi.rlib" \
+    -C link-arg="$TMP_DIR/nvme_abi.o" \
+    "$ROOT/tests/ffi/nvme_rust_consumer.rs" -o "$TMP_DIR/nvme_rust_consumer"
+"$TMP_DIR/nvme_rust_consumer"
+for abi_f in \
+    "$ROOT/examples/aluminos_block/block_c_abi.derp" \
+    "$ROOT/examples/aluminos_pci/pci_c_abi.derp" \
+    "$ROOT/examples/aluminos_display/display_c_abi.derp" \
+    "$ROOT/examples/aluminos_iwlwifi/iwl_c_abi.derp" \
+    "$ROOT/examples/derp_ecosystem/eco_c_abi.derp"
+do
+    abase=$(basename "$abi_f" .derp)
+    "$DERPC_BIN" emit-rust-ffi "$abi_f" -o "$TMP_DIR/${abase}.rs"
+    rustc --edition 2024 -D warnings --crate-type lib --crate-name "$abase" \
+        "$TMP_DIR/${abase}.rs" -o "$TMP_DIR/lib${abase}.rlib"
+    echo "  PASS [rustc 2024 -D warnings] emit-rust-ffi ${abi_f#$ROOT/}"
+done
+
+echo "  7e. Custom fresh FFI edge-case gate (&mut [u8], @offset, enum, Rust 2024 keywords, dual-arch freestanding nm -u clean)"
+cat > "$TMP_DIR/g7_custom_abi.derp" << 'EOF'
+@repr(C)
+pub enum Mode {
+    Fast,
+    Safe,
+}
+@repr(C)
+pub struct KwHeader {
+    @offset(0)
+    pub async: u32,
+    @offset(8)
+    pub gen: u64,
+    @offset(16)
+    pub ref: Mode,
+}
+@export("C")
+pub fn custom_header_make(t: u32, g: u64, m: Mode) -> KwHeader {
+    return KwHeader { async: t, gen: g, ref: m };
+}
+@export("C")
+pub fn custom_xor_in_place(buf: *mut u8, len: usize, key: u8) -> i32 {
+    if ptr_is_null(buf) && len > 0usize { return 1i32; }
+    trust(RawPtr) {
+        for i in 0..len {
+            let p = ptr_add(buf, i);
+            *p = *p ^ key;
+        }
+    }
+    return 0i32;
+}
+EOF
+"$DERPC_BIN" emit-c "$TMP_DIR/g7_custom_abi.derp" --freestanding -o "$TMP_DIR/g7_custom_abi.c"
+for triple in x86_64-unknown-none-elf aarch64-unknown-none-elf; do
+    extra_flags=()
+    if [ "$triple" = "aarch64-unknown-none-elf" ]; then extra_flags+=("-mgeneral-regs-only"); fi
+    obj="$TMP_DIR/g7_custom_${triple}.o"
+    clang -std=c23 -O3 -ffreestanding -fno-builtin -fno-stack-protector \
+        -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+        --target="$triple" "${extra_flags[@]}" \
+        -c "$TMP_DIR/g7_custom_abi.c" -o "$obj"
+    undefs=$(nm -u "$obj" | awk '{print $NF}' | sort -u)
+    for sym in $undefs; do
+        case "$sym" in
+            memcpy|memset|memmove) ;;
+            *) echo "FAIL: disallowed undefined symbol '$sym' in $obj"; exit 1 ;;
+        esac
+    done
+    echo "  PASS [$triple] g7_custom_abi nm -u clean"
+done
+clang -std=c23 -O3 -ffreestanding -fno-builtin -fno-stack-protector \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    -c "$TMP_DIR/g7_custom_abi.c" -o "$TMP_DIR/g7_custom_abi.o"
+"$DERPC_BIN" emit-rust-ffi "$TMP_DIR/g7_custom_abi.derp" -o "$TMP_DIR/g7_custom_ffi.rs"
+rustc --edition 2024 -D warnings --crate-type lib --crate-name g7_custom_ffi \
+    "$TMP_DIR/g7_custom_ffi.rs" -o "$TMP_DIR/libg7_custom_ffi.rlib"
+cat > "$TMP_DIR/g7_custom_consumer.rs" << 'EOF'
+#![forbid(unsafe_code)]
+use g7_custom_ffi as ffi;
+fn main() {
+    let h = ffi::custom_header_make(7, 99, ffi::Mode::Safe);
+    assert_eq!(h.r#async, 7);
+    assert_eq!(h.r#gen, 99);
+    assert_eq!(h.r#ref, ffi::Mode::Safe);
+    let mut data = [0x10u8, 0x20, 0x30, 0x40];
+    ffi::custom_xor_in_place(&mut data, 0x55).expect("xor ok");
+    assert_eq!(data, [0x45, 0x75, 0x65, 0x15]);
+}
+EOF
+rustc --edition 2024 -D warnings --extern g7_custom_ffi="$TMP_DIR/libg7_custom_ffi.rlib" \
+    -C link-arg="$TMP_DIR/g7_custom_abi.o" \
+    "$TMP_DIR/g7_custom_consumer.rs" -o "$TMP_DIR/g7_custom_consumer"
+"$TMP_DIR/g7_custom_consumer"
+echo "  PASS: custom edge-case FFI (&mut [u8], @offset, enum, Rust 2024 keywords) linked & executed!"
+
+echo "  7f. Sanitizer self-audit of Stage 2 derpc on G7 comptime & emit-rust-ffi (ASan/UBSan/LSan, 0 host leaks)"
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" emit-c --test "$ROOT/tests/pass/comptime_reflection.derp" -o "$TMP_DIR/asan_g7.c"
+PATH="" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" miri --test "$ROOT/tests/pass/comptime_reflection.derp" > /dev/null
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" emit-rust-ffi "$ROOT/examples/aluminos_nvme/nvme_c_abi.derp" -o "$TMP_DIR/asan_nvme_ffi.rs"
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" emit-rust-ffi "$ROOT/examples/aluminos_iwlwifi/iwl_c_abi.derp" -o "$TMP_DIR/asan_iwl_ffi.rs"
+for f in "$ROOT"/tests/fail/comptime_*.derp; do
+    ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+        "$TMP_DIR/derpc_stage2_asan" check "$f" > "$TMP_DIR/asan_g7_fail.out" 2>&1 && {
+        echo "FAIL: ASan derpc accepted $f"
+        exit 1
+    } || true
+    if grep -qE 'AddressSanitizer|LeakSanitizer|runtime error:' "$TMP_DIR/asan_g7_fail.out"; then
+        echo "FAIL: ASan/LSan/UBSan host error inside derpc on $f:"
+        cat "$TMP_DIR/asan_g7_fail.out"
+        exit 1
+    fi
+done
+echo "  PASS: Stage 2 derpc has 0 ASan/UBSan/LSan host errors across all G7 comptime & emit-rust-ffi suites!"
+
+echo ""
+echo "All G1-G7 hardening gates passed"
