@@ -828,6 +828,25 @@ impl<'a> Parser<'a> {
                     kind: ItemKind::Fn(fn_item),
                     span: mstart.merge(mend),
                 });
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "subscript") {
+                // Stage 0 seed skips Stage 2+ `subscript` declarations in stdlib impl blocks.
+                while !self.at(&TokenKind::LBrace) && !self.at(&TokenKind::Semi) && !self.at_eof() {
+                    self.bump();
+                }
+                if self.eat(&TokenKind::Semi) {
+                    // declaration without body
+                } else if self.eat(&TokenKind::LBrace) {
+                    let mut depth = 1usize;
+                    while depth > 0 && !self.at_eof() {
+                        if self.eat(&TokenKind::LBrace) {
+                            depth += 1;
+                        } else if self.eat(&TokenKind::RBrace) {
+                            depth -= 1;
+                        } else {
+                            self.bump();
+                        }
+                    }
+                }
             } else {
                 let sp = self.peek_span();
                 let got = token_desc(self.peek_kind());

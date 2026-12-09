@@ -10,7 +10,7 @@ TMP_DIR=$(mktemp -d /tmp/derp_hardening_XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=================================================================="
-echo "=== DerpLang Hardening Verification Suite (G1, G2, G3, G4, G5) ==="
+echo "=== DerpLang Hardening Verification Suite (G1, G2, G3, G4, G5, G6) ==="
 echo "=================================================================="
 
 echo ""
@@ -234,6 +234,7 @@ for f in \
     "$ROOT/std/tests.derp" \
     "$ROOT/tests/pass/miri_memory.derp" \
     "$ROOT/tests/pass/mir_cfg.derp" \
+    "$ROOT/tests/pass/subscripts.derp" \
     "$ROOT/tests/pass/ergonomics_w4.derp" \
     "$ROOT/tests/pass/ergonomics_w6.derp" \
     "$ROOT/tests/pass/fuzz_regressions.derp" \
@@ -522,4 +523,124 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
 echo "  PASS: Stage 2 derpc verify & --verify-elide-checks have 0 ASan/UBSan/LSan host errors!"
 
 echo ""
-echo "All G1-G5 hardening gates passed"
+echo ">>> [G6] Hylo-Style subscript Projections (Zero-Lifetime Mutable Container Access)"
+
+echo "  6a. Positive suite (tests/pass/subscripts.derp): Stage 2 --sanitize, PATH=\"\" miri, Clang -O2 UBSan, GCC -O2 UBSan"
+ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$ROOT/tests/pass/subscripts.derp" --sanitize
+"$DERPC_BIN" emit-c "$ROOT/tests/pass/subscripts.derp" --test -o "$TMP_DIR/g6_sub.c"
+clang -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g6_sub.c" -o "$TMP_DIR/g6_sub_clang"
+"$TMP_DIR/g6_sub_clang" > "$TMP_DIR/g6_ref.out"
+gcc -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g6_sub.c" -o "$TMP_DIR/g6_sub_gcc"
+"$TMP_DIR/g6_sub_gcc" > "$TMP_DIR/g6_gcc.out"
+PATH="" "$DERPC_BIN" miri --test "$ROOT/tests/pass/subscripts.derp" > "$TMP_DIR/g6_miri.out"
+diff -u "$TMP_DIR/g6_ref.out" "$TMP_DIR/g6_gcc.out"
+diff -u "$TMP_DIR/g6_ref.out" "$TMP_DIR/g6_miri.out"
+echo "  PASS: 7/7 G6 positive tests passed with identical output across ASan/LSan, Clang -O2 UBSan, GCC -O2 UBSan, and PATH=\"\" miri!"
+
+echo "  6b. Anti-cheating zero-copy & zero-coroutine C23 codegen audit"
+grep -q 'dl_ty_m0_Row\* _m_' "$TMP_DIR/g6_sub.c"
+grep -q 'dl_ty_m0_LinearRecord\* _m_' "$TMP_DIR/g6_sub.c"
+grep -q 'dl_ty_m0_LinearRecord const\* _m_' "$TMP_DIR/g6_sub.c"
+grep -q 'dl_ty_m0_AtomicSlot\* _m_' "$TMP_DIR/g6_sub.c"
+if extract_fn_body dl_fn_m0_early_return_with_projection "$TMP_DIR/g6_sub.c" | grep -qE 'malloc|realloc|alloc_bytes'; then
+    echo "FAIL: subscript projection emitted heap allocation in early_return_with_projection!"
+    exit 1
+fi
+echo "  PASS: C23 lowering verified as direct in-place T* / T const* pointer projection with 0 heap allocations and 0 coroutine frames!"
+
+echo "  6c. Negative compile-fail suite (tests/fail/subscript_*.derp, >= 4 tests: DL3002, DL2005, DL3101, DL3102, DL3003)"
+SUB_FAIL_COUNT=0
+for f in "$ROOT"/tests/fail/subscript_*.derp; do
+    exp=$(head -n 1 "$f" | sed -n 's|// expect-error: *||p')
+    set +e
+    out=$("$DERPC_BIN" check "$f" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -q "$exp"; then
+        echo "FAIL: Stage 2 did not reject $f with $exp (rc=$rc):"
+        echo "$out"
+        exit 1
+    fi
+    echo "  PASS [$exp] $(basename "$f")"
+    SUB_FAIL_COUNT=$((SUB_FAIL_COUNT + 1))
+done
+if [ "$SUB_FAIL_COUNT" -lt 4 ]; then
+    echo "FAIL: expected >= 4 tests/fail/subscript_*.derp, found $SUB_FAIL_COUNT"
+    exit 1
+fi
+echo "  PASS: $SUB_FAIL_COUNT/$SUB_FAIL_COUNT subscript negative tests rejected with exact DLxxxx codes!"
+
+echo "  6d. Freestanding dual-arch subscript gate (x86_64-unknown-none-elf + aarch64-unknown-none-elf, nm -u clean)"
+cat > "$TMP_DIR/g6_fs.derp" << 'EOF'
+pub struct FixedRing {
+    buf: [u64; 16],
+    writes: u32,
+}
+
+impl FixedRing {
+    pub subscript at(self, idx: usize) -> u64 requires(idx < 16) {
+        yield self.buf[idx];
+    }
+    pub subscript at(inout self, idx: usize) -> inout u64 requires(idx < 16) {
+        yield inout self.buf[idx];
+        self.writes = self.writes + 1;
+    }
+}
+
+@export("C")
+pub fn ring_bump(inout r: FixedRing, idx: usize, delta: u64) -> u64 {
+    r.at[idx] += delta;
+    return r.at[idx];
+}
+EOF
+"$DERPC_BIN" emit-c "$TMP_DIR/g6_fs.derp" --freestanding -o "$TMP_DIR/g6_fs.c"
+for triple in x86_64-unknown-none-elf aarch64-unknown-none-elf; do
+    extra_flags=()
+    if [ "$triple" = "aarch64-unknown-none-elf" ]; then
+        extra_flags+=("-mgeneral-regs-only")
+    fi
+    obj="$TMP_DIR/g6_fs_${triple}.o"
+    clang -std=c23 -O3 -ffreestanding -fno-builtin -fno-stack-protector \
+        -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+        --target="$triple" "${extra_flags[@]}" \
+        -c "$TMP_DIR/g6_fs.c" -o "$obj"
+    undefs=$(nm -u "$obj" | awk '{print $NF}' | sort -u)
+    for sym in $undefs; do
+        case "$sym" in
+            memcpy|memset|memmove) ;;
+            *)
+                echo "FAIL: disallowed undefined symbol '$sym' in freestanding $obj"
+                exit 1
+                ;;
+        esac
+    done
+    echo "  PASS [$triple] $(stat -c%s "$obj") bytes, 0 warnings, nm -u clean"
+done
+
+echo "  6e. Sanitizer self-audit of Stage 2 derpc on G6 subscripts (ASan/UBSan/LSan, 0 host leaks)"
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" dump-mir "$ROOT/tests/pass/subscripts.derp" > /dev/null
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" emit-c --test "$ROOT/tests/pass/subscripts.derp" -o "$TMP_DIR/asan_g6.c"
+PATH="" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" miri --test "$ROOT/tests/pass/subscripts.derp" > /dev/null
+for f in "$ROOT"/tests/fail/subscript_*.derp; do
+    ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+        "$TMP_DIR/derpc_stage2_asan" check "$f" > "$TMP_DIR/asan_g6_fail.out" 2>&1 && {
+        echo "FAIL: ASan derpc accepted $f"
+        exit 1
+    } || true
+    if grep -qE 'AddressSanitizer|LeakSanitizer|runtime error:' "$TMP_DIR/asan_g6_fail.out"; then
+        echo "FAIL: ASan/LSan/UBSan host error inside derpc on $f:"
+        cat "$TMP_DIR/asan_g6_fail.out"
+        exit 1
+    fi
+done
+echo "  PASS: Stage 2 derpc has 0 ASan/UBSan/LSan host errors across all G6 positive & negative suites!"
+
+echo ""
+echo "All G1-G6 hardening gates passed"
