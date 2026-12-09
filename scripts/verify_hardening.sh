@@ -10,7 +10,7 @@ TMP_DIR=$(mktemp -d /tmp/derp_hardening_XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=================================================================="
-echo "=== DerpLang Hardening Verification Suite (G1, G2, G3, G4, G5, G6, G7) ==="
+echo "=== DerpLang Hardening Verification Suite (G1-G8 + Final Checklist) ==="
 echo "=================================================================="
 
 echo ""
@@ -236,6 +236,8 @@ for f in \
     "$ROOT/tests/pass/mir_cfg.derp" \
     "$ROOT/tests/pass/subscripts.derp" \
     "$ROOT/tests/pass/comptime_reflection.derp" \
+    "$ROOT/tests/pass/wire_and_mmio.derp" \
+    "$ROOT/examples/verified_dma_driver/driver.derp" \
     "$ROOT/tests/pass/ergonomics_w4.derp" \
     "$ROOT/tests/pass/ergonomics_w6.derp" \
     "$ROOT/tests/pass/fuzz_regressions.derp" \
@@ -870,4 +872,219 @@ done
 echo "  PASS: Stage 2 derpc has 0 ASan/UBSan/LSan host errors across all G7 comptime & emit-rust-ffi suites!"
 
 echo ""
-echo "All G1-G7 hardening gates passed"
+echo ">>> [G8] Declarative Wire Protocols (@wire, @endian), mmio_block, and Verified Linear DMA Ownership"
+
+echo "  8a. Positive @wire & mmio_block suite (tests/pass/wire_and_mmio.derp): check, Z3 verify, --sanitize, Clang/GCC -O2 UBSan, PATH=\"\" miri"
+"$DERPC_BIN" check "$ROOT/tests/pass/wire_and_mmio.derp" > /dev/null
+"$DERPC_BIN" verify "$ROOT/tests/pass/wire_and_mmio.derp" --dump-smt "$TMP_DIR/smt_g8_wm"
+g8_wm_vcs=0
+for smt_f in "$TMP_DIR/smt_g8_wm"/*.smt2; do
+    [ -f "$smt_f" ] || continue
+    verdict=$(/usr/bin/z3 -smt2 -T:5 "$smt_f")
+    if [ "$verdict" != "unsat" ]; then
+        echo "FAIL: independent /usr/bin/z3 on $smt_f returned '$verdict' (expected unsat)"
+        exit 1
+    fi
+    g8_wm_vcs=$((g8_wm_vcs + 1))
+done
+if [ "$g8_wm_vcs" -lt 20 ]; then
+    echo "FAIL: expected >= 20 dumped .smt2 VCs for wire_and_mmio, got $g8_wm_vcs"
+    exit 1
+fi
+ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$ROOT/tests/pass/wire_and_mmio.derp" --sanitize
+"$DERPC_BIN" emit-c "$ROOT/tests/pass/wire_and_mmio.derp" --test -o "$TMP_DIR/g8_wm.c"
+clang -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g8_wm.c" -o "$TMP_DIR/g8_wm_clang"
+"$TMP_DIR/g8_wm_clang" > "$TMP_DIR/g8_wm_ref.out"
+gcc -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g8_wm.c" -o "$TMP_DIR/g8_wm_gcc"
+"$TMP_DIR/g8_wm_gcc" > "$TMP_DIR/g8_wm_gcc.out"
+PATH="" "$DERPC_BIN" miri --test "$ROOT/tests/pass/wire_and_mmio.derp" > "$TMP_DIR/g8_wm_miri.out"
+diff -u "$TMP_DIR/g8_wm_ref.out" "$TMP_DIR/g8_wm_gcc.out"
+diff -u "$TMP_DIR/g8_wm_ref.out" "$TMP_DIR/g8_wm_miri.out"
+echo "  PASS: wire_and_mmio ($g8_wm_vcs/$g8_wm_vcs independent Z3 VCs unsat, strict Clang/GCC -O2 UBSan + ASan/LSan + PATH=\"\" miri parity!)"
+
+echo "  8b. End-to-End Linear DMA Typestate + Z3 Proof Showcase (examples/verified_dma_driver/)"
+"$DERPC_BIN" check "$ROOT/examples/verified_dma_driver/driver.derp" > /dev/null
+"$DERPC_BIN" verify "$ROOT/examples/verified_dma_driver/derp.toml" --dump-smt "$TMP_DIR/smt_g8_dma"
+g8_dma_vcs=0
+for smt_f in "$TMP_DIR/smt_g8_dma"/*.smt2; do
+    [ -f "$smt_f" ] || continue
+    verdict=$(/usr/bin/z3 -smt2 -T:5 "$smt_f")
+    if [ "$verdict" != "unsat" ]; then
+        echo "FAIL: independent /usr/bin/z3 on $smt_f returned '$verdict' (expected unsat)"
+        exit 1
+    fi
+    g8_dma_vcs=$((g8_dma_vcs + 1))
+done
+if [ "$g8_dma_vcs" -lt 100 ]; then
+    echo "FAIL: expected >= 100 dumped .smt2 VCs for verified_dma_driver, got $g8_dma_vcs"
+    exit 1
+fi
+ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$ROOT/examples/verified_dma_driver/driver.derp" --sanitize
+ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$ROOT/examples/verified_dma_driver/driver.derp" --sanitize --verify-elide-checks
+"$DERPC_BIN" emit-c "$ROOT/examples/verified_dma_driver/driver.derp" --test -o "$TMP_DIR/g8_dma_test.c"
+clang -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g8_dma_test.c" -o "$TMP_DIR/g8_dma_clang"
+"$TMP_DIR/g8_dma_clang" > "$TMP_DIR/g8_dma_ref.out"
+gcc -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g8_dma_test.c" -o "$TMP_DIR/g8_dma_gcc"
+"$TMP_DIR/g8_dma_gcc" > "$TMP_DIR/g8_dma_gcc.out"
+PATH="" "$DERPC_BIN" miri --test "$ROOT/examples/verified_dma_driver/driver.derp" > "$TMP_DIR/g8_dma_miri.out"
+diff -u "$TMP_DIR/g8_dma_ref.out" "$TMP_DIR/g8_dma_gcc.out"
+diff -u "$TMP_DIR/g8_dma_ref.out" "$TMP_DIR/g8_dma_miri.out"
+echo "  PASS: verified_dma_driver ($g8_dma_vcs/$g8_dma_vcs independent Z3 VCs unsat, --sanitize, --verify-elide-checks, Clang/GCC -O2 UBSan & PATH=\"\" miri parity!)"
+
+echo "  8c. Anti-cheating audit: Z3 guard-removal rejection + fresh randomized @wire/mmio_block test"
+python3 - "$ROOT/examples/verified_dma_driver/driver.derp" "$DERPC_BIN" << 'PYEOF'
+import subprocess, sys, tempfile
+drv_path, derpc = sys.argv[1], sys.argv[2]
+src = open(drv_path).read()
+bad = src.replace("if self.inflight == 0u32 || sq_index >= self.entries {", "if self.inflight == 0u32 {")
+assert bad != src, "failed to patch bounds guard"
+with tempfile.NamedTemporaryFile(suffix=".derp", mode="w") as f:
+    f.write(bad)
+    f.flush()
+    p = subprocess.run([derpc, "verify", f.name], capture_output=True, text=True)
+    assert p.returncode != 0 and "DL5001" in p.stdout, f"expected DL5001 on removed guard, got rc={p.returncode}: {p.stdout}"
+print("  PASS: removing bounds guard in verified_dma_driver caused derpc verify to fail with DL5001!")
+PYEOF
+
+G8_TAG="G8_$(date +%s)_$$"
+cat > "$TMP_DIR/g8_fresh.derp" << EOF
+@wire(size = 11)
+@endian(be)
+struct FreshWire_${G8_TAG} {
+    @offset(0) hdr: u8,
+    @offset(1) val_be: u32,
+    @offset(5) @endian(le) val_le: u32,
+    @offset(9) tail: u16,
+}
+mmio_block FreshRegs_${G8_TAG}(min_size = 0x18) {
+    0x00: id: RO[u64],
+    0x08: ctrl: RW[u32],
+    0x0c: sts: W1C[u32],
+    0x10: pin: MaskedHi16[u32],
+}
+@align(8)
+struct FreshBar_${G8_TAG} { bytes: [u8; 32] }
+@test
+fn test_fresh_wire_mmio_${G8_TAG}() can(Mmio) {
+    let w = FreshWire_${G8_TAG} { hdr: 0x5Au8, val_be: 0x1122_3344u32, val_le: 0x5566_7788u32, tail: 0x99AAu16 };
+    var buf: [u8; 11] = [0u8; 11];
+    var ms = as_mut_slice(inout buf);
+    assert(w.encode(inout ms));
+    assert_eq(buf[1usize], 0x11u8);
+    assert_eq(buf[5usize], 0x88u8);
+    let d = match FreshWire_${G8_TAG}.decode(as_slice(buf)) { Some(v) => v, None => { assert(false); return; } };
+    assert_eq(d.val_be, 0x1122_3344u32);
+    assert_eq(d.val_le, 0x5566_7788u32);
+    assert_eq(d.tail, 0x99AAu16);
+
+    var bar = FreshBar_${G8_TAG} { bytes: [0u8; 32] };
+    let ptr = trust(RawPtr) { raw_mut(bar.bytes[0usize]) };
+    let regs = match FreshRegs_${G8_TAG}.from_ptr(ptr, 32usize) { Some(r) => r, None => { assert(false); return; } };
+    regs.write_ctrl(0x42u32);
+    assert_eq(regs.read_ctrl(), 0x42u32);
+    regs.ack_sts(0x7u32);
+    assert_eq(regs.read_sts(), 0x7u32);
+    regs.write_masked_pin(0x00FFu16, 0x00A5u16);
+    assert_eq(regs.read_pin(), 0x00FF_00A5u32);
+}
+EOF
+"$DERPC_BIN" verify "$TMP_DIR/g8_fresh.derp"
+ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$TMP_DIR/g8_fresh.derp" --sanitize
+PATH="" "$DERPC_BIN" miri --test "$TMP_DIR/g8_fresh.derp"
+echo "  PASS: fresh randomized @wire + mmio_block verified under Z3, --sanitize, and PATH=\"\" miri!"
+
+echo "  8d. G8 negative compile-fail suite (10 tests: wire_*, mmio_block_*, dma_*)"
+G8_FAIL_COUNT=0
+for f in \
+    "$ROOT/tests/fail/wire_overlap.derp" \
+    "$ROOT/tests/fail/wire_size_exceeded.derp" \
+    "$ROOT/tests/fail/wire_invalid_endian.derp" \
+    "$ROOT/tests/fail/mmio_block_overlap.derp" \
+    "$ROOT/tests/fail/mmio_block_exceeds_min_size.derp" \
+    "$ROOT/tests/fail/mmio_block_ro_write.derp" \
+    "$ROOT/tests/fail/mmio_block_wo_read.derp" \
+    "$ROOT/tests/fail/mmio_block_missing_cap.derp" \
+    "$ROOT/tests/fail/dma_free_while_device_owned.derp" \
+    "$ROOT/tests/fail/dma_leak_device_owned.derp"
+do
+    exp=$(head -n 1 "$f" | sed -n 's|// expect-error: *||p')
+    set +e
+    out=$("$DERPC_BIN" check "$f" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -q "$exp"; then
+        echo "FAIL: Stage 2 did not reject $f with $exp (rc=$rc):"
+        echo "$out"
+        exit 1
+    fi
+    echo "  PASS [$exp] $(basename "$f")"
+    G8_FAIL_COUNT=$((G8_FAIL_COUNT + 1))
+done
+echo "  PASS: $G8_FAIL_COUNT/$G8_FAIL_COUNT G8 negative tests rejected with exact DLxxxx codes!"
+
+echo "  8e. Freestanding Dual-Arch Gate for examples/verified_dma_driver/ (x86_64-unknown-none-elf + aarch64-unknown-none-elf, -Werror, nm -u clean)"
+"$DERPC_BIN" emit-c "$ROOT/examples/verified_dma_driver/driver.derp" --freestanding -o "$TMP_DIR/verified_dma_fs.c"
+for triple in x86_64-unknown-none-elf aarch64-unknown-none-elf; do
+    extra_flags=()
+    if [ "$triple" = "aarch64-unknown-none-elf" ]; then
+        extra_flags+=("-mgeneral-regs-only")
+    fi
+    obj="$TMP_DIR/verified_dma_${triple}.o"
+    clang -std=c23 -O3 -ffreestanding -fno-builtin -fno-stack-protector \
+        -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+        --target="$triple" "${extra_flags[@]}" \
+        -c "$TMP_DIR/verified_dma_fs.c" -o "$obj"
+    nm "$obj" | grep -q ' T dma_driver_probe_bar$'
+    nm "$obj" | grep -q ' T dma_driver_roundtrip$'
+    undefs=$(nm -u "$obj" | awk '{print $NF}' | sort -u)
+    for sym in $undefs; do
+        case "$sym" in
+            memcpy|memset|memmove) ;;
+            *)
+                echo "FAIL: disallowed undefined symbol '$sym' in freestanding $obj"
+                exit 1
+                ;;
+        esac
+    done
+    echo "  PASS [$triple] $(stat -c%s "$obj") bytes, 0 warnings, exports verified, nm -u clean (${undefs:-none})"
+done
+
+echo "  8f. Sanitizer self-audit of Stage 2 derpc on G8 (ASan/UBSan/LSan, 0 host leaks)"
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" emit-c --test "$ROOT/tests/pass/wire_and_mmio.derp" -o "$TMP_DIR/asan_g8_wm.c"
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" verify "$ROOT/examples/verified_dma_driver/driver.derp" > /dev/null
+PATH="" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" miri --test "$ROOT/examples/verified_dma_driver/driver.derp" > /dev/null
+for f in \
+    "$ROOT/tests/fail/wire_overlap.derp" \
+    "$ROOT/tests/fail/mmio_block_overlap.derp" \
+    "$ROOT/tests/fail/mmio_block_ro_write.derp" \
+    "$ROOT/tests/fail/dma_free_while_device_owned.derp" \
+    "$ROOT/tests/fail/dma_leak_device_owned.derp"
+do
+    ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+        "$TMP_DIR/derpc_stage2_asan" check "$f" > "$TMP_DIR/asan_g8_fail.out" 2>&1 && {
+        echo "FAIL: ASan derpc accepted $f"
+        exit 1
+    } || true
+    if grep -qE 'AddressSanitizer|LeakSanitizer|runtime error:' "$TMP_DIR/asan_g8_fail.out"; then
+        echo "FAIL: ASan/LSan/UBSan host error inside derpc on $f:"
+        cat "$TMP_DIR/asan_g8_fail.out"
+        exit 1
+    fi
+done
+echo "  PASS: Stage 2 derpc has 0 ASan/UBSan/LSan host errors across all G8 suites!"
+
+echo ""
+echo "=================================================================="
+echo "All G1-G8 hardening gates & Final Verification Checklist PASSED!"
+echo "=================================================================="
