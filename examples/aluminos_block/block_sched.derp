@@ -1,0 +1,734 @@
+// Single-owner Kyber-lite I/O scheduler core with priority classes, adaptive
+// background token caps, starvation aging, and crash-safe hazard tracking.
+// Ported faithfully from AluminOS/drivers/block/src/sched.rs.
+// 100% freestanding, zero-allocation, zero-UB.
+
+pub const CLASS_COUNT: usize = 4usize;
+pub const MAX_QUEUED: usize = 256usize;
+pub const MAX_IN_FLIGHT: usize = 256usize;
+pub const HIST_BUCKETS: usize = 256usize;
+
+pub const WINDOW_NS: u64 = 100_000_000u64;
+pub const ASYNC_AGING_NS: u64 = 250_000_000u64;
+pub const SPEC_AGING_NS: u64 = 500_000_000u64;
+pub const DEMAND_BACKLOG_SPEC_CUTOFF: usize = 8usize;
+
+// IoClass values (ordered highest -> lowest priority)
+pub const CLASS_DEMAND: u8 = 0u8;
+pub const CLASS_SYNC: u8 = 1u8;
+pub const CLASS_ASYNC: u8 = 2u8;
+pub const CLASS_SPEC: u8 = 3u8;
+
+// OpKind values
+pub const OP_READ: u8 = 0u8;
+pub const OP_WRITE: u8 = 1u8;
+pub const OP_FLUSH: u8 = 2u8;
+
+// Error codes matching AluminOS block C ABI
+pub const ERR_OK: i32 = 0i32;
+pub const ERR_BOUNDS: i32 = 1i32;
+pub const ERR_BUSY: i32 = 2i32;
+pub const ERR_DEVICE: i32 = 3i32;
+pub const ERR_READ_ONLY: i32 = 4i32;
+pub const ERR_UNSUPPORTED: i32 = 5i32;
+pub const ERR_RESOURCES: i32 = 6i32;
+
+const U64_MAX: u64 = 0xffff_ffff_ffff_ffffu64;
+
+@repr(C)
+pub struct Policy {
+    pub total_tags: usize,
+    pub demand_reserve: usize,
+    pub sync_cap: usize,
+    pub async_min: usize,
+    pub async_max: usize,
+    pub spec_min: usize,
+    pub spec_max: usize,
+    pub demand_target_ns: u64,
+}
+
+impl Policy {
+    pub fn for_queue_depth(depth: usize) -> Policy {
+        let total = max(depth, 1usize);
+        if total >= 48usize {
+            // NVMe deep-queue profile: scale caps proportionally to controller
+            // tag capacity while preserving dedicated Demand tags and keeping
+            // spec_min >= 2 so sequential readahead stays pipelined under spikes.
+            let demand_reserve = clamp(total / 12usize, 4usize, 16usize);
+            let sync_cap = clamp(total / 2usize, 16usize, total);
+            let non_demand_avail = max(saturating_sub(total, demand_reserve), 1usize);
+            let async_max = min(clamp(total / 2usize, 16usize, 48usize), non_demand_avail);
+            let spec_max = min(clamp(total / 2usize, 16usize, 48usize), non_demand_avail);
+            return Policy {
+                total_tags: total,
+                demand_reserve: demand_reserve,
+                sync_cap: sync_cap,
+                async_min: min(4usize, async_max),
+                async_max: async_max,
+                spec_min: min(4usize, spec_max),
+                spec_max: spec_max,
+                demand_target_ns: 1_000_000u64, // 1 ms
+            };
+        } else if total >= 16usize {
+            // virtio-blk 32-tag profile
+            return Policy {
+                total_tags: total,
+                demand_reserve: 2usize,
+                sync_cap: min(8usize, total),
+                async_min: 1usize,
+                async_max: 4usize,
+                spec_min: 0usize,
+                spec_max: 2usize,
+                demand_target_ns: 4_000_000u64, // 4 ms
+            };
+        } else {
+            // Small queue depth (e.g. USB storage or minimal test device)
+            let reserve = min(total / 4usize, 2usize);
+            return Policy {
+                total_tags: total,
+                demand_reserve: reserve,
+                sync_cap: total,
+                async_min: 1usize,
+                async_max: max(total / 2usize, 1usize),
+                spec_min: 0usize,
+                spec_max: max(total / 4usize, 1usize),
+                demand_target_ns: 4_000_000u64,
+            };
+        }
+    }
+}
+
+@repr(C)
+pub struct SchedStats {
+    pub submitted: [u64; 4],
+    pub completed: [u64; 4],
+    pub aging_promotions: u64,
+    pub cap_reductions: u64,
+    pub cap_increases: u64,
+    pub last_demand_p99_ns: u64,
+    pub async_cap: usize,
+    pub spec_cap: usize,
+    pub peak_in_flight: usize,
+}
+
+pub fn empty_stats(async_cap: usize, spec_cap: usize) -> SchedStats {
+    return SchedStats {
+        submitted: [0u64; 4],
+        completed: [0u64; 4],
+        aging_promotions: 0u64,
+        cap_reductions: 0u64,
+        cap_increases: 0u64,
+        last_demand_p99_ns: 0u64,
+        async_cap: async_cap,
+        spec_cap: spec_cap,
+        peak_in_flight: 0usize,
+    };
+}
+
+pub fn ranges_overlap(a_start: u64, a_sectors: u32, b_start: u64, b_sectors: u32) -> bool {
+    let a_end = saturating_add(a_start, a_sectors as u64);
+    let b_end = saturating_add(b_start, b_sectors as u64);
+    return a_start < b_end && b_start < a_end;
+}
+
+pub fn latency_bucket(ns: u64) -> usize {
+    if ns < 16u64 {
+        return ns as usize;
+    }
+    let exp = (63u32 - leading_zeros(ns)) as usize;
+    let sub = ((ns >> ((exp - 2usize) as u64)) & 3u64) as usize;
+    return min((exp - 4usize) * 4usize + 16usize + sub, HIST_BUCKETS - 1usize);
+}
+
+pub fn bucket_upper_ns(bucket: usize) -> u64 {
+    if bucket < 16usize {
+        return bucket as u64;
+    }
+    if bucket >= HIST_BUCKETS - 1usize {
+        return U64_MAX;
+    }
+    let idx = bucket - 16usize;
+    let exp = (idx / 4usize) + 4usize;
+    let sub = (idx % 4usize) as u64;
+    let base = 1u64 << (exp as u64);
+    let step = 1u64 << ((exp - 2usize) as u64);
+    let added = saturating_add(base, saturating_mul(sub + 1u64, step));
+    return saturating_sub(added, 1u64);
+}
+
+@repr(C)
+pub struct QueuedMeta {
+    pub active: bool,
+    pub seq: u64,
+    pub class: u8,
+    pub enqueued_ns: u64,
+    pub op_kind: u8,
+    pub sector: u64,
+    pub sectors: u32,
+}
+
+@repr(C)
+pub struct InFlightMeta {
+    pub active: bool,
+    pub seq: u64,
+    pub class: u8,
+    pub effective: u8,
+    pub submitted_ns: u64,
+    pub op_kind: u8,
+    pub sector: u64,
+    pub sectors: u32,
+}
+
+@repr(C)
+pub struct DispatchDecision {
+    pub found: bool,
+    pub seq: u64,
+    pub class: u8,
+    pub effective: u8,
+    pub promoted: bool,
+    pub op_kind: u8,
+    pub sector: u64,
+    pub sectors: u32,
+}
+
+pub fn empty_queued() -> QueuedMeta {
+    return QueuedMeta {
+        active: false,
+        seq: 0u64,
+        class: 0u8,
+        enqueued_ns: 0u64,
+        op_kind: 0u8,
+        sector: 0u64,
+        sectors: 0u32,
+    };
+}
+
+pub fn empty_in_flight() -> InFlightMeta {
+    return InFlightMeta {
+        active: false,
+        seq: 0u64,
+        class: 0u8,
+        effective: 0u8,
+        submitted_ns: 0u64,
+        op_kind: 0u8,
+        sector: 0u64,
+        sectors: 0u32,
+    };
+}
+
+pub fn empty_dispatch() -> DispatchDecision {
+    return DispatchDecision {
+        found: false,
+        seq: 0u64,
+        class: 0u8,
+        effective: 0u8,
+        promoted: false,
+        op_kind: 0u8,
+        sector: 0u64,
+        sectors: 0u32,
+    };
+}
+
+@repr(C)
+pub struct SchedCore {
+    pub policy: Policy,
+    pub stats: SchedStats,
+    pub async_cap: usize,
+    pub spec_cap: usize,
+    pub next_seq: u64,
+    pub window_start_ns: u64,
+    pub hist: [u32; 256],
+    pub hist_samples: u32,
+    pub queued: [QueuedMeta; 256],
+    pub queued_len: usize,
+    pub queued_by_class: [usize; 4],
+    pub in_flight: [InFlightMeta; 256],
+    pub in_flight_len: usize,
+    pub in_flight_by_effective: [usize; 4],
+    pub failed_code: i32,
+}
+
+impl SchedCore {
+    pub fn init(policy: Policy, start_ns: u64) -> SchedCore {
+        let async_cap = policy.async_max;
+        let spec_cap = policy.spec_max;
+        let q_empty = empty_queued();
+        let f_empty = empty_in_flight();
+        return SchedCore {
+            policy: policy,
+            stats: empty_stats(async_cap, spec_cap),
+            async_cap: async_cap,
+            spec_cap: spec_cap,
+            next_seq: 1u64,
+            window_start_ns: start_ns,
+            hist: [0u32; 256],
+            hist_samples: 0u32,
+            queued: [q_empty; 256],
+            queued_len: 0usize,
+            queued_by_class: [0usize; 4],
+            in_flight: [f_empty; 256],
+            in_flight_len: 0usize,
+            in_flight_by_effective: [0usize; 4],
+            failed_code: ERR_OK,
+        };
+    }
+
+    pub fn init_in_place(inout self, policy: Policy, start_ns: u64) {
+        let async_cap = policy.async_max;
+        let spec_cap = policy.spec_max;
+        self.policy = policy;
+        self.stats = empty_stats(async_cap, spec_cap);
+        self.async_cap = async_cap;
+        self.spec_cap = spec_cap;
+        self.next_seq = 1u64;
+        self.window_start_ns = start_ns;
+        for i in 0usize..HIST_BUCKETS {
+            self.hist[i] = 0u32;
+        }
+        self.hist_samples = 0u32;
+        let q_empty = empty_queued();
+        for i in 0usize..MAX_QUEUED {
+            self.queued[i] = q_empty;
+        }
+        self.queued_len = 0usize;
+        for c in 0usize..CLASS_COUNT {
+            self.queued_by_class[c] = 0usize;
+        }
+        let f_empty = empty_in_flight();
+        for i in 0usize..MAX_IN_FLIGHT {
+            self.in_flight[i] = f_empty;
+        }
+        self.in_flight_len = 0usize;
+        for c in 0usize..CLASS_COUNT {
+            self.in_flight_by_effective[c] = 0usize;
+        }
+        self.failed_code = ERR_OK;
+    }
+
+    pub fn effective_class(class: u8, enqueued_ns: u64, now_ns: u64) -> (u8, bool) {
+        let waited = saturating_sub(now_ns, enqueued_ns);
+        if class == CLASS_ASYNC && waited >= ASYNC_AGING_NS {
+            return (CLASS_SYNC, true);
+        }
+        if class == CLASS_SPEC && waited >= SPEC_AGING_NS {
+            return (CLASS_ASYNC, true);
+        }
+        return (class, false);
+    }
+
+    pub fn has_token(self, effective: u8) -> bool {
+        let live = self.in_flight_len;
+        if live >= self.policy.total_tags {
+            return false;
+        }
+        // Work-conserving guarantee: when the underlying block device is
+        // completely idle (live == 0), never withhold a queued request behind
+        // a concurrency cap or aging timer.
+        if live == 0usize {
+            return true;
+        }
+        // Demand reserved tags are never lent to lower classes when total_tags > reserve.
+        if effective != CLASS_DEMAND
+            && self.policy.total_tags > self.policy.demand_reserve
+            && live + self.policy.demand_reserve >= self.policy.total_tags
+        {
+            return false;
+        }
+        if (effective as usize) >= CLASS_COUNT {
+            return false;
+        }
+        let class_live = self.in_flight_by_effective[effective as usize];
+        if effective == CLASS_DEMAND {
+            return true;
+        } else if effective == CLASS_SYNC {
+            return class_live < self.policy.sync_cap;
+        } else if effective == CLASS_ASYNC {
+            return class_live < self.async_cap;
+        } else if effective == CLASS_SPEC {
+            if self.queued_by_class[CLASS_DEMAND as usize] > DEMAND_BACKLOG_SPEC_CUTOFF {
+                return false;
+            }
+            return class_live < self.spec_cap;
+        }
+        return false;
+    }
+
+    // Dependency tracker enforcing RAW/WAR/WAW, read-during-flush concurrency,
+    // write-behind-flush serialization, and C1 flush completeness.
+    pub fn dependency_clear(self, candidate: QueuedMeta) -> bool {
+        let seq = candidate.seq;
+        if candidate.op_kind == OP_READ {
+            // Allowed concurrently with in-flight or queued FLUSH.
+            // Blocked by overlapping in-flight Write (RAW) or in-flight Read
+            // (transport non-overlap & unambiguous completion matching).
+            for i in 0usize..MAX_IN_FLIGHT {
+                let f = self.in_flight[i];
+                if !f.active {
+                    continue;
+                }
+                if f.op_kind == OP_WRITE || f.op_kind == OP_READ {
+                    if ranges_overlap(candidate.sector, candidate.sectors, f.sector, f.sectors) {
+                        return false;
+                    }
+                }
+            }
+            // Blocked by any earlier queued Write overlapping this read (RAW).
+            for i in 0usize..MAX_QUEUED {
+                let earlier = self.queued[i];
+                if !earlier.active || earlier.seq >= seq {
+                    continue;
+                }
+                if earlier.op_kind == OP_WRITE {
+                    if ranges_overlap(
+                        candidate.sector,
+                        candidate.sectors,
+                        earlier.sector,
+                        earlier.sectors,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        } else if candidate.op_kind == OP_WRITE {
+            // Cannot submit a write while a FLUSH is in flight, or if any
+            // overlapping read/write is in flight.
+            for i in 0usize..MAX_IN_FLIGHT {
+                let f = self.in_flight[i];
+                if !f.active {
+                    continue;
+                }
+                if f.op_kind == OP_FLUSH {
+                    return false;
+                }
+                if f.op_kind == OP_READ || f.op_kind == OP_WRITE {
+                    if ranges_overlap(candidate.sector, candidate.sectors, f.sector, f.sectors) {
+                        return false;
+                    }
+                }
+            }
+            // Blocked by any earlier queued FLUSH, or any earlier queued
+            // overlapping Read (WAR) or Write (WAW).
+            for i in 0usize..MAX_QUEUED {
+                let earlier = self.queued[i];
+                if !earlier.active || earlier.seq >= seq {
+                    continue;
+                }
+                if earlier.op_kind == OP_FLUSH {
+                    return false;
+                }
+                if earlier.op_kind == OP_READ || earlier.op_kind == OP_WRITE {
+                    if ranges_overlap(
+                        candidate.sector,
+                        candidate.sectors,
+                        earlier.sector,
+                        earlier.sectors,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        } else if candidate.op_kind == OP_FLUSH {
+            // C1: wait for EVERY write accepted before this flush to complete,
+            // and never overlap two device flushes. Reads may remain in flight.
+            for i in 0usize..MAX_IN_FLIGHT {
+                let f = self.in_flight[i];
+                if !f.active {
+                    continue;
+                }
+                if f.op_kind == OP_FLUSH {
+                    return false;
+                }
+                if f.op_kind == OP_WRITE && f.seq < seq {
+                    return false;
+                }
+            }
+            for i in 0usize..MAX_QUEUED {
+                let earlier = self.queued[i];
+                if !earlier.active || earlier.seq >= seq {
+                    continue;
+                }
+                if earlier.op_kind == OP_WRITE || earlier.op_kind == OP_FLUSH {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    pub fn enqueue(
+        inout self,
+        class: u8,
+        op_kind: u8,
+        sector: u64,
+        sectors: u32,
+        now_ns: u64,
+    ) -> Result[u64, i32] {
+        if self.failed_code != ERR_OK {
+            return Err(self.failed_code);
+        }
+        if (class as usize) >= CLASS_COUNT || op_kind > OP_FLUSH {
+            return Err(ERR_BOUNDS);
+        }
+        if self.queued_len + self.in_flight_len >= MAX_QUEUED {
+            return Err(ERR_BUSY);
+        }
+        let seq = self.next_seq;
+        let next = match checked_add(self.next_seq, 1u64) {
+            Some(v) => v,
+            None => return Err(ERR_RESOURCES),
+        };
+        var slot: usize = MAX_QUEUED;
+        for i in 0usize..MAX_QUEUED {
+            if !self.queued[i].active {
+                slot = i;
+                break;
+            }
+        }
+        if slot == MAX_QUEUED {
+            return Err(ERR_BUSY);
+        }
+        self.next_seq = next;
+        let rec_sector: u64 = if op_kind == OP_FLUSH { 0u64 } else { sector };
+        let rec_sectors: u32 = if op_kind == OP_FLUSH { 0u32 } else { sectors };
+        self.queued[slot] = QueuedMeta {
+            active: true,
+            seq: seq,
+            class: class,
+            enqueued_ns: now_ns,
+            op_kind: op_kind,
+            sector: rec_sector,
+            sectors: rec_sectors,
+        };
+        self.queued_len = self.queued_len + 1usize;
+        self.queued_by_class[class as usize] = self.queued_by_class[class as usize] + 1usize;
+        self.stats.submitted[class as usize] =
+            saturating_add(self.stats.submitted[class as usize], 1u64);
+        return Ok(seq);
+    }
+
+    pub fn select_and_dispatch(inout self, now_ns: u64) -> DispatchDecision {
+        if self.failed_code != ERR_OK
+            || self.queued_len == 0usize
+            || self.in_flight_len >= MAX_IN_FLIGHT
+        {
+            return empty_dispatch();
+        }
+        var found: bool = false;
+        var best_idx: usize = 0usize;
+        var best_eff: u8 = 0u8;
+        var best_seq: u64 = 0u64;
+        var best_promoted: bool = false;
+
+        for i in 0usize..MAX_QUEUED {
+            let entry = self.queued[i];
+            if !entry.active {
+                continue;
+            }
+            let eff_pair = SchedCore.effective_class(entry.class, entry.enqueued_ns, now_ns);
+            let eff = eff_pair.0;
+            let promoted = eff_pair.1;
+            if !self.has_token(eff) {
+                continue;
+            }
+            if !self.dependency_clear(entry) {
+                continue;
+            }
+            let better = !found
+                || eff < best_eff
+                || (eff == best_eff && entry.seq < best_seq);
+            if better {
+                found = true;
+                best_idx = i;
+                best_eff = eff;
+                best_seq = entry.seq;
+                best_promoted = promoted;
+            }
+        }
+
+        if !found {
+            return empty_dispatch();
+        }
+
+        var flight_slot: usize = MAX_IN_FLIGHT;
+        for j in 0usize..MAX_IN_FLIGHT {
+            if !self.in_flight[j].active {
+                flight_slot = j;
+                break;
+            }
+        }
+        if flight_slot == MAX_IN_FLIGHT {
+            return empty_dispatch();
+        }
+
+        let chosen = self.queued[best_idx];
+        self.queued[best_idx].active = false;
+        self.queued_len = self.queued_len - 1usize;
+        self.queued_by_class[chosen.class as usize] =
+            self.queued_by_class[chosen.class as usize] - 1usize;
+
+        self.in_flight[flight_slot] = InFlightMeta {
+            active: true,
+            seq: chosen.seq,
+            class: chosen.class,
+            effective: best_eff,
+            submitted_ns: now_ns,
+            op_kind: chosen.op_kind,
+            sector: chosen.sector,
+            sectors: chosen.sectors,
+        };
+        self.in_flight_len = self.in_flight_len + 1usize;
+        self.in_flight_by_effective[best_eff as usize] =
+            self.in_flight_by_effective[best_eff as usize] + 1usize;
+
+        if best_promoted {
+            self.stats.aging_promotions = saturating_add(self.stats.aging_promotions, 1u64);
+        }
+        self.stats.peak_in_flight = max(self.stats.peak_in_flight, self.in_flight_len);
+
+        return DispatchDecision {
+            found: true,
+            seq: chosen.seq,
+            class: chosen.class,
+            effective: best_eff,
+            promoted: best_promoted,
+            op_kind: chosen.op_kind,
+            sector: chosen.sector,
+            sectors: chosen.sectors,
+        };
+    }
+
+    pub fn adapt_window(inout self, now_ns: u64) {
+        if self.hist_samples == 0u32 {
+            return;
+        }
+        // ceil((hist_samples * 99) / 100), clamped to >= 1
+        let num = (self.hist_samples as u64) * 99u64 + 99u64;
+        let p99_rank = max(num / 100u64, 1u64) as u32;
+        var acc: u32 = 0u32;
+        var p99_bucket: usize = 0usize;
+        for b in 0usize..HIST_BUCKETS {
+            acc = saturating_add(acc, self.hist[b]);
+            if acc >= p99_rank {
+                p99_bucket = b;
+                break;
+            }
+        }
+        let p99_ns = bucket_upper_ns(p99_bucket);
+        self.stats.last_demand_p99_ns = p99_ns;
+
+        if p99_ns > self.policy.demand_target_ns {
+            let next_async = max(self.async_cap / 2usize, self.policy.async_min);
+            let next_spec = max(self.spec_cap / 2usize, self.policy.spec_min);
+            if next_async < self.async_cap || next_spec < self.spec_cap {
+                self.stats.cap_reductions = saturating_add(self.stats.cap_reductions, 1u64);
+            }
+            self.async_cap = next_async;
+            self.spec_cap = next_spec;
+        } else if p99_ns < self.policy.demand_target_ns / 2u64
+            && self.queued_by_class[CLASS_DEMAND as usize] == 0usize
+        {
+            let next_async = min(self.async_cap + 1usize, self.policy.async_max);
+            let next_spec = min(self.spec_cap + 1usize, self.policy.spec_max);
+            if next_async > self.async_cap || next_spec > self.spec_cap {
+                self.stats.cap_increases = saturating_add(self.stats.cap_increases, 1u64);
+            }
+            self.async_cap = next_async;
+            self.spec_cap = next_spec;
+        }
+
+        self.stats.async_cap = self.async_cap;
+        self.stats.spec_cap = self.spec_cap;
+        for b in 0usize..HIST_BUCKETS {
+            self.hist[b] = 0u32;
+        }
+        self.hist_samples = 0u32;
+        self.window_start_ns = now_ns;
+    }
+
+    pub fn complete_match(
+        inout self,
+        op_kind: u8,
+        sector: u64,
+        sectors: u32,
+        now_ns: u64,
+    ) -> Result[u64, i32] {
+        if self.failed_code != ERR_OK {
+            return Err(self.failed_code);
+        }
+        var found: bool = false;
+        var best_idx: usize = 0usize;
+        var best_seq: u64 = 0u64;
+
+        for i in 0usize..MAX_IN_FLIGHT {
+            let f = self.in_flight[i];
+            if !f.active {
+                continue;
+            }
+            let matched = if op_kind == OP_FLUSH {
+                f.op_kind == OP_FLUSH
+            } else {
+                f.op_kind == op_kind && f.sector == sector && f.sectors == sectors
+            };
+            if matched {
+                if !found || f.seq < best_seq {
+                    found = true;
+                    best_idx = i;
+                    best_seq = f.seq;
+                }
+            }
+        }
+
+        if !found {
+            self.failed_code = ERR_DEVICE;
+            return Err(ERR_DEVICE);
+        }
+
+        let done = self.in_flight[best_idx];
+        self.in_flight[best_idx].active = false;
+        self.in_flight_len = self.in_flight_len - 1usize;
+        self.in_flight_by_effective[done.effective as usize] =
+            self.in_flight_by_effective[done.effective as usize] - 1usize;
+        self.stats.completed[done.class as usize] =
+            saturating_add(self.stats.completed[done.class as usize], 1u64);
+
+        if done.class == CLASS_DEMAND {
+            // Only measure interactive-sized requests (<= 64 KiB = 128 sectors)
+            // against the demand latency target; large bulk streaming reads
+            // must not falsely halve background caps.
+            let interactive = done.op_kind == OP_FLUSH || done.sectors <= 128u32;
+            if interactive {
+                let elapsed = saturating_sub(now_ns, done.submitted_ns);
+                let bucket = latency_bucket(elapsed);
+                self.hist[bucket] = saturating_add(self.hist[bucket], 1u32);
+                self.hist_samples = saturating_add(self.hist_samples, 1u32);
+                if saturating_sub(now_ns, self.window_start_ns) >= WINDOW_NS
+                    && self.hist_samples > 0u32
+                {
+                    self.adapt_window(now_ns);
+                }
+            }
+        }
+
+        return Ok(done.seq);
+    }
+
+    pub fn set_failed(inout self, code: i32) {
+        self.failed_code = code;
+    }
+
+    pub fn get_stats(self) -> SchedStats {
+        var s = self.stats;
+        s.async_cap = self.async_cap;
+        s.spec_cap = self.spec_cap;
+        return s;
+    }
+
+    pub fn can_drop_clean(self) -> bool {
+        return self.queued_len == 0usize
+            && self.in_flight_len == 0usize
+            && self.failed_code == ERR_OK;
+    }
+}

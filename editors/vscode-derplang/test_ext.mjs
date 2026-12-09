@@ -1,0 +1,87 @@
+// End-to-end verification of the VS Code DerpLang extension's JSON configs,
+// TextMate regexes, `derpc fmt`, and live `derpc lsp` JSON-RPC framing.
+import assert from 'node:assert/strict';
+import cp from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const EXT_DIR = path.dirname(new URL(import.meta.url).pathname);
+const DERPC = '/home/crab/Projects/DerpLang/bin/derpc';
+
+// 1. Validate JSON files and TextMate regex compilation
+for (const rel of ['package.json', 'language-configuration.json', 'syntaxes/derp.tmLanguage.json']) {
+    const raw = fs.readFileSync(path.join(EXT_DIR, rel), 'utf8');
+    const obj = JSON.parse(raw);
+    assert.ok(obj && typeof obj === 'object', `valid JSON: ${rel}`);
+}
+const grammar = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'syntaxes/derp.tmLanguage.json'), 'utf8'));
+function checkRegexes(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(checkRegexes); return; }
+    for (const k of ['match', 'begin', 'end']) {
+        if (typeof node[k] === 'string') {
+            new RegExp(node[k]);
+        }
+    }
+    Object.values(node).forEach(checkRegexes);
+}
+checkRegexes(grammar);
+console.log('[PASS] package.json, language-configuration.json, and all TextMate regexes valid');
+
+// 2. Validate `extension.js` syntax via `node --check`
+cp.execFileSync(process.execPath, ['--check', path.join(EXT_DIR, 'extension.js')]);
+console.log('[PASS] extension.js syntax check clean');
+
+// 3. Validate live `derpc fmt` roundtrip (same path used by DocumentFormattingEditProvider)
+const dirtySrc = 'pub fn add(a: i32, b: i32) -> i32{\nlet x=a+b;\nreturn x;\n}\n';
+const tmpFmt = path.join(os.tmpdir(), `vscode-ext-test-${process.pid}.derp`);
+fs.writeFileSync(tmpFmt, dirtySrc, 'utf8');
+const formatted = cp.execFileSync(DERPC, ['fmt', tmpFmt], { encoding: 'utf8' });
+fs.unlinkSync(tmpFmt);
+assert.ok(formatted.includes('pub fn add(a: i32, b: i32) -> i32 {'), 'formatted brace spacing');
+assert.ok(formatted.includes('    let x'), '4-space indentation');
+console.log('[PASS] live derpc fmt formatting verified');
+
+// 4. Validate live `derpc lsp` stdio JSON-RPC session (same framing as DerpLspClient)
+function frame(obj) {
+    const b = Buffer.from(JSON.stringify(obj), 'utf8');
+    return Buffer.concat([Buffer.from(`Content-Length: ${b.length}\r\n\r\n`, 'ascii'), b]);
+}
+function parseFrames(buf) {
+    const out = [];
+    let off = 0;
+    while (off < buf.length) {
+        const sep = buf.indexOf('\r\n\r\n', off);
+        if (sep === -1) break;
+        const m = /Content-Length:\s*(\d+)/i.exec(buf.slice(off, sep).toString('ascii'));
+        assert.ok(m, 'Content-Length header');
+        const len = parseInt(m[1], 10);
+        const start = sep + 4;
+        out.push(JSON.parse(buf.slice(start, start + len).toString('utf8')));
+        off = start + len;
+    }
+    return out;
+}
+
+const sampleUri = 'file:///tmp/vscode_sample.derp';
+const sampleText = 'pub fn compute_sum(a: u64, b: u64) -> u64 {\n    return a + b;\n}\n';
+const input = Buffer.concat([
+    frame({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { processId: process.pid, rootUri: null, capabilities: {} } }),
+    frame({ jsonrpc: '2.0', method: 'initialized', params: {} }),
+    frame({ jsonrpc: '2.0', method: 'textDocument/didOpen', params: { textDocument: { uri: sampleUri, languageId: 'derp', version: 1, text: sampleText } } }),
+    frame({ jsonrpc: '2.0', id: 2, method: 'textDocument/hover', params: { textDocument: { uri: sampleUri }, position: { line: 0, character: 10 } } }),
+    frame({ jsonrpc: '2.0', id: 3, method: 'textDocument/definition', params: { textDocument: { uri: sampleUri }, position: { line: 0, character: 10 } } }),
+    frame({ jsonrpc: '2.0', id: 4, method: 'shutdown', params: null }),
+    frame({ jsonrpc: '2.0', method: 'exit', params: null }),
+]);
+const res = cp.spawnSync(DERPC, ['lsp'], { input });
+assert.equal(res.status, 0, `derpc lsp exit 0 (stderr: ${res.stderr.toString()})`);
+const frames = parseFrames(res.stdout);
+assert.equal(frames.length, 5, `expected 5 frames, got ${frames.length}`);
+assert.equal(frames[0].result.serverInfo.name, 'derpc-lsp');
+assert.deepEqual(frames[1].params.diagnostics, []);
+assert.ok(frames[2].result.contents.value.includes('pub fn compute_sum(a: u64, b: u64) -> u64'));
+assert.equal(frames[3].result.range.start.line, 0);
+assert.equal(frames[4].result, null);
+console.log('[PASS] live derpc lsp JSON-RPC roundtrip verified (initialize, diagnostics, hover, definition, shutdown)');

@@ -1,0 +1,607 @@
+// Cross-CPU load balancing, lock-hierarchy validation, kick coalescing,
+// work-stealing, misfit up-migration pull requests, zombie return inbox,
+// and foreground interactive boost window.
+// Ported faithfully from AluminOS kernel/scheduler/src/queues.rs & home.rs (zero heap).
+
+import sched_types.{
+    SCHED_CLASS_FAIR,
+    SchedError,
+    ctz_u64,
+    sat_sub_u64,
+};
+import sched_entity.{
+    SchedEntity,
+};
+import sched_topology.{
+    CpuSnapshot,
+    STEAL_QUEUED,
+    STEAL_REQUEST_UP_MIGRATION,
+    Topology,
+    pick_steal_action,
+    select_cpu,
+};
+import sched_runqueue.{
+    RqEntry,
+    RunQueue,
+};
+
+pub const MAX_CLUSTER_CPUS: usize = 16usize;
+pub const MAX_ZOMBIE_INBOX: usize = 16usize;
+
+// =========================================================================
+// Lock Hierarchy Checker (queues.rs::LockLevel & lock_check)
+// Strictly ascending levels; never nest equal or invert:
+//   L1: Core (owner-private scheduler state)
+//   L2: RunQueue (single CPU's RQ lock — never hold two RQ locks at once)
+//   L3: WaitDomain
+//   L4: Inbox (per-CPU zombie/pending inbox)
+// =========================================================================
+
+pub const LOCK_LEVEL_CORE: u8 = 1u8;
+pub const LOCK_LEVEL_RUNQUEUE: u8 = 2u8;
+pub const LOCK_LEVEL_WAITDOMAIN: u8 = 3u8;
+pub const LOCK_LEVEL_INBOX: u8 = 4u8;
+
+@repr(C)
+pub struct LockHierarchy {
+    pub held_mask: u8,
+    pub irq_mask_depth: u32,
+    pub require_irq_mask: u8,
+    pub _pad: [u8; 2],
+}
+
+impl LockHierarchy {
+    pub fn new(require_irq_mask: bool) -> LockHierarchy {
+        return LockHierarchy {
+            held_mask: 0u8,
+            irq_mask_depth: 0u32,
+            require_irq_mask: if require_irq_mask { 1u8 } else { 0u8 },
+            _pad: [0u8; 2],
+        };
+    }
+
+    pub fn mask_enter(inout self) {
+        self.irq_mask_depth = self.irq_mask_depth + 1u32;
+    }
+
+    pub fn mask_exit(inout self) -> Result[(), SchedError] {
+        if self.irq_mask_depth == 0u32 {
+            return Err(SchedError.LockViolation);
+        }
+        self.irq_mask_depth = self.irq_mask_depth - 1u32;
+        return Ok(());
+    }
+
+    pub fn enter(inout self, level: u8) -> Result[u8, SchedError] {
+        if level < LOCK_LEVEL_CORE || level > LOCK_LEVEL_INBOX {
+            return Err(SchedError.InvalidArg);
+        }
+        if self.require_irq_mask != 0u8 && level != LOCK_LEVEL_CORE && self.irq_mask_depth == 0u32 {
+            return Err(SchedError.LockViolation);
+        }
+        let bit: u8 = 1u8 << level;
+        // Reject same-level nesting (e.g. holding two RQ locks simultaneously).
+        if (self.held_mask & bit) != 0u8 {
+            return Err(SchedError.LockViolation);
+        }
+        // Reject lock-hierarchy inversion (acquiring lower level while holding higher).
+        let lower_and_self_mask: u8 = (bit << 1u8) - 1u8;
+        let higher_mask: u8 = ~lower_and_self_mask;
+        if (self.held_mask & higher_mask) != 0u8 {
+            return Err(SchedError.LockViolation);
+        }
+        self.held_mask = self.held_mask | bit;
+        return Ok(bit);
+    }
+
+    pub fn exit(inout self, level: u8) -> Result[(), SchedError] {
+        if level < LOCK_LEVEL_CORE || level > LOCK_LEVEL_INBOX {
+            return Err(SchedError.InvalidArg);
+        }
+        let bit: u8 = 1u8 << level;
+        if (self.held_mask & bit) == 0u8 {
+            return Err(SchedError.LockViolation);
+        }
+        self.held_mask = self.held_mask & ~bit;
+        return Ok(());
+    }
+}
+
+// =========================================================================
+// Migration Diagnostics & Zombie Return Entry
+// =========================================================================
+
+@repr(C)
+pub struct MigrationStats {
+    pub migrations: u64,
+    pub steals: u64,
+    pub kicks: u64,
+    pub kicks_coalesced: u64,
+}
+
+impl MigrationStats {
+    pub fn zero() -> MigrationStats {
+        return MigrationStats {
+            migrations: 0u64,
+            steals: 0u64,
+            kicks: 0u64,
+            kicks_coalesced: 0u64,
+        };
+    }
+}
+
+@repr(C)
+pub struct ZombieReturn {
+    pub task_id: u64,
+    pub exit_code: u64,
+    pub lifecycle_home: u32,
+    pub valid: u8,
+    pub _pad: [u8; 3],
+}
+
+impl ZombieReturn {
+    pub fn empty() -> ZombieReturn {
+        return ZombieReturn {
+            task_id: 0u64,
+            exit_code: 0u64,
+            lifecycle_home: 0u32,
+            valid: 0u8,
+            _pad: [0u8; 3],
+        };
+    }
+}
+
+// =========================================================================
+// SharedCluster (Multi-CPU Freestanding Coordinator, mirrors SharedQueues)
+// =========================================================================
+
+@repr(C)
+pub struct CpuQueueSlot {
+    pub rq: RunQueue,
+    pub snapshot: CpuSnapshot,
+    pub misfit_allowed: u64,
+    pub pull_req: u64,
+    pub cap_cur: u16,
+    pub kick_pending: u8,
+    pub _pad: [u8; 5],
+    pub zombies: [ZombieReturn; 16],
+    pub zombie_count: usize,
+}
+
+impl CpuQueueSlot {
+    pub fn new(cap_cur: u16) -> CpuQueueSlot {
+        return CpuQueueSlot {
+            rq: RunQueue.new(),
+            snapshot: CpuSnapshot.idle_with_cap(cap_cur),
+            misfit_allowed: 0u64,
+            pull_req: 0u64,
+            cap_cur: cap_cur,
+            kick_pending: 0u8,
+            _pad: [0u8; 5],
+            zombies: [ZombieReturn.empty(); 16],
+            zombie_count: 0usize,
+        };
+    }
+}
+
+@repr(C)
+pub struct SharedCluster {
+    pub cpus: usize,
+    pub topology: Topology,
+    pub slots: [CpuQueueSlot; 16],
+    pub migration_enabled: u8,
+    pub _pad: [u8; 5],
+    pub boost_floor: u16,
+    pub boost_until_ns: u64,
+    pub notify_mask: u64,
+    pub stats: MigrationStats,
+}
+
+impl SharedCluster {
+    pub fn new(cpus_in: usize) -> Result[SharedCluster, SchedError] {
+        if cpus_in == 0usize || cpus_in > MAX_CLUSTER_CPUS {
+            return Err(SchedError.Capacity);
+        }
+        return Ok(SharedCluster {
+            cpus: cpus_in,
+            topology: Topology.uniform(cpus_in),
+            slots: [CpuQueueSlot.new(1024u16); 16],
+            migration_enabled: 0u8, // Disabled until boot uniformity checks pass (queues.rs)
+            _pad: [0u8; 5],
+            boost_floor: 0u16,
+            boost_until_ns: 0u64,
+            notify_mask: 0u64,
+            stats: MigrationStats.zero(),
+        });
+    }
+
+    pub fn set_topology(inout self, topo: Topology) {
+        self.topology = topo;
+        let n = if self.cpus < topo.count { self.cpus } else { topo.count };
+        var c: usize = 0usize;
+        while c < n {
+            let cap = topo.cpus[c].capacity;
+            self.slots[c].cap_cur = cap;
+            self.slots[c].snapshot.cap_cur = cap;
+            c = c + 1usize;
+        }
+    }
+
+    pub fn set_migration_enabled(inout self, enabled: bool) {
+        self.migration_enabled = if enabled { 1u8 } else { 0u8 };
+    }
+
+    pub fn is_migration_enabled(self) -> bool {
+        return self.migration_enabled != 0u8;
+    }
+
+    pub fn set_cpu_capacity(inout self, cpu: usize, cap: u16) {
+        if cpu < self.cpus {
+            self.slots[cpu].cap_cur = cap;
+            self.slots[cpu].snapshot.cap_cur = cap;
+        }
+    }
+
+    pub fn cpu_capacity(self, cpu: usize) -> u16 {
+        if cpu < self.cpus {
+            return self.slots[cpu].cap_cur;
+        }
+        return 1024u16;
+    }
+
+    pub fn refresh_snapshot(inout self, cpu: usize, now_ns: u64) {
+        if cpu >= self.cpus {
+            return;
+        }
+        let res = self.slots[cpu].rq.build_snapshot(self.slots[cpu].cap_cur, now_ns);
+        self.slots[cpu].snapshot = res.snap;
+        self.slots[cpu].misfit_allowed = res.misfit_allowed;
+    }
+
+    // Arm an interactive foreground boost window (e.g. keyboard/mouse input).
+    pub fn boost_foreground(inout self, floor: u16, until_ns: u64) {
+        self.boost_floor = floor;
+        if until_ns > self.boost_until_ns {
+            self.boost_until_ns = until_ns;
+        }
+    }
+
+    pub fn apply_foreground_boost(self, inout entity: SchedEntity, now_ns: u64) {
+        if now_ns < self.boost_until_ns && entity.class_id == SCHED_CLASS_FAIR {
+            if self.boost_floor > 0u16
+                && (entity.boost_floor < self.boost_floor || entity.boost_until_ns < self.boost_until_ns)
+            {
+                entity.apply_boost(self.boost_floor, sat_sub_u64(self.boost_until_ns, now_ns), now_ns);
+            }
+        }
+    }
+
+    // Coalesced cross-CPU kick: at most one notification per dispatcher entry.
+    pub fn kick_cpu(inout self, cpu: usize) {
+        if cpu >= self.cpus {
+            return;
+        }
+        if self.slots[cpu].kick_pending == 0u8 {
+            self.slots[cpu].kick_pending = 1u8;
+            self.stats.kicks = self.stats.kicks + 1u64;
+            self.notify_mask = self.notify_mask | (1u64 << (cpu as u64));
+        } else {
+            self.stats.kicks_coalesced = self.stats.kicks_coalesced + 1u64;
+        }
+    }
+
+    pub fn clear_kick(inout self, cpu: usize) {
+        if cpu < self.cpus {
+            self.slots[cpu].kick_pending = 0u8;
+        }
+    }
+
+    pub fn consume_notify_mask(inout self) -> u64 {
+        let m = self.notify_mask;
+        self.notify_mask = 0u64;
+        return m;
+    }
+
+    pub fn request_pull(inout self, victim_cpu: usize, requester_cpu: usize) {
+        if victim_cpu < self.cpus && requester_cpu < 64usize {
+            self.slots[victim_cpu].pull_req = self.slots[victim_cpu].pull_req | (1u64 << (requester_cpu as u64));
+        }
+    }
+
+    pub fn has_pull_req(self, cpu: usize) -> bool {
+        return cpu < self.cpus && self.slots[cpu].pull_req != 0u64;
+    }
+
+    pub fn take_pull_req(inout self, cpu: usize) -> u64 {
+        if cpu >= self.cpus {
+            return 0u64;
+        }
+        let m = self.slots[cpu].pull_req;
+        self.slots[cpu].pull_req = 0u64;
+        return m;
+    }
+
+    // Select best target CPU for a migratable task using snapshots + hybrid topology.
+    pub fn select_target_cpu(self, entity: SchedEntity, waker_cpu: usize, now_ns: u64) -> usize {
+        if self.migration_enabled == 0u8 || !entity.is_migratable() {
+            return waker_cpu;
+        }
+        var snaps: [CpuSnapshot; 16] = [CpuSnapshot.zero(); 16];
+        var c: usize = 0usize;
+        while c < self.cpus {
+            snaps[c] = self.slots[c].snapshot;
+            c = c + 1usize;
+        }
+        let topo_ptr = trust(RawPtr) { raw_ptr(self.topology) as *Topology };
+        let snaps_ptr = trust(RawPtr) { raw_ptr(snaps[0]) as *CpuSnapshot };
+        match select_cpu(entity, topo_ptr, snaps_ptr, self.cpus, waker_cpu, now_ns) {
+            Some(dst) => return dst,
+            None => return waker_cpu,
+        }
+    }
+
+    // Wake at most one idle peer CPU permitted by allowed when excluded_cpu is overloaded.
+    pub fn kick_idle_peer(inout self, excluded_cpu: usize, allowed: u64) {
+        if self.migration_enabled == 0u8 || self.cpus <= 1usize {
+            return;
+        }
+        var has_best = false;
+        var best_cpu: usize = 0usize;
+        var best_cap: u16 = 0u16;
+        var best_rank: u16 = 0u16;
+        var c: usize = 0usize;
+        while c < self.cpus {
+            if c != excluded_cpu && (allowed & (1u64 << (c as u64))) != 0u64 {
+                if self.slots[c].snapshot.idle != 0u8 {
+                    let info = self.topology.cpus[c];
+                    let better = if !has_best {
+                        true
+                    } else if info.capacity != best_cap {
+                        info.capacity > best_cap
+                    } else {
+                        info.itmt_rank > best_rank
+                    };
+                    if better {
+                        has_best = true;
+                        best_cpu = c;
+                        best_cap = info.capacity;
+                        best_rank = info.itmt_rank;
+                    }
+                }
+            }
+            c = c + 1usize;
+        }
+        if has_best {
+            self.kick_cpu(best_cpu);
+        }
+    }
+
+    // Find an idle CPU strictly faster than src_cpu permitted by allowed.
+    pub fn find_idle_faster_cpu(self, src_cpu: usize, allowed: u64) -> Option[usize] {
+        if self.migration_enabled == 0u8 || src_cpu >= self.cpus {
+            return None;
+        }
+        let src_cap = self.cpu_capacity(src_cpu);
+        if src_cap >= self.topology.max_capacity {
+            return None;
+        }
+        var has_best = false;
+        var best_cpu: usize = 0usize;
+        var best_cap: u16 = 0u16;
+        var best_rank: u16 = 0u16;
+        var c: usize = 0usize;
+        while c < self.cpus {
+            if c != src_cpu && (allowed & (1u64 << (c as u64))) != 0u64 {
+                let cap = self.cpu_capacity(c);
+                if cap > src_cap && self.slots[c].snapshot.idle != 0u8 {
+                    let rank = self.topology.cpus[c].itmt_rank;
+                    let better = if !has_best {
+                        true
+                    } else if cap != best_cap {
+                        cap > best_cap
+                    } else {
+                        rank > best_rank
+                    };
+                    if better {
+                        has_best = true;
+                        best_cpu = c;
+                        best_cap = cap;
+                        best_rank = rank;
+                    }
+                }
+            }
+            c = c + 1usize;
+        }
+        if has_best {
+            return Some(best_cpu);
+        }
+        return None;
+    }
+
+    // Choose highest-capacity target CPU from a pending pull_req bitmask.
+    pub fn pick_pull_target(self, pull_mask: u64, allowed: u64, src_cpu: usize) -> Option[usize] {
+        if src_cpu >= self.cpus {
+            return None;
+        }
+        var cand = pull_mask & allowed & ~(1u64 << (src_cpu as u64));
+        if cand == 0u64 {
+            return None;
+        }
+        let src_cap = self.cpu_capacity(src_cpu);
+        var has_best = false;
+        var best_cpu: usize = 0usize;
+        var best_idle: u8 = 0u8;
+        var best_cap: u16 = 0u16;
+        var best_rank: u16 = 0u16;
+        while cand != 0u64 {
+            let cpu = ctz_u64(cand) as usize;
+            cand = cand & (cand - 1u64);
+            if cpu >= self.cpus {
+                break;
+            }
+            let cap = self.cpu_capacity(cpu);
+            if cap <= src_cap {
+                continue;
+            }
+            let idle = self.slots[cpu].snapshot.idle;
+            let rank = self.topology.cpus[cpu].itmt_rank;
+            let better = if !has_best {
+                true
+            } else if idle != best_idle {
+                idle > best_idle
+            } else if cap != best_cap {
+                cap > best_cap
+            } else {
+                rank > best_rank
+            };
+            if better {
+                has_best = true;
+                best_cpu = cpu;
+                best_idle = idle;
+                best_cap = cap;
+                best_rank = rank;
+            }
+        }
+        if has_best {
+            return Some(best_cpu);
+        }
+        return None;
+    }
+
+    // Enqueue a migratable task onto target_cpu, refreshing snapshot and kicking peers as needed.
+    pub fn enqueue_mig_on(
+        inout self,
+        target_cpu: usize,
+        entry: RqEntry,
+        now_ns: u64,
+        has_caller_cpu: bool,
+        caller_cpu: usize,
+    ) -> Result[bool, SchedError] {
+        if target_cpu >= self.cpus {
+            return Err(SchedError.UnknownThread);
+        }
+        let allowed = entry.entity.allowed;
+        let migratable = entry.entity.is_migratable();
+        let was_idle = self.slots[target_cpu].rq.has_curr == 0u8;
+        let preempt = match self.slots[target_cpu].rq.enqueue_and_check_preempt(entry, true, now_ns) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        let overloaded = !was_idle && self.slots[target_cpu].rq.nr_queued_migratable() >= 1usize;
+        self.refresh_snapshot(target_cpu, now_ns);
+
+        if (was_idle || preempt) && (!has_caller_cpu || caller_cpu != target_cpu) {
+            self.kick_cpu(target_cpu);
+        }
+        if overloaded && migratable {
+            self.kick_idle_peer(target_cpu, allowed);
+        }
+        return Ok(preempt);
+    }
+
+    // Steal one migratable task from victim_cpu for thief_cpu.
+    pub fn try_steal_from(
+        inout self,
+        victim_cpu: usize,
+        thief_cpu: usize,
+        prefer_misfit: bool,
+        now_ns: u64,
+    ) -> Option[RqEntry] {
+        if self.migration_enabled == 0u8
+            || victim_cpu == thief_cpu
+            || victim_cpu >= self.cpus
+            || thief_cpu >= self.cpus
+        {
+            return None;
+        }
+        let stolen = match self.slots[victim_cpu].rq.steal_migratable(thief_cpu, prefer_misfit, now_ns) {
+            Some(e) => e,
+            None => return None,
+        };
+        self.refresh_snapshot(victim_cpu, now_ns);
+        self.stats.steals = self.stats.steals + 1u64;
+        return Some(stolen);
+    }
+
+    // Idle work-stealing & misfit up-migration scan for thief_cpu.
+    // Returns true if a task was stolen and enqueued onto thief_cpu.
+    pub fn try_steal_idle(inout self, thief_cpu: usize, now_ns: u64) -> bool {
+        if self.migration_enabled == 0u8 || thief_cpu >= self.cpus || self.cpus <= 1usize {
+            return false;
+        }
+        let thief_bit = 1u64 << (thief_cpu as u64);
+        var snaps: [CpuSnapshot; 16] = [CpuSnapshot.zero(); 16];
+        var c: usize = 0usize;
+        while c < self.cpus {
+            var s = self.slots[c].snapshot;
+            if s.misfit_util > 0u16 && (self.slots[c].misfit_allowed & thief_bit) == 0u64 {
+                s.misfit_util = 0u16;
+            }
+            snaps[c] = s;
+            c = c + 1usize;
+        }
+        let topo_ptr = trust(RawPtr) { raw_ptr(self.topology) as *Topology };
+        let snaps_ptr = trust(RawPtr) { raw_ptr(snaps[0]) as *CpuSnapshot };
+        let action = pick_steal_action(thief_cpu, topo_ptr, snaps_ptr, self.cpus);
+        if action.kind == STEAL_QUEUED {
+            let victim = action.victim_cpu as usize;
+            let prefer = action.prefer_misfit != 0u8;
+            match self.try_steal_from(victim, thief_cpu, prefer, now_ns) {
+                Some(stolen) => {
+                    let _ = self.slots[thief_cpu].rq.enqueue(stolen, true);
+                    self.refresh_snapshot(thief_cpu, now_ns);
+                    return true;
+                },
+                None => return false,
+            }
+        }
+        if action.kind == STEAL_REQUEST_UP_MIGRATION {
+            let victim = action.victim_cpu as usize;
+            self.request_pull(victim, thief_cpu);
+            self.kick_cpu(victim);
+            return false;
+        }
+        return false;
+    }
+
+    // Push a finished migratable task back to its lifecycle_home zombie inbox.
+    pub fn push_zombie(inout self, lifecycle_home: usize, task_id: u64, exit_code: u64) -> Result[(), SchedError] {
+        if lifecycle_home >= self.cpus {
+            return Err(SchedError.UnknownThread);
+        }
+        let cnt = self.slots[lifecycle_home].zombie_count;
+        if cnt >= MAX_ZOMBIE_INBOX {
+            return Err(SchedError.Capacity);
+        }
+        self.slots[lifecycle_home].zombies[cnt] = ZombieReturn {
+            task_id: task_id,
+            exit_code: exit_code,
+            lifecycle_home: lifecycle_home as u32,
+            valid: 1u8,
+            _pad: [0u8; 3],
+        };
+        self.slots[lifecycle_home].zombie_count = cnt + 1usize;
+        self.kick_cpu(lifecycle_home);
+        return Ok(());
+    }
+
+    pub fn has_zombies(self, cpu: usize) -> bool {
+        return cpu < self.cpus && self.slots[cpu].zombie_count > 0usize;
+    }
+
+    pub fn pop_zombie(inout self, lifecycle_home: usize) -> Option[ZombieReturn] {
+        if lifecycle_home >= self.cpus || self.slots[lifecycle_home].zombie_count == 0usize {
+            return None;
+        }
+        let item = self.slots[lifecycle_home].zombies[0];
+        var i: usize = 0usize;
+        let last = self.slots[lifecycle_home].zombie_count - 1usize;
+        while i < last {
+            self.slots[lifecycle_home].zombies[i] = self.slots[lifecycle_home].zombies[i + 1usize];
+            i = i + 1usize;
+        }
+        self.slots[lifecycle_home].zombies[last] = ZombieReturn.empty();
+        self.slots[lifecycle_home].zombie_count = last;
+        return Some(item);
+    }
+}
