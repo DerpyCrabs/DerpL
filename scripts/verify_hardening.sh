@@ -197,34 +197,102 @@ grep -q 'goto bb_' "$TMP_DIR/g2_mir.c"
 grep -q '^bb_[0-9]\+:' "$TMP_DIR/g2_mir.c"
 echo "  PASS: bootstrap/check.derp has ZERO duplicate linear/borrow passes; MIR drives both dataflow analyses and C23 basic-block codegen!"
 
-echo ">>> [G3] Independent MIR execution"
+echo ""
+echo ">>> [G3] Built-in MIR Reference Interpreter (derpc miri, PATH=\"\" no-C-compiler proof)"
+mkdir -p "$ROOT/bin"
+cp -f "$STAGE2" "$ROOT/bin/derpc"
+DERPC_BIN="$ROOT/bin/derpc"
+
+echo "  3a. UB detection suite (tests/miri_fail/*.derp, >= 8 tests, PATH=\"\")"
 miri_failures=("$ROOT"/tests/miri_fail/*.derp)
-(( ${#miri_failures[@]} >= 8 ))
+if [ "${#miri_failures[@]}" -lt 8 ]; then
+    echo "FAIL: expected >= 8 tests/miri_fail/*.derp, found ${#miri_failures[@]}"
+    exit 1
+fi
 for f in "${miri_failures[@]}"; do
     expected=$(sed -n '1s|^// expect-error: ||p' "$f")
-    [[ "$expected" == "MIRI-UB: "* ]]
-    "$STAGE2" check "$f" > /dev/null
-    if PATH="" "$STAGE2" miri "$f" > "$TMP_DIR/miri.out" 2>&1; then
+    if [[ "$expected" != "MIRI-UB: "* ]]; then
+        echo "FAIL: missing MIRI-UB expect-error header in $f"
+        exit 1
+    fi
+    "$DERPC_BIN" check "$f" > /dev/null
+    if PATH="" "$DERPC_BIN" miri "$f" > "$TMP_DIR/miri.out" 2>&1; then
         echo "FAIL: miri accepted $f"
         exit 1
     fi
-    grep -F "$expected" "$TMP_DIR/miri.out"
+    if ! grep -qF "$expected" "$TMP_DIR/miri.out"; then
+        echo "FAIL: miri on $f expected '$expected', got:"
+        cat "$TMP_DIR/miri.out"
+        exit 1
+    fi
+    echo "  PASS [$expected] $(basename "$f")"
 done
-for f in "$ROOT/tests/pass/miri_memory.derp" "$ROOT/tests/pass/mir_cfg.derp" \
-         "$ROOT/tests/pass/ergonomics_w6.derp" "$ROOT/std/tests.derp" \
-         "$ROOT/tests/pass/systems_features.derp" "$ROOT/tests/pass/v2_ergonomics_ffi_policy.derp"; do
-    "$STAGE2" emit-c --test "$f" -o "$TMP_DIR/miri-reference.c"
-    clang -std=c23 -fwrapv -fno-strict-aliasing -fsanitize=address,undefined \
+echo "  PASS: ${#miri_failures[@]}/${#miri_failures[@]} MIRI-UB tests caught under PATH=\"\""
+
+echo "  3b. Exact C23-vs-MIRI output parity on stdlib, pass suites, and pure OS driver suites (PATH=\"\")"
+for f in \
+    "$ROOT/std/tests.derp" \
+    "$ROOT/tests/pass/miri_memory.derp" \
+    "$ROOT/tests/pass/mir_cfg.derp" \
+    "$ROOT/tests/pass/ergonomics_w6.derp" \
+    "$ROOT/tests/pass/linear_defer_errdefer.derp" \
+    "$ROOT/tests/pass/multi_mod_app.derp" \
+    "$ROOT/tests/pass/trust_expr_and_raw_slice.derp" \
+    "$ROOT/tests/pass/systems_features.derp" \
+    "$ROOT/tests/pass/v2_ergonomics_ffi_policy.derp" \
+    "$ROOT/examples/aluminos_nvme/nvme_tests.derp" \
+    "$ROOT/examples/aluminos_block/block_tests.derp" \
+    "$ROOT/examples/aluminos_block/block_sched_tests.derp" \
+    "$ROOT/examples/aluminos_display/display_tests.derp" \
+    "$ROOT/examples/aluminos_fs/fs_tests.derp" \
+    "$ROOT/examples/aluminos_pci/pci_tests.derp" \
+    "$ROOT/examples/aluminos_personalities/pers_tests.derp" \
+    "$ROOT/examples/aluminos_scheduler/sched_tests.derp" \
+    "$ROOT/examples/derp_ecosystem/eco_tests.derp"
+do
+    "$DERPC_BIN" emit-c --test "$f" -o "$TMP_DIR/miri-reference.c"
+    clang -std=c23 -fwrapv -fno-strict-aliasing -fsanitize=address,undefined -fno-sanitize-recover=all \
         -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
         "$TMP_DIR/miri-reference.c" -o "$TMP_DIR/miri-reference"
     UBSAN_OPTIONS=halt_on_error=1 ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/miri-reference" > "$TMP_DIR/reference.out"
-    PATH="" "$STAGE2" miri --test "$f" > "$TMP_DIR/miri.out"
+    PATH="" "$DERPC_BIN" miri --test "$f" > "$TMP_DIR/miri.out"
     diff -u "$TMP_DIR/reference.out" "$TMP_DIR/miri.out"
+    echo "  PASS [parity] ${f#$ROOT/}"
 done
-"$STAGE2" emit-c "$ROOT/tests/pass/miri_memory.derp" -o "$TMP_DIR/miri-main.c"
+
+echo "  3c. Normal main() entry point + --list / --filter parity (PATH=\"\")"
+"$DERPC_BIN" emit-c "$ROOT/tests/pass/miri_memory.derp" -o "$TMP_DIR/miri-main.c"
 clang -std=c23 -fwrapv -fno-strict-aliasing -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
     "$TMP_DIR/miri-main.c" -o "$TMP_DIR/miri-main"
-"$TMP_DIR/miri-main" > "$TMP_DIR/reference.out"
-PATH="" "$STAGE2" miri "$ROOT/tests/pass/miri_memory.derp" > "$TMP_DIR/miri.out"
+ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/miri-main" > "$TMP_DIR/reference.out"
+PATH="" "$DERPC_BIN" miri "$ROOT/tests/pass/miri_memory.derp" > "$TMP_DIR/miri.out"
 diff -u "$TMP_DIR/reference.out" "$TMP_DIR/miri.out"
-echo "All G1–G3 hardening gates passed"
+PATH="" "$DERPC_BIN" miri --test "$ROOT/tests/pass/ub_free_arith_and_generics.derp" --list | grep -q '^test_ub_free_shifts_and_wrapping$'
+for flt in shifts generics restrict; do
+    PATH="" "$DERPC_BIN" miri --test "$ROOT/tests/pass/ub_free_arith_and_generics.derp" --filter "$flt" | grep -q '1 passed, 0 failed'
+done
+echo "  PASS: main() and --list/--filter parity verified"
+
+echo "  3d. Sanitizer self-audit of Stage 2 derpc miri (ASan/UBSan/LSan, 0 host leaks)"
+"$DERPC_BIN" build "$ROOT/bootstrap/main.derp" --sanitize -o "$TMP_DIR/derpc_stage2_asan"
+PATH="" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" miri --test "$ROOT/std/tests.derp" > /dev/null
+PATH="" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$TMP_DIR/derpc_stage2_asan" miri --test "$ROOT/tests/pass/miri_memory.derp" > /dev/null
+for f in "${miri_failures[@]}"; do
+    PATH="" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+        "$TMP_DIR/derpc_stage2_asan" miri "$f" > "$TMP_DIR/miri_asan.out" 2>&1 && {
+        echo "FAIL: ASan miri accepted $f"
+        exit 1
+    } || true
+    if grep -qE 'AddressSanitizer|LeakSanitizer|runtime error:' "$TMP_DIR/miri_asan.out"; then
+        echo "FAIL: ASan/LSan/UBSan error inside miri on $f:"
+        cat "$TMP_DIR/miri_asan.out"
+        exit 1
+    fi
+done
+echo "  PASS: Stage 2 derpc miri itself has 0 ASan/UBSan/LSan errors across std/tests, miri_memory, and all ${#miri_failures[@]} UB aborts!"
+
+echo ""
+echo "All G1-G3 hardening gates passed"
