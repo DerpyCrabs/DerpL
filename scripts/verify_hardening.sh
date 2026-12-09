@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+export DERP_STD_DIR="$ROOT/std"
+
+STAGE2="/tmp/derpc_stage2"
+TMP_DIR=$(mktemp -d /tmp/derp_hardening_XXXXXX)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "=================================================================="
+echo "=== DerpLang Hardening Verification Suite (Completed: G1)      ==="
+echo "=================================================================="
+
+echo ""
+echo ">>> [Global] Stage 0 -> Stage 1 -> Stage 2 <-> Stage 3 Fixed-Point & Sanitizer Gate"
+bash "$ROOT/bootstrap/verify_bootstrap.sh"
+
+echo ""
+echo ">>> [G1.1] UB-Free Arithmetic, Traps, Unlimited Generics & Sound restrict"
+echo "  1a. Stage 2 derpc test --sanitize (ASan + UBSan + LSan)"
+ASAN_OPTIONS=detect_leaks=1 "$STAGE2" test "$ROOT/tests/pass/ub_free_arith_and_generics.derp" --sanitize
+
+echo "  1b. Stage 2 emit-c -> clang -std=c23 -O2 -fsanitize=undefined (no -fwrapv)"
+"$STAGE2" emit-c "$ROOT/tests/pass/ub_free_arith_and_generics.derp" --test -o "$TMP_DIR/g1_ub.c"
+clang -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g1_ub.c" -o "$TMP_DIR/g1_ub_clang"
+"$TMP_DIR/g1_ub_clang"
+
+echo "  1c. Stage 2 emit-c -> gcc -std=c23 -O2 -fsanitize=undefined (no -fwrapv)"
+gcc -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/g1_ub.c" -o "$TMP_DIR/g1_ub_gcc"
+"$TMP_DIR/g1_ub_gcc"
+
+echo "  1d. Sound restrict audit on emitted C23"
+if grep -E 'dl_fn_m0_sum_pair_readonly\(.*restrict' "$TMP_DIR/g1_ub.c"; then
+    echo "FAIL: sum_pair_readonly must NOT emit restrict on aliased read-only pointer params"
+    exit 1
+fi
+if grep -E 'dl_fn_m0_read_with_raw_ptr\(.*restrict' "$TMP_DIR/g1_ub.c"; then
+    echo "FAIL: read_with_raw_ptr must NOT emit restrict when raw pointer / trust is present"
+    exit 1
+fi
+grep -q 'dl_fn_m0_sum_single_readonly(const dl_ty_m0_BigBlock\* restrict ' "$TMP_DIR/g1_ub.c"
+grep -q 'dl_fn_m0_bump_exclusive(dl_ty_m0_BigBlock\* restrict ' "$TMP_DIR/g1_ub.c"
+echo "  PASS: sound restrict rules verified (suppressed on dual-const & raw-ptr/trust, emitted on exclusive)"
+
+echo ""
+echo ">>> [G1.2] Generic Arity (Param #4 Bounds & Linearity) Negative Compile-Fail Gate"
+for f in \
+    "$ROOT/tests/fail/generic_param4_iface_bound.derp" \
+    "$ROOT/tests/fail/generic_param4_send_bound.derp" \
+    "$ROOT/tests/fail/generic_param4_sync_bound.derp" \
+    "$ROOT/tests/fail/generic_struct_param4_linear.derp"
+do
+    exp=$(head -n 1 "$f" | sed -n 's|// expect-error: *||p')
+    set +e
+    out=$("$STAGE2" check "$f" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -q "$exp"; then
+        echo "FAIL: Stage 2 did not reject $f with $exp (rc=$rc):"
+        echo "$out"
+        exit 1
+    fi
+    echo "  PASS [$exp] $(basename "$f")"
+done
+
+echo ""
+echo ">>> [G1.3] Accurate #line Source Mapping (-g + llvm-symbolizer + addr2line + --no-line-directives)"
+grep -q '^#line .*ub_free_arith_and_generics\.derp"$' "$TMP_DIR/g1_ub.c"
+"$STAGE2" emit-c "$ROOT/tests/pass/ub_free_arith_and_generics.derp" --test --no-line-directives -o "$TMP_DIR/g1_nolines.c"
+if grep -q '^#line ' "$TMP_DIR/g1_nolines.c"; then
+    echo "FAIL: --no-line-directives still emitted #line directives"
+    exit 1
+fi
+"$STAGE2" build "$ROOT/tests/pass/ub_free_arith_and_generics.derp" --test -g -o "$TMP_DIR/g1_dbg_bin"
+for fn_name in sum_single_readonly bump_exclusive; do
+    exp_line=$(grep -n "^fn ${fn_name}(" "$ROOT/tests/pass/ub_free_arith_and_generics.derp" | cut -d: -f1)
+    sym_addr=$(nm "$TMP_DIR/g1_dbg_bin" | awk -v sym="dl_fn_m0_${fn_name}" '$3 == sym { print "0x" $1 }')
+    if [ -z "$sym_addr" ]; then
+        echo "FAIL: symbol dl_fn_m0_${fn_name} not found in $TMP_DIR/g1_dbg_bin"
+        exit 1
+    fi
+    llvm_loc=$(llvm-symbolizer -e "$TMP_DIR/g1_dbg_bin" "$sym_addr")
+    addr_loc=$(addr2line -e "$TMP_DIR/g1_dbg_bin" "$sym_addr")
+    if ! printf '%s' "$llvm_loc" | grep -q "ub_free_arith_and_generics.derp:${exp_line}:"; then
+        echo "FAIL: llvm-symbolizer mismatch for ${fn_name} (expected line ${exp_line}): $llvm_loc"
+        exit 1
+    fi
+    if ! printf '%s' "$addr_loc" | grep -q "ub_free_arith_and_generics.derp:${exp_line}"; then
+        echo "FAIL: addr2line mismatch for ${fn_name} (expected line ${exp_line}): $addr_loc"
+        exit 1
+    fi
+    echo "  PASS [${fn_name}] -> ub_free_arith_and_generics.derp:${exp_line} (llvm-symbolizer & addr2line)"
+done
+
+echo ""
+echo ">>> [G1.4] Freestanding Dual-Arch Gate (x86_64-unknown-none-elf + aarch64-unknown-none-elf, -Werror, nm -u clean)"
+"$STAGE2" emit-c "$ROOT/examples/aluminos_nvme/nvme_c_abi.derp" --freestanding -o "$TMP_DIR/nvme_fs.c"
+for triple in x86_64-unknown-none-elf aarch64-unknown-none-elf; do
+    extra_flags=()
+    if [ "$triple" = "aarch64-unknown-none-elf" ]; then
+        extra_flags+=("-mgeneral-regs-only")
+    fi
+    obj="$TMP_DIR/nvme_${triple}.o"
+    clang -std=c23 -O3 -ffreestanding -fno-builtin -fno-stack-protector \
+        -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+        --target="$triple" "${extra_flags[@]}" \
+        -c "$TMP_DIR/nvme_fs.c" -o "$obj"
+    undefs=$(nm -u "$obj" | awk '{print $NF}' | sort -u)
+    for sym in $undefs; do
+        case "$sym" in
+            memcpy|memset|memmove) ;;
+            *)
+                echo "FAIL: disallowed undefined symbol '$sym' in freestanding $obj"
+                exit 1
+                ;;
+        esac
+    done
+    echo "  PASS [$triple] $(stat -c%s "$obj") bytes, 0 warnings, nm -u clean (${undefs//$'\n'/, })"
+done
+
+echo ""
+echo "=================================================================="
+echo "=== ALL HARDENING GATES PASSED (G1 COMPLETE!)                  ==="
+echo "=================================================================="
