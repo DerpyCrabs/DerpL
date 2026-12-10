@@ -241,7 +241,7 @@ Our empirical audit of G8 (`mmio_block` + `@wire`) and the real projects proved 
 
 ## Execution Order & Final Verification Checklist (`scripts/verify_v2.sh`)
 
-Work strictly in order **V2-G1 → V2-G2 → V2-G3 → V2-G4 → V2-G5 → V2-G6**. Do not start `V2-G(k+1)` until all gates for `V2-G(k)` are green and added to `scripts/verify_v2.sh`.
+Each goal **V2-G1..V2-G6** may be developed independently in an isolated git worktree branch and verified locally on its own gates before integration into `master` and the final combined `scripts/verify_v2.sh` run.
 
 When all V2 goals are complete, a single run of `bash scripts/verify_v2.sh` MUST verify:
 1. Stage 2 ↔ Stage 3 byte-identical fixed-point + 0 ASan/UBSan/LSan errors + 0 warnings

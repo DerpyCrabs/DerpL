@@ -1108,10 +1108,16 @@ if grep -E 'pub safe fn (test_fn_ptr|test_mmio_cap|test_rawptr_cap|test_ptr_in_s
     echo "FAIL: emit-rust-ffi emitted pub safe fn for unsafe/pointer/fnptr FFI export!"
     exit 1
 fi
-if grep -E 'pub fn (test_fn_ptr|test_mmio_cap|test_rawptr_cap|test_ptr_in_struct|test_fn_in_struct|take_ptr_enum)\b' "$TMP_DIR/ffi_sound.rs"; then
+if grep -E '^pub fn (test_fn_ptr|test_mmio_cap|test_rawptr_cap|test_ptr_in_struct|test_fn_in_struct|take_ptr_enum)\b' "$TMP_DIR/ffi_sound.rs"; then
     echo "FAIL: emit-rust-ffi emitted safe pub fn wrapper for unsafe/pointer/fnptr FFI export!"
     exit 1
 fi
+for ufn in test_fn_ptr test_mmio_cap test_rawptr_cap test_ptr_in_struct test_fn_in_struct take_ptr_enum; do
+    if ! grep -qE "^pub unsafe fn ${ufn}\b" "$TMP_DIR/ffi_sound.rs"; then
+        echo "FAIL: emit-rust-ffi did not emit top-level pub unsafe fn ${ufn}!"
+        exit 1
+    fi
+done
 rustc --edition 2024 -D warnings --crate-type lib --crate-name ffi_sound \
     "$TMP_DIR/ffi_sound.rs" -o "$TMP_DIR/libffi_sound.rlib"
 echo "  PASS: G1 transitive restrict (-O0/-O2), Option[Atomic], MIR/subscript/wire/derive regressions, and Rust FFI soundness all verified!"
