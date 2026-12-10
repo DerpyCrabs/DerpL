@@ -199,9 +199,7 @@ echo "  PASS: bootstrap/check.derp has ZERO duplicate linear/borrow passes; MIR 
 
 echo ""
 echo ">>> [G3] Built-in MIR Reference Interpreter (derpc miri, PATH=\"\" no-C-compiler proof)"
-mkdir -p "$ROOT/bin"
-cp -f "$STAGE2" "$ROOT/bin/derpc"
-DERPC_BIN="$ROOT/bin/derpc"
+DERPC_BIN="$STAGE2"
 
 echo "  3a. UB detection suite (tests/miri_fail/*.derp, >= 8 tests, PATH=\"\")"
 miri_failures=("$ROOT"/tests/miri_fail/*.derp)
@@ -875,9 +873,9 @@ done
 echo "  PASS: Stage 2 derpc has 0 ASan/UBSan/LSan host errors across all G7 comptime & emit-rust-ffi suites!"
 
 echo ""
-echo ">>> [G8] Declarative Wire Protocols (@wire, @endian), mmio_block, and Verified Linear DMA Ownership"
+echo ">>> [G8] Declarative Wire Protocols (@wire, @endian), std.mmio, and Verified Linear DMA Ownership"
 
-echo "  8a. Positive @wire & mmio_block suite (tests/pass/wire_and_mmio.derp): check, Z3 verify, --sanitize, Clang/GCC -O2 UBSan, PATH=\"\" miri"
+echo "  8a. Positive @wire & std.mmio suite (tests/pass/wire_and_mmio.derp): check, Z3 verify, --sanitize, Clang/GCC -O2 UBSan, PATH=\"\" miri"
 "$DERPC_BIN" check "$ROOT/tests/pass/wire_and_mmio.derp" > /dev/null
 "$DERPC_BIN" verify "$ROOT/tests/pass/wire_and_mmio.derp" --dump-smt "$TMP_DIR/smt_g8_wm"
 g8_wm_vcs=0
@@ -942,7 +940,7 @@ diff -u "$TMP_DIR/g8_dma_ref.out" "$TMP_DIR/g8_dma_gcc.out"
 diff -u "$TMP_DIR/g8_dma_ref.out" "$TMP_DIR/g8_dma_miri.out"
 echo "  PASS: verified_dma_driver ($g8_dma_vcs/$g8_dma_vcs independent Z3 VCs unsat, --sanitize, --verify-elide-checks, Clang/GCC -O2 UBSan & PATH=\"\" miri parity!)"
 
-echo "  8c. Anti-cheating audit: Z3 guard-removal rejection + fresh randomized @wire/mmio_block test"
+echo "  8c. Anti-cheating audit: Z3 guard-removal rejection + fresh randomized @wire/std.mmio test"
 python3 - "$ROOT/examples/verified_dma_driver/driver.derp" "$DERPC_BIN" << 'PYEOF'
 import subprocess, sys, tempfile
 drv_path, derpc = sys.argv[1], sys.argv[2]
@@ -959,6 +957,7 @@ PYEOF
 
 G8_TAG="G8_$(date +%s)_$$"
 cat > "$TMP_DIR/g8_fresh.derp" << EOF
+@derive(std.wire.Wire)
 @wire(size = 11)
 @endian(be)
 struct FreshWire_${G8_TAG} {
@@ -967,11 +966,15 @@ struct FreshWire_${G8_TAG} {
     @offset(5) @endian(le) val_le: u32,
     @offset(9) tail: u16,
 }
-mmio_block FreshRegs_${G8_TAG}(min_size = 0x18) {
-    0x00: id: RO[u64],
-    0x08: ctrl: RW[u32],
-    0x0c: sts: W1C[u32],
-    0x10: pin: MaskedHi16[u32],
+import std.mmio.{RoReg, RwReg, W1cReg, MaskedHi16Reg};
+
+@derive(std.mmio.MmioMap)
+@map(min_size = 0x18usize)
+struct FreshRegs_${G8_TAG} {
+    id: RoReg[u64, 0],
+    ctrl: RwReg[u32, 8],
+    sts: W1cReg[u32, 12],
+    pin: MaskedHi16Reg[16],
 }
 @align(8)
 struct FreshBar_${G8_TAG} { bytes: [u8; 32] }
@@ -991,30 +994,30 @@ fn test_fresh_wire_mmio_${G8_TAG}() can(Mmio) {
     var bar = FreshBar_${G8_TAG} { bytes: [0u8; 32] };
     let ptr = trust(RawPtr) { raw_mut(bar.bytes[0usize]) };
     let regs = match FreshRegs_${G8_TAG}.from_ptr(ptr, 32usize) { Some(r) => r, None => { assert(false); return; } };
-    regs.write_ctrl(0x42u32);
-    assert_eq(regs.read_ctrl(), 0x42u32);
-    regs.ack_sts(0x7u32);
-    assert_eq(regs.read_sts(), 0x7u32);
-    regs.write_masked_pin(0x00FFu16, 0x00A5u16);
-    assert_eq(regs.read_pin(), 0x00FF_00A5u32);
+    regs.ctrl.write(0x42u32);
+    assert_eq(regs.ctrl.read(), 0x42u32);
+    regs.sts.ack(0x7u32);
+    assert_eq(regs.sts.read(), 0x7u32);
+    regs.pin.write_masked(0x00FFu16, 0x00A5u16);
+    assert_eq(regs.pin.read(), 0x00FF_00A5u32);
 }
 EOF
 "$DERPC_BIN" verify "$TMP_DIR/g8_fresh.derp"
 ASAN_OPTIONS=detect_leaks=1 "$DERPC_BIN" test "$TMP_DIR/g8_fresh.derp" --sanitize
 PATH="" "$DERPC_BIN" miri --test "$TMP_DIR/g8_fresh.derp"
-echo "  PASS: fresh randomized @wire + mmio_block verified under Z3, --sanitize, and PATH=\"\" miri!"
+echo "  PASS: fresh randomized @wire + std.mmio verified under Z3, --sanitize, and PATH=\"\" miri!"
 
-echo "  8d. G8 negative compile-fail suite (10 tests: wire_*, mmio_block_*, dma_*)"
+echo "  8d. G8 negative compile-fail suite (10 tests: wire_*, std.mmio_*, dma_*)"
 G8_FAIL_COUNT=0
 for f in \
     "$ROOT/tests/fail/wire_overlap.derp" \
     "$ROOT/tests/fail/wire_size_exceeded.derp" \
     "$ROOT/tests/fail/wire_invalid_endian.derp" \
-    "$ROOT/tests/fail/mmio_block_overlap.derp" \
-    "$ROOT/tests/fail/mmio_block_exceeds_min_size.derp" \
-    "$ROOT/tests/fail/mmio_block_ro_write.derp" \
-    "$ROOT/tests/fail/mmio_block_wo_read.derp" \
-    "$ROOT/tests/fail/mmio_block_missing_cap.derp" \
+    "$ROOT/tests/fail/v2_mmio_overlap.derp" \
+    "$ROOT/tests/fail/v2_mmio_exceeds_min_size.derp" \
+    "$ROOT/tests/fail/v2_mmio_ro_write.derp" \
+    "$ROOT/tests/fail/v2_mmio_wo_read.derp" \
+    "$ROOT/tests/fail/v2_mmio_missing_cap.derp" \
     "$ROOT/tests/fail/dma_free_while_device_owned.derp" \
     "$ROOT/tests/fail/dma_leak_device_owned.derp"
 do
@@ -1048,15 +1051,10 @@ for triple in x86_64-unknown-none-elf aarch64-unknown-none-elf; do
     nm "$obj" | grep -q ' T dma_driver_probe_bar$'
     nm "$obj" | grep -q ' T dma_driver_roundtrip$'
     undefs=$(nm -u "$obj" | awk '{print $NF}' | sort -u)
-    for sym in $undefs; do
-        case "$sym" in
-            memcpy|memset|memmove) ;;
-            *)
-                echo "FAIL: disallowed undefined symbol '$sym' in freestanding $obj"
-                exit 1
-                ;;
-        esac
-    done
+    if [[ -n "$undefs" ]]; then
+        echo "FAIL: undefined symbols in freestanding $obj: $undefs"
+        exit 1
+    fi
     echo "  PASS [$triple] $(stat -c%s "$obj") bytes, 0 warnings, exports verified, nm -u clean (${undefs:-none})"
 done
 
@@ -1069,8 +1067,8 @@ PATH="" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
     "$TMP_DIR/derpc_stage2_asan" miri --test "$ROOT/examples/verified_dma_driver/driver.derp" > /dev/null
 for f in \
     "$ROOT/tests/fail/wire_overlap.derp" \
-    "$ROOT/tests/fail/mmio_block_overlap.derp" \
-    "$ROOT/tests/fail/mmio_block_ro_write.derp" \
+    "$ROOT/tests/fail/v2_mmio_overlap.derp" \
+    "$ROOT/tests/fail/v2_mmio_ro_write.derp" \
     "$ROOT/tests/fail/dma_free_while_device_owned.derp" \
     "$ROOT/tests/fail/dma_leak_device_owned.derp"
 do
@@ -1120,6 +1118,24 @@ for ufn in test_fn_ptr test_mmio_cap test_rawptr_cap test_ptr_in_struct test_fn_
 done
 rustc --edition 2024 -D warnings --crate-type lib --crate-name ffi_sound \
     "$TMP_DIR/ffi_sound.rs" -o "$TMP_DIR/libffi_sound.rlib"
+# Rust 2024 raw declarations are unsafe by default. Compile calls through both
+# public paths and require rustc to reject each call in a safe function.
+for scope in ffi_sound ffi_sound::raw; do
+    for func in test_fn_ptr test_mmio_cap test_rawptr_cap test_ptr_in_struct test_fn_in_struct take_ptr_enum; do
+        args="arg()"
+        if [[ "$func" == test_fn_ptr ]]; then args="arg(), arg()"; fi
+        cat > "$TMP_DIR/ffi_caller.rs" <<EOF
+fn arg<T>() -> T { panic!() }
+pub fn call() { let _ = ${scope}::${func}($args); }
+EOF
+        if rustc --edition 2024 --crate-type lib --emit=metadata --extern "ffi_sound=$TMP_DIR/libffi_sound.rlib" \
+            "$TMP_DIR/ffi_caller.rs" -o "$TMP_DIR/ffi_caller.rmeta" 2>"$TMP_DIR/ffi_caller.err"; then
+            echo "FAIL: Rust accepted $scope::$func in safe code"
+            exit 1
+        fi
+        grep -Fq 'error[E0133]' "$TMP_DIR/ffi_caller.err"
+    done
+done
 echo "  PASS: G1 transitive restrict (-O0/-O2), Option[Atomic], MIR/subscript/wire/derive regressions, and Rust FFI soundness all verified!"
 
 echo ""
