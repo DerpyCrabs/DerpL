@@ -229,7 +229,7 @@ echo "  PASS: ${#miri_failures[@]}/${#miri_failures[@]} MIRI-UB tests caught und
 
 echo "  3b. Exact C23-vs-MIRI output parity on stdlib, pass suites, and pure OS driver suites (PATH=\"\")"
 for f in \
-    "$ROOT/std/tests.derp" \
+    "$ROOT/tests/std_tests.derp" \
     "$ROOT/tests/pass/miri_memory.derp" \
     "$ROOT/tests/pass/mir_cfg.derp" \
     "$ROOT/tests/pass/mir_subscript_regressions.derp" \
@@ -284,7 +284,7 @@ echo "  PASS: main() and --list/--filter parity verified"
 echo "  3d. Sanitizer self-audit of Stage 2 derpc miri (ASan/UBSan/LSan, 0 host leaks)"
 "$DERPC_BIN" build "$ROOT/bootstrap/main.derp" --sanitize -o "$TMP_DIR/derpc_stage2_asan"
 PATH="" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
-    "$TMP_DIR/derpc_stage2_asan" miri --test "$ROOT/std/tests.derp" > /dev/null
+    "$TMP_DIR/derpc_stage2_asan" miri --test "$ROOT/tests/std_tests.derp" > /dev/null
 PATH="" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
     "$TMP_DIR/derpc_stage2_asan" miri --test "$ROOT/tests/pass/miri_memory.derp" > /dev/null
 for f in "${miri_failures[@]}"; do

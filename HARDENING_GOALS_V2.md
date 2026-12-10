@@ -239,19 +239,24 @@ Our empirical audit of G8 (`mmio_block` + `@wire`) and the real projects proved 
 
 ---
 
-## V2-G7 — Contextual User Effects (`effect` + `with`) & Composable DI Layers
+## V2-G7 — Contextual User Effects on `interface` (`can(Iface)` + `with`)
 
-### Motivation & Orthogonality Design
+### Motivation & Strict Orthogonality Design
 - For backend services (`derp-media-server`, `DerpEcosystem`, `DerpMessenger`), the #1 reason AI writes fewer bugs in Effect-TS is its explicit, swappable dependency channel (`R`) — every function states what services it needs (`Clock`, `Db`, `Storage`, `Logger`), tests swap in deterministic fake implementations with zero mocking hacks, and the compiler refuses to run `main()` if any transitive dependency is missing.
-- **Strict Orthogonality (zero redundant mechanisms, zero continuations, zero heap overhead):**
-  - `effect Name { fn op(self, ...) -> ...; fn mut_op(inout self, ...) -> ...; }` is an **effect interface** — implemented by ordinary concrete structs via the existing `impl Name for ConcreteType { ... }`!
-  - Functions declare user-effect requirements inside the **existing `can(...)` clause** (e.g. `can(Alloc, Clock, MediaRepo)`), unifying built-in capabilities (`Alloc`/`Block`/`Mmio`) and user effects in one syntax, with automatic propagation through second-class closure polymorphism `can(E)`!
+- **Strict Orthogonality (ONLY ONE new keyword `with` — NO separate `effect` declaration kind!):**
+  - Any ordinary **`interface Name { fn op(self, ...) -> ...; fn mut_op(inout self, ...) -> ...; }`** implemented via `impl Name for ConcreteType { ... }` can be used statically (`[C: Clock]`), explicitly (`dyn Clock`), OR contextually as a user effect (`can(Clock)` + `with Clock = handler { ... }` + `Clock.now_ms(...)`).
+  - Functions declare user-effect requirements inside the **existing `can(...)` clause** (e.g. `can(Alloc, Clock, MediaRepo)`), unifying built-in capabilities (`Alloc`/`Block`/`Mmio`) and user interfaces in one syntax, with automatic propagation through explicit `[cap E]` second-class closure polymorphism (`can(E)`).
+  - Unresolved names in `can(...)` MUST fail with `DL2001` (never silently ignored).
   - Calls inside a scope with `can(Clock)` invoke the active handler directly via `Clock.now_ms(...)` / `MediaRepo.save(...)`.
-  - `with Clock = SystemClock {}, MediaRepo = inout sqlite_repo { ... }` binds handlers lexically on the stack (holding `SharedBorrow` or `MutBorrow` in MIR!), discharges those effects from the enclosed block's `can(...)` requirement, supports nested shadowing (`with Clock = FakeClock { ... } { ... }`), and checks that handler methods' own `can(...)` requirements are satisfied by the enclosing scope!
+  - `with Clock = SystemClock {}, MediaRepo = inout sqlite_repo { ... }` binds handlers lexically on the stack (holding `SharedBorrow` or `MutBorrow` in MIR!), discharges those interfaces from the enclosed block's `can(...)` requirement, and supports nested shadowing (`with Clock = FakeClock { ... } { ... }`).
+  - **Purity & Handler-Effect Soundness:**
+    - Built-in architectural capabilities (`Alloc`, `Block`, `Mmio`, `IrqUnsafe`, `Panic`) on `impl Iface for T` methods MUST stay bounded by the `interface` method's own `can(...)` signature — preserving "pure by default" and `@irq_handler` soundness (an allocating handler cannot secretly smuggle `Alloc` into a pure `can(MediaRepo)` caller unless the `interface` method permits `Alloc` or the `with` site enforces the bound).
+    - Handler-private user effects (e.g., `AuditedRepo` calling `Clock.now_ms()` and `Logger.info(...)` internally while implementing `MediaRepo`) MUST be **lexically captured** in the stack handler frame at the `with` site (checked against the enclosing scope's `can(...)` / outer `with` bindings), so callers of `can(MediaRepo)` do not leak `AuditedRepo`'s private dependencies into their signatures, and dynamic shadowing stays lexically sound.
+  - **C ABI boundary:** User interfaces in `can(...)` pass implicit stack fat-pointer parameters in C23, so `@extern("C")` and `@export("C")` functions MUST reject user interfaces in `can(...)` with `DL5002`.
   - Lowers in C23 to implicit stack fat-pointer parameters `{ void* env; const VTable* vtbl; }` (identical to `dyn Interface` — **0 heap allocations, 0 thread-local globals, 0 continuations, 100% freestanding dual-arch & `derpc miri` & `derpc verify` compatible**).
-  - On top of `effect` + `with`, `std/layer.derp` (or `comptime` wiring) provides Effect-TS-style composable service layers for swapping prod vs test dependency graphs cleanly.
 
 ### Anti-Cheating Rules
+- Do NOT introduce a separate `effect` keyword or duplicate `IT_EFFECT` item kind; unify directly onto `interface` (`IT_INTERFACE`) + `with`.
 - Handlers MUST NOT use global/thread-local mutable state (`_Thread_local` / `static` globals) in emitted C23 — they MUST pass explicitly down the stack so nested `with` shadowing, recursion, and multi-thread `TaskScope` workers remain 100% isolated and race-free!
 - Zero heap allocation (`malloc`/`alloc_bytes`) for `with` handler binding or effect dispatch in generated C23.
 - Calling `Clock.now_ms()` without `can(Clock)` or an enclosing `with Clock = ...` MUST fail `derpc check` with `DL4001`.
@@ -259,20 +264,21 @@ Our empirical audit of G8 (`mmio_block` + `@wire`) and the real projects proved 
 
 ### Acceptance Gates
 - [ ] Positive test `tests/pass/v2_contextual_effects.derp` passes under `--sanitize`, Clang/GCC `-O2 -fsanitize=undefined`, `PATH="" derpc miri --test`, and freestanding dual-arch (`x86_64` + `aarch64`, `nm -u` clean, 0 `_Thread_local` / `malloc`):
-  - Realistic `derp-media-server`-style service (`Clock` + mutable `MediaRepo` + `Logger`) run with BOTH a prod-style handler and a deterministic fake test handler via `with`,
+  - Realistic `derp-media-server`-style service (`interface Clock` + mutable `interface MediaRepo` + `interface Logger`) run with BOTH a prod-style handler and a deterministic fake test handler via `with`,
   - Multi-hop transitive propagation across 3+ functions with zero manual parameter plumbing,
   - Nested `with` shadowing (inner `Clock` overrides outer `Clock`, outer restored on scope exit),
-  - Effect-polymorphic higher-order closure (`fn run(f: scoped fn() -> u64 can(E)) -> u64 can(E)`) propagating user `effect`s cleanly,
-  - Handler whose own implementation requires another effect (`impl MediaRepo for AuditedRepo` needing `can(Clock, Logger)`),
-  - Composable `comptime`/layer test wiring multiple effects cleanly.
-- [ ] ≥ 6 negative compile-fail tests (`tests/fail/v2_effect_*.derp`):
+  - Effect-polymorphic higher-order closure (`fn run[cap E](f: scoped fn() -> u64 can(E)) -> u64 can(E)`) propagating user interface effects cleanly,
+  - Handler whose own implementation requires another user effect (`impl MediaRepo for AuditedRepo` needing `can(Clock, Logger)`, lexically captured at the `with` site!),
+  - Same `interface Clock` used both via `dyn Clock` / `[C: Clock]` AND via `can(Clock)` + `with Clock = ...` in one test!
+- [ ] ≥ 7 negative compile-fail tests (`tests/fail/v2_effect_*.derp`):
   - Calling `Clock.now_ms()` without `can(Clock)` or `with` → `DL4001`,
   - Calling a `can(Clock)` function from `main()` without providing `with Clock = ...` → `DL4001`,
   - Mutating `repo` while `with MediaRepo = inout repo { ... }` is live → `DL3002`,
   - Passing immutable `let repo` to a handler with `inout self` method → `DL3003`,
-  - Passing a type that does not implement `effect Clock` to `with Clock = ...` → `DL2009` / `DL2002`,
-  - Handler method requiring `can(Alloc)` bound in a pure function lacking `can(Alloc)` → `DL4001`.
-- [ ] Stage 2 ↔ Stage 3 byte-identical fixed-point + ASan/LSan 0 leaks.
+  - Passing a type that does not implement `interface Clock` to `with Clock = ...` → `DL2009` / `DL2002`,
+  - Handler method requiring `can(Alloc)` or `can(Logger)` bound in a scope lacking that capability/effect → `DL4001`,
+  - `@export("C") fn bad() can(Clock)` rejected → `DL5002`.
+- [ ] Stage 0 (`./target/debug/derp check bootstrap/main.derp`) + Stage 2 ↔ Stage 3 byte-identical fixed-point + ASan/LSan 0 leaks.
 
 ---
 

@@ -52,9 +52,9 @@ for f in tests/fail/*.derp; do
 done
 
 echo "==> 5. Running stdlib, DerpEcosystem, & AluminOS (7 crates + Kyber-lite sched) modular tests under ASan/UBSan/LSan"
-ASAN_OPTIONS=detect_leaks=1 "$DERP_BIN" test std/tests.derp --sanitize
-ASAN_OPTIONS=detect_leaks=1 "$DERP_BIN" test std/tests.derp --modular --target-dir /tmp/derplang_verify_std_cache --sanitize
-ASAN_OPTIONS=detect_leaks=1 "$DERP_BIN" test std/eco_tests.derp --modular --target-dir /tmp/derplang_verify_eco_std_cache --sanitize
+ASAN_OPTIONS=detect_leaks=1 "$DERP_BIN" test tests/std_tests.derp --sanitize
+ASAN_OPTIONS=detect_leaks=1 "$DERP_BIN" test tests/std_tests.derp --modular --target-dir /tmp/derplang_verify_std_cache --sanitize
+ASAN_OPTIONS=detect_leaks=1 "$DERP_BIN" test tests/std_eco_tests.derp --modular --target-dir /tmp/derplang_verify_eco_std_cache --sanitize
 "$DERP_BIN" build std/crypto.derp --freestanding --obj -o /tmp/derplang_verify_crypto.o
 "$DERP_BIN" test examples/aluminos_nvme/nvme_tests.derp --modular --target-dir /tmp/derplang_verify_nvme_cache --sanitize
 "$DERP_BIN" test examples/aluminos_virtio/virtio_tests.derp --modular --target-dir /tmp/derplang_verify_virtio_cache --sanitize
