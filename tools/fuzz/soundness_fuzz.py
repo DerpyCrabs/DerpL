@@ -52,11 +52,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+import diff_fuzz  # noqa: E402
 import gen  # noqa: E402
 
 C_SAN_FLAGS = [
     "clang",
-    "-std=c23",
+    diff_fuzz.CLANG_STD_FLAG,
     "-O0",
     "-fwrapv",
     "-fno-strict-aliasing",
@@ -86,6 +87,12 @@ MIRI_CHECKED_TRAPS = (
     "MIRI-UB: division by zero",
     "MIRI-UB: signed division overflow",
     "MIRI-UB: shift count out of range",
+    "MIRI-UB: float cast out of range",
+)
+# Endian read/write OOB in miri emits exact line "MIRI-UB: out-of-bounds"
+# (distinct from unchecked raw pointer "MIRI-UB: out-of-bounds pointer").
+MIRI_EXACT_CHECKED_TRAPS = (
+    "MIRI-UB: out-of-bounds",
 )
 
 
@@ -347,15 +354,14 @@ def mut_subscript_linear_steal(src: str, rng: random.Random) -> str:
 
 
 def mut_try_temp_subscript_defer(src: str, rng: random.Random) -> str:
-    # Structurally mutate `run_sub_try` (or inject a temp subscript with defer inside `try`
-    # / aliasing receiver inside `try`).
+    # Structurally mutate `run_sub_try` with statically-illegal `inout` subscript attacks inside `try`:
+    # variant 0: taking `inout` subscript on an immutable `let` SubTable inside `try` (DL3003)
+    # variant 1: aliasing two `inout` subscripts on the same `SubTable` in a `try` call (DL3002)
     variant = rng.randrange(2)
     if variant == 0 and "let r = try sub_try_step(fail, inout tbl.at[idx]);" in src:
-        # Wrap a temporary `SubTable.make(...)` subscript with defer inside `try` and also
-        # attempt to alias or return a view from it.
         return src.replace(
             "let r = try sub_try_step(fail, inout tbl.at[idx]);",
-            "let r = try sub_try_step(fail, inout SubTable.make(idx as i64).at[idx]);",
+            "let ro_sub_tbl = SubTable.make(idx as i64);\n    let r = try sub_try_step(fail, inout ro_sub_tbl.at[idx]);",
             1,
         )
     # Aliasing two `inout` subscripts on the same `SubTable` in a `try` call
@@ -512,7 +518,14 @@ def mut_smuggle_slice_struct(src: str, rng: random.Random) -> str:
             "}"
         )
         src = inject_before_main(src, decl)
-        return inject_before_print(src, "    let _sb = BadSliceBox { view: arr[..] };")
+        snip = (
+            "    let sb: BadSliceBox = {\n"
+            "        let tmp_s: [u32; 4] = [101u32, 102u32, 103u32, 104u32];\n"
+            "        BadSliceBox { view: tmp_s[..] }\n"
+            "    };\n"
+            "    h = mix(h, sb.view[0usize] as u64);"
+        )
+        return inject_before_print(src, snip)
     decl = (
         "enum BadSliceEnum {\n"
         "    Held(MutSlice[u32]),\n"
@@ -520,7 +533,17 @@ def mut_smuggle_slice_struct(src: str, rng: random.Random) -> str:
         "}"
     )
     src = inject_before_main(src, decl)
-    return inject_before_print(src, "    let _se = BadSliceEnum.Held(as_mut_slice(inout arr));")
+    snip = (
+        "    let se: BadSliceEnum = {\n"
+        "        var tmp_m: [u32; 4] = [201u32, 202u32, 203u32, 204u32];\n"
+        "        BadSliceEnum.Held(as_mut_slice(inout tmp_m))\n"
+        "    };\n"
+        "    match se {\n"
+        "        BadSliceEnum.Held(ms) => { h = mix(h, ms[0usize] as u64); },\n"
+        "        BadSliceEnum.Empty => {},\n"
+        "    }"
+    )
+    return inject_before_print(src, snip)
 
 
 def mut_smuggle_slice_return(src: str, rng: random.Random) -> str:
@@ -590,7 +613,14 @@ def mut_smuggle_dyn_interface(src: str, rng: random.Random) -> str:
             "}"
         )
         src = inject_before_main(src, decl)
-        return inject_before_print(src, "    let _dh = BadDynHolder { r: r1 as dyn Reducer };")
+        snip = (
+            "    let dh: BadDynHolder = {\n"
+            "        let tmp_r = LinearReducer { mul: 7u64, add: 11u64 };\n"
+            "        BadDynHolder { r: tmp_r as dyn Reducer }\n"
+            "    };\n"
+            "    h = apply_dyn(dh.r, h);"
+        )
+        return inject_before_print(src, snip)
     decl = (
         "fn bad_return_dyn(m: u64) -> dyn Reducer {\n"
         "    let lr = LinearReducer { mul: m | 1u64, add: 3u64 };\n"
@@ -853,18 +883,20 @@ def mut_v2_closure_capture_alias(src: str, rng: random.Random) -> str:
 
 
 def mut_v2_closure_linear_double_call(src: str, rng: random.Random) -> str:
-    """Invoke a linear scoped closure twice (must be rejected DL3102)."""
+    """Invoke a heap-backed linear scoped closure twice (must be rejected DL3102)."""
+    src = ensure_heap_handle(src)
+    sz = rng.randint(4, 16)
     helper = (
-        "\nfn v2_bad_call_twice(own f: linear scoped fn() -> u64) -> u64 {\n"
+        "\nfn v2_bad_call_twice(own f: linear scoped fn() -> u64 can(Alloc)) -> u64 can(Alloc) {\n"
         "    let a = f();\n"
         "    let b = f();\n"
         "    return a +% b;\n"
         "}\n"
     )
-    src = src.replace("fn v2_features_kernel(", helper + "\nfn v2_features_kernel(", 1)
+    src = inject_before_main(src, helper)
     snip = (
-        "    let dc_tok = make_tok(h, 5i64);\n"
-        "    h = mix(h, v2_bad_call_twice(move || consume_tok(move dc_tok)));\n"
+        f"    let dc_h = alloc_handle({sz}usize, 61u8, h);\n"
+        "    h = mix(h, v2_bad_call_twice(move || free_handle(move dc_h)));\n"
     )
     return inject_before_print(src, snip)
 
@@ -891,58 +923,425 @@ def mut_v2_with_dyn_cast_leak(src: str, rng: random.Random) -> str:
     """Coerce AuditedSink (which requires can(FuzzClock)) to plain `dyn FuzzSink` (DL4001)."""
     snip = (
         "    var leak_asink = AuditedSink { acc: h, audit: 0u64 };\n"
-        "    let leak_dyn: dyn FuzzSink = leak_asink as dyn FuzzSink;\n"
-        "    let _ = leak_dyn;\n"
+        "    var leak_dyn: dyn FuzzSink = leak_asink as dyn FuzzSink;\n"
+        "    h = mix(h, leak_dyn.push(h));\n"
     )
     return inject_before_print(src, snip)
 
 
 def mut_v2_let_else_linear_leak(src: str, rng: random.Random) -> str:
-    """Leak a linear token on the `else` branch of `let Some(v) = ... else` (DL3101)."""
+    """Leak a heap-backed linear handle on the `else` branch of `let Some(v) = ... else` (DL3101)."""
+    src = ensure_heap_handle(src)
+    sz = rng.randint(4, 16)
     helper = (
-        "\nfn v2_bad_let_else_leak(x: u64) -> u64 {\n"
-        "    let t = make_tok(x, 1i64);\n"
+        "\nfn v2_bad_let_else_leak(x: u64) -> u64 can(Alloc) {\n"
+        f"    let lh = alloc_handle({sz}usize, 63u8, x);\n"
         "    let opt: Option[u64] = None;\n"
         "    let Some(v) = opt else { return 0u64; };\n"
-        "    return mix(v, consume_tok(move t));\n"
+        "    return mix(v, free_handle(move lh));\n"
         "}\n"
     )
-    src = src.replace("fn v2_features_kernel(", helper + "\nfn v2_features_kernel(", 1)
+    src = inject_before_main(src, helper)
     snip = "    h = mix(h, v2_bad_let_else_leak(h));\n"
     return inject_before_print(src, snip)
 
 
-MUTATIONS: List[Tuple[str, Callable[[str, random.Random], str]]] = [
-    ("drop_move", mut_drop_move),
-    ("partial_linear_move", mut_partial_linear_move),
-    ("overwrite_linear_field", mut_overwrite_linear_field),
-    ("slice_reassign_alias", mut_slice_reassign_alias),
-    ("subscript_linear_steal", mut_subscript_linear_steal),
-    ("try_temp_subscript_defer", mut_try_temp_subscript_defer),
-    ("double_move_linear", mut_double_move_linear),
-    ("double_move_loop_linear", mut_double_move_loop_linear),
-    ("skip_linear_branch", mut_skip_linear_branch),
-    ("dup_inout_arg", mut_dup_inout_arg),
-    ("smuggle_slice_struct", mut_smuggle_slice_struct),
-    ("smuggle_slice_return", mut_smuggle_slice_return),
-    ("smuggle_scoped_guard", mut_smuggle_scoped_guard),
-    ("smuggle_dyn_interface", mut_smuggle_dyn_interface),
-    ("swap_lock_level_fnptr", mut_swap_lock_level_fnptr),
-    ("mutate_slice_root", mut_mutate_slice_root),
-    ("mutate_const_slice", mut_mutate_const_slice),
-    ("uninit_branch_read", mut_uninit_branch_read),
-    ("short_circuit_linear", mut_short_circuit_linear),
-    ("loop_errdefer_outer_linear", mut_loop_errdefer_outer_linear),
-    ("escape_view_inner_scope", mut_escape_view_inner_scope),
-    ("overwrite_live_linear", mut_overwrite_live_linear),
-    ("two_mut_slices", mut_two_mut_slices),
-    ("oob_slice_access", mut_oob_slice_access),
-    ("v2_closure_capture_alias", mut_v2_closure_capture_alias),
-    ("v2_closure_linear_double_call", mut_v2_closure_linear_double_call),
-    ("v2_with_mut_alias", mut_v2_with_mut_alias),
-    ("v2_with_missing_eff", mut_v2_with_missing_eff),
-    ("v2_with_dyn_cast_leak", mut_v2_with_dyn_cast_leak),
-    ("v2_let_else_linear_leak", mut_v2_let_else_linear_leak),
+# ----------------------------------------------------------------------
+# 9 New High-Value Adversarial Soundness Families (30 -> 39)
+# ----------------------------------------------------------------------
+def mut_unsafecell_view_escape(src: str, rng: random.Random) -> str:
+    """Smuggle a scoped Slice inside UnsafeCell struct field or return value (DL2005)."""
+    variant = rng.randrange(2)
+    if variant == 0:
+        decl = (
+            "struct BadCellSlice {\n"
+            "    c: UnsafeCell[Slice[u32]],\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        snip = (
+            "    let bcs: BadCellSlice = {\n"
+            "        let inner_a: [u32; 4] = [10u32, 20u32, 30u32, 40u32];\n"
+            "        BadCellSlice { c: UnsafeCell[Slice[u32]].new(inner_a[..]) }\n"
+            "    };\n"
+            "    let bcs_s = trust(RawPtr) { *bcs.c.get() };\n"
+            "    h = mix(h, bcs_s[0usize] as u64);"
+        )
+        return inject_before_print(src, snip)
+    decl = (
+        "fn bad_ret_cell_slice() -> UnsafeCell[Slice[u32]] {\n"
+        "    let inner_a: [u32; 4] = [11u32, 22u32, 33u32, 44u32];\n"
+        "    return UnsafeCell[Slice[u32]].new(inner_a[..]);\n"
+        "}"
+    )
+    src = inject_before_main(src, decl)
+    snip = (
+        "    let bcs2 = bad_ret_cell_slice();\n"
+        "    let bcs2_s = trust(RawPtr) { *bcs2.get() };\n"
+        "    h = mix(h, bcs2_s[0usize] as u64);"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_tuple_array_view_escape(src: str, rng: random.Random) -> str:
+    """Escape an inner-scope Slice via tuple, array, or returning a scoped closure (DL2005/DL3005)."""
+    variant = rng.randrange(3)
+    if variant == 0:
+        snip = (
+            "    let esc_tup: (Slice[u32], u32) = {\n"
+            "        var inner_a: [u32; 2] = [1u32, 2u32];\n"
+            "        (inner_a[..], 0u32)\n"
+            "    };\n"
+            "    h = mix(h, esc_tup.0[0usize] as u64);"
+        )
+        return inject_before_print(src, snip)
+    if variant == 1:
+        snip = (
+            "    let esc_arr: [Slice[u32]; 1] = {\n"
+            "        var inner_a: [u32; 2] = [3u32, 4u32];\n"
+            "        [inner_a[..]]\n"
+            "    };\n"
+            "    h = mix(h, esc_arr[0usize][0usize] as u64);"
+        )
+        return inject_before_print(src, snip)
+    decl = (
+        "fn bad_escape_closure(seed: u64) -> scoped fn(u64) -> u64 {\n"
+        "    let local_arr: [u32; 2] = [5u32, 6u32];\n"
+        "    let sl = local_arr[..];\n"
+        "    return |x| mix(x, (sl[0usize] as u64) ^ seed);\n"
+        "}"
+    )
+    src = inject_before_main(src, decl)
+    snip = (
+        "    let bad_f = bad_escape_closure(h);\n"
+        "    h = mix(h, bad_f(h));"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_nested_option_nonexhaustive(src: str, rng: random.Random) -> str:
+    """Non-exhaustive match on nested Option[Option[T]] (missing Some(None)) or guarded match."""
+    variant = rng.randrange(2)
+    if variant == 0:
+        snip = (
+            "    let nopt: Option[Option[u64]] = Some(None);\n"
+            "    let nv: u64 = match nopt {\n"
+            "        Some(Some(x)) => x,\n"
+            "        None => 0u64,\n"
+            "    };\n"
+            "    h = mix(h, nv);"
+        )
+        return inject_before_print(src, snip)
+    snip = (
+        "    let gopt: Option[u64] = Some(h);\n"
+        "    let gv: u64 = match gopt {\n"
+        "        Some(x) if x > 10u64 => x,\n"
+        "        None => 0u64,\n"
+        "    };\n"
+        "    h = mix(h, gv);"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_v2_linear_closure_loop_errdefer(src: str, rng: random.Random) -> str:
+    """Misuse a heap-backed `linear scoped fn` in a loop, loop errdefer, unconsumed, or one branch."""
+    src = ensure_heap_handle(src)
+    sz = rng.randint(4, 12)
+    variant = rng.randrange(4)
+    if variant == 0:
+        decl = (
+            "fn v2_bad_lin_loop(own f: linear scoped fn() -> u64 can(Alloc)) -> u64 can(Alloc) {\n"
+            "    var acc: u64 = 0u64;\n"
+            "    var i: u32 = 0u32;\n"
+            "    while i < 2u32 {\n"
+            "        acc = mix(acc, f());\n"
+            "        i = i + 1u32;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        snip = (
+            f"    let lcl_h = alloc_handle({sz}usize, 71u8, h);\n"
+            "    h = mix(h, v2_bad_lin_loop(move || free_handle(move lcl_h)));"
+        )
+        return inject_before_print(src, snip)
+    if variant == 1:
+        decl = (
+            "fn v2_bad_lin_loop_errdefer(own f: linear scoped fn() -> u64 can(Alloc)) -> Result[u64, u32] can(Alloc) {\n"
+            "    var i: u32 = 0u32;\n"
+            "    while i < 2u32 {\n"
+            "        errdefer { let _ = f(); }\n"
+            "        i = i + 1u32;\n"
+            "    }\n"
+            "    return Ok(f());\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        snip = (
+            f"    let lce_h = alloc_handle({sz}usize, 72u8, h);\n"
+            "    match v2_bad_lin_loop_errdefer(move || free_handle(move lce_h)) {\n"
+            "        Ok(v) => { h = mix(h, v); },\n"
+            "        Err(_) => {},\n"
+            "    }"
+        )
+        return inject_before_print(src, snip)
+    if variant == 2:
+        decl = (
+            "fn v2_bad_lin_unconsumed(own f: linear scoped fn() -> u64 can(Alloc)) -> u64 can(Alloc) {\n"
+            "    return 42u64;\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        snip = (
+            f"    let lcu_h = alloc_handle({sz}usize, 73u8, h);\n"
+            "    h = mix(h, v2_bad_lin_unconsumed(move || free_handle(move lcu_h)));"
+        )
+        return inject_before_print(src, snip)
+    decl = (
+        "fn v2_bad_lin_one_branch(flag: bool, own f: linear scoped fn() -> u64 can(Alloc)) -> u64 can(Alloc) {\n"
+        "    if flag {\n"
+        "        return f();\n"
+        "    }\n"
+        "    return 0u64;\n"
+        "}"
+    )
+    src = inject_before_main(src, decl)
+    snip = (
+        f"    let lcb_h = alloc_handle({sz}usize, 74u8, h);\n"
+        "    h = mix(h, v2_bad_lin_one_branch(false, move || free_handle(move lcb_h)));"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_non_copy_dup(src: str, rng: random.Random) -> str:
+    """Duplicate a non-Copy type (AtomicU64 / SpinMutex / UnsafeCell) by value or move out of field."""
+    variant = rng.randrange(3)
+    if variant == 0:
+        snip = (
+            "    let nc_a = AtomicU64.new(h);\n"
+            "    let nc_b = nc_a;\n"
+            "    let nc_c = nc_a;\n"
+            "    h = mix(h, nc_b.load(Ordering.Relaxed) ^ nc_c.load(Ordering.Relaxed));"
+        )
+        return inject_before_print(src, snip)
+    if variant == 1:
+        src = ensure_import(src, "import std.sync.{SpinMutex};")
+        snip = (
+            "    let nc_m = SpinMutex[u64].new(h);\n"
+            "    let nc_m1 = nc_m;\n"
+            "    let nc_m2 = nc_m;\n"
+            "    let g1 = nc_m1.lock();\n"
+            "    let g2 = nc_m2.lock();\n"
+            "    h = mix(h, g1.get() ^ g2.get());\n"
+            "    (move g2).unlock();\n"
+            "    (move g1).unlock();"
+        )
+        return inject_before_print(src, snip)
+    decl = (
+        "struct NonCopyCellWrap {\n"
+        "    c: UnsafeCell[u64],\n"
+        "}"
+    )
+    src = inject_before_main(src, decl)
+    snip = (
+        "    let ncw = NonCopyCellWrap { c: UnsafeCell[u64].new(h) };\n"
+        "    let c1 = ncw.c;\n"
+        "    let c2 = ncw.c;\n"
+        "    let v1 = trust(RawPtr) { *c1.get() };\n"
+        "    let v2 = trust(RawPtr) { *c2.get() };\n"
+        "    h = mix(h, v1 ^ v2);"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_linear_generic_drop(src: str, rng: random.Random) -> str:
+    """Pass HeapHandle to a non-`linear` generic type parameter or struct (DL3105)."""
+    src = ensure_heap_handle(src)
+    sz = rng.randint(4, 12)
+    variant = rng.randrange(2)
+    if variant == 0:
+        decl = (
+            "fn bad_nonlin_drop[T](x: T) {\n"
+            "    let _ = x;\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        snip = (
+            f"    let lg_h = alloc_handle({sz}usize, 81u8, h);\n"
+            "    bad_nonlin_drop(move lg_h);"
+        )
+        return inject_before_print(src, snip)
+    decl = (
+        "struct BadNonLinBox[T] {\n"
+        "    item: T,\n"
+        "}\n"
+        "fn bad_box_drop(b: BadNonLinBox[HeapHandle]) {\n"
+        "    let _ = b;\n"
+        "}"
+    )
+    src = inject_before_main(src, decl)
+    snip = (
+        f"    let lg_h2 = alloc_handle({sz}usize, 82u8, h);\n"
+        "    let lg_box = BadNonLinBox[HeapHandle] { item: move lg_h2 };\n"
+        "    bad_box_drop(lg_box);"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_irq_handler_cap_violation(src: str, rng: random.Random) -> str:
+    """Violate @irq_handler forbidden capabilities (Alloc/Block) or forge trust(Alloc/Block) (DL4002/DL4003)."""
+    variant = rng.randrange(4)
+    if variant == 0:
+        src = ensure_heap_handle(src)
+        decl = (
+            "@irq_handler\n"
+            "fn bad_irq_alloc() can(Alloc) {\n"
+            "    let p = alloc_bytes(8usize);\n"
+            "    free_bytes(p);\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        return inject_before_print(src, "    let _ = bad_irq_alloc;")
+    if variant == 1:
+        decl = (
+            "@irq_handler\n"
+            "fn bad_irq_block() can(Block) {\n"
+            "    print_u64(1u64);\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        return inject_before_print(src, "    let _ = bad_irq_block;")
+    if variant == 2:
+        src = ensure_heap_handle(src)
+        decl = (
+            "fn bad_trust_alloc() -> u64 {\n"
+            "    trust(Alloc) {\n"
+            "        let p = alloc_bytes(8usize);\n"
+            "        free_bytes(p);\n"
+            "    }\n"
+            "    return 1u64;\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        return inject_before_print(src, "    h = mix(h, bad_trust_alloc());")
+    decl = (
+        "fn bad_trust_block() -> u64 {\n"
+        "    trust(Block) {\n"
+        "        print_u64(1u64);\n"
+        "    }\n"
+        "    return 1u64;\n"
+        "}"
+    )
+    src = inject_before_main(src, decl)
+    return inject_before_print(src, "    h = mix(h, bad_trust_block());")
+
+
+def mut_v2_with_inout_overlap_imm(src: str, rng: random.Random) -> str:
+    """Bind immutable `let` as `with Eff = inout` (DL3003) or overlap nested `with` on same handler (DL3002)."""
+    variant = rng.randrange(2)
+    if variant == 0:
+        snip = (
+            "    let imm_sink = DirectSink { acc: h };\n"
+            "    with FuzzSink = inout imm_sink {\n"
+            "        h = mix(h, v2_sink_only(h));\n"
+            "    }"
+        )
+        return inject_before_print(src, snip)
+    snip = (
+        "    var ov_sink = DirectSink { acc: h };\n"
+        "    with FuzzSink = inout ov_sink {\n"
+        "        with FuzzSink = inout ov_sink {\n"
+        "            h = mix(h, v2_sink_only(h));\n"
+        "        }\n"
+        "    }"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_v2_let_else_discard_linear(src: str, rng: random.Random) -> str:
+    """Discard linear Err(HeapHandle) via `??`, non-diverging `let..else`, or `!Sync` static (DL3101/DL4004)."""
+    variant = rng.randrange(3)
+    if variant == 0:
+        src = ensure_heap_handle(src)
+        sz = rng.randint(4, 12)
+        decl = (
+            "fn v2_bad_coalesce_lin_err(x: u64) -> u64 can(Alloc) {\n"
+            f"    let r: Result[u64, HeapHandle] = Err(alloc_handle({sz}usize, 91u8, x));\n"
+            "    return (move r) ?? 42u64;\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        return inject_before_print(src, "    h = mix(h, v2_bad_coalesce_lin_err(h));")
+    if variant == 1:
+        decl = (
+            "fn v2_bad_let_else_nondiv(x: u64) -> u64 {\n"
+            "    let opt: Option[u64] = None;\n"
+            "    let Some(v) = opt else { 0u64 };\n"
+            "    return v +% x;\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        return inject_before_print(src, "    h = mix(h, v2_bad_let_else_nondiv(h));")
+    decl = (
+        "struct BadNonSyncStatic {\n"
+        "    cell: UnsafeCell[u32],\n"
+        "}\n"
+        "static BAD_GLOBAL_CELL: BadNonSyncStatic = BadNonSyncStatic { cell: UnsafeCell[u32].new(0u32) };"
+    )
+    src = inject_before_main(src, decl)
+    snip = (
+        "    let bg_v = trust(RawPtr) { *BAD_GLOBAL_CELL.cell.get() };\n"
+        "    h = mix(h, bg_v as u64);"
+    )
+    return inject_before_print(src, snip)
+
+
+# Each entry is (family_name, mutator_fn, must_reject).
+# Every statically-illegal family has must_reject=True: if `derpc check` exits 0,
+# it is immediately classified as an ESCAPE (never silently bucketed as valid_safe).
+# Only `oob_slice_access` (runtime trap) and `drop_move` (when applied to a Copy var)
+# may have must_reject=False.
+MUTATIONS: List[Tuple[str, Callable[[str, random.Random], str], bool]] = [
+    ("drop_move", mut_drop_move, False),
+    ("partial_linear_move", mut_partial_linear_move, True),
+    ("overwrite_linear_field", mut_overwrite_linear_field, True),
+    ("slice_reassign_alias", mut_slice_reassign_alias, True),
+    ("subscript_linear_steal", mut_subscript_linear_steal, True),
+    ("try_temp_subscript_defer", mut_try_temp_subscript_defer, True),
+    ("double_move_linear", mut_double_move_linear, True),
+    ("double_move_loop_linear", mut_double_move_loop_linear, True),
+    ("skip_linear_branch", mut_skip_linear_branch, True),
+    ("dup_inout_arg", mut_dup_inout_arg, True),
+    ("smuggle_slice_struct", mut_smuggle_slice_struct, True),
+    ("smuggle_slice_return", mut_smuggle_slice_return, True),
+    ("smuggle_scoped_guard", mut_smuggle_scoped_guard, True),
+    ("smuggle_dyn_interface", mut_smuggle_dyn_interface, True),
+    ("swap_lock_level_fnptr", mut_swap_lock_level_fnptr, True),
+    ("mutate_slice_root", mut_mutate_slice_root, True),
+    ("mutate_const_slice", mut_mutate_const_slice, True),
+    ("uninit_branch_read", mut_uninit_branch_read, True),
+    ("short_circuit_linear", mut_short_circuit_linear, True),
+    ("loop_errdefer_outer_linear", mut_loop_errdefer_outer_linear, True),
+    ("escape_view_inner_scope", mut_escape_view_inner_scope, True),
+    ("overwrite_live_linear", mut_overwrite_live_linear, True),
+    ("two_mut_slices", mut_two_mut_slices, True),
+    ("oob_slice_access", mut_oob_slice_access, False),
+    ("v2_closure_capture_alias", mut_v2_closure_capture_alias, True),
+    ("v2_closure_linear_double_call", mut_v2_closure_linear_double_call, True),
+    ("v2_with_mut_alias", mut_v2_with_mut_alias, True),
+    ("v2_with_missing_eff", mut_v2_with_missing_eff, True),
+    ("v2_with_dyn_cast_leak", mut_v2_with_dyn_cast_leak, True),
+    ("v2_let_else_linear_leak", mut_v2_let_else_linear_leak, True),
+    ("unsafecell_view_escape", mut_unsafecell_view_escape, True),
+    ("tuple_array_view_escape", mut_tuple_array_view_escape, True),
+    ("nested_option_nonexhaustive", mut_nested_option_nonexhaustive, True),
+    ("v2_linear_closure_loop_errdefer", mut_v2_linear_closure_loop_errdefer, True),
+    ("non_copy_dup", mut_non_copy_dup, True),
+    ("linear_generic_drop", mut_linear_generic_drop, True),
+    ("irq_handler_cap_violation", mut_irq_handler_cap_violation, True),
+    ("v2_with_inout_overlap_imm", mut_v2_with_inout_overlap_imm, True),
+    ("v2_let_else_discard_linear", mut_v2_let_else_discard_linear, True),
 ]
 
 
@@ -963,6 +1362,17 @@ def find_marker(text: str, markers: Tuple[str, ...]) -> Optional[str]:
     return None
 
 
+def find_miri_checked_trap(text: str) -> Optional[str]:
+    m = find_marker(text, MIRI_CHECKED_TRAPS)
+    if m is not None:
+        return m
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s in MIRI_EXACT_CHECKED_TRAPS:
+            return s
+    return None
+
+
 def evaluate_mutation(
     seed: int,
     derpc: str,
@@ -973,11 +1383,12 @@ def evaluate_mutation(
     rng = random.Random(seed ^ 0x517CC1B727220A95)
     base_src = gen.generate_program(seed)
     if mutation_name is not None:
-        mut_fn = dict(MUTATIONS)[mutation_name]
+        by_name = {name: (fn, mr) for name, fn, mr in MUTATIONS}
+        mut_fn, must_reject = by_name[mutation_name]
         mname = mutation_name
     else:
         # Cycle through all mutation families evenly while randomizing parameters
-        mname, mut_fn = MUTATIONS[seed % len(MUTATIONS)]
+        mname, mut_fn, must_reject = MUTATIONS[seed % len(MUTATIONS)]
     mut_src = mut_fn(base_src, rng)
 
     base_env = dict(os.environ)
@@ -1008,7 +1419,26 @@ def evaluate_mutation(
             return MutationOutcome(seed, mname, "rejected", "rejected by derpc check", "", mut_src)
 
         # Step 2: `derpc check` ACCEPTED the mutated program!
-        # Enforce the Soundness Invariant across BOTH `derpc miri` and `clang -fsanitize=address,undefined,leak`.
+        # P0 oracle fix: every statically-illegal mutation (must_reject=True) MUST be rejected
+        # by `derpc check`! Never fall through to "valid_safe" when check returned 0.
+        if must_reject:
+            report = (
+                f"seed={seed} mutation={mname}\n"
+                f"SOUNDNESS ESCAPE: statically-illegal mutation '{mname}' (must_reject=True) "
+                f"was ACCEPTED by derpc check (rc=0)!\n"
+                f"check stdout:\n{chk_out}\ncheck stderr:\n{chk_err}\n"
+            )
+            return MutationOutcome(
+                seed,
+                mname,
+                "ESCAPE",
+                f"statically-illegal mutation accepted by derpc check (rc=0)",
+                report,
+                mut_src,
+            )
+
+        # For must_reject=False families (e.g. oob_slice_access, drop_move on Copy var),
+        # enforce the Soundness Invariant across BOTH `derpc miri` and `clang -fsanitize=address,undefined,leak`.
         miri_rc, miri_out, miri_err = run_cmd([derpc, "miri", derp_path], miri_env, timeout)
 
         ec_rc, ec_out, ec_err = run_cmd([derpc, "emit-c", derp_path, "-o", c_path], base_env, timeout)
@@ -1035,7 +1465,7 @@ def evaluate_mutation(
         # Analyze sanitizer and MIRI results
         san_ub = find_marker(san_err + san_out, ASAN_UBSAN_MARKERS)
         san_trapped = (san_rc != 0) and ("derplang trap:" in san_err) and (san_ub is None)
-        miri_checked_trap = find_marker(miri_err, MIRI_CHECKED_TRAPS)
+        miri_checked_trap = find_miri_checked_trap(miri_err)
         miri_any_ub = "MIRI-UB:" in miri_err
 
         # Case A: ASan/UBSan/LSan fired -> ALWAYS a soundness escape!

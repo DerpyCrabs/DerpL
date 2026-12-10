@@ -72,8 +72,11 @@ def detect_c23_flag(cc: str) -> str:
     return "-std=c2x"
 
 
-CLANG_STD_FLAG = "-std=c23"
-GCC_STD_FLAG = detect_c23_flag("gcc") if shutil.which("gcc") else "-std=c23"
+GCC_BIN: Optional[str] = (
+    "gcc-14" if shutil.which("gcc-14") else ("gcc" if shutil.which("gcc") else None)
+)
+CLANG_STD_FLAG = detect_c23_flag("clang") if shutil.which("clang") else "-std=c23"
+GCC_STD_FLAG = detect_c23_flag(GCC_BIN) if GCC_BIN else "-std=c23"
 
 
 @dataclass
@@ -176,11 +179,11 @@ def evaluate_seed(
                 base_env,
             ),
         ]
-        if has_gcc:
+        if has_gcc and GCC_BIN is not None:
             backends.append(
                 (
-                    "gcc-O2",
-                    ["gcc", GCC_STD_FLAG, "-O2", *COMMON_C_FLAGS],
+                    f"{GCC_BIN}-O2",
+                    [GCC_BIN, GCC_STD_FLAG, "-O2", *COMMON_C_FLAGS],
                     base_env,
                 )
             )
@@ -254,12 +257,15 @@ def run_diff_fuzz(
     quiet: bool = False,
 ) -> Tuple[int, int, Optional[SeedOutcome]]:
     """Run `count` seeds. Returns (passed, failed, first_failure)."""
-    has_gcc = shutil.which("gcc") is not None
+    has_gcc = GCC_BIN is not None
     if not quiet:
-        backends_str = "miri, clang-O0-ASan/UBSan/LSan, clang-O3" + (", gcc-O2" if has_gcc else "")
+        backends_str = f"miri, clang-O0-ASan/UBSan/LSan ({CLANG_STD_FLAG}), clang-O3" + (
+            f", {GCC_BIN}-O2 ({GCC_STD_FLAG})" if has_gcc else ""
+        )
+        n_backends = 4 if has_gcc else 3
         print(
             f"[diff_fuzz] Running {count} seeds ({seed_start}..{seed_start + count - 1}) "
-            f"across 4 backends ({backends_str}), jobs={jobs}, derpc={derpc}"
+            f"across {n_backends} backends ({backends_str}), jobs={jobs}, derpc={derpc}"
         )
 
     t0 = time.monotonic()
