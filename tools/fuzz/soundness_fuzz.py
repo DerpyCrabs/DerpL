@@ -1302,6 +1302,66 @@ def mut_v2_let_else_discard_linear(src: str, rng: random.Random) -> str:
 # it is immediately classified as an ESCAPE (never silently bucketed as valid_safe).
 # Only `oob_slice_access` (runtime trap) and `drop_move` (when applied to a Copy var)
 # may have must_reject=False.
+def mut_linear_strmap_leak(src: str, rng: random.Random) -> str:
+    snip = (
+        "    var leak_lm = LinearStrMap[StrBuf].new();\n"
+        "    if let Ok(ls) = StrBuf.from_slice(\"x\") {\n"
+        "        match leak_lm.insert(\"k\", move ls) {\n"
+        "            Ok(Some(old)) => (move old).free(),\n"
+        "            Ok(None) => {},\n"
+        "            Err(ret) => (move ret).free(),\n"
+        "        }\n"
+        "    }\n"
+        "    h = mix(h, leak_lm.len() as u64);"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_linear_strmap_double_free(src: str, rng: random.Random) -> str:
+    snip = (
+        "    var df_lm = LinearStrMap[StrBuf].new();\n"
+        "    (move df_lm).free_with(|own it| { (move it).free(); });\n"
+        "    (move df_lm).free_with(|own it| { (move it).free(); });"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_json_writer_unconsumed(src: str, rng: random.Random) -> str:
+    snip = (
+        "    var leak_jw = JsonWriter.new();\n"
+        "    leak_jw.object(|inout o| { o.field_u64(\"x\", h); });"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_fmt_into_bad_spec_or_alias(src: str, rng: random.Random) -> str:
+    if rng.randrange(2) == 0:
+        snip = (
+            "    var fbad = StrBuf.new();\n"
+            "    defer (move fbad).free();\n"
+            "    fmt_into(inout fbad, \"{x}\", 1.5f64);"
+        )
+    else:
+        snip = (
+            "    var falias = StrBuf.new();\n"
+            "    defer (move falias).free();\n"
+            "    let _ = falias.push_slice(\"abc\");\n"
+            "    let fview = falias.as_slice();\n"
+            "    fmt_into(inout falias, \"{}\", fview);"
+        )
+    return inject_before_print(src, snip)
+
+
+def mut_linear_vec_branch_diverge(src: str, rng: random.Random) -> str:
+    snip = (
+        "    var bvec = LinearVec[StrBuf].new();\n"
+        "    if (h & 1u64) == 0u64 {\n"
+        "        (move bvec).free_with(|own it| { (move it).free(); });\n"
+        "    }"
+    )
+    return inject_before_print(src, snip)
+
+
 MUTATIONS: List[Tuple[str, Callable[[str, random.Random], str], bool]] = [
     ("drop_move", mut_drop_move, False),
     ("partial_linear_move", mut_partial_linear_move, True),
@@ -1342,6 +1402,11 @@ MUTATIONS: List[Tuple[str, Callable[[str, random.Random], str], bool]] = [
     ("irq_handler_cap_violation", mut_irq_handler_cap_violation, True),
     ("v2_with_inout_overlap_imm", mut_v2_with_inout_overlap_imm, True),
     ("v2_let_else_discard_linear", mut_v2_let_else_discard_linear, True),
+    ("linear_strmap_leak", mut_linear_strmap_leak, True),
+    ("linear_strmap_double_free", mut_linear_strmap_double_free, True),
+    ("json_writer_unconsumed", mut_json_writer_unconsumed, True),
+    ("fmt_into_bad_spec_or_alias", mut_fmt_into_bad_spec_or_alias, True),
+    ("linear_vec_branch_diverge", mut_linear_vec_branch_diverge, True),
 ]
 
 
@@ -1621,7 +1686,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Adversarial soundness mutator for DerpLang")
     parser.add_argument("--count", type=int, default=1000, help="Number of adversarial mutations to run")
     parser.add_argument("--seed-start", type=int, default=0, help="Starting PRNG seed")
-    parser.add_argument("--derpc", type=str, default=str(REPO_ROOT / "bin" / "derpc"), help="Path to derpc binary")
+    parser.add_argument("--derp", "--derpc", dest="derpc", type=str, default=str(REPO_ROOT / "bin" / "derp"), help="Path to derp binary")
     parser.add_argument("--std-dir", type=str, default=str(REPO_ROOT / "std"), help="Path to stdlib directory")
     parser.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4), help="Parallel worker processes")
     parser.add_argument("--stop-on-fail", action="store_true", help="Stop immediately on first soundness escape")

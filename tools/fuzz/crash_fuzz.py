@@ -466,7 +466,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Compiler crash/ASan/UBSan/LSan/ICE fuzzer for DerpLang")
     ap.add_argument("--count", type=int, default=1000)
     ap.add_argument("--seed-start", type=int, default=0)
-    ap.add_argument("--derpc", type=str, default=str(REPO_ROOT / "bin" / "derpc"))
+    ap.add_argument("--derp", "--derpc", dest="derpc", type=str, default=str(REPO_ROOT / "bin" / "derp"))
     ap.add_argument("--std-dir", type=str, default=str(REPO_ROOT / "std"))
     ap.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))
     ap.add_argument("--timeout", type=float, default=12.0)

@@ -2210,7 +2210,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="End-to-end interop & subsystem fuzzer for DerpLang")
     parser.add_argument("--count", type=int, default=200, help="Number of randomized interop cases to test")
     parser.add_argument("--seed-start", type=int, default=0, help="Starting PRNG seed")
-    parser.add_argument("--derpc", type=str, default=str(REPO_ROOT / "bin" / "derpc"), help="Path to derpc binary")
+    parser.add_argument("--derp", "--derpc", dest="derpc", type=str, default=str(REPO_ROOT / "bin" / "derp"), help="Path to derp binary")
     parser.add_argument("--std-dir", type=str, default=str(REPO_ROOT / "std"), help="Path to stdlib directory")
     parser.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4), help="Parallel worker processes")
     parser.add_argument("--stop-on-fail", action="store_true", help="Stop immediately on first failure")

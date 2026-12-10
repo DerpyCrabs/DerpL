@@ -279,7 +279,7 @@ def run_kill_test(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify G4 fuzzer catches injected compiler bugs")
-    parser.add_argument("--derpc", type=str, default=str(REPO_ROOT / "bin" / "derpc"), help="Seed derpc binary")
+    parser.add_argument("--derp", "--derpc", dest="derpc", type=str, default=str(REPO_ROOT / "bin" / "derp"), help="Seed derp binary")
     parser.add_argument("--std-dir", type=str, default=str(REPO_ROOT / "std"), help="Stdlib directory")
     parser.add_argument("--max-iters", type=int, default=200, help="Maximum iterations allowed per bug")
     parser.add_argument("--seed-start", type=int, default=0, help="Starting seed for kill-test")
