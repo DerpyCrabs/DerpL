@@ -147,6 +147,12 @@ Functions declare one of three modes per parameter:
 ### 3.3 Second-Class Lexical Borrows & Aliasing Rules
 - Borrows are **modes, not first-class storable types**. `struct Bad { p: inout u64 }` is a syntax error.
 - `Slice[T]`, `MutSlice[T]`, `dyn Interface`, and `@scoped_guard` linear structs are **second-class views**: permitted as function parameters and local bindings, **forbidden** as struct/enum/array fields or unconstrained return values (`DL2005`).
+- A scoped callback can borrow lexical locals. For example, `|x: i32| -> i32 { x + offset }` and `|x| x + offset` both capture `offset` by shared borrow. Callback parameter types supply omitted argument and result types.
+- `scoped fn(T) -> R` permits shared captures. `inout scoped fn(T) -> R` also permits exclusive captures of locals the callback modifies. A callback argument created at the call site releases its captures at the end of the enclosing expression. A local callback keeps its captures for its lexical scope.
+- `move |x| ...` takes ownership of its captures. Moving a linear value into a closure makes it once-callable. A parameter of type `linear scoped fn(T) -> R` must be consumed by calling it or transferring ownership.
+- Scoped callbacks cannot be returned or stored in aggregates or globals. A capture-free closure can initialize a plain `fn(T) -> R` directly. A dynamic scoped callback is a pair consisting of a stack environment pointer and a typed call pointer.
+- In `fn visit(f: scoped fn() -> () can(E)) can(E)`, the call site supplies the callback's effects. A pure callback therefore needs no caller capability. Passing an allocating callback requires `Alloc`.
+
   - Functions/methods taking a borrowed input parameter may return a `Slice[T]`, `MutSlice[T]`, or `@scoped_guard` projecting from that input; returning a view derived from a local variable or an `own` parameter is rejected (`DL2005`).
   - Creating a slice or guard from a local owner `b` (e.g. `let s = b.as_slice();`) lexically borrow-locks `b` until the view is no longer live; mutating or moving `b` while `s` is live is rejected (`DL3002`).
 - **Safe sub-slicing**: `s[lo..hi]`, `s[lo..]`, `s[..hi]`, and `s[..]` produce bounds-checked sub-slices on `Slice[T]`, `MutSlice[T]`, and `[T; N]` with zero `trust(RawPtr)`.
