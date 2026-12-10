@@ -876,6 +876,19 @@ impl<'a> Parser<'a> {
     pub fn parse_type(&mut self) -> TypeExpr {
         let start = self.peek_span();
 
+        // Stage 0 seed accepts Stage 2+ `[inout|linear] scoped fn(...)` closure types in stdlib.
+        if matches!(self.peek_kind(), TokenKind::Inout | TokenKind::Linear)
+            && matches!(self.peek_nth_kind(1), TokenKind::Ident(s) if s == "scoped")
+            && matches!(self.peek_nth_kind(2), TokenKind::Fn)
+        {
+            self.bump();
+            self.bump();
+        } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "scoped")
+            && matches!(self.peek_nth_kind(1), TokenKind::Fn)
+        {
+            self.bump();
+        }
+
         // Reject `inout` / `own` in type position with DL1004
         if matches!(self.peek_kind(), TokenKind::Inout | TokenKind::Own) {
             let kw_tok = self.bump();
