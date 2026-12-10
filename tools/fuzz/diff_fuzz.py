@@ -44,7 +44,6 @@ SANITIZER_MARKERS = (
 )
 
 COMMON_C_FLAGS = [
-    "-std=c23",
     "-fwrapv",
     "-fno-strict-aliasing",
     "-Wall",
@@ -54,6 +53,27 @@ COMMON_C_FLAGS = [
     "-Wno-unused-variable",
     "-Wno-unused-function",
 ]
+
+
+def detect_c23_flag(cc: str) -> str:
+    """Return '-std=c23' if supported by cc, else '-std=c2x' (GCC 13 on Ubuntu 24.04)."""
+    try:
+        p = subprocess.run(
+            [cc, "-std=c23", "-x", "c", "-fsyntax-only", "-"],
+            input="int x = 0;\n",
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if p.returncode == 0:
+            return "-std=c23"
+    except Exception:
+        pass
+    return "-std=c2x"
+
+
+CLANG_STD_FLAG = "-std=c23"
+GCC_STD_FLAG = detect_c23_flag("gcc") if shutil.which("gcc") else "-std=c23"
 
 
 @dataclass
@@ -142,6 +162,7 @@ def evaluate_seed(
                 "clang-O0-asan-ubsan-lsan",
                 [
                     "clang",
+                    CLANG_STD_FLAG,
                     "-O0",
                     "-fsanitize=address,undefined,leak",
                     "-fno-sanitize-recover=all",
@@ -151,7 +172,7 @@ def evaluate_seed(
             ),
             (
                 "clang-O3",
-                ["clang", "-O3", *COMMON_C_FLAGS],
+                ["clang", CLANG_STD_FLAG, "-O3", *COMMON_C_FLAGS],
                 base_env,
             ),
         ]
@@ -159,7 +180,7 @@ def evaluate_seed(
             backends.append(
                 (
                     "gcc-O2",
-                    ["gcc", "-O2", *COMMON_C_FLAGS],
+                    ["gcc", GCC_STD_FLAG, "-O2", *COMMON_C_FLAGS],
                     base_env,
                 )
             )
