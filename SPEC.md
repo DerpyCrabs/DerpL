@@ -86,7 +86,7 @@ Attributes use `@name` or `@name(args)`:
 - `@extern("C")` (foreign C function, variadic `...` function, `static`, or `opaque type`; accessing/calling requires `can(Ffi)`)
 - `@export("C")` (export symbol with unmangled C ABI)
 - `@abi("c" | "sysv64" | "win64" | "naked" | "interrupt")` and `@no_red_zone` (low-level calling convention / ABI attributes)
-- `@derive(Eq, Default, Clone, Json)` (compile-time AST derives; `@json(rename = "...")` customizes serialized JSON field keys)
+- `@derive(Eq, Default, Clone, Json, Debug)` (compile-time AST derives; `@json(rename = "...")` customizes serialized JSON field keys)
 - `@test` (host unit test function: `fn name() -> Result[(), TestErr]` or `fn name()`)
 - `@irq_handler` (entry point forbidding `Alloc`, `Block`, `IrqUnsafe`)
 - `@scoped_guard` (on `linear struct`: marks a lock guard as a second-class view tied to its borrowed lock; cannot escape local scope or be stored in structs/arrays, `DL2005`)
@@ -166,6 +166,9 @@ DerpLang has **no implicit `Drop`** and **no exceptions/unwinding**.
 - Functions returning non-`()` MUST terminate all reachable paths with explicit `return expr;`.
 - `let x = expr;` binds an immutable local; `var x = expr;` binds a mutable local.
 - `if cond { ... } else { ... }`, `while cond { ... }`, `loop { ... }`, `for i in lo..hi { ... }`, `for x in slice_or_arr { ... }`, `for i, x in slice_or_arr { ... }` (lexically borrow-locks the iterated collection during the loop), `break`, `continue`.
+- `if let Some(v) = expr { ... } else { ... }` evaluates the scrutinee once. `while let Event.Pair(a, b) = next() { ... }` evaluates it at each loop head. Bindings live in the matching branch and follow the usual linear ownership and cleanup rules.
+- `let Ok(v) = expr else { return; };` binds the payload for the remainder of the enclosing block. A reachable exit from the fallback block is a type error (`DL2002`).
+- `opt ?? fallback` unwraps `Some`. For `Result` it unwraps `Ok`. Only the failure edge evaluates the fallback, which can produce a payload or exit via `return`, `break`, or `continue`. Chained operators associate to the right.
 - `match expr { Pat => expr, ... }` is exhaustive (checked statically) and works as both expression and statement.
 
 ### 4.2 Prefix `try`, `try ... map`, and `ensure`
@@ -290,6 +293,8 @@ warn_large_copy_bytes = 128
 Key `std` modules include:
 - `std.units` — phantom-typed `Addr[Space]`, `Offset[Space]`, `Point2[Space]`, `Size2[Space]`, `Rect2[Space]`, `Scale[From, To]`, `ScaledUnits[Domain, STRIDE]`, `SeqNum16`, `SeqNum32`.
 - `std.path` — pure slice path helpers (`path_is_abs`, `path_file_name`, `path_extension`, `path_parent`, `path_has_traversal`) and allocating `path_join`.
+- `std.fixed_writer.FixedWriter[N]` stores formatted bytes on the stack. Initialize it with `FixedWriter[N].new()` and call `fmt_into(inout writer, "id={X} {:?}", id, value)`. Read the first `writer.len` bytes of `writer.bytes`. When output exceeds capacity, the writer retains the prefix and sets `writer.failed`.
+- `fmt_into` compiles its literal into writer method calls. `{}` displays integers, booleans and byte strings. `{x}` and `{X}` format integers in hexadecimal. `{:?}` supports these same values, structs with `@derive(Debug)`, and structs implementing `debug_fmt(self, inout writer: WriterType)`. Use `{{` and `}}` for literal braces. Invalid templates and unsupported arguments produce `DL2002`.
 - `std.str` — `StrBuf`, stack-allocated `SmallStr[N]`, `FmtWriter`, `is_valid_utf8`, `slice_eq`, `slice_eq_ascii_ci`, and search helpers.
 - `std.vec` — `Vec[T]`, `Box[linear T]`, and `LinearVec[linear T]` for heap-owning linear values.
 - `std.arena` — fixed `Arena[T, N]` and generational `SlotMap[T]` with `TypedHandle[T]`.

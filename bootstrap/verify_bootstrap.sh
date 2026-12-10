@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/home/crab/Projects/DerpLang"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DERP="${DERP:-$ROOT/target/debug/derp}"
 BOOT="$ROOT/bootstrap"
 export DERP_STD_DIR="$ROOT/std"
