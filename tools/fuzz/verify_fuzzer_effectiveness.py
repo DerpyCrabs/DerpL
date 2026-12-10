@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Mandatory Mutation Kill-Test for G4 Fuzzer Effectiveness.
+"""Mandatory Mutation Kill-Test for V2-G5 Fuzzer Effectiveness (6/6).
 
 Temporarily copies `bootstrap/` into an isolated temp directory (never touching
-tracked compiler sources), injects real synthetic compiler bugs, builds a
-temporary `derpc` binary for each bug, and verifies the fuzzer catches ALL
+tracked compiler sources), injects 6 real synthetic compiler bugs, builds a
+temporary `derpc` binary for each bug, and verifies the fuzzers catch ALL 6
 injected bugs within <= 200 iterations each:
 
   1. Bug 1: Disable linear double-move check (`DL3102` in `bootstrap/mir.derp`)
@@ -15,8 +15,15 @@ injected bugs within <= 200 iterations each:
             -> caught by `diff_fuzz.py` (checksum divergence vs `derpc miri`)
   4. Bug 3b: Corrupt bitfield mask emission (`mask` in `bootstrap/c23.derp`)
             -> caught by `diff_fuzz.py` (checksum divergence vs `derpc miri`)
+  5. Bug 5: Disable partial linear field move check (`check_partial_linear_move`
+            in `bootstrap/mir.derp`)
+            -> caught by `soundness_fuzz.py` (real double-free on HeapBox in miri + ASan)
+  6. Bug 6: Disable `MutSlice` aliasing havoc (`havoc_slot_aliases` in
+            `bootstrap/verify.derp`)
+            -> caught by `verify_fuzz.py` (Z3 falsely verifies OOB MutSlice alias,
+               caught by runtime trap / ASan / divergence!)
 
-Exits 0 iff EVERY injected bug is caught in <= max_iters (default 200) iterations.
+Exits 0 iff EVERY injected bug (6/6) is caught in <= max_iters (default 200) iterations.
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import diff_fuzz  # noqa: E402
 import soundness_fuzz  # noqa: E402
+import verify_fuzz  # noqa: E402
 
 
 @dataclass
@@ -47,7 +55,7 @@ class SyntheticBug:
     description: str
     rel_file: str
     patches: List[Tuple[str, str]]
-    mode: str  # "soundness" or "diff"
+    mode: str  # "soundness", "diff", or "verify"
 
 
 BUGS: List[SyntheticBug] = [
@@ -102,6 +110,30 @@ BUGS: List[SyntheticBug] = [
             ),
         ],
         mode="diff",
+    ),
+    SyntheticBug(
+        bug_id="BUG5_DISABLE_PARTIAL_LINEAR_MOVE",
+        description="Disable partial linear field move check (check_partial_linear_move in mir.derp)",
+        rel_file="mir.derp",
+        patches=[
+            (
+                'ctx.emit_err("error[DL3102]: cannot partially move linear field out of struct or projection");',
+                '// [INJECTED BUG 5] partial linear field move check disabled\n                let _ = sloc;',
+            ),
+        ],
+        mode="soundness",
+    ),
+    SyntheticBug(
+        bug_id="BUG6_DISABLE_VERIFY_MUTSLICE_ALIAS",
+        description="Disable MutSlice aliasing havoc (havoc_slot_aliases in verify.derp)",
+        rel_file="verify.derp",
+        patches=[
+            (
+                "    if (slot as usize) >= layout.alias_uf.len() { return; }",
+                "    // [INJECTED BUG 6] MutSlice aliasing havoc disabled\n    if true { return; }\n    if (slot as usize) >= layout.alias_uf.len() { return; }",
+            ),
+        ],
+        mode="verify",
     ),
 ]
 
@@ -170,6 +202,25 @@ def _run_one_bug(args: Tuple[SyntheticBug, str, str, int, int]) -> Tuple[str, bo
                 if first_esc
                 else "NOT CAUGHT"
             )
+        elif bug.mode == "verify":
+            passed, escapes, _, first_esc = verify_fuzz.run_verify_fuzz(
+                count=max_iters,
+                seed_start=seed_start,
+                derpc=str(buggy_derpc),
+                std_dir=std_dir,
+                jobs=1,
+                stop_on_fail=True,
+                fail_dir=tmp_dir / "verify_escapes",
+                timeout=20.0,
+                quiet=True,
+            )
+            iters_used = passed + escapes
+            caught = escapes > 0 and iters_used <= max_iters
+            detail = (
+                f"family={first_esc.family} seed={first_esc.seed}: {first_esc.reason}"
+                if first_esc
+                else "NOT CAUGHT"
+            )
         else:
             passed, failed, first_fail = diff_fuzz.run_diff_fuzz(
                 count=max_iters,
@@ -200,7 +251,7 @@ def run_kill_test(
     seed_start: int,
 ) -> bool:
     print("==================================================================")
-    print(f"=== G4 Fuzzer Effectiveness Mutation Kill-Test (limit <= {max_iters} iters) ===")
+    print(f"=== V2-G5 Fuzzer Effectiveness Mutation Kill-Test (6/6, limit <= {max_iters} iters) ===")
     print("==================================================================")
 
     t_all = time.monotonic()

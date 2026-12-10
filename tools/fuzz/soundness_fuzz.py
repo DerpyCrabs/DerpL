@@ -155,6 +155,34 @@ def ensure_heap_handle(src: str) -> str:
     return src
 
 
+def ensure_heap_box(src: str) -> str:
+    """Guarantee HeapHandle + HeapBox + alloc_heap_box/free_heap_box exist in src."""
+    src = ensure_heap_handle(src)
+    if "linear struct HeapBox" in src:
+        return src
+    helper = (
+        "\nlinear struct HeapBox {\n"
+        "    a: HeapHandle,\n"
+        "    b: HeapHandle,\n"
+        "    tag: u64,\n"
+        "}\n"
+        "fn alloc_heap_box(len: usize, fill: u8, salt: u64) -> HeapBox can(Alloc) {\n"
+        "    return HeapBox {\n"
+        "        a: alloc_handle(len, fill, salt),\n"
+        "        b: alloc_handle(len + 1usize, fill +% 3u8, salt ^ 0x99u64),\n"
+        "        tag: salt +% 11u64,\n"
+        "    };\n"
+        "}\n"
+        "fn free_heap_box(own hb: HeapBox) -> u64 can(Alloc) {\n"
+        "    let HeapBox { a, b, tag } = move hb;\n"
+        "    let ca = free_handle(move a);\n"
+        "    let cb = free_handle(move b);\n"
+        "    return mix(mix(ca, cb), tag);\n"
+        "}\n"
+    )
+    return inject_before_main(src, helper)
+
+
 def inject_before_print(src: str, snippet: str) -> str:
     marker = "    print_u64(h);"
     if marker in src:
@@ -170,21 +198,186 @@ def inject_before_main(src: str, decl: str) -> str:
 
 
 # ----------------------------------------------------------------------
-# 16 Targeted Adversarial Mutation Operators
+# Structural AST/Source Adversarial Mutation Operators (V2-G5)
 # ----------------------------------------------------------------------
 def mut_drop_move(src: str, rng: random.Random) -> str:
-    # Drop `move ` from a linear call-site or destructuring
-    targets = [
-        ("consume_tok(move ", "consume_tok("),
-        ("free_handle(move ", "free_handle("),
-        ("forward_linear(acc, move ", "forward_linear(acc, "),
-        ("let LinToken { id, val } = move t;", "let LinToken { id, val } = t;"),
-    ]
-    rng.shuffle(targets)
-    for old, new in targets:
-        if old in src:
-            return src.replace(old, new, 1)
+    # Structurally find ALL `move <ident>` sites across the generated program and drop one at random
+    matches = list(re.finditer(r"\bmove\s+([A-Za-z_]\w*)\b", src))
+    if matches:
+        m = rng.choice(matches)
+        return src[: m.start()] + m.group(1) + src[m.end() :]
     return src
+
+
+def mut_partial_linear_move(src: str, rng: random.Random) -> str:
+    # Structurally mutate an existing `free_heap_box(move <hb>)` (or `consume_lin_box(move <lb>)`)
+    # in the generated program to partially move `<hb>.a` before consuming `<hb>`.
+    # Uses heap-backed `HeapBox` so disabling partial-linear-move check triggers REAL double-free
+    # in BOTH `derpc miri` and ASan!
+    src = ensure_heap_box(src)
+    hb_matches = list(
+        re.finditer(
+            r"(?m)^([ \t]*)(h|acc)\s*=\s*mix\(\2,\s*free_heap_box\(move\s+([A-Za-z_]\w*)\)\);",
+            src,
+        )
+    )
+    if hb_matches:
+        m = rng.choice(hb_matches)
+        indent, acc_var, hb_var = m.group(1), m.group(2), m.group(3)
+        fld = rng.choice(["a", "b"])
+        inject = f"{indent}{acc_var} = mix({acc_var}, free_handle(move {hb_var}.{fld}));\n"
+        return src[: m.start()] + inject + src[m.start() :]
+    # Fallback when seed had use_heap_linear == False: inject HeapBox partial move in main
+    sz = rng.randint(4, 12)
+    fld = rng.choice(["a", "b"])
+    snip = (
+        f"    let pm_hb = alloc_heap_box({sz}usize, 55u8, h);\n"
+        f"    h = mix(h, free_handle(move pm_hb.{fld}));\n"
+        "    h = mix(h, free_heap_box(move pm_hb));"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_overwrite_linear_field(src: str, rng: random.Random) -> str:
+    # Structurally mutate an existing `HeapBox` binding in the generated program to overwrite
+    # a live linear field (`hb.a = alloc_handle(...)`) without consuming the old handle first
+    # -> real memory leak under LSan/MIRI if check_partial_linear_overwrite is missed!
+    src = ensure_heap_box(src)
+    hb_decls = list(
+        re.finditer(
+            r"(?m)^([ \t]*)(let|var)\s+([A-Za-z_]\w*)\s*=\s*alloc_heap_box\(([^;]+)\);",
+            src,
+        )
+    )
+    if hb_decls:
+        m = rng.choice(hb_decls)
+        indent, _, hb_var, args_s = m.group(1), m.group(2), m.group(3), m.group(4)
+        fld = rng.choice(["a", "b"])
+        acc_var = "acc" if "acc" in args_s else "h"
+        replacement = (
+            f"{indent}var {hb_var} = alloc_heap_box({args_s});\n"
+            f"{indent}{hb_var}.{fld} = alloc_handle(4usize, 77u8, {acc_var});"
+        )
+        return src[: m.start()] + replacement + src[m.end() :]
+    sz = rng.randint(4, 12)
+    fld = rng.choice(["a", "b"])
+    snip = (
+        f"    var ow_hb = alloc_heap_box({sz}usize, 51u8, h);\n"
+        f"    ow_hb.{fld} = alloc_handle({sz}usize, 52u8, h ^ 3u64);\n"
+        "    h = mix(h, free_heap_box(move ow_hb));"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_slice_reassign_alias(src: str, rng: random.Random) -> str:
+    # Structurally locate a `Slice` or `MutSlice` reassignment (`sl = as_slice(target)` or
+    # `ms = as_mut_slice(inout target)`) in the generated program and mutate `target` while
+    # the reassigned slice is still live!
+    variant = rng.randrange(2)
+    if variant == 0:
+        matches = list(
+            re.finditer(
+                r"(?m)^([ \t]*)([A-Za-z_]\w*)\s*=\s*as_slice\(([A-Za-z_]\w*)\);",
+                src,
+            )
+        )
+        if matches:
+            m = rng.choice(matches)
+            indent, sl_var, arr_var = m.group(1), m.group(2), m.group(3)
+            inject = f"{m.group(0)}\n{indent}{arr_var}[0usize] = {arr_var}[0usize] +% 99u32;"
+            return src[: m.start()] + inject + src[m.end() :]
+    matches = list(
+        re.finditer(
+            r"(?m)^([ \t]*)([A-Za-z_]\w*)\s*=\s*as_mut_slice\(inout\s+([A-Za-z_]\w*)\);",
+            src,
+        )
+    )
+    if matches:
+        m = rng.choice(matches)
+        indent, ms_var, arr_var = m.group(1), m.group(2), m.group(3)
+        inject = f"{m.group(0)}\n{indent}{arr_var}[0usize] = {arr_var}[0usize] +% 88u32;"
+        return src[: m.start()] + inject + src[m.end() :]
+    # Fallback
+    snip = (
+        "    var sr_s = as_slice(arr);\n"
+        "    sr_s = as_slice(arr2);\n"
+        "    arr2[0usize] = 77u32;\n"
+        "    h = mix(h, sr_s[0usize] as u64);"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_subscript_linear_steal(src: str, rng: random.Random) -> str:
+    # Attempt to steal/copy a non-Copy/linear field out of a read-only subscript projection,
+    # or mutate through a read-only subscript projection on SubTable.
+    variant = rng.randrange(2)
+    if variant == 0:
+        src = ensure_heap_box(src)
+        decl = (
+            "linear struct SubHeapHolder {\n"
+            "    box0: HeapBox,\n"
+            "}\n"
+            "impl SubHeapHolder {\n"
+            "    pub subscript get_box(self, idx: usize) -> HeapBox requires(idx == 0usize) {\n"
+            "        yield self.box0;\n"
+            "    }\n"
+            "}\n"
+            "fn steal_from_ro_sub(sh: SubHeapHolder) -> HeapHandle can(Alloc) {\n"
+            "    let stolen = sh.get_box[0usize].a;\n"
+            "    return move stolen;\n"
+            "}"
+        )
+        src = inject_before_main(src, decl)
+        snip = (
+            "    let sh_h = SubHeapHolder { box0: alloc_heap_box(4usize, 19u8, h) };\n"
+            "    let st_h = steal_from_ro_sub(sh_h);\n"
+            "    h = mix(h, free_handle(move st_h));\n"
+            "    let SubHeapHolder { box0: sh_b0 } = move sh_h;\n"
+            "    h = mix(h, free_heap_box(move sh_b0));"
+        )
+        return inject_before_print(src, snip)
+    # Mutate through read-only `SubTable.at` (by taking immutable `let ro_tbl`)
+    snip = (
+        "    let ro_tbl = SubTable.make(twin.left);\n"
+        "    ro_tbl.at[0usize] = 42i64;\n"
+        "    h = mix(h, ro_tbl.at[0usize] as u64);"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_try_temp_subscript_defer(src: str, rng: random.Random) -> str:
+    # Structurally mutate `run_sub_try` (or inject a temp subscript with defer inside `try`
+    # / aliasing receiver inside `try`).
+    variant = rng.randrange(2)
+    if variant == 0 and "let r = try sub_try_step(fail, inout tbl.at[idx]);" in src:
+        # Wrap a temporary `SubTable.make(...)` subscript with defer inside `try` and also
+        # attempt to alias or return a view from it.
+        return src.replace(
+            "let r = try sub_try_step(fail, inout tbl.at[idx]);",
+            "let r = try sub_try_step(fail, inout SubTable.make(idx as i64).at[idx]);",
+            1,
+        )
+    # Aliasing two `inout` subscripts on the same `SubTable` in a `try` call
+    decl = (
+        "fn sub_try_pair(fail: bool, inout a: i64, inout b: i64) -> Result[i64, SubErr] {\n"
+        "    a = a +% 1i64;\n"
+        "    b = b +% 2i64;\n"
+        "    if fail { return Err(SubErr.Limit); }\n"
+        "    return Ok(a +% b);\n"
+        "}\n"
+        "fn bad_try_alias_sub(fail: bool, inout tbl: SubTable) -> Result[i64, SubErr] {\n"
+        "    let v = try sub_try_pair(fail, inout tbl.at[0usize], inout tbl.at[0usize]);\n"
+        "    return Ok(v);\n"
+        "}"
+    )
+    src = inject_before_main(src, decl)
+    snip = (
+        "    match bad_try_alias_sub(false, inout sub_tbl) {\n"
+        "        Ok(v) => { h = mix(h, v as u64); },\n"
+        "        Err(_) => {},\n"
+        "    }"
+    )
+    return inject_before_print(src, snip)
 
 
 def mut_double_move_linear(src: str, rng: random.Random) -> str:
@@ -647,6 +840,11 @@ def mut_two_mut_slices(src: str, rng: random.Random) -> str:
 
 MUTATIONS: List[Tuple[str, Callable[[str, random.Random], str]]] = [
     ("drop_move", mut_drop_move),
+    ("partial_linear_move", mut_partial_linear_move),
+    ("overwrite_linear_field", mut_overwrite_linear_field),
+    ("slice_reassign_alias", mut_slice_reassign_alias),
+    ("subscript_linear_steal", mut_subscript_linear_steal),
+    ("try_temp_subscript_defer", mut_try_temp_subscript_defer),
     ("double_move_linear", mut_double_move_linear),
     ("double_move_loop_linear", mut_double_move_loop_linear),
     ("skip_linear_branch", mut_skip_linear_branch),

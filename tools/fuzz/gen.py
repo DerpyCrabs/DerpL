@@ -470,6 +470,39 @@ class DerpGenerator:
         self.emit("}")
         self.emit("")
 
+        # Nested linear struct and enum containing linear structs
+        self.emit("linear struct LinBox {")
+        self.emit("    a: LinToken,")
+        self.emit("    b: LinToken,")
+        self.emit("    tag: u64,")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn make_lin_box(id: u64, v1: i64, v2: i64) -> LinBox {")
+        self.emit("    return LinBox { a: make_tok(id, v1), b: make_tok(id ^ 0x55aau64, v2), tag: id +% 3u64 };")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn consume_lin_box(own bx: LinBox) -> u64 {")
+        self.emit("    let LinBox { a, b, tag } = move bx;")
+        self.emit("    let ca = consume_tok(move a);")
+        self.emit("    let cb = consume_tok(move b);")
+        self.emit("    return mix(mix(ca, cb), tag);")
+        self.emit("}")
+        self.emit("")
+        self.emit("enum LinPkg {")
+        self.emit("    Pair(LinToken, LinToken),")
+        self.emit("    Single(LinToken, u64),")
+        self.emit("    Empty(u64),")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn eval_lin_pkg(own pkg: LinPkg, acc: u64) -> u64 {")
+        self.emit("    return match move pkg {")
+        self.emit("        LinPkg.Pair(x, y) => mix(acc, mix(consume_tok(move x), consume_tok(move y))),")
+        self.emit("        LinPkg.Single(x, k) => mix(acc, mix(consume_tok(move x), k)),")
+        self.emit("        LinPkg.Empty(k) => mix(acc, k ^ 0x7711u64),")
+        self.emit("    };")
+        self.emit("}")
+        self.emit("")
+
         if use_heap_linear:
             self.emit("linear struct HeapHandle {")
             self.emit("    ptr: *mut u8,")
@@ -500,6 +533,72 @@ class DerpGenerator:
             self.emit("    return acc;")
             self.emit("}")
             self.emit("")
+            self.emit("linear struct HeapBox {")
+            self.emit("    a: HeapHandle,")
+            self.emit("    b: HeapHandle,")
+            self.emit("    tag: u64,")
+            self.emit("}")
+            self.emit("")
+            self.emit("fn alloc_heap_box(len: usize, fill: u8, salt: u64) -> HeapBox can(Alloc) {")
+            self.emit("    return HeapBox {")
+            self.emit("        a: alloc_handle(len, fill, salt),")
+            self.emit("        b: alloc_handle(len + 1usize, fill +% 3u8, salt ^ 0x99u64),")
+            self.emit("        tag: salt +% 11u64,")
+            self.emit("    };")
+            self.emit("}")
+            self.emit("")
+            self.emit("fn free_heap_box(own hb: HeapBox) -> u64 can(Alloc) {")
+            self.emit("    let HeapBox { a, b, tag } = move hb;")
+            self.emit("    let ca = free_handle(move a);")
+            self.emit("    let cb = free_handle(move b);")
+            self.emit("    return mix(mix(ca, cb), tag);")
+            self.emit("}")
+            self.emit("")
+
+        # Subscript projection struct (read, inout, post-yield defer, branch-yield defer)
+        self.emit("struct SubTable {")
+        self.emit("    cells: [i64; 6],")
+        self.emit("    defers: u32,")
+        self.emit("    posts: u32,")
+        self.emit("}")
+        self.emit("")
+        self.emit("impl SubTable {")
+        self.emit("    fn make(seed_v: i64) -> SubTable {")
+        self.emit("        return SubTable {")
+        self.emit("            cells: [seed_v, seed_v +% 11i64, seed_v ^ 0x55i64, seed_v -% 7i64, seed_v +% 31i64, seed_v ^ 0xaai64],")
+        self.emit("            defers: 0u32,")
+        self.emit("            posts: 0u32,")
+        self.emit("        };")
+        self.emit("    }")
+        self.emit("    pub subscript at(self, idx: usize) -> i64 requires(idx < 6usize) {")
+        self.emit("        yield self.cells[idx];")
+        self.emit("    }")
+        self.emit("    pub subscript at(inout self, idx: usize) -> inout i64 requires(idx < 6usize) {")
+        self.emit("        defer { self.defers = self.defers +% 1u32; }")
+        self.emit("        yield inout self.cells[idx];")
+        self.emit("        self.posts = self.posts +% 1u32;")
+        self.emit("    }")
+        self.emit("    pub subscript pick(inout self, flag: bool) -> inout i64 {")
+        self.emit("        if flag {")
+        self.emit("            defer { self.defers = self.defers +% 2u32; }")
+        self.emit("            yield inout self.cells[0usize];")
+        self.emit("        } else {")
+        self.emit("            yield inout self.cells[1usize];")
+        self.emit("        }")
+        self.emit("    }")
+        self.emit("    fn digest(self) -> u64 {")
+        self.emit("        var h: u64 = 0xcbf29ce484222325u64;")
+        self.emit("        var i: usize = 0usize;")
+        self.emit("        while i < 6usize {")
+        self.emit("            h = mix(h, self.cells[i] as u64);")
+        self.emit("            i = i + 1usize;")
+        self.emit("        }")
+        self.emit("        h = mix(h, self.defers as u64);")
+        self.emit("        h = mix(h, self.posts as u64);")
+        self.emit("        return h;")
+        self.emit("    }")
+        self.emit("}")
+        self.emit("")
 
         # Error enums + fallible functions exercising try / try..else / try..map / ensure / defer / errdefer
         self.emit("enum SubErr {")
@@ -537,6 +636,20 @@ class DerpGenerator:
         self.emit("    defer { trace = mix(trace, 0x4444u64); }")
         self.emit("    let c = consume_tok(move tok);")
         self.emit("    return Ok(mix(mix(a, b), c));")
+        self.emit("}")
+        self.emit("")
+
+        self.emit("fn sub_try_step(fail: bool, inout x: i64) -> Result[i64, SubErr] {")
+        self.emit("    x = x +% 5i64;")
+        self.emit("    if fail {")
+        self.emit("        return Err(SubErr.Neg(x));")
+        self.emit("    }")
+        self.emit("    return Ok(x ^ 0x13i64);")
+        self.emit("}")
+        self.emit("")
+        self.emit("fn run_sub_try(fail: bool, idx: usize, inout tbl: SubTable) -> Result[i64, SubErr] requires(idx < 6usize) {")
+        self.emit("    let r = try sub_try_step(fail, inout tbl.at[idx]);")
+        self.emit("    return Ok(r +% 1i64);")
         self.emit("}")
         self.emit("")
 
@@ -641,6 +754,9 @@ class DerpGenerator:
         # Randomized nested control-flow + linear + defer kernel
         self.emit_cfg_linear_kernel(use_heap_linear)
 
+        # True recursive CFG/block/statement/expression synthesizer kernel
+        self.emit_recursive_cfg_kernel(use_heap_linear)
+
         # Main orchestrating all subsystems and printing final FNV-1a checksum
         can_clause = " can(Alloc)" if use_heap_linear else ""
         self.emit(f"fn main() -> i32{can_clause} {{")
@@ -681,9 +797,11 @@ class DerpGenerator:
         self.emit("    h = eval_packet(p2, h);")
         self.emit("    h = eval_packet(p3, h);")
 
-        # 4. Arrays, Slices, Sub-slices, MutSlice, for-in
+        # 4. Arrays, Slices, Sub-slices, MutSlice, Slice/MutSlice reassignments (`=`), for-in
         arr_elems = ", ".join(lit("u32", rand_int_val(rng, "u32")) for _ in range(arr_len))
+        arr2_elems = ", ".join(lit("u32", rand_int_val(rng, "u32")) for _ in range(arr_len))
         self.emit(f"    var arr: [u32; {arr_len}] = [{arr_elems}];")
+        self.emit(f"    var arr2: [u32; {arr_len}] = [{arr2_elems}];")
         lo_s = rng.randint(0, arr_len - 2)
         hi_s = rng.randint(lo_s + 1, arr_len)
         self.emit(f"    let s_mid = arr[{lo_s}usize..{hi_s}usize];")
@@ -698,11 +816,24 @@ class DerpGenerator:
         self.emit("    h = slice_fold(s_tail, h);")
         self.emit("    h = slice_fold(s_head, h);")
         self.emit("    h = slice_fold(s_all, h);")
-        # NLL releases s_mid/s_tail/s_head/s_all before MutSlice borrow!
+        # Slice reassignment via `=` across branches
+        self.emit("    var sl_re = as_slice(arr);")
+        self.emit("    h = slice_fold(sl_re, h);")
+        self.emit("    if (h & 4u64) == 0u64 {")
+        self.emit("        sl_re = as_slice(arr2);")
+        self.emit("    } else {")
+        self.emit(f"        sl_re = arr2[{lo_s}usize..{hi_s}usize];")
+        self.emit("    }")
+        self.emit("    h = slice_fold(sl_re, h);")
+        # NLL releases s_mid/s_tail/s_head/s_all/sl_re before MutSlice borrow!
         self.emit("    var ms = as_mut_slice(inout arr);")
         self.emit(f"    var ms_sub = ms[{lo_s}usize..{hi_s}usize];")
         self.emit(f"    mut_slice_twist(inout ms_sub, {lit('u32', rand_int_val(rng, 'u32'))});")
+        # MutSlice reassignment via `=`
+        self.emit("    ms = as_mut_slice(inout arr2);")
+        self.emit(f"    mut_slice_twist(inout ms, {lit('u32', rand_int_val(rng, 'u32'))});")
         self.emit("    for x in arr { h = mix(h, x as u64); }")
+        self.emit("    for x in arr2 { h = mix(h, x as u64); }")
 
         # 5. Interface & dyn Interface + Generics (1-4 params)
         self.emit(f"    let r1 = LinearReducer {{ mul: {lit('u64', rand_int_val(rng, 'u64') | 1)}, add: {lit('u64', rand_int_val(rng, 'u64'))} }};")
@@ -755,8 +886,28 @@ class DerpGenerator:
         self.emit("        mode_i = mode_i + 1u32;")
         self.emit("    }")
 
-        # 8. Nested CFG + linear + defer kernel + distinct/endian/Option[Linear]/structural eq
+        # 8. Nested CFG + linear + defer kernel + recursive CFG + subscript + nested linear
         self.emit("    h = mix(h, cfg_linear_kernel(h));")
+        self.emit("    var sub_tbl = SubTable.make(twin.left);")
+        self.emit(f"    h = mix(h, sub_tbl.at[{rng.randint(0, 5)}usize] as u64);")
+        self.emit(f"    sub_tbl.at[{rng.randint(0, 5)}usize] = sub_tbl.at[{rng.randint(0, 5)}usize] +% 17i64;")
+        self.emit("    sub_tbl.pick[(h & 1u64) == 0u64] += 9i64;")
+        self.emit("    match run_sub_try(false, 2usize, inout sub_tbl) {")
+        self.emit("        Ok(v) => { h = mix(h, v as u64); },")
+        self.emit("        Err(_) => { h = mix(h, 0x9101u64); },")
+        self.emit("    }")
+        self.emit("    match run_sub_try(true, 3usize, inout sub_tbl) {")
+        self.emit("        Ok(v) => { h = mix(h, v as u64); },")
+        self.emit("        Err(SubErr.Neg(v)) => { h = mix(h, (v as u64) ^ 0x9102u64); },")
+        self.emit("        Err(SubErr.Limit) => { h = mix(h, 0x9103u64); },")
+        self.emit("    }")
+        self.emit("    h = mix(h, recursive_cfg_kernel(h, inout sub_tbl));")
+        self.emit("    h = mix(h, sub_tbl.digest());")
+        self.emit("    let main_lbox = make_lin_box(h, twin.left, twin.right);")
+        self.emit("    h = mix(h, consume_lin_box(move main_lbox));")
+        if use_heap_linear:
+            self.emit(f"    let main_hbox = alloc_heap_box({rng.randint(3, 8)}usize, {rng.randint(1, 200)}u8, h);")
+            self.emit("    h = mix(h, free_heap_box(move main_hbox));")
         self.emit(f"    h = mix(h, rec_step({rng.randint(2, 4)}u32, inout h, {lit('u64', rand_int_val(rng, 'u64'))}));")
         self.emit("    h = mix(h, endian_roundtrip(h));")
         self.emit("    let ct1 = CheckTag.new(h);")
@@ -920,6 +1071,216 @@ class DerpGenerator:
         self.emit("    return acc;")
         self.emit("}")
         self.emit("")
+
+    def emit_recursive_cfg_kernel(self, use_heap_linear: bool) -> None:
+        """Synthesize a recursively nested CFG function exercising arbitrary nesting of
+        if/else, while/for/loop with break/continue, match, defer, nested linear structs/enums,
+        subscript projections, and slice/MutSlice reassignments."""
+        rng = self.rng
+        can_clause = " can(Alloc)" if use_heap_linear else ""
+        self.emit(f"fn recursive_cfg_kernel(seed_h: u64, inout tbl: SubTable) -> u64{can_clause} {{")
+        self.emit("    var acc: u64 = seed_h;")
+        self.emit(f"    var r_i64: i64 = {lit('i64', rand_int_val(rng, 'i64'))};")
+        self.emit(f"    var r_u64: u64 = {lit('u64', rand_int_val(rng, 'u64'))};")
+        self.emit("    var la: [u32; 4] = [11u32, 22u32, 33u32, 44u32];")
+        self.emit("    var lb: [u32; 4] = [55u32, 66u32, 77u32, 88u32];")
+        self.emit("    defer { acc = mix(acc, r_u64 ^ (r_i64 as u64)); }")
+
+        max_depth = rng.randint(2, 3)
+        self.emit_cfg_block(
+            depth=max_depth,
+            indent="    ",
+            in_loop=False,
+            while_cnt_var=None,
+            use_heap_linear=use_heap_linear,
+        )
+
+        self.emit("    for x in la { acc = mix(acc, x as u64); }")
+        self.emit("    for x in lb { acc = mix(acc, x as u64); }")
+        self.emit("    return acc;")
+        self.emit("}")
+        self.emit("")
+
+    def emit_cfg_block(
+        self,
+        depth: int,
+        indent: str,
+        in_loop: bool,
+        while_cnt_var: str | None,
+        use_heap_linear: bool,
+    ) -> None:
+        rng = self.rng
+        n_stmts = rng.randint(2, 3) if depth > 0 else rng.randint(1, 2)
+        for _ in range(n_stmts):
+            if depth <= 0:
+                kind = rng.choice(
+                    [
+                        "arith",
+                        "subscript",
+                        "lin_box",
+                        "lin_pkg",
+                        "slice_reassign",
+                        "defer_stmt",
+                    ]
+                )
+            else:
+                choices = [
+                    "if_else",
+                    "while_loop",
+                    "for_loop",
+                    "loop_stmt",
+                    "match_stmt",
+                    "lin_box",
+                    "lin_pkg",
+                    "subscript",
+                    "slice_reassign",
+                    "arith",
+                ]
+                if in_loop:
+                    choices.append("loop_ctrl")
+                kind = rng.choice(choices)
+
+            if kind == "arith":
+                e_i64 = self.gen_int_expr("i64", ["r_i64"], 2)
+                e_u64 = self.gen_int_expr("u64", ["r_u64", "acc"], 2)
+                self.emit(f"{indent}r_i64 = {e_i64};")
+                self.emit(f"{indent}r_u64 = {e_u64};")
+                self.emit(f"{indent}acc = mix(acc, (r_i64 as u64) ^ r_u64);")
+
+            elif kind == "defer_stmt":
+                salt = lit("u64", rand_int_val(rng, "u64"))
+                self.emit(f"{indent}defer {{ acc = mix(acc, {salt}); }}")
+
+            elif kind == "subscript":
+                idx = rng.randint(0, 5)
+                idx2 = rng.randint(0, 5)
+                sub_mode = rng.randrange(3)
+                if sub_mode == 0:
+                    self.emit(f"{indent}acc = mix(acc, tbl.at[{idx}usize] as u64);")
+                    self.emit(f"{indent}tbl.at[{idx2}usize] = tbl.at[{idx2}usize] +% (r_i64 & 255i64);")
+                elif sub_mode == 1:
+                    self.emit(f"{indent}tbl.pick[(acc & 1u64) == 0u64] ^= (r_i64 & 63i64);")
+                else:
+                    fail_expr = "true" if rng.random() < 0.5 else "false"
+                    self.emit(f"{indent}match run_sub_try({fail_expr}, {idx}usize, inout tbl) {{")
+                    self.emit(f"{indent}    Ok(sv) => {{ acc = mix(acc, sv as u64); }},")
+                    self.emit(f"{indent}    Err(SubErr.Neg(sv)) => {{ acc = mix(acc, (sv as u64) ^ 0x41u64); }},")
+                    self.emit(f"{indent}    Err(SubErr.Limit) => {{ acc = mix(acc, 0x42u64); }},")
+                    self.emit(f"{indent}}}")
+
+            elif kind == "lin_box":
+                # Nested linear struct: conditional init across branches, or loop move+reinit
+                bname = self.fresh("lbox")
+                if rng.random() < 0.5:
+                    self.emit(f"{indent}var {bname}: LinBox;")
+                    self.emit(f"{indent}if (acc & 1u64) == 0u64 {{")
+                    self.emit(f"{indent}    {bname} = make_lin_box(acc, r_i64, r_i64 +% 3i64);")
+                    self.emit(f"{indent}}} else {{")
+                    self.emit(f"{indent}    {bname} = make_lin_box(acc ^ 0xf0u64, r_i64 -% 5i64, r_i64);")
+                    self.emit(f"{indent}}}")
+                    self.emit(f"{indent}acc = mix(acc, consume_lin_box(move {bname}));")
+                elif use_heap_linear:
+                    hb = self.fresh("hbox")
+                    self.emit(f"{indent}var {hb} = alloc_heap_box({rng.randint(2, 6)}usize, {rng.randint(1, 200)}u8, acc);")
+                    self.emit(f"{indent}acc = mix(acc, free_heap_box(move {hb}));")
+                else:
+                    self.emit(f"{indent}var {bname} = make_lin_box(acc, r_i64, 7i64);")
+                    self.emit(f"{indent}acc = mix(acc, consume_lin_box(move {bname}));")
+
+            elif kind == "lin_pkg":
+                pname = self.fresh("lpkg")
+                self.emit(f"{indent}var {pname}: LinPkg;")
+                self.emit(f"{indent}if (acc & 3u64) == 0u64 {{")
+                self.emit(f"{indent}    {pname} = LinPkg.Pair(make_tok(acc, r_i64), make_tok(acc +% 1u64, r_i64 +% 2i64));")
+                self.emit(f"{indent}}} else if (acc & 3u64) == 1u64 {{")
+                self.emit(f"{indent}    {pname} = LinPkg.Single(make_tok(acc ^ 9u64, r_i64), r_u64);")
+                self.emit(f"{indent}}} else {{")
+                self.emit(f"{indent}    {pname} = LinPkg.Empty(acc ^ r_u64);")
+                self.emit(f"{indent}}}")
+                self.emit(f"{indent}acc = eval_lin_pkg(move {pname}, acc);")
+
+            elif kind == "slice_reassign":
+                sname = self.fresh("sl")
+                if rng.random() < 0.5:
+                    self.emit(f"{indent}var {sname} = as_slice(la);")
+                    self.emit(f"{indent}acc = mix(acc, {sname}[0usize] as u64);")
+                    self.emit(f"{indent}if (acc & 2u64) == 0u64 {{ {sname} = as_slice(lb); }} else {{ {sname} = lb[1usize..3usize]; }}")
+                    self.emit(f"{indent}acc = mix(acc, {sname}[0usize] as u64);")
+                else:
+                    self.emit(f"{indent}var {sname} = as_mut_slice(inout la);")
+                    self.emit(f"{indent}{sname}[0usize] = {sname}[0usize] +% (r_u64 as u32);")
+                    self.emit(f"{indent}{sname} = as_mut_slice(inout lb);")
+                    self.emit(f"{indent}{sname}[1usize] = {sname}[1usize] ^ (r_u64 as u32);")
+
+            elif kind == "loop_ctrl":
+                if rng.random() < 0.5:
+                    self.emit(f"{indent}if (acc & 7u64) == 5u64 {{")
+                    self.emit(f"{indent}    acc = mix(acc, 0xb10cu64);")
+                    self.emit(f"{indent}    break;")
+                    self.emit(f"{indent}}}")
+                else:
+                    self.emit(f"{indent}if (acc & 7u64) == 3u64 {{")
+                    self.emit(f"{indent}    acc = mix(acc, 0xc01du64);")
+                    if while_cnt_var is not None:
+                        self.emit(f"{indent}    {while_cnt_var} = {while_cnt_var} + 1u32;")
+                    self.emit(f"{indent}    continue;")
+                    self.emit(f"{indent}}}")
+
+            elif kind == "if_else":
+                cond = self.gen_bool_expr("u64", ["acc", "r_u64"])
+                self.emit(f"{indent}if {cond} {{")
+                self.emit_cfg_block(depth - 1, indent + "    ", in_loop, while_cnt_var, use_heap_linear)
+                self.emit(f"{indent}}} else {{")
+                self.emit_cfg_block(depth - 1, indent + "    ", in_loop, while_cnt_var, use_heap_linear)
+                self.emit(f"{indent}}}")
+
+            elif kind == "while_loop":
+                cnt = self.fresh("wi")
+                bound = rng.randint(2, 3)
+                ltok = self.fresh("wtok")
+                self.emit(f"{indent}var {ltok} = make_tok(acc, r_i64);")
+                self.emit(f"{indent}var {cnt}: u32 = 0u32;")
+                self.emit(f"{indent}while {cnt} < {bound}u32 {{")
+                self.emit(f"{indent}    defer {{ acc = mix(acc, ({cnt} as u64) ^ 0x31u64); }}")
+                self.emit(f"{indent}    acc = mix(acc, consume_tok(move {ltok}));")
+                self.emit(f"{indent}    {ltok} = make_tok(acc +% ({cnt} as u64), r_i64);")
+                self.emit_cfg_block(depth - 1, indent + "    ", True, cnt, use_heap_linear)
+                self.emit(f"{indent}    {cnt} = {cnt} + 1u32;")
+                self.emit(f"{indent}}}")
+                self.emit(f"{indent}acc = mix(acc, consume_tok(move {ltok}));")
+
+            elif kind == "for_loop":
+                fi = self.fresh("fi")
+                bound = rng.randint(2, 3)
+                self.emit(f"{indent}for {fi} in 0usize..{bound}usize {{")
+                self.emit(f"{indent}    defer {{ acc = mix(acc, ({fi} as u64) ^ 0x41u64); }}")
+                self.emit(f"{indent}    acc = mix(acc, {fi} as u64);")
+                self.emit_cfg_block(depth - 1, indent + "    ", True, None, use_heap_linear)
+                self.emit(f"{indent}}}")
+
+            elif kind == "loop_stmt":
+                lc = self.fresh("lc")
+                bound = rng.randint(2, 3)
+                self.emit(f"{indent}var {lc}: u32 = 0u32;")
+                self.emit(f"{indent}loop {{")
+                self.emit(f"{indent}    defer {{ acc = mix(acc, ({lc} as u64) ^ 0x51u64); }}")
+                self.emit(f"{indent}    if {lc} >= {bound}u32 {{ break; }}")
+                self.emit_cfg_block(depth - 1, indent + "    ", True, lc, use_heap_linear)
+                self.emit(f"{indent}    {lc} = {lc} + 1u32;")
+                self.emit(f"{indent}}}")
+
+            elif kind == "match_stmt":
+                self.emit(f"{indent}match (acc & 3u64) {{")
+                self.emit(f"{indent}    0u64 | 1u64 => {{")
+                self.emit_cfg_block(depth - 1, indent + "        ", in_loop, while_cnt_var, use_heap_linear)
+                self.emit(f"{indent}    }},")
+                self.emit(f"{indent}    v if v == 2u64 => {{")
+                self.emit_cfg_block(depth - 1, indent + "        ", in_loop, while_cnt_var, use_heap_linear)
+                self.emit(f"{indent}    }},")
+                self.emit(f"{indent}    _ => {{")
+                self.emit_cfg_block(depth - 1, indent + "        ", in_loop, while_cnt_var, use_heap_linear)
+                self.emit(f"{indent}    }},")
+                self.emit(f"{indent}}}")
 
 
 def generate_program(seed: int) -> str:
