@@ -234,8 +234,11 @@ for f in \
     "$ROOT/std/tests.derp" \
     "$ROOT/tests/pass/miri_memory.derp" \
     "$ROOT/tests/pass/mir_cfg.derp" \
+    "$ROOT/tests/pass/mir_subscript_regressions.derp" \
+    "$ROOT/tests/pass/g1_const_and_restrict.derp" \
     "$ROOT/tests/pass/subscripts.derp" \
     "$ROOT/tests/pass/comptime_reflection.derp" \
+    "$ROOT/tests/pass/derive_default_and_wire_gaps.derp" \
     "$ROOT/tests/pass/wire_and_mmio.derp" \
     "$ROOT/examples/verified_dma_driver/driver.derp" \
     "$ROOT/tests/pass/ergonomics_w4.derp" \
@@ -1083,6 +1086,35 @@ do
     fi
 done
 echo "  PASS: Stage 2 derpc has 0 ASan/UBSan/LSan host errors across all G8 suites!"
+
+echo ""
+echo ">>> [Audit Regressions] G1-G8 Adversarial Soundness Regression Gate"
+"$DERPC_BIN" emit-c "$ROOT/tests/pass/g1_const_and_restrict.derp" --test -o "$TMP_DIR/reg_g1.c"
+if grep -E 'dl_fn_m0_(bump_opt_atomic|read_opt_atomic|read_across_transitive_clobber|mutate_across_transitive_clobber)\(.*restrict' "$TMP_DIR/reg_g1.c"; then
+    echo "FAIL: disallowed restrict emitted on Option[Atomic] or transitive trust(RawPtr) callee!"
+    exit 1
+fi
+clang -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+    "$TMP_DIR/reg_g1.c" -o "$TMP_DIR/reg_g1_clang"
+"$TMP_DIR/reg_g1_clang"
+"$DERPC_BIN" emit-c "$ROOT/tests/pass/g1_const_and_restrict.derp" -o "$TMP_DIR/reg_g1_main.c"
+clang -std=c23 -O0 "$TMP_DIR/reg_g1_main.c" -o "$TMP_DIR/reg_g1_o0"
+clang -std=c23 -O2 "$TMP_DIR/reg_g1_main.c" -o "$TMP_DIR/reg_g1_o2"
+"$TMP_DIR/reg_g1_o0"
+"$TMP_DIR/reg_g1_o2"
+"$DERPC_BIN" emit-rust-ffi "$ROOT/tests/ffi/ffi_soundness_cases.derp" -o "$TMP_DIR/ffi_sound.rs"
+if grep -E 'pub safe fn (test_fn_ptr|test_mmio_cap|test_rawptr_cap|test_ptr_in_struct|test_fn_in_struct|take_ptr_enum)\b' "$TMP_DIR/ffi_sound.rs"; then
+    echo "FAIL: emit-rust-ffi emitted pub safe fn for unsafe/pointer/fnptr FFI export!"
+    exit 1
+fi
+if grep -E 'pub fn (test_fn_ptr|test_mmio_cap|test_rawptr_cap|test_ptr_in_struct|test_fn_in_struct|take_ptr_enum)\b' "$TMP_DIR/ffi_sound.rs"; then
+    echo "FAIL: emit-rust-ffi emitted safe pub fn wrapper for unsafe/pointer/fnptr FFI export!"
+    exit 1
+fi
+rustc --edition 2024 -D warnings --crate-type lib --crate-name ffi_sound \
+    "$TMP_DIR/ffi_sound.rs" -o "$TMP_DIR/libffi_sound.rlib"
+echo "  PASS: G1 transitive restrict (-O0/-O2), Option[Atomic], MIR/subscript/wire/derive regressions, and Rust FFI soundness all verified!"
 
 echo ""
 echo "=================================================================="
