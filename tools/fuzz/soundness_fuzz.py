@@ -839,6 +839,79 @@ def mut_two_mut_slices(src: str, rng: random.Random) -> str:
     return inject_before_print(src, snip)
 
 
+def mut_v2_closure_capture_alias(src: str, rng: random.Random) -> str:
+    """Mutate a captured local while a scoped closure holds a shared borrow."""
+    snip = (
+        "    var ca_x: u64 = 10u64;\n"
+        "    let ca_res = v2_hof_read(h, |k| {\n"
+        "        ca_x = ca_x +% 1u64;\n"
+        "        k +% ca_x\n"
+        "    });\n"
+        "    h = mix(h, ca_res);\n"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_v2_closure_linear_double_call(src: str, rng: random.Random) -> str:
+    """Invoke a linear scoped closure twice (must be rejected DL3102)."""
+    helper = (
+        "\nfn v2_bad_call_twice(own f: linear scoped fn() -> u64) -> u64 {\n"
+        "    let a = f();\n"
+        "    let b = f();\n"
+        "    return a +% b;\n"
+        "}\n"
+    )
+    src = src.replace("fn v2_features_kernel(", helper + "\nfn v2_features_kernel(", 1)
+    snip = (
+        "    let dc_tok = make_tok(h, 5i64);\n"
+        "    h = mix(h, v2_bad_call_twice(move || consume_tok(move dc_tok)));\n"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_v2_with_mut_alias(src: str, rng: random.Random) -> str:
+    """Directly mutate a handler variable locked by `with FuzzSink = inout s` (DL3002)."""
+    snip = (
+        "    var bad_sink = DirectSink { acc: h };\n"
+        "    with FuzzSink = inout bad_sink {\n"
+        "        bad_sink.acc = 999u64;\n"
+        "        h = mix(h, v2_sink_only(h));\n"
+        "    }\n"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_v2_with_missing_eff(src: str, rng: random.Random) -> str:
+    """Call FuzzClock.tick() without `can(FuzzClock)` or enclosing `with` (DL4001)."""
+    snip = "    h = mix(h, FuzzClock.tick());\n"
+    return inject_before_print(src, snip)
+
+
+def mut_v2_with_dyn_cast_leak(src: str, rng: random.Random) -> str:
+    """Coerce AuditedSink (which requires can(FuzzClock)) to plain `dyn FuzzSink` (DL4001)."""
+    snip = (
+        "    var leak_asink = AuditedSink { acc: h, audit: 0u64 };\n"
+        "    let leak_dyn: dyn FuzzSink = leak_asink as dyn FuzzSink;\n"
+        "    let _ = leak_dyn;\n"
+    )
+    return inject_before_print(src, snip)
+
+
+def mut_v2_let_else_linear_leak(src: str, rng: random.Random) -> str:
+    """Leak a linear token on the `else` branch of `let Some(v) = ... else` (DL3101)."""
+    helper = (
+        "\nfn v2_bad_let_else_leak(x: u64) -> u64 {\n"
+        "    let t = make_tok(x, 1i64);\n"
+        "    let opt: Option[u64] = None;\n"
+        "    let Some(v) = opt else { return 0u64; };\n"
+        "    return mix(v, consume_tok(move t));\n"
+        "}\n"
+    )
+    src = src.replace("fn v2_features_kernel(", helper + "\nfn v2_features_kernel(", 1)
+    snip = "    h = mix(h, v2_bad_let_else_leak(h));\n"
+    return inject_before_print(src, snip)
+
+
 MUTATIONS: List[Tuple[str, Callable[[str, random.Random], str]]] = [
     ("drop_move", mut_drop_move),
     ("partial_linear_move", mut_partial_linear_move),
@@ -864,6 +937,12 @@ MUTATIONS: List[Tuple[str, Callable[[str, random.Random], str]]] = [
     ("overwrite_live_linear", mut_overwrite_live_linear),
     ("two_mut_slices", mut_two_mut_slices),
     ("oob_slice_access", mut_oob_slice_access),
+    ("v2_closure_capture_alias", mut_v2_closure_capture_alias),
+    ("v2_closure_linear_double_call", mut_v2_closure_linear_double_call),
+    ("v2_with_mut_alias", mut_v2_with_mut_alias),
+    ("v2_with_missing_eff", mut_v2_with_missing_eff),
+    ("v2_with_dyn_cast_leak", mut_v2_with_dyn_cast_leak),
+    ("v2_let_else_linear_leak", mut_v2_let_else_linear_leak),
 ]
 
 
