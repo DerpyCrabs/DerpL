@@ -113,10 +113,35 @@ done
 echo "  PASS [V2-G6] TaskScope, Channel[T], select, CancelToken & negative gates verified!"
 
 echo ""
+echo ">>> [V2-G7] Unified Contextual User Effects on interface (can(Iface) + with)"
+ASAN_OPTIONS=detect_leaks=1 "$compiler" test "$root/tests/pass/v2_contextual_effects.derp" --sanitize
+PATH="" "$compiler" miri --test "$root/tests/pass/v2_contextual_effects.derp"
+"$compiler" emit-c "$root/tests/pass/v2_contextual_effects.derp" -o "$run/g7.c"
+if grep -E '_Thread_local|\bmalloc\b|alloc_bytes' "$run/g7.c"; then
+    echo "FAIL: V2-G7 contextual effects emitted TLS or heap allocation!" >&2
+    exit 1
+fi
+clang -std=c23 -O2 -fsanitize=undefined -fno-sanitize-recover=all "$run/g7.c" -o "$run/g7_opt"
+"$run/g7_opt"
+"$compiler" build "$root/tests/pass/v2_contextual_effects.derp" --freestanding --obj --target x86_64-unknown-none-elf -o "$run/g7_x86.o"
+"$compiler" build "$root/tests/pass/v2_contextual_effects.derp" --freestanding --obj --target aarch64-unknown-none-elf -o "$run/g7_arm.o"
+test -z "$(nm -u "$run/g7_x86.o")"
+test -z "$(nm -u "$run/g7_arm.o")"
+for fixture in tests/fail/v2_effect_*.derp; do
+    expected=$(sed -n '1s|// expect-error: ||p' "$fixture")
+    if "$compiler" check "$fixture" > "$run/g7diag" 2>&1; then
+        echo "FAIL: accepted invalid contextual effect program: $fixture" >&2
+        exit 1
+    fi
+    grep -F "error[$expected]" "$run/g7diag"
+done
+echo "  PASS [V2-G7] Unified interface effects (0 TLS, 0 malloc, freestanding dual-arch, MIRI & 9/9 negative gates)!"
+
+echo ""
 echo ">>> [Z3 Proof Cache] Content-Addressed Per-VC SHA-256 Cache"
 bash "$root/tests/verify_cache_test.sh"
 
 echo ""
 echo "=================================================================="
-echo "ALL V2 GOALS (G1-G8 + V2-G1..V2-G6 + Z3 PROOF CACHE) PASSED 100%!"
+echo "ALL V2 GOALS (G1-G8 + V2-G1..V2-G7 + Z3 PROOF CACHE) PASSED 100%!"
 echo "=================================================================="

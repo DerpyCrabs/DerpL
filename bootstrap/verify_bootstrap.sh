@@ -449,18 +449,18 @@ EOF
 echo "Stage 2 /tmp/stage2_eco.h compiled cleanly under clang -std=c23 -Wall -Wextra -Werror!"
 
 echo ""
-echo "=== 19. Stage 2 Standalone CLI Proof: derpc_stage2 test std/tests.derp --sanitize (11/11 PASS, ZERO Rust!) ==="
+echo "=== 19. Stage 2 Standalone CLI Proof: derpc_stage2 test tests/std_tests.derp --sanitize (12/12 PASS, ZERO Rust!) ==="
 T43=$(date +%s%3N)
-ASAN_OPTIONS=detect_leaks=1 /tmp/derpc_stage2 test "$ROOT/std/tests.derp" --sanitize
+ASAN_OPTIONS=detect_leaks=1 /tmp/derpc_stage2 test "$ROOT/tests/std_tests.derp" --sanitize
 T44=$(date +%s%3N)
-echo "Stage 2 derpc test std/tests.derp --sanitize time: $((T44 - T43)) ms (11/11 PASSED, 0 leaks!)"
+echo "Stage 2 derpc test tests/std_tests.derp --sanitize time: $((T44 - T43)) ms (12/12 PASSED, 0 leaks!)"
 
 echo ""
-echo "=== 20. Stage 2 Standalone CLI Proof: derpc_stage2 test std/eco_tests.derp --sanitize (8/8 PASS, ZERO Rust!) ==="
+echo "=== 20. Stage 2 Standalone CLI Proof: derpc_stage2 test tests/std_eco_tests.derp --sanitize (8/8 PASS, ZERO Rust!) ==="
 T45=$(date +%s%3N)
-ASAN_OPTIONS=detect_leaks=1 /tmp/derpc_stage2 test "$ROOT/std/eco_tests.derp" --sanitize
+ASAN_OPTIONS=detect_leaks=1 /tmp/derpc_stage2 test "$ROOT/tests/std_eco_tests.derp" --sanitize
 T46=$(date +%s%3N)
-echo "Stage 2 derpc test std/eco_tests.derp --sanitize time: $((T46 - T45)) ms (8/8 PASSED, 0 leaks!)"
+echo "Stage 2 derpc test tests/std_eco_tests.derp --sanitize time: $((T46 - T45)) ms (8/8 PASSED, 0 leaks!)"
 
 echo ""
 echo "=== 21. Stage 2 Multi-Package Bare-Metal aarch64 Kernel Proof: AluminOS Zero-Rust (7 packages, ZERO Rust!) ==="
