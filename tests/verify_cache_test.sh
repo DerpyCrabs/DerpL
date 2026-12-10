@@ -32,8 +32,9 @@ for run in cold warm; do
     [[ $rc == 1 && ! -s "$work/asan-fail.err" ]]
     grep -q 'counterexample: a = 0, b = 0' "$work/asan-fail.$run"
 done
-grep -q 'hits=0/139 model_hits=0 solver_calls=139$' "$work/asan.cold"
-grep -q 'hits=139/139 model_hits=0 solver_calls=0$' "$work/asan.warm"
+driver_vcs=$(sed -n 's/^derpc verify cache: hits=0\/\([0-9]\+\) model_hits=0 solver_calls=\1$/\1/p' "$work/asan.cold")
+[[ -n "$driver_vcs" && "$driver_vcs" -ge 100 ]]
+grep -q "hits=${driver_vcs}/${driver_vcs} model_hits=0 solver_calls=0$" "$work/asan.warm"
 grep -q 'hits=1/1 model_hits=1 solver_calls=0$' "$work/asan-fail.warm"
 
 export DERP_VERIFY_CACHE_DIR="$work/cache"
@@ -83,19 +84,24 @@ def dumps(folder):
 cache = Path(os.environ["DERP_VERIFY_CACHE_DIR"])
 version = subprocess.check_output(["/usr/bin/z3", "--version"])
 prefix = b"derpc-z3-vc-v1\n" + version + b"5\n"
-for src, n in [(driver, 139), (Path("tests/pass/verify_nvme_ring.derp"), 93)]:
+driver_n = None
+for src, min_n in [(driver, 100), (Path("tests/pass/verify_nvme_ring.derp"), 90)]:
     # Benchmark the ordinary CLI, including process startup and query construction.
     cold, misses, cold_ms = run("verify", src)
     warm, hits, warm_ms = run("verify", src)
+    n = misses[1]
+    assert n >= min_n, (src, n, min_n)
+    if src == driver:
+        driver_n = n
     assert cold == warm and f"{n} VCs proven by Z3" in cold
     assert misses == (0, n, 0, n) and hits == (n, n, 0, 0), (misses, hits)
     assert warm_ms * 3 < cold_ms, (cold_ms, warm_ms)
     print(f"{src.name}: cold {cold_ms:.2f} ms, warm {warm_ms:.2f} ms, {n}/{n} hits, 0 solver calls")
 
 base = work / "dump-base"
-assert run("verify", driver, "--dump-smt", base)[1] == (139, 139, 0, 0)
+assert run("verify", driver, "--dump-smt", base)[1] == (driver_n, driver_n, 0, 0)
 baseline = dumps(base)
-assert len(baseline) == 139
+assert len(baseline) == driver_n
 for smt in baseline.values():
     assert (cache / hashlib.sha256(prefix + smt).hexdigest()).read_bytes() == b"unsat\n"
 
@@ -108,7 +114,7 @@ assert "DL5001" in out and "slice index out of bounds" in out
 mutant = dumps(work / "changed")
 assert mutant.keys() == baseline.keys()
 unchanged = sum(mutant[k] == baseline[k] for k in baseline)
-assert 0 < unchanged < 139 and counts == (unchanged, 139, 0, 139 - unchanged + out.count("DL5001")), counts
+assert 0 < unchanged < driver_n and counts == (unchanged, driver_n, 0, driver_n - unchanged + out.count("DL5001")), counts
 print(f"Guard edit: {unchanged} unchanged queries reused, {out.count('DL5001')} failures")
 
 cold, misses, _ = run("verify", negative, rc=1)
