@@ -145,13 +145,14 @@ def ensure_heap_handle(src: str) -> str:
         "    return acc;\n"
         "}\n"
     )
-    src = src.replace("fn main() -> i32 {", helper + "\nfn main() -> i32 can(Alloc) {", 1)
-    src = src.replace("fn main() -> i32 can(Alloc) {", helper + "\nfn main() -> i32 can(Alloc) {", 1)
-    # Deduplicate if both replaced (only first matches if not can(Alloc))
-    if src.count("linear struct HeapHandle") > 1:
-        # Undo double insert cleanly
-        idx = src.find(helper)
-        src = src[:idx] + src[idx + len(helper) :]
+    if "fn main() -> i32 can(Alloc, Block) {" in src:
+        src = src.replace("fn main() -> i32 can(Alloc, Block) {", helper + "\nfn main() -> i32 can(Alloc, Block) {", 1)
+    elif "fn main() -> i32 can(Block) {" in src:
+        src = src.replace("fn main() -> i32 can(Block) {", helper + "\nfn main() -> i32 can(Alloc, Block) {", 1)
+    elif "fn main() -> i32 can(Alloc) {" in src:
+        src = src.replace("fn main() -> i32 can(Alloc) {", helper + "\nfn main() -> i32 can(Alloc, Block) {", 1)
+    else:
+        src = src.replace("fn main() -> i32 {", helper + "\nfn main() -> i32 can(Alloc, Block) {", 1)
     return src
 
 

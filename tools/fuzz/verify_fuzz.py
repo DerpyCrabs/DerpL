@@ -102,7 +102,7 @@ pub fn checked_u64_op(a: u64, b: u64, sh: u32) -> u64
     return ((a / b) << sh) ^ (a % b);
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var h: u64 = 0xcbf29ce484222325u64;
     h = mix(h, checked_u64_op(0u64, 1u64, 0u32));
     h = mix(h, checked_u64_op(1u64, 1u64, 63u32));
@@ -129,7 +129,7 @@ pub fn checked_i64_op(a: i64, b: i64, sh: u32) -> i64
     return (q >> sh) +% r;
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var h: u64 = 0xcbf29ce484222325u64;
     h = mix(h, checked_i64_op(0i64, 1i64, 0u32) as u64);
     h = mix(h, checked_i64_op(1i64, -1i64, 63u32) as u64);
@@ -155,7 +155,7 @@ pub fn bounded_avg(a: u32, b: u32) -> u32
     return (a + b) / 2u32;
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var h: u64 = 0xcbf29ce484222325u64;
     h = mix(h, bounded_avg(0u32, 1u32) as u64);
     h = mix(h, bounded_avg({lim}u32, {lim}u32) as u64);
@@ -199,7 +199,7 @@ pub fn verified_mut_scale(inout s: MutSlice[u32], k: u32) {{
     }}
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var data: [u32; {n}] = [{elems}];
     var h: u64 = 0xcbf29ce484222325u64;
     let empty_s = data[0usize..0usize];
@@ -238,7 +238,7 @@ pub fn safe_endian_pack(v: u32, idx: usize) -> u64
     return mix(mix(b0, r0), r1);
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var h: u64 = 0xcbf29ce484222325u64;
     h = mix(h, safe_endian_pack(0u32, 0usize));
     h = mix(h, safe_endian_pack(u32.MAX, 7usize));
@@ -280,7 +280,7 @@ pub fn safe_ref_alias_and_fp(next_idx: usize, d: u32) -> u32
     return fp(elem, d);
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var h: u64 = 0xcbf29ce484222325u64;
     h = mix(h, safe_ref_alias_and_fp(0usize, 1u32) as u64);
     h = mix(h, safe_ref_alias_and_fp({n - 1}usize, u32.MAX) as u64);
@@ -312,7 +312,7 @@ pub fn oob_via_mut_slice_alias(val: u32) -> u32
     return arr[arr[{slot}usize] as usize];
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var h: u64 = 0xcbf29ce484222325u64;
     h = mix(h, oob_via_mut_slice_alias({bad1}u32) as u64);
     h = mix(h, oob_via_mut_slice_alias({bad2}u32) as u64);
@@ -341,7 +341,7 @@ pub fn oob_via_subslice_alias(val: u32) -> u32
     return s1[s1[{lo}usize] as usize];
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var h: u64 = 0xcbf29ce484222325u64;
     h = mix(h, oob_via_subslice_alias({bad1}u32) as u64);
     h = mix(h, oob_via_subslice_alias({bad2}u32) as u64);
@@ -368,7 +368,7 @@ pub fn oob_via_write_u32_le(val: u32) -> u8
     return buf[buf[0usize] as usize];
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var h: u64 = 0xcbf29ce484222325u64;
     h = mix(h, oob_via_write_u32_le({bad1}u32) as u64);
     h = mix(h, oob_via_write_u32_le({bad2}u32) as u64);
@@ -390,7 +390,7 @@ pub fn oob_via_write_u16_le(val: u16) -> u8
     return buf[buf[0usize] as usize];
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     var h: u64 = 0xcbf29ce484222325u64;
     h = mix(h, oob_via_write_u16_le({bad1}u16) as u64);
     h = mix(h, oob_via_write_u16_le({bad2}u16) as u64);
@@ -429,7 +429,7 @@ pub fn oob_ref_alias_loop(iters: usize, bad: usize) -> u32
     return arr[c.idx];
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     print_u64(oob_ref_alias_loop(2usize, {bad}usize) as u64);
     return 0;
 }}
@@ -453,7 +453,7 @@ pub fn oob_ref_alias_direct(bad: usize) -> u32
     return arr[c.idx];
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     print_u64(oob_ref_alias_direct({bad}usize) as u64);
     return 0;
 }}
@@ -475,7 +475,7 @@ pub fn call_priv_fp(a: u64, b: u64) -> u64 {{
     return fp(a, b);
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     print_u64(call_priv_fp({rng.randint(1, 100)}u64, 0u64));
     return 0;
 }}
@@ -492,7 +492,7 @@ pub fn call_priv_shl(a: u64, sh: u32) -> u64 {{
     return fp(a, sh);
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     print_u64(call_priv_shl({rng.randint(1, 100)}u64, 64u32));
     return 0;
 }}
@@ -512,7 +512,7 @@ pub fn bad_signed_div(a: i64, b: i64) -> i64
     return a / b;
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     print_u64(bad_signed_div(i64.MIN, -1i64) as u64);
     return 0;
 }}
@@ -533,7 +533,7 @@ pub fn bad_loop_oob(s: Slice[u32]) -> u64 {{
     return acc;
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     let a: [u32; 4] = [1u32, 2u32, 3u32, 4u32];
     print_u64(bad_loop_oob(as_slice(a)));
     return 0;
@@ -550,7 +550,7 @@ pub fn bad_shift(x: u64, sh: u32) -> u64
     return x << sh;
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     print_u64(bad_shift(1u64, 64u32));
     return 0;
 }}
@@ -563,7 +563,7 @@ pub fn bad_div0(a: u64, b: u64) -> u64 {{
     return a / b;
 }}
 
-fn main() -> i32 {{
+fn main() -> i32 can(Block) {{
     print_u64(bad_div0({rng.randint(1, 50)}u64, 0u64));
     return 0;
 }}

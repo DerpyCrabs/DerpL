@@ -202,13 +202,13 @@ class DerpGenerator:
                     "saturating_add",
                     "saturating_sub",
                     "saturating_mul",
-                    "popcount",
-                    "ctz",
-                    "clz",
+                    "count_ones",
+                    "trailing_zeros",
+                    "leading_zeros",
                 ]
             )
             a = self.gen_int_expr(ty, vars_of_ty, depth - 1)
-            if sub in ("popcount", "ctz", "clz"):
+            if sub in ("count_ones", "trailing_zeros", "leading_zeros"):
                 if bits >= 32:
                     return f"(({a}).{sub}() as {ty})"
                 return f"(({a}).{sub}() as {ty})"
@@ -630,9 +630,9 @@ class DerpGenerator:
         self.emit("    errdefer { trace = mix(trace, 0x2222u64); }")
         self.emit("    var tok = make_tok(trace ^ 0x33u64, x);")
         self.emit("    errdefer { trace = mix(trace, consume_tok(move tok)); }")
-        self.emit("    ensure(fail_mode != 1u32, TopErr.GuardFail(trace));")
-        self.emit("    let a = try sub_step(x, fail_mode == 2u32) map map_sub_err;")
-        self.emit("    let b = try sub_step(x +% 7i64, fail_mode == 3u32) else |e| return Err(TopErr.Wrapped(e));")
+        self.emit("    if fail_mode == 1u32 { return Err(TopErr.GuardFail(trace)); }")
+        self.emit("    let a = match sub_step(x, fail_mode == 2u32) { Ok(v) => v, Err(e) => return Err(map_sub_err(e)) };")
+        self.emit("    let b = match sub_step(x +% 7i64, fail_mode == 3u32) { Ok(v) => v, Err(e) => return Err(TopErr.Wrapped(e)) };")
         self.emit("    defer { trace = mix(trace, 0x4444u64); }")
         self.emit("    let c = consume_tok(move tok);")
         self.emit("    return Ok(mix(mix(a, b), c));")
@@ -758,7 +758,7 @@ class DerpGenerator:
         self.emit_recursive_cfg_kernel(use_heap_linear)
 
         # Main orchestrating all subsystems and printing final FNV-1a checksum
-        can_clause = " can(Alloc)" if use_heap_linear else ""
+        can_clause = " can(Alloc, Block)" if use_heap_linear else " can(Block)"
         self.emit(f"fn main() -> i32{can_clause} {{")
         init_h = rng.randrange(1, 1 << 64)
         self.emit(f"    var h: u64 = {init_h}u64;")
