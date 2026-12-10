@@ -239,6 +239,43 @@ Our empirical audit of G8 (`mmio_block` + `@wire`) and the real projects proved 
 
 ---
 
+## V2-G7 — Contextual User Effects (`effect` + `with`) & Composable DI Layers
+
+### Motivation & Orthogonality Design
+- For backend services (`derp-media-server`, `DerpEcosystem`, `DerpMessenger`), the #1 reason AI writes fewer bugs in Effect-TS is its explicit, swappable dependency channel (`R`) — every function states what services it needs (`Clock`, `Db`, `Storage`, `Logger`), tests swap in deterministic fake implementations with zero mocking hacks, and the compiler refuses to run `main()` if any transitive dependency is missing.
+- **Strict Orthogonality (zero redundant mechanisms, zero continuations, zero heap overhead):**
+  - `effect Name { fn op(self, ...) -> ...; fn mut_op(inout self, ...) -> ...; }` is an **effect interface** — implemented by ordinary concrete structs via the existing `impl Name for ConcreteType { ... }`!
+  - Functions declare user-effect requirements inside the **existing `can(...)` clause** (e.g. `can(Alloc, Clock, MediaRepo)`), unifying built-in capabilities (`Alloc`/`Block`/`Mmio`) and user effects in one syntax, with automatic propagation through second-class closure polymorphism `can(E)`!
+  - Calls inside a scope with `can(Clock)` invoke the active handler directly via `Clock.now_ms(...)` / `MediaRepo.save(...)`.
+  - `with Clock = SystemClock {}, MediaRepo = inout sqlite_repo { ... }` binds handlers lexically on the stack (holding `SharedBorrow` or `MutBorrow` in MIR!), discharges those effects from the enclosed block's `can(...)` requirement, supports nested shadowing (`with Clock = FakeClock { ... } { ... }`), and checks that handler methods' own `can(...)` requirements are satisfied by the enclosing scope!
+  - Lowers in C23 to implicit stack fat-pointer parameters `{ void* env; const VTable* vtbl; }` (identical to `dyn Interface` — **0 heap allocations, 0 thread-local globals, 0 continuations, 100% freestanding dual-arch & `derpc miri` & `derpc verify` compatible**).
+  - On top of `effect` + `with`, `std/layer.derp` (or `comptime` wiring) provides Effect-TS-style composable service layers for swapping prod vs test dependency graphs cleanly.
+
+### Anti-Cheating Rules
+- Handlers MUST NOT use global/thread-local mutable state (`_Thread_local` / `static` globals) in emitted C23 — they MUST pass explicitly down the stack so nested `with` shadowing, recursion, and multi-thread `TaskScope` workers remain 100% isolated and race-free!
+- Zero heap allocation (`malloc`/`alloc_bytes`) for `with` handler binding or effect dispatch in generated C23.
+- Calling `Clock.now_ms()` without `can(Clock)` or an enclosing `with Clock = ...` MUST fail `derpc check` with `DL4001`.
+- Mutating a local `repo` inside a `with MediaRepo = inout repo { ... }` block MUST fail MIR borrow checking with `DL3002`.
+
+### Acceptance Gates
+- [ ] Positive test `tests/pass/v2_contextual_effects.derp` passes under `--sanitize`, Clang/GCC `-O2 -fsanitize=undefined`, `PATH="" derpc miri --test`, and freestanding dual-arch (`x86_64` + `aarch64`, `nm -u` clean, 0 `_Thread_local` / `malloc`):
+  - Realistic `derp-media-server`-style service (`Clock` + mutable `MediaRepo` + `Logger`) run with BOTH a prod-style handler and a deterministic fake test handler via `with`,
+  - Multi-hop transitive propagation across 3+ functions with zero manual parameter plumbing,
+  - Nested `with` shadowing (inner `Clock` overrides outer `Clock`, outer restored on scope exit),
+  - Effect-polymorphic higher-order closure (`fn run(f: scoped fn() -> u64 can(E)) -> u64 can(E)`) propagating user `effect`s cleanly,
+  - Handler whose own implementation requires another effect (`impl MediaRepo for AuditedRepo` needing `can(Clock, Logger)`),
+  - Composable `comptime`/layer test wiring multiple effects cleanly.
+- [ ] ≥ 6 negative compile-fail tests (`tests/fail/v2_effect_*.derp`):
+  - Calling `Clock.now_ms()` without `can(Clock)` or `with` → `DL4001`,
+  - Calling a `can(Clock)` function from `main()` without providing `with Clock = ...` → `DL4001`,
+  - Mutating `repo` while `with MediaRepo = inout repo { ... }` is live → `DL3002`,
+  - Passing immutable `let repo` to a handler with `inout self` method → `DL3003`,
+  - Passing a type that does not implement `effect Clock` to `with Clock = ...` → `DL2009` / `DL2002`,
+  - Handler method requiring `can(Alloc)` bound in a pure function lacking `can(Alloc)` → `DL4001`.
+- [ ] Stage 2 ↔ Stage 3 byte-identical fixed-point + ASan/LSan 0 leaks.
+
+---
+
 ## Execution Order & Final Verification Checklist (`scripts/verify_v2.sh`)
 
 Each goal **V2-G1..V2-G6** may be developed independently in an isolated git worktree branch and verified locally on its own gates before integration into `master` and the final combined `scripts/verify_v2.sh` run.
