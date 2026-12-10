@@ -7,15 +7,15 @@ const os = require('os');
 const path = require('path');
 
 /**
- * Resolve the path to the `derpc` binary from settings or PATH.
+ * Resolve the path to the `derp` binary from settings or PATH.
  */
 function resolveDerpcPath() {
     const cfg = vscode.workspace.getConfiguration('derplang');
-    const configured = (cfg.get('derpcPath') || '').trim();
+    const configured = (cfg.get('derpPath') || '').trim();
     if (configured && fs.existsSync(configured)) {
         return configured;
     }
-    return 'derpc';
+    return 'derp';
 }
 
 function buildDerpcEnv() {
@@ -29,7 +29,7 @@ function buildDerpcEnv() {
 }
 
 /**
- * Zero-dependency stdio JSON-RPC 2.0 LSP client for `derpc lsp`.
+ * Zero-dependency stdio JSON-RPC 2.0 LSP client for `derp lsp`.
  */
 class DerpLspClient {
     constructor(output, diagnostics, statusBar) {
@@ -45,7 +45,7 @@ class DerpLspClient {
     }
 
     log(msg) {
-        this.output.appendLine(`[derpc-lsp] ${msg}`);
+        this.output.appendLine(`[derp-lsp] ${msg}`);
     }
 
     trace(direction, payload) {
@@ -88,7 +88,7 @@ class DerpLspClient {
             this.log(`exited (code=${code}, signal=${signal})`);
             this.ready = false;
             this.proc = null;
-            this._rejectAll(new Error(`derpc lsp exited (${code})`));
+            this._rejectAll(new Error(`derp lsp exited (${code})`));
             if (!this.stopping) {
                 this.statusBar.text = '$(warning) DerpLang LSP stopped';
             }
@@ -111,7 +111,7 @@ class DerpLspClient {
             });
             this.sendNotification('initialized', {});
             this.ready = true;
-            const name = res && res.serverInfo ? `${res.serverInfo.name} ${res.serverInfo.version || ''}`.trim() : 'derpc-lsp';
+            const name = res && res.serverInfo ? `${res.serverInfo.name} ${res.serverInfo.version || ''}`.trim() : 'derp-lsp';
             this.log(`Initialized (${name})`);
             this.statusBar.text = '$(check) DerpLang';
             this.statusBar.tooltip = `DerpLang LSP active (${name}) — click to restart`;
@@ -172,7 +172,7 @@ class DerpLspClient {
     sendRequest(method, params) {
         return new Promise((resolve, reject) => {
             if (!this.proc) {
-                reject(new Error('derpc lsp is not running'));
+                reject(new Error('derp lsp is not running'));
                 return;
             }
             const id = this.nextId++;
@@ -254,7 +254,7 @@ class DerpLspClient {
             else if (d.severity === 3) sev = vscode.DiagnosticSeverity.Information;
             else if (d.severity === 4) sev = vscode.DiagnosticSeverity.Hint;
             const diag = new vscode.Diagnostic(range, d.message || 'DerpLang error', sev);
-            diag.source = d.source || 'derpc';
+            diag.source = d.source || 'derp';
             return diag;
         });
         this.diagnostics.set(uri, diags);
@@ -348,7 +348,7 @@ class DerpLspClient {
 }
 
 /**
- * Format a DerpLang document via `derpc fmt <tmpfile>`.
+ * Format a DerpLang document via `derp fmt <tmpfile>`.
  */
 function formatWithDerpc(text, output) {
     return new Promise((resolve, reject) => {
@@ -369,7 +369,7 @@ function formatWithDerpc(text, output) {
                 (err, stdout, stderr) => {
                     fs.unlink(tmpFile, () => {});
                     if (err) {
-                        output.appendLine(`[derpc-fmt] error: ${stderr || err.message}`);
+                        output.appendLine(`[derp-fmt] error: ${stderr || err.message}`);
                         reject(err);
                         return;
                     }
@@ -419,7 +419,7 @@ async function activate(context) {
         }),
     );
 
-    // Hover & Go-to-Definition providers backed by `derpc lsp`
+    // Hover & Go-to-Definition providers backed by `derp lsp`
     const selector = { scheme: 'file', language: 'derp' };
     context.subscriptions.push(
         vscode.languages.registerHoverProvider(selector, {
@@ -434,7 +434,7 @@ async function activate(context) {
         }),
     );
 
-    // Formatting provider backed by `derpc fmt`
+    // Formatting provider backed by `derp fmt`
     context.subscriptions.push(
         vscode.languages.registerDocumentFormattingEditProvider(
             [{ language: 'derp' }],

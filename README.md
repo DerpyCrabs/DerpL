@@ -25,9 +25,9 @@ DerpLang is a clean, fast-compiling systems programming language for OS kernels,
 ## Quick Start
 
 ```sh
-# Build the self-hosted compiler and native parallel test runner
-DERP_STD_DIR=std bin/derpc build --release bootstrap/main.derp -o bin/derpc
-DERP_STD_DIR=std bin/derpc build --release tools/test_runner.derp -o bin/derp-test
+# Build the self-hosted CLI toolchain and native parallel test runner
+bin/derp build --release bootstrap/main.derp -o bin/derp
+bin/derp build --release tools/test_runner.derp -o bin/derp-test
 
 # Run fast suite (std, pass, fail, miri, Z3 verify, libs — no fuzzing)
 bin/derp-test
@@ -39,8 +39,8 @@ bin/derp-test --bootstrap    # Self-hosting fixed-point verification
 bin/derp-test --fuzz         # Explicit fuzzing (never run by default)
 
 # Local package repository (~/.derp/packages or $DERP_PKG_HOME)
-bin/derpc pkg install libs/sqlite
-bin/derpc pkg list
+bin/derp pkg install libs/sqlite
+bin/derp pkg list
 ```
 
 See [SPEC.md](SPEC.md) for the language specification and [ARCHITECTURE.md](ARCHITECTURE.md) for compiler invariants.

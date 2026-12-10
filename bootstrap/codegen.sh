@@ -12,7 +12,7 @@ cd -P -- "$package"
 root=$PWD
 script= inputs=() outputs=()
 declare -A paths=()
-die() { echo "[derpc codegen] $*" >&2; exit 1; }
+die() { echo "[derp codegen] $*" >&2; exit 1; }
 check_path() {
     local path=$1
     case "/$path/" in *//*|*/../*|*/./*) die "invalid package path $path" ;; esac
@@ -55,9 +55,9 @@ stamp="$cache/$rule.sha256"
 if [[ -f $stamp && $(<"$stamp") == "$digest" ]]; then
     hit=true
     for out in "${outputs[@]}"; do [[ -f $out ]] || hit=false; done
-    if "$hit"; then echo '[derpc codegen] HIT'; exit 0; fi
+    if "$hit"; then echo '[derp codegen] HIT'; exit 0; fi
 fi
-echo '[derpc codegen] MISS'
+echo '[derp codegen] MISS'
 stage=$(mktemp -d "$cache/work.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/work" "$stage/build"
@@ -77,9 +77,9 @@ sandbox=(bwrap --die-with-parent --new-session --unshare-all --clearenv --setenv
     --setenv LC_ALL C --setenv TZ UTC --setenv SOURCE_DATE_EPOCH 0
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib
     --symlink usr/lib64 /lib64 --tmpfs /tmp --dev /dev --proc /proc)
-"${sandbox[@]}" --ro-bind "$compiler" /derpc --ro-bind "$stdlib" /std \
+"${sandbox[@]}" --ro-bind "$compiler" /derp --ro-bind "$stdlib" /std \
     --setenv DERP_STD_DIR /std --ro-bind "$stage/work" /source \
-    --bind "$stage/build" /build --chdir /build /derpc build "/source/$script" -o /build/gen
+    --bind "$stage/build" /build --chdir /build /derp build "/source/$script" -o /build/gen
 "${sandbox[@]}" --ro-bind "$stage/build/gen" /generator --bind "$stage/work" /work --chdir /work /generator
 for out in "${outputs[@]}"; do
     check_path "$out"
