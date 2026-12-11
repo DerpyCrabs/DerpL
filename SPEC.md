@@ -305,7 +305,7 @@ Key `std` modules include:
 - `std.vec` — `Vec[T]`, `Box[linear T]`, and `LinearVec[linear T]` for heap-owning linear values.
 - `std.arena` — fixed `Arena[T, N]` and generational `SlotMap[T]` with `TypedHandle[T]`.
 - `std.map` — `U64Map` and string-keyed `StrMap[V]`.
-- `std.hw` — `PhysAddr`, `VirtAddr`, `DmaAddr`, `UserPtr[T]`, `MmioRo`/`MmioWo`/`MmioRw`/`MmioW1c`/`MmioMaskedHi16`, `NonZeroU*`, `AlignedU64[N]`.
+- `std.hw` — `PhysAddr`, `VirtAddr`, `DmaAddr`, `UserPtr[T]`, `MmioRo`/`MmioWo`/`MmioRw`/`MmioW1c`/`MmioMaskedHi16`, plus contract-carrying refined types: `NonZeroU*`, `BoundedU*[MAX]`, `AlignedU*[N]`/`AlignedUsize[N]`, `Index[N]` (`self < N`), `Capacity[N]` (`self <= N`), and `NonEmptyArray[T, N]` (`static_assert(N > 0)`). Constructors return `Option` with `ensures` contracts, so `derp verify` can use the refinement at call sites and `--verify-elide-checks` can drop bounds checks proven redundant (e.g. `Index[N]` used as a slice index).
 - `std.sync` — `SpinLock`, `Cell[T]`, `SpinMutex[T]`, `Mutex[T]`, `IrqLock[T]`, `RwLock[T]` (with `@scoped_guard` guards), `IrqGuard`, `CpuPin`, `AtomicCounter`, `SpscRing[T, N]`, `WaitSignal`, and `poll_until_attempts`.
 
 ---
