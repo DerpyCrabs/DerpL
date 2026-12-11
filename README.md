@@ -48,9 +48,10 @@ bin/derp-fuzz --inproc 200000           # ~23k cases/s ASan+UBSan+LSan std/ + li
 bin/derp-fuzz --tooling 400 --jobs 16   # Native parallel ASan fmt/lsp/check crash fuzzer
 bin/derp-fuzz --hours 8 --jobs 16       # Full overnight multi-engine campaign (or --forever)
 
-# One-command remote campaign over ssh: sync, rebuild, install packages, launch
-tools/fuzz/remote_campaign.sh --hosts "spark-1 spark-2 spark-3"
-tools/fuzz/remote_campaign.sh --collect target/fuzz-campaign-1h-<timestamp> --hosts "spark-1 spark-2 spark-3"
+# One-command campaign over local and/or ssh hosts: sync, rebuild, launch
+tools/fuzz/campaign.sh --local
+tools/fuzz/campaign.sh --hosts "local spark-1 spark-2 spark-3"
+tools/fuzz/campaign.sh --collect target/fuzz-campaign-1h-<timestamp> --hosts "spark-1 spark-2 spark-3"
 
 # Local package repository (~/.derp/packages or $DERP_PKG_HOME)
 bin/derp pkg install libs/sqlite

@@ -1,26 +1,29 @@
 #!/usr/bin/env bash
-# One-command remote fuzz campaign for any fleet of ssh hosts.
+# One-command fuzz campaign for local and remote hosts.
 #
-# Syncs the local DerpLang sources to every host, rebuilds the self-hosted
-# compiler (two-stage, to avoid bootstrap ordering issues), reinstalls the
-# system-library packages, builds bin/derp-fuzz, smoke-tests it, and launches
-# the 6-engine campaign. Launch is detached by default; use --wait to block
-# until the reports are ready. Rebuilds are skipped when the remote
+# Runs the 6-engine campaign on every host in --hosts (or $DERP_FUZZ_HOSTS).
+# A host named `local`, `localhost`, `this` or `.` runs in this checkout; any
+# other name is reached over ssh. Sources are synced, the self-hosted compiler
+# is rebuilt (two-stage), packages reinstalled, and bin/derp-fuzz built and
+# smoke-tested. Launch is detached by default; use --wait to block until the
+# reports are ready. Rebuilds are skipped when the workspace's
 # .spark-build-rev matches the local git revision, so repeat launches are fast.
 #
 # Usage:
-#   tools/fuzz/remote_campaign.sh --hosts "spark-1 spark-2 spark-3"
-#   DERP_FUZZ_HOSTS="spark-1 spark-2 spark-3" tools/fuzz/remote_campaign.sh
-#   tools/fuzz/remote_campaign.sh --hosts "box-a box-b" --hours 2 --jobs 16
-#   tools/fuzz/remote_campaign.sh --collect target/fuzz-campaign-1h-20261211 --hosts "spark-1 spark-2 spark-3"
+#   tools/fuzz/campaign.sh --hosts "local spark-1 spark-2 spark-3"
+#   tools/fuzz/campaign.sh --local --hours 2
+#   DERP_FUZZ_HOSTS="spark-1 spark-2 spark-3" tools/fuzz/campaign.sh
+#   tools/fuzz/campaign.sh --hosts "box-a box-b" --hours 2 --jobs 16
+#   tools/fuzz/campaign.sh --collect target/fuzz-campaign-1h-20261211 --hosts "spark-1 spark-2 spark-3"
 #
 # Options:
 #   --hours H        Campaign duration in hours (default: 1)
 #   --jobs N         Worker count per host (default: 18)
-#   --hosts "..."    Space-separated ssh hosts (default: $DERP_FUZZ_HOSTS or spark-1 spark-2 spark-3)
-#   --remote-dir D   Workspace on each host, relative to $HOME or absolute (default: derplang-fuzz)
+#   --hosts "..."    Space-separated hosts (default: $DERP_FUZZ_HOSTS or spark-1 spark-2 spark-3)
+#   --local          Run only on this checkout (equivalent to --hosts local)
+#   --remote-dir D   Workspace on ssh hosts, relative to $HOME or absolute (default: derplang-fuzz)
 #   --seed-base S    Starting seed (default: 100000)
-#   --report-dir D   Remote report directory (default: target/fuzz-campaign-Hh-<ts>)
+#   --report-dir D   Report directory (default: target/fuzz-campaign-Hh-<ts>)
 #   --wait           Wait for reports instead of returning after launch
 #   --rebuild        Force a compiler/package/fuzzer rebuild
 #   --no-sync        Skip rsync
@@ -52,8 +55,15 @@ usage() {
 }
 
 die() {
-    echo "remote_campaign: $*" >&2
+    echo "campaign: $*" >&2
     exit 1
+}
+
+is_local() {
+    case "$1" in
+        local|localhost|this|.) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 while [[ $# -gt 0 ]]; do
@@ -61,6 +71,7 @@ while [[ $# -gt 0 ]]; do
         --hours)        HOURS="$2"; shift 2 ;;
         --jobs)         JOBS="$2"; shift 2 ;;
         --hosts)        read -r -a HOSTS <<< "$2"; shift 2 ;;
+        --local)        HOSTS=(local); shift ;;
         --remote-dir)   REMOTE_DIR="$2"; shift 2 ;;
         --seed-base)    SEED_BASE="$2"; shift 2 ;;
         --report-dir)   RUN_DIR="$2"; shift 2 ;;
@@ -97,18 +108,33 @@ if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; th
 fi
 
 preflight() {
-    command -v rsync >/dev/null 2>&1 || die "rsync is not installed locally"
-    local h
+    local h need_rsync=0
     for h in "${HOSTS[@]}"; do
-        ssh -n -o BatchMode=yes -o ConnectTimeout=8 "$h" true \
-            || die "ssh $h failed (check ~/.ssh/config and keys)"
+        if is_local "$h"; then
+            if [[ $BUILD -eq 1 ]]; then
+                [[ -x "$ROOT/bin/derp" ]] || die "local bin/derp missing; build it first"
+            else
+                [[ -x "$ROOT/bin/derp-fuzz" ]] || die "local bin/derp-fuzz missing; build it first"
+            fi
+        else
+            need_rsync=1
+            ssh -n -o BatchMode=yes -o ConnectTimeout=8 "$h" true \
+                || die "ssh $h failed (check ~/.ssh/config and keys)"
+        fi
     done
+    if [[ $need_rsync -eq 1 ]]; then
+        command -v rsync >/dev/null 2>&1 || die "rsync is not installed locally"
+    fi
 }
 
 sync_sources() {
     local h d stamp
     stamp=$(date +%Y%m%d-%H%M%S)
     for h in "${HOSTS[@]}"; do
+        if is_local "$h"; then
+            echo "[sync] $h: local checkout, skipped"
+            continue
+        fi
         echo "[sync] $h"
         ssh -n -o BatchMode=yes "$h" \
             "$REMOTE_CD && tar czf ~/derplang-fuzz-src-backup-$stamp.tgz bootstrap std libs tools tests SPEC.md README.md ARCHITECTURE.md" \
@@ -121,9 +147,10 @@ sync_sources() {
 }
 
 build_host() {
-    local h=$1
+    local h=$1 script
     echo "[build] $h"
-    ssh -n -o BatchMode=yes "$h" "$REMOTE_CD && REV='$REV' FORCE='$FORCE_BUILD' bash -s" <<'REMOTE'
+    script=$(mktemp)
+    cat > "$script" <<'REMOTE'
 set -e
 if [ "$FORCE" != "1" ] && [ "$(cat .spark-build-rev 2>/dev/null || true)" = "$REV" ] \
     && [ -x bin/derp ] && [ -x bin/derp-fuzz ]; then
@@ -148,6 +175,13 @@ rm -rf "$tmp"
 bin/derp build --release tools/fuzz/derp.toml -o bin/derp-fuzz
 echo "$REV" > .spark-build-rev
 REMOTE
+    if is_local "$h"; then
+        ( cd "$ROOT" && REV="$REV" FORCE="$FORCE_BUILD" bash "$script" )
+    else
+        ssh -n -o BatchMode=yes "$h" \
+            "$REMOTE_CD && REV='$REV' FORCE='$FORCE_BUILD' bash -s" < "$script"
+    fi
+    rm -f "$script"
 }
 
 build_all() {
@@ -160,9 +194,14 @@ build_all() {
 smoke_host() {
     local h=$1 out
     echo "[smoke] $h"
-    out=$(ssh -n -o BatchMode=yes "$h" \
-        "$REMOTE_CD && bin/derp-fuzz --inproc 2000 2>&1") \
-        || die "in-process smoke test failed on $h"
+    if is_local "$h"; then
+        out=$( cd "$ROOT" && bin/derp-fuzz --inproc 2000 2>&1 ) \
+            || die "in-process smoke test failed on $h"
+    else
+        out=$(ssh -n -o BatchMode=yes "$h" \
+            "$REMOTE_CD && bin/derp-fuzz --inproc 2000 2>&1") \
+            || die "in-process smoke test failed on $h"
+    fi
     printf '%s\n' "$out" | tail -1
 }
 
@@ -175,6 +214,22 @@ smoke_all() {
 
 launch_host() {
     local h=$1 jobs=$2
+    if is_local "$h"; then
+        if pgrep -x derp-fuzz >/dev/null; then
+            echo "[launch] $h: campaign already running, skipping"
+            return 0
+        fi
+        echo "[launch] $h (jobs=$jobs)"
+        # setsid -f forks into a new session; redirecting the whole command's
+        # stdio lets the launcher return immediately.
+        ( cd "$ROOT" && mkdir -p "$RUN_DIR" && \
+          setsid -f bin/derp-fuzz --hours "$HOURS" --jobs "$jobs" \
+              --seed-base "$SEED_BASE" \
+              --fail-dir "$RUN_DIR/failures-$h" \
+              --report "$RUN_DIR/$h.json" \
+              > "$RUN_DIR/$h.log" 2>&1 < /dev/null )
+        return 0
+    fi
     if ssh -n -o BatchMode=yes "$h" 'pgrep -x derp-fuzz >/dev/null'; then
         echo "[launch] $h: campaign already running, skipping"
         return 0
@@ -197,7 +252,9 @@ wait_for_reports() {
     while :; do
         missing=0
         for h in "${HOSTS[@]}"; do
-            if ! ssh -n -o BatchMode=yes "$h" \
+            if is_local "$h"; then
+                [[ -f "$ROOT/$RUN_DIR/$h.json" ]] || missing=1
+            elif ! ssh -n -o BatchMode=yes "$h" \
                 "test -f $REMOTE_BASE/$RUN_DIR/$h.json" 2>/dev/null; then
                 missing=1
             fi
@@ -215,6 +272,9 @@ collect_reports() {
     local h
     mkdir -p "$RUN_DIR"
     for h in "${HOSTS[@]}"; do
+        if is_local "$h"; then
+            continue
+        fi
         rsync -az "$h:$REMOTE_BASE/$RUN_DIR/$h.json" "$RUN_DIR/" 2>/dev/null || true
         rsync -az "$h:$REMOTE_BASE/$RUN_DIR/$h.log" "$RUN_DIR/" 2>/dev/null || true
     done
@@ -261,8 +321,8 @@ if [[ $COLLECT_ONLY -eq 0 ]]; then
     if [[ $DETACH -eq 1 ]]; then
         echo
         echo "Campaign launched on: ${HOSTS[*]}"
-        echo "Reports: $REMOTE_BASE/$RUN_DIR/{<host>.json,<host>.log}"
-        echo "Collect later: tools/fuzz/remote_campaign.sh --collect $RUN_DIR --hosts \"${HOSTS[*]}\""
+        echo "Reports: $RUN_DIR (local: $ROOT/$RUN_DIR; ssh: $REMOTE_BASE/$RUN_DIR)"
+        echo "Collect later: tools/fuzz/campaign.sh --collect $RUN_DIR --hosts \"${HOSTS[*]}\""
         exit 0
     fi
     wait_for_reports
