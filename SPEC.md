@@ -81,6 +81,8 @@ struct Ring[T, const N: usize] {
 }
 ```
 
+Generic type application in expression position (`Type[args].method()`) is recognized when the type name is PascalCase or the first argument is type-like (a primitive, a generic parameter, or a PascalCase type). An all-caps type name with only const arguments is indistinguishable from `CONST[index].method()`; it is rejected with `DL2001` instead of being silently parsed as an index, so such types should use an UpperCamelCase name.
+
 Attributes use `@name` or `@name(args)`:
 - `@repr(C)`, `@packed`, `@align(N)`, and per-field `@offset(N)` (on `@repr(C)` structs; non-overlapping and aligned, `DL2007`)
 - `@extern("C")` (foreign C function, variadic `...` function, `static`, or `opaque type`; accessing/calling requires `can(Ffi)`)
