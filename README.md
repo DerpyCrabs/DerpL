@@ -30,8 +30,13 @@ bin/derp build --release bootstrap/main.derp -o bin/derp
 bin/derp build --release tools/test_runner.derp -o bin/derp-test
 bin/derp build --release tools/fuzz/derp.toml -o bin/derp-fuzz
 
-# Run fast suite (std, pass, fail, miri, Z3 verify, libs — no fuzzing)
+# Run fast suite (std, pass, fail, miri, Z3 verify — no fuzzing)
 bin/derp-test
+
+# Enable the tracked git hooks (there is no CI: these are the gate)
+tools/install_git_hooks.sh
+#   pre-commit: staged `derp check` + `derp-test --verify` + `derp-test --fast`
+#   pre-push:   `derp-test --all` (libs, examples, bootstrap fixed point)
 
 # Optional profiles
 bin/derp-test --libs         # System library wrappers (sqlite, compress, tls, http_client, postgres)
