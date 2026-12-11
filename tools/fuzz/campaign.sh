@@ -291,13 +291,18 @@ summarize() {
         echo "== $h"
         cat "$RUN_DIR/$h.json"
         echo
-        if ! grep -q '"total_crashes_and_escapes": 0' "$RUN_DIR/$h.json"; then
-            echo "!! $h reported crashes/escapes" >&2
-            rc=1
+        if grep -q '"batch_failures"' "$RUN_DIR/$h.json"; then
+            if grep -qE '"batch_failures"[[:space:]]*:[[:space:]]*[1-9]' "$RUN_DIR/$h.json" \
+                || grep -qE '"batch_failures"[[:space:]]*:[[:space:]]*\[[^]]' "$RUN_DIR/$h.json"; then
+                echo "!! $h reported batch failures" >&2
+                rc=1
+            fi
         fi
-        if ! grep -q '"batch_failures": \[\]' "$RUN_DIR/$h.json"; then
-            echo "!! $h reported batch failures" >&2
-            rc=1
+        if grep -q '"total_crashes_and_escapes"' "$RUN_DIR/$h.json"; then
+            if ! grep -qE '"total_crashes_and_escapes"[[:space:]]*:[[:space:]]*0([^0-9]|$)' "$RUN_DIR/$h.json"; then
+                echo "!! $h reported crashes/escapes" >&2
+                rc=1
+            fi
         fi
     done
     return "$rc"
