@@ -7,7 +7,6 @@ DerpLang is a self-hosted systems language for kernels, drivers and hosted appli
 - [Language specification](SPEC.md) and [compiler architecture](ARCHITECTURE.md)
 - [Self-hosted compiler and LSP](bootstrap), [standard library](std) and [system libraries](libs)
 - [Examples](examples), [regression tests](tests) and [native test runner](tools/test_runner.derp)
-- Fuzzing and mutation testing live in the separate [DerpLang-fuzzers](../DerpLang-fuzzers) repository and are not part of this gate.
 
 ## Feedback loop
 
