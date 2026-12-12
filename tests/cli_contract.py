@@ -106,6 +106,7 @@ fn identity(x: u64) -> u64 { return x; }
     match after_marker("a", "abc") { Some(s) => assert(s.len() == 2usize), None => panic("missing") }
     match after_marker("z", "abc") { None => {}, Some(_) => panic("extra") }
     assert_eq(apply(PhysAddr.new(42u64).raw(), identity), 42u64);
+    assert_eq(advance_to_end(17usize), 17usize);
 }
 """)
     subprocess.run([derp, "test", spec, "--sanitize"], check=True, timeout=30)
@@ -469,5 +470,62 @@ pub fn step() -> i32 {
     assert result.returncode and "derp-invalid-option" in result.stderr, result.stderr
     assert not list(broken.glob("*.tmp")) and not list(broken.glob("*.c"))
     assert not list(broken.glob("*.o")) and not (folder / "failed").exists()
+
+
+with tempfile.TemporaryDirectory() as work:
+    source = Path(work) / "progress.derp"
+    for branches in (1, 2, 4, 8):
+        arms = "".join(f"        if n == {i}u32 {{ continue; }}\n" for i in range(1, branches))
+        code = f"""pub fn progress(n: u32) {{
+    var left = n;
+    while left > 0u32 decreases(left) {{
+        left -= 1u32;
+{arms}    }}
+}}
+"""
+        source.write_text(code)
+        records = [json.loads(row) for row in subprocess.check_output(
+            [derp, "verify", "--json", source], timeout=15).splitlines()]
+        steps = [r for r in records if r.get("check") == "decrease"]
+        assert len(steps) == branches and all(r["status"] == "proved" for r in steps), records
+    formatted = subprocess.check_output([derp, "fmt", source], text=True)
+    assert formatted == code, formatted
+    pos = dict(line=2, character=code.splitlines()[2].index("(left)") + 1)
+    replies = lsp_replies(source, code, dict(id=3, method="textDocument/definition",
+        params=dict(textDocument=dict(uri=source.as_uri()), position=pos)))
+    definition = next(m["result"] for m in replies if m.get("id") == 3)
+    assert definition["range"]["start"]["line"] == 1, definition
+    bad = subprocess.run([derp, "verify", "--json", root / "tests/verify_fail/decreases_defer.derp"],
+                         capture_output=True, timeout=15)
+    step, = [r for r in map(json.loads, bad.stdout.splitlines()) if r.get("check") == "decrease"]
+    assert bad.returncode == 1 and step["line"] == 7 and step["measure_line"] == 4, step
+    assert re.search(r"previous = (\d+), next = \1\b", step["counterexample"]), step
+
+    source.write_text("fn walk(n: u32) { while (n > 0u32)invariant(true)decreases(n){ break; } }\n")
+    formatted = subprocess.check_output([derp, "fmt", source], text=True)
+    assert ") invariant(true) decreases(n) {" in formatted, formatted
+    source.write_text(formatted)
+    subprocess.run([derp, "fmt", "--check", source], check=True)
+
+    # Inject a real allocation failure at the StrBuf write, outside the compiler.
+    source.write_text("""import std.mem.{MemErr};
+import std.str.{StrBuf};
+import std.url.{percent_decode};
+pub fn main() -> i32 can(Alloc) {
+    var out = StrBuf.new();
+    defer (move out).free();
+    return match percent_decode("%41", inout out) {
+        Err(MemErr.OutOfMemory) => 0i32,
+        _ => 1i32,
+    };
+}
+""")
+    obj = source.with_suffix(".o")
+    exe = source.with_suffix(".out")
+    subprocess.run([derp, "build", "--obj", source, "-o", obj], check=True, timeout=30)
+    subprocess.run(["clang", "-Wl,--wrap=realloc", obj, "-x", "c", "-", "-lm", "-o", exe],
+                   input=b"#include <stddef.h>\nvoid *__wrap_realloc(void *ptr, size_t n) { return NULL; }\n",
+                   check=True, timeout=15)
+    subprocess.run([exe], check=True, timeout=5)
 
 print("CLI contract passed")

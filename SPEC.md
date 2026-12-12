@@ -197,6 +197,24 @@ DerpLang has **no implicit `Drop`** and **no exceptions/unwinding**.
 - `opt ?? fallback` unwraps `Some`. For `Result` it unwraps `Ok`. Only the failure edge evaluates the fallback, which can produce a payload or exit via `return`, `break`, or `continue`. Chained operators associate to the right.
 - `match expr { Pat => expr, ... }` is exhaustive (checked statically) and works as both expression and statement.
 
+#### Progress of a `while` loop
+
+```derp
+fn advance_to_end(n: usize) -> usize {
+    var lo = 0usize;
+    let hi = n;
+    while lo < hi invariant(lo <= hi && hi <= n) decreases(hi - lo) {
+        let mid = lo + (hi - lo) / 2usize;
+        lo = mid + 1usize;
+    }
+    return lo;
+}
+```
+
+A `while` condition may be followed by boolean `invariant(...)` clauses and then one optional `decreases(...)`. The measure is a live unsigned local or by-value parameter, or a subtraction of two such names of the same type. Calls, constants, signed values, mutable aliases and `inout` parameters are invalid operands. Outside this header position `decreases` remains an ordinary identifier.
+
+`derp verify` checks that the measure is defined on entry, even if the first condition is false. It compares the value before the condition with the value after cleanup on each reachable fallthrough or `continue` back to that header. The latter must be defined and strictly smaller. A zero measure permits exit. A `break`, a `return` or error propagation by `try` leaves no obligation to decrease on that exit. Each nested loop has its own measure. These obligations generate no runtime instructions. They establish progress between header visits and do not establish termination of calls in the loop.
+
 ### 4.2 Prefix `try`, explicit conversion, and `ensure`
 - `try expr` evaluates `expr: Result[T, E]` (or `Option[T]` inside an `Option`-returning function):
   - On `Ok(v)`: yields `v`.
@@ -331,7 +349,7 @@ With `check --modular --target-dir DIR --stats`, a graph miss reports signature 
 
 ### 7.3 Standard Library Modules
 Key `std` modules include:
-- `std.units` — phantom-typed `Addr[Space]`, `Offset[Space]`, `Point2[Space]`, `Size2[Space]`, `Rect2[Space]`, `Scale[From, To]`, `ScaledUnits[Domain, STRIDE]`, `SeqNum16`, `SeqNum32`.
+- `std.units` — phantom-typed `Addr[Space]`, `Offset[Space]`, `Point2[Space]`, `Size2[Space]`, `Rect2[Space]`, `Scale[From, To]`, `ScaledUnits[Domain, STRIDE]`, `SeqNum16`, `SeqNum32`. A `Measurement[Unit, Stage]` holds an optional offset and a `MeasurementRun` identifying the run, binary, device and input. Only equal units and stages type-check. `checked_sum` rejects mismatched identities or overflow. A missing observation propagates as a missing value, distinct from a measured zero.
 - `std.path` — pure slice path helpers (`path_is_abs`, `path_file_name`, `path_extension`, `path_parent`, `path_has_traversal`) and allocating `path_join`.
 - `std.fmt.FixedWriter[N]` stores formatted bytes on the stack. Initialize it with `FixedWriter[N].new()` and call `fmt_into(inout writer, "id={X} {:?}", id, value)`. Read the first `writer.len` bytes of `writer.bytes`. When output exceeds capacity, the writer retains the prefix and sets `writer.failed`.
 - `fmt_into` compiles its literal into writer method calls. `{}` displays integers, booleans and byte strings. `{x}` and `{X}` format integers in hexadecimal. `{:?}` supports these same values, structs with `@derive(Debug)`, and structs implementing `debug_fmt(self, inout writer: WriterType)`. Use `{{` and `}}` for literal braces. Invalid templates and unsupported arguments produce `DL2002`.
@@ -343,7 +361,8 @@ Key `std` modules include:
 - `std.hw` — `PhysAddr`, `VirtAddr`, `DmaAddr`, `UserPtr[T]`, `MmioRo`/`MmioWo`/`MmioRw`/`MmioW1c`/`MmioMaskedHi16`.
 - `std.refined` — `NonZeroU*`, `BoundedU*[MAX]`, `AlignedU*[N]`/`AlignedUsize[N]`, `Index[N]` (`self < N`), `Capacity[N]` (`self <= N`), and `NonEmptyArray[T, N]` (`static_assert(N > 0)`). Constructors return `Option` with `ensures` contracts, so `derp verify` can use the refinement at call sites and `--verify-elide-checks` can drop bounds checks proven redundant (e.g. `Index[N]` used as a slice index).
 - `std.mutex` — blocking `Mutex[T]`.
-- `std.concurrency` — `TaskScope` and `BoundedChannel[T, N]` with explicit capacity, cancellation and deadlines.
+- `std.concurrency` — `TaskScope` and `BoundedChannel[T, N]` with explicit capacity, cancellation and deadlines. A failed send returns the original item in `Unsent`. Closing wakes readers and writers and leaves queued items available to readers. `drain_batch` removes at most four items per lock acquisition, invokes the visitor in FIFO order after unlocking and reports wait and hold times separately in nanoseconds.
+- `std.buffered` — `Lines.last_work(run)` reports bytes scanned and copied by the latest `next` call. The newline is scanned but excluded from the copy. Both values are absent before the first call.
 - `std.sync` — `SpinLock`, `Cell[T]`, `SpinMutex[T]`, `IrqLock[T]`, `RwLock[T]` (with `@scoped_guard` guards), `IrqGuard`, `CpuPin`, `AtomicCounter`, `SpscRing[T, N]`, `WaitSignal`, and `poll_until_attempts`.
 
 ---

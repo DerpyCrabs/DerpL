@@ -22,6 +22,14 @@ Generated items retain their requesting item and line. Reflection also records t
 
 [Verification](bootstrap/verify.derp), [interpretation](bootstrap/miri.derp) and [C emission](bootstrap/c23.derp) are separate consumers.
 
+### Loop progress
+
+A `while` statement stores its measure expression in `StmtNode.b`. Expansion and specialization preserve its range. MIR resolves each operand to a local for definition queries and initialization checks. `MirLoopInfo` stores these local IDs and the expression ID. Neither evaluating the measure nor branching on it appears in the executable CFG.
+
+The verifier checks unsigned subtraction on entry, then snapshots the measure after replacing modified values with symbolic variables and assuming the invariants. Each backedge checks definedness and strict decrease after cleanup. The previous measure's definedness is an inductive premise only for those checks. It cannot authorize removal of runtime checks. Joins share symbolic state. The number of strict comparisons follows backedges, independent of how many paths reach each edge.
+
+In `verify --json`, progress records carry `check` (`arithmetic` or `decrease`), the obligation line, `measure_line`, `measure_column` and the expression in `label`. A satisfiable negation includes available model values in `counterexample`. An unknown solver result supplies no witness. The body cache hashes loop-local operand IDs and excludes global expression IDs and positions. Solver cache keys include the generated SMT query.
+
 ## Cache boundaries
 
 The optional [check cache](bootstrap/check_cache.derp) hashes framed, ordered canonical import paths, loaded file bytes and the running compiler image. Only completed checks without diagnostics are recorded. Import resolution and parsing run on every check. Active manifest policies, verification and an unreadable compiler image bypass reuse. The driver hashes the executable once and shares that digest with the body cache. Graph and body records store digests, never user source. The MIR builder keeps expression and statement IDs in a parallel source table outside the hashed rows. It reorders this table with the instructions when flattening blocks and clears it when reusing local numbering. On a miss the driver repeats type checking and MIR construction. With `check --modular`, successful per-function dataflow results are reusable when the compiler, locally numbered MIR and relevant type properties agree. [Differential tests](tests/check_incremental.py) compare diagnostics with full checks.

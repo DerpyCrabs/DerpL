@@ -146,4 +146,30 @@ fn forward(v: Option[[u32; 4]]) -> Option[[u32; 4]] { return pick(v); }
 sources = sorted((root / "tests/pass").glob("*.derp")) + sorted((root / "tests/fail").glob("*.derp"))
 with ThreadPoolExecutor(max_workers=6) as pool:
     list(pool.map(compare, sources))
+
+# A proof-only operand must invalidate its body without affecting generated code.
+with tempfile.TemporaryDirectory() as work:
+    cache = Path(work) / "cache"
+    source = Path(work) / "measure.derp"
+    obj = Path(work) / "measure.o"
+    images = []
+    for operand in ("remaining", "n"):
+        source.write_text(f"""@export("C")
+pub fn countdown(n: u32) -> u32 {{
+    var remaining = n;
+    while remaining > 0u32 decreases({operand}) {{
+        remaining -= 1u32;
+    }}
+    return remaining;
+}}
+""")
+        result, trace = check(source, cache)
+        assert result == (0, b"") and b"bodies=1 hits=0" in trace, trace
+        proof = sp.run([compiler, "verify", "--json", source], capture_output=True, timeout=15)
+        assert proof.returncode == int(operand == "n"), proof
+        assert b'"check":"decrease"' in proof.stdout, proof
+        sp.run([compiler, "build", "--obj", "--release", source, "-o", obj], check=True, timeout=30)
+        images.append(sp.check_output(["objcopy", "-O", "binary", "-j", ".text", obj, "/dev/stdout"]))
+    assert images[0] and images[0] == images[1]
+
 print(f"Modular and full checks agree for {len(sources)} sources")
