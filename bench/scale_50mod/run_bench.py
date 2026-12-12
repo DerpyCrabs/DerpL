@@ -10,7 +10,7 @@ Compares DerpLang (--modular and single-TU) vs Rust (cargo) across:
   6. Single-TU vs --modular comparison for DerpLang
   7. Binary sizes and --modular cache hit stats
 
-Saves structured results to results.json and restores mod_49 cleanly.
+Saves structured results to target/scale_50mod/results.json and restores mod_49 cleanly.
 """
 
 from __future__ import annotations
@@ -28,27 +28,18 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent.parent
-DERP_BIN = REPO_ROOT / "target" / "release" / "derp"
+DERP_BIN = Path(os.environ.get("DERP", REPO_ROOT / "bin" / "derp")).resolve()
 DERP_PROJ = ROOT / "derp_proj"
 RUST_PROJ = ROOT / "rust_proj"
 DERP_MAIN = DERP_PROJ / "main.derp"
 DERP_MOD49 = DERP_PROJ / "mod_49.derp"
 RUST_MOD49 = RUST_PROJ / "src" / "mod_49.rs"
-RESULTS_PATH = ROOT / "results.json"
+RESULTS_PATH = REPO_ROOT / "target" / "scale_50mod" / "results.json"
 
-WORK_DIR = ROOT / ".bench_work"
+WORK_DIR = RESULTS_PATH.parent / "work"
 RUNS = 3
 
-STATS_RE = re.compile(
-    r"\[derp modular\]\s+"
-    r"check=(?P<check>[0-9.]+)ms\s+"
-    r"units=(?P<units>\d+)\s+"
-    r"hits=(?P<hits>\d+)\s+"
-    r"compiled=(?P<compiled>\d+)\s+"
-    r"cc=(?P<cc>[0-9.]+)ms\s+"
-    r"link=(?P<link>[0-9.]+)ms\s+"
-    r"total=(?P<total>[0-9.]+)ms"
-)
+STATS_RE = re.compile(r"\[derp phase\] (\w+)=(\d+)ns")
 
 MARKER_RE = re.compile(
     r"(let leaf_tweak: u64 = )0x[0-9A-Fa-f_]+(u64; // BENCH_EDIT_MARKER)"
@@ -76,18 +67,17 @@ def get_version(cmd: list[str]) -> str:
 
 
 def parse_derp_stats(stderr: str) -> dict[str, Any] | None:
-    m = STATS_RE.search(stderr)
-    if not m:
-        return None
-    return {
-        "check_ms": float(m.group("check")),
-        "units": int(m.group("units")),
-        "hits": int(m.group("hits")),
-        "compiled": int(m.group("compiled")),
-        "cc_ms": float(m.group("cc")),
-        "link_ms": float(m.group("link")),
-        "total_ms": float(m.group("total")),
-    }
+    stats = {phase + "_ms": int(ns) / 1e6 for phase, ns in STATS_RE.findall(stderr)}
+    objects = re.search(r"\[derp cache\] units=(\d+) hits=(\d+)", stderr)
+    if objects and "mir_ms" in stats:
+        units, hits = map(int, objects.groups())
+        return dict(stats, units=units, hits=hits, compiled=units-hits)
+    cache = re.search(r"\[derp cache\] (HIT|MISS)", stderr)
+    if not cache or "mir_ms" not in stats:
+        raise RuntimeError(f"Missing --stats data: {stderr[:1024]}")
+    # Non-modular artifact cache.
+    hit = int(cache[1] == "HIT")
+    return dict(stats, units=1, hits=hit, compiled=1-hit)
 
 
 def set_mod49_tweak(path: Path, val: int) -> None:
@@ -116,13 +106,8 @@ def summarize(samples: list[float], stats_list: list[dict[str, Any]] | None = No
         valid = [s for s in stats_list if s is not None]
         if valid:
             res["derp_stats_median"] = {
-                "check_ms": round(statistics.median(s["check_ms"] for s in valid), 2),
-                "units": int(statistics.median(s["units"] for s in valid)),
-                "hits": int(statistics.median(s["hits"] for s in valid)),
-                "compiled": int(statistics.median(s["compiled"] for s in valid)),
-                "cc_ms": round(statistics.median(s["cc_ms"] for s in valid), 2),
-                "link_ms": round(statistics.median(s["link_ms"] for s in valid), 2),
-                "total_ms": round(statistics.median(s["total_ms"] for s in valid), 2),
+                k: round(statistics.median(sample.get(k, 0) for sample in valid), 3)
+                for k in sorted(set().union(*valid))
             }
     return res
 
@@ -134,7 +119,10 @@ def clean_dir(path: Path) -> None:
 
 def verify_checksum(bin_path: Path) -> str:
     _, out, _ = run_cmd([str(bin_path)])
-    return out.strip()
+    value = out.strip()
+    if not value:
+        raise RuntimeError(f"No checksum produced by {bin_path}")
+    return value
 
 
 def main() -> None:
@@ -143,6 +131,7 @@ def main() -> None:
     if not DERP_MAIN.exists() or not RUST_MOD49.exists():
         raise SystemExit("Run generate.py first to create derp_proj/ and rust_proj/.")
 
+    os.environ["CARGO_TARGET_DIR"] = str(WORK_DIR / "rust-target")
     orig_derp_mod49 = DERP_MOD49.read_text()
     orig_rust_mod49 = RUST_MOD49.read_text()
 
@@ -156,7 +145,7 @@ def main() -> None:
         "environment": {
             "platform": platform.platform(),
             "cpu_count": os.cpu_count(),
-            "derp": get_version([str(DERP_BIN), "--help"]),
+            "derp": get_version([str(DERP_BIN), "--version"]),
             "rustc": get_version(["rustc", "--version"]),
             "cargo": get_version(["cargo", "--version"]),
             "clang": get_version(["clang", "--version"]),
@@ -210,13 +199,13 @@ def main() -> None:
 
         rust_o0_samples: list[float] = []
         for _ in range(RUNS):
-            clean_dir(RUST_PROJ / "target")
+            clean_dir(WORK_DIR / "rust-target")
             ms, _, _ = run_cmd(["cargo", "build"], cwd=RUST_PROJ)
             rust_o0_samples.append(ms)
 
         cs_derp_mod_o0 = verify_checksum(derp_mod_o0_bin)
         cs_derp_tu_o0 = verify_checksum(derp_tu_o0_bin)
-        cs_rust_o0 = verify_checksum(RUST_PROJ / "target" / "debug" / "scale_50mod")
+        cs_rust_o0 = verify_checksum(WORK_DIR / "rust-target" / "debug" / "scale_50mod")
         assert cs_derp_mod_o0 == cs_derp_tu_o0 == cs_rust_o0, (
             f"O0 checksum mismatch: {cs_derp_mod_o0} vs {cs_derp_tu_o0} vs {cs_rust_o0}"
         )
@@ -225,7 +214,7 @@ def main() -> None:
         results["binary_sizes_bytes"]["derp_modular_o0"] = derp_mod_o0_bin.stat().st_size
         results["binary_sizes_bytes"]["derp_single_tu_o0"] = derp_tu_o0_bin.stat().st_size
         results["binary_sizes_bytes"]["rust_o0"] = (
-            RUST_PROJ / "target" / "debug" / "scale_50mod"
+            WORK_DIR / "rust-target" / "debug" / "scale_50mod"
         ).stat().st_size
 
         results["benchmarks"]["cold_build_o0"] = {
@@ -269,7 +258,7 @@ def main() -> None:
 
             if r == RUNS - 1:
                 c1 = verify_checksum(derp_mod_o0_bin)
-                c2 = verify_checksum(RUST_PROJ / "target" / "debug" / "scale_50mod")
+                c2 = verify_checksum(WORK_DIR / "rust-target" / "debug" / "scale_50mod")
                 assert c1 == c2 and c1 != cs_derp_mod_o0, (
                     f"Incremental O0 checksum check failed: {c1} vs {c2}"
                 )
@@ -349,13 +338,13 @@ def main() -> None:
 
         rust_o3_samples: list[float] = []
         for _ in range(RUNS):
-            clean_dir(RUST_PROJ / "target")
+            clean_dir(WORK_DIR / "rust-target")
             ms, _, _ = run_cmd(["cargo", "build", "--release"], cwd=RUST_PROJ)
             rust_o3_samples.append(ms)
 
         cs_derp_mod_o3 = verify_checksum(derp_mod_o3_bin)
         cs_derp_tu_o3 = verify_checksum(derp_tu_o3_bin)
-        cs_rust_o3 = verify_checksum(RUST_PROJ / "target" / "release" / "scale_50mod")
+        cs_rust_o3 = verify_checksum(WORK_DIR / "rust-target" / "release" / "scale_50mod")
         assert cs_derp_mod_o3 == cs_derp_tu_o3 == cs_rust_o3 == cs_derp_mod_o0, (
             f"O3 checksum mismatch: {cs_derp_mod_o3} vs {cs_derp_tu_o3} vs {cs_rust_o3}"
         )
@@ -364,7 +353,7 @@ def main() -> None:
         results["binary_sizes_bytes"]["derp_modular_o3"] = derp_mod_o3_bin.stat().st_size
         results["binary_sizes_bytes"]["derp_single_tu_o3"] = derp_tu_o3_bin.stat().st_size
         results["binary_sizes_bytes"]["rust_o3"] = (
-            RUST_PROJ / "target" / "release" / "scale_50mod"
+            WORK_DIR / "rust-target" / "release" / "scale_50mod"
         ).stat().st_size
 
         results["benchmarks"]["cold_build_o3"] = {
@@ -407,7 +396,7 @@ def main() -> None:
 
             if r == RUNS - 1:
                 c1 = verify_checksum(derp_mod_o3_bin)
-                c2 = verify_checksum(RUST_PROJ / "target" / "release" / "scale_50mod")
+                c2 = verify_checksum(WORK_DIR / "rust-target" / "release" / "scale_50mod")
                 assert c1 == c2 and c1 != cs_derp_mod_o3, (
                     f"Incremental O3 checksum check failed: {c1} vs {c2}"
                 )
@@ -434,14 +423,11 @@ def main() -> None:
 
     # Pretty-print summary table
     b = results["benchmarks"]
+    check = b["check_only_warm"]
+    plain = check["derp_check"]["median_ms"]
+    cargo = check["rust_cargo_check"]["median_ms"]
+    print(f"Warm check after edit: derp check {plain:.1f} ms, cargo check {cargo:.1f} ms")
     rows = [
-        (
-            "Check-only (warm, 1-mod edit)",
-            b["check_only_warm"]["derp_check"]["median_ms"],
-            None,
-            b["check_only_warm"]["rust_cargo_check"]["median_ms"],
-            "-",
-        ),
         (
             "Cold build (-O0 debug)",
             b["cold_build_o0"]["derp_modular"]["median_ms"],
