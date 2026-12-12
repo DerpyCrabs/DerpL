@@ -1,26 +1,29 @@
 # DerpLang
 
-DerpLang is a clean, fast-compiling systems programming language for OS kernels, drivers, and low-level software. It compiles to UB-free ISO C23 (with optional Clang/Cranelift workflows) and is bootstrapped in Rust.
+DerpLang is a self-hosted systems language for kernels, drivers and hosted applications. The compiler lowers checked MIR to C23 and invokes Clang. Use `bin/derp --version` to identify the CLI, language, standard library and diagnostic schema.
 
-## Design Goals
+## Workspace
 
-- **Zero syntactic bloat**: no traits, no proc-macros, no `'a` lifetime annotations, no turbofish `::<>`, no implicit `Drop` magic, no semicolon-as-return traps.
-- **Memory safety without GC**: Mutable Value Semantics with **second-class lexical borrows** (`in` / `inout` / `own`), catching use-after-free, double-free, and aliasing bugs in linear time.
-- **Stronger than Rust for OS invariants**:
-  - **True linear types** (`linear struct`) that must be consumed on every path, paired with static typestate-disarmed `errdefer` and `defer`.
-  - **Zero-cost static capabilities** (`can(Alloc, Mmio, IrqUnsafe, RawPtr, Asm, Ffi, Block, Panic)`), replacing blunt `unsafe` and external architecture-layer scripts.
-  - **Hardware-first layout**: `@repr(C)`, `@packed`, `@align(N)`, deterministic `bitfield` (lowered to shift/mask, never C bitfields), `distinct type` newtypes, `const` generics `[const N: usize]`, volatile MMIO, and C ABI interop.
-- **AI-first ergonomics**: one compact specification ([SPEC.md](SPEC.md)), explicit call-site `inout`/`move`, left-aligned `try`, structured JSON diagnostics (`DL1001`–`DL5999`) with actionable fix hints, and programmatic `inspect`.
+- [Language specification](SPEC.md) and [compiler architecture](ARCHITECTURE.md)
+- [Self-hosted compiler and LSP](bootstrap), [standard library](std) and [system libraries](libs)
+- [Examples](examples), [regression tests](tests) and [native test runner](tools/test_runner.derp)
 
-## Workspace Layout
+## Feedback loop
 
-- `crates/derp_diag` — spans, source map, diagnostic codes (`DLxxxx`), human & JSON formatting
-- `crates/derp_ast` — pure syntax tree and token types
-- `crates/derp_parse` — lexer and LL(1)/Pratt recursive-descent parser
-- `crates/derp_hir` — name resolution, type/kind/capability representation, monomorphization & const-eval
-- `crates/derp_check` — type, lexical borrow/aliasing, linear typestate (`defer`/`errdefer`), capability, and match exhaustiveness checkers
-- `crates/derp_c23` — deterministic ISO C23 code generator (`-fno-strict-aliasing -fwrapv`)
-- `crates/derp_cli` — `derp` CLI (`check`, `emit-c`, `build`, `run`, `test`, `inspect`)
+```sh
+bin/derp check --json tests/pass/lex_propagation.derp
+bin/derp inspect tests/pass/lex_propagation.derp --line 3 --column 5
+bin/derp check --stats --target-dir target/check bootstrap/main.derp
+python3 tests/cli_contract.py
+python3 tests/check_incremental.py
+tests/ffi/check.sh
+```
+
+Use `check --target-dir target/check` on Linux for unchanged source graphs. Add `--modular` to reuse successful MIR analyses after edits. Plain `check` runs every analysis. `--stats` prints phase timings to stderr.
+
+Hosted executables support `build --modular --target-dir target/objects` or `modular = true` under `[build]`. Up to four Clang processes compile up to 16 groups of modules. Unchanged objects can be reused. Linking still runs. Use `--single-unit` to override the manifest. See [cache boundaries](ARCHITECTURE.md#cache-boundaries).
+
+Run `bin/derp check path/to/derp.toml --write-lock` on a prepared SDK and `bin/derp build path/to/derp.toml --locked` with the same target and platform flags. The lock includes the compiler binary, std and native inputs. An exact dependency version must be installed under its own version directory. Use `"*"` or `"latest"` to select the latest installed package. Review changes before accepting an updated lock. Run `python3 tests/check_locked.py bin/derp` to exercise offline builds on Linux with bubblewrap.
 
 ## Quick Start
 
@@ -39,7 +42,7 @@ tools/install_git_hooks.sh
 #   pre-push:   `derp-test --all` (libs, examples, bootstrap fixed point)
 
 # Optional profiles
-bin/derp-test --libs         # System library wrappers (sqlite, compress, tls, http_client, postgres)
+bin/derp-test --libs         # System libraries and protocol packages
 bin/derp-test --examples     # OS driver and ecosystem test suites
 bin/derp-test --bootstrap    # Self-hosting fixed-point verification
 

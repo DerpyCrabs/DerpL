@@ -1,4 +1,4 @@
-# DerpLang Language Specification (v0.1)
+# DerpLang Language Specification (v0.4)
 
 DerpLang is a statically typed, zero-GC systems language targeting ISO C23 (`-ffreestanding` and hosted environments). It is designed for OS kernels, drivers, and AI-assisted systems engineering: one unambiguous grammar, zero hidden control flow, zero trait solver, and compile-time enforcement of memory, linearity, and architectural capabilities.
 
@@ -81,6 +81,10 @@ struct Ring[T, const N: usize] {
 }
 ```
 
+Use `name::[T]` for explicit function specialization in a call or as a function value. See [specialization examples](tests/pass/specialize.derp).
+
+Type and integer arguments are distinct. A type in a const slot (or an integer in a type slot) produces `DL2006`. Function and method calls can infer type and const arguments from known argument types. For example, a parameter `items: [T; N]` matched against `[u8; 3]` supplies both `u8` and `3`. A parameter `live: Registry[N]` matched against `Registry[2]` supplies `2`. When the compiler cannot recover the shape before specialization, use explicit arguments.
+
 Generic type application in expression position (`Type[args].method()`) is recognized when the type name is PascalCase or the first argument is type-like (a primitive, a generic parameter, or a PascalCase type). An all-caps type name with only const arguments is indistinguishable from `CONST[index].method()`; it is rejected with `DL2001` instead of being silently parsed as an index, so such types should use an UpperCamelCase name.
 
 Attributes use `@name` or `@name(args)`:
@@ -134,7 +138,7 @@ Every type has a statically computed kind:
 3. **`Linear`**: any `linear struct`, `linear enum`, or any `struct`/`enum`/`[T; N]` containing a `Linear` field (including `Option[PhysFrame]`, `Result[PhysFrame, E]`).
    - **Must be moved/consumed exactly once on every control-flow path.**
    - Cannot be silently overwritten (`x = new_val` on a live linear `var x` is an error) or dropped at scope exit.
-   - **Elimination (destructuring)**: a `linear struct` is consumed by unpacking all of its fields: `let PhysFrame { addr } = move frame;` (or `let PhysFrame { addr: a } = move frame;`, or `let IrqGuard {} = move g;`). Each unpacked field becomes a new local binding; `Copy` fields may be discarded (or bound to `_`), while any nested `Linear` field remains linear and must itself be consumed.
+   - **Elimination (destructuring)**: a `linear struct` is consumed by unpacking all of its fields: `let PhysFrame { addr } = move frame;` (or `let PhysFrame { addr: a } = move frame;`, or `let Marker {} = move g;` for a visible empty type). Each unpacked field becomes a new local binding; `Copy` fields may be discarded (or bound to `_`), while any nested `Linear` field remains linear and must itself be consumed.
    - Generic parameter `[T]` defaults to non-linear (`Copy | Affine`). Generic parameter `[linear T]` accepts *any* kind (`Copy | Affine | Linear`) and enforces that the generic body never silently drops or copies `T`.
 
 ### 3.2 Parameter Passing Modes
@@ -148,7 +152,21 @@ Functions declare one of three modes per parameter:
 
 ### 3.3 Second-Class Lexical Borrows & Aliasing Rules
 - Borrows are **modes, not first-class storable types**. `struct Bad { p: inout u64 }` is a syntax error.
-- `Slice[T]`, `MutSlice[T]`, `dyn Interface`, and `@scoped_guard` linear structs are **second-class views**: permitted as function parameters and local bindings, **forbidden** as struct/enum/array fields or unconstrained return values (`DL2005`).
+- `Slice[T]`, `MutSlice[T]`, `dyn Interface`, and `@scoped_guard` linear structs are **second-class views**: permitted as function parameters and local bindings, restricted in stored fields and return values (`DL2005`).
+- A record marked `@view` may group shared slices, other read views and scalar metadata. It is local to the borrow, cannot be sent to a task, stored in a global or embedded in an ordinary record. A non-FFI function may return a read view directly or via Option, Result, tuple or array when at most one borrowed source is possible. Literal text needs no input. For concrete non-ABI free functions whose possible sources are shared slices, the compiler infers which single input a read view may borrow. Other slices need only survive the call. The analysis follows direct calls, including recursion, and propagates through read views, Option, Result, tuples and arrays. A result independent of the inputs imposes no continuing borrow. Branches returning views of different parameters are rejected (DL2005), even when a particular caller passes the same slice twice. Use an owned result, a range, or a scoped callback for this case. An indirect function pointer conservatively retains all potential sources.
+- An unchecked raw conversion by itself cannot establish independence in inference. The trusted code remains responsible for the validity of raw storage.
+
+```derp
+fn after_marker(marker: Slice[u8], input: Slice[u8]) -> Option[Slice[u8]] {
+    if marker.len() > input.len() { return None; }
+    for i in 0usize..marker.len() {
+        if input[i] != marker[i] { return None; }
+    }
+    return Some(input[marker.len()..]);
+}
+```
+
+- `assert` and `assert_eq` accept an optional final string literal for the native trap message.
 - A scoped callback can borrow lexical locals. For example, `|x: i32| -> i32 { x + offset }` and `|x| x + offset` both capture `offset` by shared borrow. Callback parameter types supply omitted argument and result types.
 - `scoped fn(T) -> R` permits shared captures. `inout scoped fn(T) -> R` also permits exclusive captures of locals the callback modifies. A callback argument created at the call site releases its captures at the end of the enclosing expression. A local callback keeps its captures for its lexical scope.
 - `move |x| ...` takes ownership of its captures. Moving a linear value into a closure makes it once-callable. A parameter of type `linear scoped fn(T) -> R` must be consumed by calling it or transferring ownership.
@@ -179,12 +197,13 @@ DerpLang has **no implicit `Drop`** and **no exceptions/unwinding**.
 - `opt ?? fallback` unwraps `Some`. For `Result` it unwraps `Ok`. Only the failure edge evaluates the fallback, which can produce a payload or exit via `return`, `break`, or `continue`. Chained operators associate to the right.
 - `match expr { Pat => expr, ... }` is exhaustive (checked statically) and works as both expression and statement.
 
-### 4.2 Prefix `try`, `try ... map`, and `ensure`
+### 4.2 Prefix `try`, explicit conversion, and `ensure`
 - `try expr` evaluates `expr: Result[T, E]` (or `Option[T]` inside an `Option`-returning function):
   - On `Ok(v)`: yields `v`.
   - On `Err(e)`: runs active `errdefer` and `defer` statements in reverse declaration order, then returns `Err(e)`.
-- No implicit `From` conversions (no traits). Convert error types explicitly with `try expr map transform_fn` (applies `transform_fn(e)` on the `Err` path before unwinding `errdefer`/`defer`) or `try expr else |e| return Err(MapErr.FromSub(e));`.
-- `ensure(cond, err_expr);` inside a `Result`-returning function evaluates `cond: bool` and, when `false`, runs active `errdefer`/`defer` statements and returns `Err(err_expr)`.
+- Plain propagation requires the same error type. Use `let n = try read() else |e| return Err(MapErr.FromSub(e));` to map the error before cleanup. The binding is local to the failure path. For recovery that continues execution use `match`. The suffix `?` is a lexical error. `??` supplies a fallback for `None` or `Err`.
+- `ensure(cond, err_expr);` requires a boolean condition and a function returning `Result`. Only the failing path evaluates the error and returns `Err(err_expr)`, including ordinary error cleanup.
+- A bare statement discarding a copyable `Result` triggers DL2011. Use `try`, `match` or a deliberate `let _ = expr;`. Linear obligations remain in force. See [cleanup tests](tests/pass/ffi_policy.derp) and [negative tests](tests/fail/try_error_type.derp).
 
 ### 4.3 `defer` and Typestate-Disarmed `errdefer`
 - **`defer stmt;`**: executes `stmt` on *every* exit from the enclosing block (normal fallthrough, `return`, `try` error, `break`, `continue`).
@@ -210,16 +229,18 @@ Capabilities are a compile-time bitset checked by subset inclusion (`callee_caps
 - `Block` — sleeping, waiting, or context-switching I/O
 - `IrqUnsafe` — operations forbidden inside interrupt handlers
 - `Mmio` — hardware register / device memory access
-- `Panic` — explicit trap/abort (`panic(...)`)
+- `Panic` — explicit trap/abort (`panic(...)`). Absence of `Panic` does not exclude implicit traps such as failed bounds checks. Traps do not unwind. [no_trap](tools/no_trap.py) checks a conservative subset of freestanding leaf functions.
+- `std.sync.IrqGuard.assume_masked` and `CpuPin.assume_pinned` require `Assume`. The platform must establish and preserve the hardware state before issuing the proof. Releasing a proof does not change hardware state.
 - `IrqMasked` — interrupts are masked on the current CPU (satisfied by `can(IrqMasked)` or a live linear `@proof_cap(IrqMasked)` token such as `std.sync.IrqGuard`)
 - `PinnedCpu` — execution is pinned to the current CPU (satisfied by `can(PinnedCpu)` or a live linear `@proof_cap(PinnedCpu)` token such as `std.sync.CpuPin`; required to access `@cpu_local` values)
 - **`@proof_cap` & `!AcrossYield` rules**: `@proof_cap(...)` is permitted only on `linear struct` types and only for `IrqMasked` or `PinnedCpu` (`DL4002`). The capability is active only while the token is live (revoked immediately after `(move g).release()`, `DL4001`), and `IrqMasked` / `PinnedCpu` are `!AcrossYield`: calling any `can(Block)` function while holding either proof token or capability is rejected (`DL4003`).
-- `LockLevel <= N` — static lock-ordering discipline; `lock_scope(N) { ... }` requires `N <= active_level` and narrows the inner scope to `LockLevel <= N - 1`, preventing deadlocks at compile time (`DL4005`). `LockLevel <= N` is tracked on function pointer types (`fn(...) can(LockLevel <= N)`), preventing a higher-level function from coercing to a lower-level or unconstrained `fn` pointer (`DL4005`).
+- `LockLevel <= N` — static lock-ordering discipline; `lock_scope(N) { ... }` requires `N <= active_level` and narrows the inner scope to `LockLevel <= N - 1`, rejecting lock level inversions (`DL4005`). `LockLevel <= N` is tracked on function pointer types (`fn(...) can(LockLevel <= N)`), preventing a higher-level function from coercing to a lower-level or unconstrained `fn` pointer (`DL4005`).
 
 **Privilege / Unsafe capabilities (CAN be discharged by `trust(...)`):**
 - `RawPtr` — dereferencing `*T`/`*mut T`, pointer arithmetic, casting integers to pointers
 - `Asm` — inline assembly
 - `Transmute` — bit-reinterpreting casts between types of equal size
+- `Assume` — introducing a trusted logical premise via `assume(cond)`. A false assumption can make the generated code unreachable. `Transmute` does not grant this capability.
 - `Ffi` — calling `@extern("C")` foreign functions
 
 ### 5.2 Syntax & Polymorphism
@@ -227,7 +248,7 @@ Capabilities are a compile-time bitset checked by subset inclusion (`callee_caps
   ```derp
   fn write_reg(addr: usize, val: u32) can(Mmio) {
       trust(RawPtr) {
-          volatile_write_u32(addr as *mut u32, val);
+          volatile_write(addr as *mut u32, val);
       }
   }
   ```
@@ -238,7 +259,7 @@ Capabilities are a compile-time bitset checked by subset inclusion (`callee_caps
       return f(x);
   }
   ```
-  `can(Mmio, ..E)` unions concrete capabilities with the row variable `E`.
+  `can(Mmio, E)` unions concrete capabilities with the row variable `E`.
 - Function pointer subtyping: a pure `fn(T) -> U` coerces to `fn(T) -> U can(Alloc)` at value/argument positions (top-level only; invariant inside pointers/structs).
 
 ---
@@ -284,8 +305,16 @@ Capabilities are a compile-time bitset checked by subset inclusion (`callee_caps
 - `@export("C") fn my_entry(x: u32) -> u32 { ... }` emits an unmangled C ABI symbol.
 - `@abi("c" | "sysv64" | "win64" | "naked" | "interrupt")` and `@no_red_zone` control low-level calling conventions and red-zone emission.
 
+For `emit-rust-ffi`, an unannotated `i32` remains a number. `inout` remains initialized mutable input regardless of its name. Use one of the following declarations on a concrete C export.
+
+- `@ffi_status(0)` maps zero to success and other status codes to `Err(code)`.
+- `@ffi_out(0)` additionally promises that the final `inout` parameter is fully initialized on success. The caller supplies zeroed storage. The callee must accept it and must not retain its address. This is a trusted ABI contract. Atomic and opaque outputs do not get an owned result wrapper.
+- `@ffi_bytes(i)` identifies a zero-based consecutive byte pointer and usize pair, borrowed synchronously for this call. Mutability follows the pointer. Raw pairs without this annotation remain raw. There is no inferred callback lifetime.
+
+Run [the ABI checks](tests/ffi/check.sh) for Rust 2024 consumer tests and freestanding builds on both LP64 targets.
+
 ### 7.2 Package Policy (`derp.toml`)
-Packages may enforce compile-time governance rules in `[policy]` (exempting `std.*` modules):
+Policy applies to the entry file and loaded sources below the canonical package directory, excluding the standard library tree. It covers generic declarations before specialization.
 ```toml
 [policy]
 forbid_caps = ["RawPtr", "Asm"]
@@ -294,30 +323,50 @@ allow_imports = ["std.*", "my_pkg.*"]
 warn_large_copy_bytes = 128
 ```
 - `forbid_caps` / `allow_caps`: rejects disallowed capabilities in `can(...)` or `trust(...)` (`DL4006`).
+- `max_trust_per_file`, `max_extern_per_file` and `max_discarded_results_per_file` set per-file budgets. Zero forbids the construct. Omission leaves it unrestricted. Package policy checks include uninstantiated generic declarations.
 - `allow_imports`: restricts module `import` targets to matching exact or `prefix.*` patterns (`DL2010`).
-- `warn_large_copy_bytes`: emits a `DL5001` warning when copying a value larger than the configured byte threshold.
+- `warn_large_copy_bytes`: emits a `DL5003` warning for MIR copies exceeding the configured LP64 byte threshold. Zero disables it.
+
+With `check --modular --target-dir DIR --stats`, a graph miss reports signature slots, validated candidate hits and local type lookup hits separately from MIR bodies and hits. A signature hit avoids an interner search. A body hit skips dataflow analysis after lowering. Neither changes the required checks or the JSON diagnostic stream. Stats go to stderr.
 
 ### 7.3 Standard Library Modules
 Key `std` modules include:
 - `std.units` — phantom-typed `Addr[Space]`, `Offset[Space]`, `Point2[Space]`, `Size2[Space]`, `Rect2[Space]`, `Scale[From, To]`, `ScaledUnits[Domain, STRIDE]`, `SeqNum16`, `SeqNum32`.
 - `std.path` — pure slice path helpers (`path_is_abs`, `path_file_name`, `path_extension`, `path_parent`, `path_has_traversal`) and allocating `path_join`.
-- `std.fixed_writer.FixedWriter[N]` stores formatted bytes on the stack. Initialize it with `FixedWriter[N].new()` and call `fmt_into(inout writer, "id={X} {:?}", id, value)`. Read the first `writer.len` bytes of `writer.bytes`. When output exceeds capacity, the writer retains the prefix and sets `writer.failed`.
+- `std.fmt.FixedWriter[N]` stores formatted bytes on the stack. Initialize it with `FixedWriter[N].new()` and call `fmt_into(inout writer, "id={X} {:?}", id, value)`. Read the first `writer.len` bytes of `writer.bytes`. When output exceeds capacity, the writer retains the prefix and sets `writer.failed`.
 - `fmt_into` compiles its literal into writer method calls. `{}` displays integers, booleans and byte strings. `{x}` and `{X}` format integers in hexadecimal. `{:?}` supports these same values, structs with `@derive(Debug)`, and structs implementing `debug_fmt(self, inout writer: WriterType)`. Use `{{` and `}}` for literal braces. Invalid templates and unsupported arguments produce `DL2002`.
-- `std.str` — `StrBuf`, stack-allocated `SmallStr[N]`, `FmtWriter`, `is_valid_utf8`, `slice_eq`, `slice_eq_ascii_ci`, and search helpers.
+- `std.text` — stack-allocated `SmallStr[N]` and `is_valid_utf8`.
+- `std.str` — `StrBuf`, `FmtWriter`, `slice_eq`, `slice_eq_ascii_ci`, and search helpers.
 - `std.vec` — `Vec[T]`, `Box[linear T]`, and `LinearVec[linear T]` for heap-owning linear values.
 - `std.arena` — fixed `Arena[T, N]` and generational `SlotMap[T]` with `TypedHandle[T]`.
 - `std.map` — `U64Map` and string-keyed `StrMap[V]`.
-- `std.hw` — `PhysAddr`, `VirtAddr`, `DmaAddr`, `UserPtr[T]`, `MmioRo`/`MmioWo`/`MmioRw`/`MmioW1c`/`MmioMaskedHi16`, plus contract-carrying refined types: `NonZeroU*`, `BoundedU*[MAX]`, `AlignedU*[N]`/`AlignedUsize[N]`, `Index[N]` (`self < N`), `Capacity[N]` (`self <= N`), and `NonEmptyArray[T, N]` (`static_assert(N > 0)`). Constructors return `Option` with `ensures` contracts, so `derp verify` can use the refinement at call sites and `--verify-elide-checks` can drop bounds checks proven redundant (e.g. `Index[N]` used as a slice index).
-- `std.sync` — `SpinLock`, `Cell[T]`, `SpinMutex[T]`, `Mutex[T]`, `IrqLock[T]`, `RwLock[T]` (with `@scoped_guard` guards), `IrqGuard`, `CpuPin`, `AtomicCounter`, `SpscRing[T, N]`, `WaitSignal`, and `poll_until_attempts`.
+- `std.hw` — `PhysAddr`, `VirtAddr`, `DmaAddr`, `UserPtr[T]`, `MmioRo`/`MmioWo`/`MmioRw`/`MmioW1c`/`MmioMaskedHi16`.
+- `std.refined` — `NonZeroU*`, `BoundedU*[MAX]`, `AlignedU*[N]`/`AlignedUsize[N]`, `Index[N]` (`self < N`), `Capacity[N]` (`self <= N`), and `NonEmptyArray[T, N]` (`static_assert(N > 0)`). Constructors return `Option` with `ensures` contracts, so `derp verify` can use the refinement at call sites and `--verify-elide-checks` can drop bounds checks proven redundant (e.g. `Index[N]` used as a slice index).
+- `std.mutex` — blocking `Mutex[T]`.
+- `std.concurrency` — `TaskScope` and `BoundedChannel[T, N]` with explicit capacity, cancellation and deadlines.
+- `std.sync` — `SpinLock`, `Cell[T]`, `SpinMutex[T]`, `IrqLock[T]`, `RwLock[T]` (with `@scoped_guard` guards), `IrqGuard`, `CpuPin`, `AtomicCounter`, `SpscRing[T, N]`, `WaitSignal`, and `poll_until_attempts`.
 
 ---
 
 ## 8. Diagnostic Codes
 
+`derp check --json <entry>` emits one JSON object per diagnostic on stdout. Schema 1 fields are `schema`, `severity`, `code`, `file`, `line`, `column`, `message`. Source coordinates use one-based byte positions. Unknown positions are null. A successful check with no warnings emits no records. Tool invocation and dependency preparation can fail outside semantic analysis, so always check the exit code. The LSP uses zero-based UTF-16 positions.
+
+`derp inspect <entry> --line 3 --column 5` uses one-based lines and UTF-16 columns. It follows the selected token through specialization and MIR lowering. Function calls and methods report the resolved signature and declaration file, effects, parameter modes, result properties and any recorded expansion origins. The returned signature may contain a specialized name. A request at a plain binding or local use can return `kind` equal to `local` or `parameter`, with `type`, `mode`, `linear`, `non_copy`, `mutable`, `contains_view` and `must_consume`. A borrowed linear parameter is non-copyable and does not transfer cleanup to the callee. For an owned binding, `must_consume` describes its obligation at initialization. This is not a statement about whether it has already been moved at the cursor.
+
+For a view, `borrows` lists direct MIR borrow operations on named locals and `local_origins` lists possible named local storage sources across reachable assignments. Neither list includes every static or external source. For nominal types, `methods` lists visible concrete methods, including static functions. Field names, builtins and uninstantiated parameters may return null. A token in a template that resolves to different locals or callees in multiple specializations returns null. The LSP uses the same lookup for hover and definition. Definition navigation targets the declaration line.
+
+For functions with MIR, `direct_calls` lists individual direct calls. `effect_paths` is a breadth-first tree through direct calls to functions with declared effects, including implicit FFI at extern declarations. Parent 0 denotes the inspected function. Other parent IDs are one-based indices in the array. Each edge reports a call line in its parent, a declaration file and line, a signature and effects. Each callee occurs once. The limit is 64 entries, with an explicit `effect_paths_truncated` flag. These edges indicate possible routes, not guaranteed runtime execution or effect propagation through trust blocks.
+
+Each entry in `related` can identify a declaration, an active borrow, a reflected field, a derive site or a specialization request (`role` equal to `declaration`, `borrow`, `field`, `derive` or `instantiation`). The first request for a shared specialization is retained. The LSP presents these sites in `relatedInformation`. For imported templates, it can anchor the error at the requesting document and link to the definition. The `inspect` output can include `origins` for generated functions and their call paths.
+
+Source ranges are half-open. Semantic diagnostics can include `end_line` and `end_column` in the same one-based byte coordinates as the start. In particular a type compatibility error reports the mismatched `expected` and `actual` types as strings, including for a nested payload or tuple element. The LSP reports these types under `data` and translates both endpoints to UTF-16, including an imported template's definition in related locations. For a conflict with a live borrow, the primary range identifies the access and a related range identifies the borrow when available. Diagnostics for proof obligations identify the missing capability or the active proof restricting a blocking call. Synthetic nodes and some MIR errors have only a line. Diagnostics can include related declarations and suggestions. Check for field presence before applying edits. `verify --json` emits separate condition and coverage records. An assumption is a premise. An unknown or skipped body has no complete proof.
+
+
 | Range | Subsystem | Key Codes |
 |---|---|---|
 | `DL1000–DL1999` | Lexer & Parser | `DL1001` unexpected token, `DL1002` unterminated literal, `DL1003` invalid attribute, `DL1004` invalid borrow mode in type |
-| `DL2000–DL2999` | Resolution & Types | `DL2001` undefined symbol / private field access, `DL2002` type mismatch / opaque by-value / invalid derive or ABI, `DL2003` missing explicit return, `DL2004` non-exhaustive match, `DL2005` second-class view (`Slice`, `dyn Interface`, `@scoped_guard`) escape, `DL2006` invalid const generic, `DL2007` invalid bitfield range / overlapping or misaligned `@offset`, `DL2008` failed `static_assert`, `DL2009` unsatisfied interface / signature mismatch, `DL2010` import disallowed by `[policy].allow_imports` |
+| `DL2000–DL2999` | Resolution & Types | `DL2001` undefined symbol / private field access, `DL2002` type mismatch / opaque by-value / invalid derive or ABI, `DL2003` missing explicit return, `DL2004` non-exhaustive match, `DL2005` second-class view (`Slice`, `dyn Interface`, `@scoped_guard`) escape, `DL2006` invalid const generic, `DL2007` invalid bitfield range / overlapping or misaligned `@offset`, `DL2008` failed `static_assert`, `DL2009` unsatisfied interface / signature mismatch, `DL2010` import disallowed by `[policy].allow_imports`, `DL2011` discarded Result, `DL2012` read-only pointer supplied for writable storage, `DL2013` incompatible pointer element types |
 | `DL3000–DL3999` | Borrow & Linear | `DL3001` use after move, `DL3002` aliasing violation (`inout` overlap / lexical borrow lock), `DL3003` mutating immutable binding, `DL3004` missing call-site `inout`/`move`, `DL3101` unconsumed linear value, `DL3102` double-move / overwrite live linear value, `DL3103` inconsistent branch linearity, `DL3104` loop-crossing `errdefer` linear capture, `DL3105` linear type passed to non-linear `[T]` |
-| `DL4000–DL4999` | Capabilities & Concurrency | `DL4001` missing capability in caller / released proof token, `DL4002` cannot `trust(...)` or `@proof_cap(...)` architectural capability, `DL4003` forbidden capability in `@irq_handler` or `!AcrossYield` (`Block` under `IrqMasked`/`PinnedCpu`), `DL4004` non-`Sync` type in `static` / `Send`/`Sync` bound violation, `DL4005` lock-ordering (`LockLevel`) violation, `DL4006` capability disallowed by `[policy]` |
-| `DL5000–DL5999` | Codegen / CLI / Warnings | `DL5001` C compiler error (or large value copy warning when `[policy].warn_large_copy_bytes` is set), `DL5002` invalid C ABI export |
+| `DL4000–DL4999` | Capabilities & Concurrency | `DL4001` missing capability in caller / released proof token, `DL4002` cannot `trust(...)` or `@proof_cap(...)` architectural capability, `DL4003` forbidden capability in `@irq_handler` or `!AcrossYield` (`Block` under `IrqMasked`/`PinnedCpu`), `DL4004` non-`Sync` type in `static` / `Send`/`Sync` bound violation, `DL4005` lock-ordering (`LockLevel`) violation, `DL4006` capability disallowed by `[policy]`, `DL4007` hosted std dependency in a freestanding build |
+| `DL5000–DL5999` | Codegen / CLI / Warnings | `DL5001` verification failed, `DL5002` invalid C ABI export, `DL5003` large copy warning |

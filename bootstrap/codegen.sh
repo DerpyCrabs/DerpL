@@ -43,19 +43,23 @@ check_path "$cache"
 [[ -d $cache ]] || mkdir -p -- "$cache"
 exec {lock}<"$cache"
 flock "$lock"
+tool_digest=$({ sha256sum -- "$compiler" "$stdlib"/*.derp | cut -d' ' -f1; clang --version; } | sha256sum)
+output_digest() {
+    sha256sum -- "${outputs[@]/#/.\/}" | sha256sum
+}
 rule_digest() {
     local files=("$script" "${inputs[@]}")
     {
-        printf '%s\0' codegen-v1 "$script" "${outputs[@]}"
+        printf '%s\0' codegen-v2 "$tool_digest" "$script" "${outputs[@]}"
         sha256sum -- "${files[@]/#/.\/}"
     } | sha256sum
 }
 digest=$(rule_digest)
 stamp="$cache/$rule.sha256"
-if [[ -f $stamp && $(<"$stamp") == "$digest" ]]; then
+if [[ -f $stamp ]]; then
     hit=true
     for out in "${outputs[@]}"; do [[ -f $out ]] || hit=false; done
-    if "$hit"; then echo '[derp codegen] HIT'; exit 0; fi
+    if "$hit" && [[ $(<"$stamp") == "$digest $(output_digest)" ]]; then echo '[derp codegen] HIT'; exit 0; fi
 fi
 echo '[derp codegen] MISS'
 stage=$(mktemp -d "$cache/work.XXXXXXXX")
@@ -92,5 +96,5 @@ for out in "${outputs[@]}"; do
     mkdir -p -- "$(dirname -- "$out")"
     mv -fT -- "$stage/work/$out" "$out"
 done
-printf '%s\n' "$digest" > "$stage/stamp"
+printf '%s\n' "$digest $(output_digest)" > "$stage/stamp"
 mv -fT -- "$stage/stamp" "$stamp"
