@@ -7,6 +7,7 @@ DerpLang is a self-hosted systems language for kernels, drivers and hosted appli
 - [Language specification](SPEC.md) and [compiler architecture](ARCHITECTURE.md)
 - [Self-hosted compiler and LSP](bootstrap), [standard library](std) and [system libraries](libs)
 - [Examples](examples), [regression tests](tests) and [native test runner](tools/test_runner.derp)
+- Fuzzing and mutation testing live in the separate [DerpLang-fuzzers](../DerpLang-fuzzers) repository and are not part of this gate.
 
 ## Feedback loop
 
@@ -28,12 +29,11 @@ Run `bin/derp check path/to/derp.toml --write-lock` on a prepared SDK and `bin/d
 ## Quick Start
 
 ```sh
-# Build the self-hosted CLI toolchain, native test runner, and native fuzzer
+# Build the self-hosted CLI toolchain and native test runner
 bin/derp build --release bootstrap/main.derp -o bin/derp
 bin/derp build --release tools/test_runner.derp -o bin/derp-test
-bin/derp build --release tools/fuzz/derp.toml -o bin/derp-fuzz
 
-# Run fast suite (std, pass, fail, miri, Z3 verify — no fuzzing)
+# Run fast suite (std, pass, fail, miri, Z3 verify)
 bin/derp-test
 
 # Enable the tracked git hooks (there is no CI: these are the gate)
@@ -45,16 +45,6 @@ tools/install_git_hooks.sh
 bin/derp-test --libs         # System libraries and protocol packages
 bin/derp-test --examples     # OS driver and ecosystem test suites
 bin/derp-test --bootstrap    # Self-hosting fixed-point verification
-
-# Native fuzzing & overnight campaigns
-bin/derp-fuzz --inproc 200000           # ~23k cases/s ASan+UBSan+LSan std/ + libs/ fuzzer
-bin/derp-fuzz --tooling 400 --jobs 16   # Native parallel ASan fmt/lsp/check crash fuzzer
-bin/derp-fuzz --hours 8 --jobs 16       # Full overnight multi-engine campaign (or --forever)
-
-# One-command campaign over local and/or ssh hosts: sync, rebuild, launch
-tools/fuzz/campaign.sh --local
-tools/fuzz/campaign.sh --hosts "local spark-1 spark-2 spark-3"
-tools/fuzz/campaign.sh --collect target/fuzz-campaign-1h-<timestamp> --hosts "spark-1 spark-2 spark-3"
 
 # Local package repository (~/.derp/packages or $DERP_PKG_HOME)
 bin/derp pkg install libs/sqlite
