@@ -8,7 +8,7 @@ import tempfile
 here = Path(__file__).resolve().parent
 root = here.parents[1]
 derp = Path(os.environ.get("DERP", str(root / "bin/derp"))).resolve()
-generate = [sys.executable, root / "bootstrap/clang_bindgen.py", here / "fixture.h"]
+generate = [sys.executable, root / "compiler/clang_bindgen.py", here / "fixture.h"]
 
 with tempfile.TemporaryDirectory() as work:
     source = Path(work) / "bindings.derp"
@@ -69,7 +69,7 @@ struct Flex { unsigned int len; unsigned char data[]; };
 struct Flags { unsigned int a : 3; unsigned int b : 5; int c : 4; unsigned int raw; };
 """)
     extra_src = Path(work) / "extra.derp"
-    subprocess.run([sys.executable, root / "bootstrap/clang_bindgen.py", extra_h, "-o", extra_src], check=True)
+    subprocess.run([sys.executable, root / "compiler/clang_bindgen.py", extra_h, "-o", extra_src], check=True)
     extra_out = extra_src.read_text()
     assert "pub struct Point {" in extra_out and "anon_" not in extra_out, extra_out
     assert "pub distinct type MyId = u32;" in extra_out, extra_out
@@ -79,7 +79,7 @@ struct Flags { unsigned int a : 3; unsigned int b : 5; int c : 4; unsigned int r
     assert "pub fn set_number(inout self, val: u32)" in bindings, bindings
     bad_h = Path(work) / "bad.h"
     bad_h.write_text("int broken(;")
-    bad_proc = subprocess.run([sys.executable, root / "bootstrap/clang_bindgen.py", bad_h], capture_output=True, text=True)
+    bad_proc = subprocess.run([sys.executable, root / "compiler/clang_bindgen.py", bad_h], capture_output=True, text=True)
     assert bad_proc.returncode != 0 and bad_proc.stderr.startswith("derp bindgen:"), bad_proc.stderr
     subprocess.run([derp, "check", extra_src], check=True, timeout=30)
     print("PASS bindgen typedefs, extern vars, FAM, bitfields, union setters and error prefix")

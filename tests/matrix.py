@@ -97,7 +97,7 @@ def run():
                         raise ValueError(f"{folder / filename} differs from {source / filename}")
         with tempfile.TemporaryDirectory(dir=out) as work:
             stage = Path(work)
-            for name in ("bootstrap", "std", "tools"):
+            for name in ("compiler", "std", "tools"):
                 shutil.copytree(root / name, stage / name, ignore=shutil.ignore_patterns("__pycache__"))
             compiler = stage / "bin/derp"
             env = dict(os.environ, DERP=str(compiler), DERPC=str(compiler), DERP_STD_DIR=str(stage / "std"),
@@ -127,7 +127,7 @@ def run():
                     print(log.read_text(errors="replace")[-2000:], file=sys.stderr)
                     raise RuntimeError(f"{name} exited with {code}, see {log}")
 
-            check("bootstrap", "bash", stage / "bootstrap/build.sh")
+            check("bootstrap", "bash", stage / "compiler/build.sh")
             report["compiler"] = digest(compiler)
             check("rune-assets", py, "libs/rune/pack_assets.py", "--check")
             golden = root / "tests/rune/golden/26974aa"
@@ -170,6 +170,7 @@ def run():
                 check("guest-" + arch, "bash", "tests/ffi/guest.sh", arch)
             check("irq", "bash", "tests/ffi/irq.sh")
             check("bindgen", py, "tests/bindgen/check.py")
+            check("wayland-bindgen", py, "tests/wayland_bindgen/check.py")
             check("tools", py, "tests/tools/check.py")
             check("wave4", py, "tests/wave4.py", compiler)
             check("vscode-ext", "node", "editors/vscode-derplang/test_ext.mjs")

@@ -113,7 +113,7 @@ def main(action, root, sdk, compiler, triple, platform, allocation, graph):
                   generators={}, dependencies={}, packages={}, libraries={})
     if portable:
         result["portable"] = True
-    helper = sdk.parent / "bootstrap" / "codegen.sh"
+    helper = sdk.parent / "compiler" / "codegen.sh"
     for alias, directory in [(".", root), *deps.items()]:
         manifest = directory / "derp.toml"
         spec = tomllib.loads(manifest.read_text()) if manifest.exists() else {}

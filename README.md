@@ -134,13 +134,13 @@ pub fn gauss_sum(n: u32) -> u32
 | `std.alloc` | `Allocator` / `AllocProvider` effect, `AllocVec`, `Vec`, `LinearVec`, `HashMap`, `OrderedMap`, `StrBuf`, `Arc` / `Weak` | `std.core` |
 | `std.codec` | JSON, TOML, schemas/OpenAPI/TypeScript codegen, `base64`, localized messages | `std.core`, `std.alloc` |
 | `std.protocol` | Transport-independent HTTP/1.1 framing, URL parsing, `mime`, `multipart`, `sse` | `std.core`, `std.alloc`, `std.codec` |
-| `std.linux` | Files, `epoll`/`io_uring`/reactor, TCP/UDP/Unix sockets, processes, threads, signals, timers, `config` (`LayeredConfig`), `telemetry` (`PromRegistry`) | `std.core`, `std.alloc` |
+| `std.linux` | Files (`statx`/`btime`/`stat_fd`/`metadata_at`), `inotify`, `epoll`/`io_uring`/reactor, TCP/UDP/Unix sockets, processes, threads, signals, timers, `config` (`LayeredConfig`), `telemetry` (`PromRegistry`) | `std.core`, `std.alloc` |
 
 ### Official Packages (`libs/`)
 
-- **Networking & Web:** `http_client`, `http_server`, `tls`, `websocket`
-- **Data & Text:** `sqlite`, `postgres`, `compress`, `archive`, `regex`, `unicode`
-- **Desktop, Graphics & Media (Linux):** `wayland`, `drm`, `input`, `dbus`, `pipewire`, `image`, and `rune`
+- **Networking & Web:** `http_client`, `http_server` (TLS, WebSocket, worker-pool streaming, HTTP/WS proxy), `tls`, `websocket`
+- **Data & Text:** `sqlite`, `postgres`, `compress` (gzip/zlib/zstd/Brotli), `archive`, `regex`, `unicode`
+- **Desktop, Graphics & Media (Linux):** `wayland` (+ `tools/wayland_bindgen.py` pure-DerpL XML protocol codegen), `drm`, `input`, `dbus` (client RPC & server dispatch), `pipewire`, `image`, and `rune`
 
 `libs/rune` is a native DerpL Linux port of **[anomalyco/rune](https://github.com/anomalyco/rune)** (MIT-licensed UI framework by Anomaly), targeting upstream revision [`26974aa`](https://github.com/anomalyco/rune/tree/26974aa9e879ee46073ca0c2ca6a2798a5beb0b9) with embedded SIL OFL [Inter](https://rsms.me/inter/). See [libs/rune/README.md](libs/rune/README.md) for upstream credits and licensing.
 
@@ -151,8 +151,8 @@ pub fn gauss_sum(n: u32) -> u32
 **Requirements (Linux):** Bash, Clang with C23 support, `xz`, and GNU coreutils. Optional: Z3 (for `derp verify`), Python 3 (for tooling and integration suites).
 
 ```sh
-# 1. Bootstrap the self-hosted compiler from the C23 seed
-bootstrap/build.sh
+# 1. Build the self-hosted compiler from the C23 seed
+compiler/build.sh
 
 # 2. Run the native parallel test suite
 bin/derp-test
@@ -181,6 +181,6 @@ bin/derp fmt    --write path/to/dir
 
 - [SPEC.md](SPEC.md) — complete language specification
 - [ARCHITECTURE.md](ARCHITECTURE.md) — compiler architecture, MIR, and C23 codegen
-- [bootstrap/](bootstrap) — self-hosted compiler, LSP, and compressed C23 bootstrap seed
+- [compiler/](compiler) — self-hosted compiler, LSP, and compressed C23 bootstrap seed
 - [std/](std) & [libs/](libs) — standard library and official packages
 - [examples/](examples) & [tests/](tests) — example programs, Z3 theorems, and regression tests

@@ -1,9 +1,9 @@
 # DerpL
 
-## Эволюция языка и стандартной библиотеки
+## Language and Standard Library Evolution
 
-- На текущем этапе разработки обратная совместимость не является целью. Меняй язык и API сразу, без переходного периода.
-- В той же правке мигрируй всех доступных потребителей, включая сам компилятор, инструменты, генераторы, тесты, примеры и порты проектов. Проверяй затронутые пути использования.
-- Удаляй устаревшие реализации, псевдонимы, реэкспорты и обёртки, оставленные ради прежнего кода. Удалённая конструкция не должна молча менять смысл программы.
-- Для каждого механизма требуй самостоятельного обоснования. Избегай нескольких способов выразить один и тот же контракт. При упрощении сохраняй гарантии владения и обработку ошибок.
-- Обновляй спецификацию, документацию и тесты вместе с реализацией. Показывай только действующую модель. Отрицательные тесты должны проверять актуальные ограничения.
+- At the current stage of development, backward compatibility is not a goal. Change the language and APIs directly without transition periods.
+- Migrate all accessible consumers in the same change, including the compiler itself, tools, generators, tests, examples, and project ports. Verify affected usage paths.
+- Remove obsolete implementations, aliases, re-exports, and wrappers kept only for older code. Removing a construct must not silently change program meaning.
+- Require independent justification for every mechanism. Avoid multiple ways to express the same contract. Preserve ownership guarantees and error handling when simplifying.
+- Update the specification, documentation, and tests alongside the implementation. Document only the active model. Negative tests must verify current constraints.

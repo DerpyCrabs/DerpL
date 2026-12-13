@@ -13,7 +13,7 @@ derp = Path(sys.argv[1] if len(sys.argv) > 1 else root / "bin/derp").resolve()
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     # The linker searches both extensions in each -L directory before moving on.
-    library = runpy.run_path(str(root / "bootstrap/lock.py"))["library"]
+    library = runpy.run_path(str(root / "compiler/lock.py"))["library"]
     early, late = base / "early", base / "late"
     early.mkdir()
     late.mkdir()

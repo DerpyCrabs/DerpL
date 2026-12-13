@@ -112,7 +112,7 @@ def matrix_check(entry):
     if entry.startswith(("tests/pass/", "tests/os_examples/", "tests/std")) or entry == "tools/test_runner.derp":
         return "sdk"
     return {
-        "bootstrap/main.derp": "bootstrap",
+        "compiler/main.derp": "bootstrap",
         "tests/tls/client.derp": "tls",
         "tests/database/transactions.derp": "database",
         "tests/fixtures/rune/client.derp": "rune",
@@ -129,7 +129,7 @@ def build(compiler, std, sources):
     samples[sources / "tests/fixtures/rune/client.derp"] = ["-I", sources / "libs/rune"]
     samples[sources / "tests/database/transactions.derp"] = ["-I", sources / "libs/postgres"]
     samples[sources / "tests/tls/client.derp"] = ["-I", sources / "libs/tls"]
-    for entry in ("bootstrap/main.derp", "tools/test_runner.derp", "examples/derp_media_server/media_tests.derp",
+    for entry in ("compiler/main.derp", "tools/test_runner.derp", "examples/derp_media_server/media_tests.derp",
                   "examples/derp_media_server/server_main.derp", "examples/derp_json_cli/main.derp"):
         samples[sources / entry] = []
     for path in sorted(std.rglob("*.derp")):
