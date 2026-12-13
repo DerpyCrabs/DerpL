@@ -44,3 +44,4 @@ The generated C and its native dependencies must agree on layout, aliasing and c
 11. **Slices**: `Slice[T]` lowers to `struct { const T* ptr; size_t len; }`, `MutSlice[T]` to `struct { T* ptr; size_t len; }`. Bounds checks trap via a configurable handler (`dl_trap`).
 12. **Static capabilities**: erased completely at codegen time (zero runtime bytes, zero instructions).
 13. **Source mapping**: `#line <line> "<file>"` emitted before functions and statements for GDB/QEMU/UBSan diagnostics and `tools/coverage.py` LLVM source-mapped coverage.
+14. **Global initializers** require function prototypes after type definitions and before `const` and `static` definitions so initializers can take the address of a named function or capture-free closure.
