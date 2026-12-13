@@ -14,6 +14,9 @@ _Static_assert(sizeof(struct sigaction) == 152 && offsetof(struct sigaction, sa_
 #include <time.h>
 #include <unistd.h>
 
+_Static_assert(sizeof(struct tm) == 56 && offsetof(struct tm, tm_gmtoff) == 40
+               && offsetof(struct tm, tm_zone) == 48, "Linux LP64 struct tm layout");
+
 void timing_trial(int32_t);
 int __real_epoll_wait(int, struct epoll_event *, int, int);
 int __real_eventfd(unsigned, int);
