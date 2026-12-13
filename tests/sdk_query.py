@@ -86,7 +86,7 @@ assert "with_front" not in {e["name"] for e in query(nested, "bool", "no-alloc",
 assert "rune" in doc["packages"] and "sqlite" in doc["packages"]
 assert all(p["errors"] and p["scenario"] and (home / p["test"]).is_file() for p in doc["packages"].values())
 assert "prepare" not in doc["packages"]["rune"]
-assert doc["packages"]["rune"]["dependencies"] == ["dbus", "image", "input", "unicode", "wayland"]
+assert doc["packages"]["rune"]["dependencies"] == ["dbus", "image", "input", "unicode"]
 assert doc["packages"]["pipewire"]["level"] == "resource"
 period, = query("DrmMode", "u64", "no-alloc", "", "in")
 assert period["name"] == "fixed_period_ns" and period["contract"]["level"] == "abi"

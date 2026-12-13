@@ -6,7 +6,9 @@ Uses `derp inspect --public` and `derp inspect --calls` to index user repositori
 exact impacted `@test` targets in JSON without grepping blindly.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -49,8 +51,12 @@ def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
     file_to_tests: dict[str, set[str]] = {}
     symbol_to_tests: dict[str, set[str]] = {}
 
-    for entry in entries:
-        pubs = run_inspect(derp, entry, "--public")
+    workers = min(len(entries), max(1, os.cpu_count() or 4)) if entries else 1
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pub_results = list(pool.map(lambda e: run_inspect(derp, e, "--public"), entries))
+        call_results = list(pool.map(lambda e: run_inspect(derp, e, "--calls"), entries))
+
+    for pubs in pub_results:
         for rec in pubs:
             f = rec.get("file") or ""
             if not f.startswith(str(root)):
@@ -71,8 +77,7 @@ def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
             }
             decl_to_sym[(rel, line, name)] = sym_name
 
-    for entry in entries:
-        calls = run_inspect(derp, entry, "--calls")
+    for entry, calls in zip(entries, call_results):
         entry_rel = str(entry.relative_to(root))
         for rec in calls:
             callee_file = rec.get("file") or ""

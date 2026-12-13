@@ -5,10 +5,13 @@
 //   - `Transaction` MUST be finished via `.commit()` OR `.rollback()`
 
 import std.alloc.str.{StrBuf};
-import std.core.text.{PathBytes};
-import std.linux.ffi.{cstr_len, cstr_to_slice, CString, FfiError};
 import std.alloc.vec.{LinearVec};
 import std.core.storage.{Unstored};
+import std.core.text.{PathBytes};
+import std.core.time.{Duration};
+import std.linux.ffi.{cstr_len, cstr_to_slice, CString, FfiError};
+import std.linux.mutex.{Condvar, RawMutex};
+import std.linux.time.{monotonic};
 
 @extern("C") fn sqlite3_db_mutex(db:*mut u8)->*mut u8;
 @extern("C") fn sqlite3_mutex_enter(lock:*mut u8);
@@ -52,9 +55,13 @@ pub const SQLITE_OPEN_READWRITE: i32 = 2i32;
 pub const SQLITE_OPEN_CREATE: i32 = 4i32;
 const SQLITE_TRANSIENT: usize = 0xffffffffffffffffusize;
 
+const DEFAULT_CHECKOUT_TIMEOUT_MS: u64 = 5000u64;
+
 pub enum SqliteErr {
     Finish(FinishError),
     Code(i32),
+    SyncError(i32),
+    InvalidMigration,
     OutOfMemory,
 }
 
@@ -68,10 +75,14 @@ pub enum StepResult {
     Done,
 }
 
+@trusted_send
+@not_sync
 pub linear struct SqliteDb {
     handle: *mut u8,
 }
 
+@not_send
+@not_sync
 pub linear struct Stmt {
     handle: *mut u8,
 }
@@ -257,7 +268,13 @@ impl SqliteDb {
                 return Ok(());
             }
             Err(primary) => {
-                let code = match primary { SqliteErr.Code(c) => c, SqliteErr.OutOfMemory => 7i32, SqliteErr.Finish(f) => f.code };
+                let code = match primary {
+                    SqliteErr.Code(c) => c,
+                    SqliteErr.OutOfMemory => 7i32,
+                    SqliteErr.Finish(f) => f.code,
+                    SqliteErr.SyncError(c) => c,
+                    SqliteErr.InvalidMigration => 21i32,
+                };
                 if let Err(e) = (move tx).rollback() {
                     return Err(SqliteErr.Finish(FinishError { code: code, rollback_code: e.code, active: e.active }));
                 }
@@ -485,53 +502,335 @@ impl Stmt {
     }
 }
 
-// Fixed capacity, exclusive checkout. Return only idle connections from this pool.
-// Dirty or excess connections are closed. Session settings survive reuse.
-pub linear struct SqlitePool { idle: LinearVec[SqliteDb], capacity: usize, source: StrBuf, flags: i32, checked_out: usize }
+@view
+pub struct Migration {
+    pub version: i64,
+    pub name: Slice[u8],
+    pub sql: Slice[u8],
+}
+
+pub fn schema_version(db: SqliteDb) -> Result[i64, SqliteErr] can(Alloc, Ffi, Block) {
+    let st = try db.prepare("PRAGMA user_version;");
+    let v = match st.step() {
+        Ok(StepResult.Row) => st.col_i64(0i32),
+        Ok(StepResult.Done) => 0i64,
+        Err(e) => { let _ = (move st).finalize(); return Err(e); }
+    };
+    try (move st).finalize();
+    return Ok(v);
+}
+
+fn migration_applied(db: SqliteDb, version: i64) -> Result[bool, SqliteErr] can(Alloc, Ffi, Block) {
+    let st = try db.prepare("SELECT 1 FROM _derp_migrations WHERE version = ?1 LIMIT 1;");
+    if let Err(e) = st.bind_i64(1i32, version) {
+        let _ = (move st).finalize();
+        return Err(e);
+    }
+    let found = match st.step() {
+        Ok(StepResult.Row) => true,
+        Ok(StepResult.Done) => false,
+        Err(e) => { let _ = (move st).finalize(); return Err(e); }
+    };
+    try (move st).finalize();
+    return Ok(found);
+}
+
+fn record_migration(db: SqliteDb, version: i64, name: Slice[u8]) -> Result[(), SqliteErr] can(Alloc, Ffi, Block) {
+    let st = try db.prepare("INSERT INTO _derp_migrations (version, name) VALUES (?1, ?2);");
+    if let Err(e) = st.bind_i64(1i32, version) {
+        let _ = (move st).finalize();
+        return Err(e);
+    }
+    if let Err(e) = st.bind_text(2i32, name) {
+        let _ = (move st).finalize();
+        return Err(e);
+    }
+    match st.step() {
+        Ok(StepResult.Done) => {},
+        Ok(StepResult.Row) => {},
+        Err(e) => { let _ = (move st).finalize(); return Err(e); }
+    }
+    try (move st).finalize();
+    var pragma = StrBuf.new();
+    defer (move pragma).dispose();
+    try pragma.push_slice("PRAGMA user_version = ") else |e| return Err(SqliteErr.OutOfMemory);
+    try pragma.push_i64(version) else |e| return Err(SqliteErr.OutOfMemory);
+    try pragma.push_byte(';') else |e| return Err(SqliteErr.OutOfMemory);
+    try db.exec(pragma.as_slice());
+    return Ok(());
+}
+
+/// Apply schema migrations atomically inside a single transaction.
+/// Versions must be positive and strictly increasing. Already-applied versions are skipped.
+/// Returns the number of newly applied migrations.
+pub fn apply_migrations(inout db: SqliteDb, migrations: Slice[Migration]) -> Result[usize, SqliteErr] can(Alloc, Ffi, Block) {
+    var prev_version: i64 = 0i64;
+    for m in migrations {
+        if m.version <= 0i64 || m.version <= prev_version {
+            return Err(SqliteErr.InvalidMigration);
+        }
+        prev_version = m.version;
+    }
+
+    var applied: usize = 0usize;
+    let tx = try db.begin_tx();
+    let setup = tx.exec("CREATE TABLE IF NOT EXISTS _derp_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);");
+    if let Err(e) = setup {
+        let _ = (move tx).rollback();
+        return Err(e);
+    }
+
+    for m in migrations {
+        let already = match migration_applied(db, m.version) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = (move tx).rollback();
+                return Err(e);
+            }
+        };
+        if already { continue; }
+        if let Err(e) = tx.exec(m.sql) {
+            let _ = (move tx).rollback();
+            return Err(e);
+        }
+        if let Err(e) = record_migration(db, m.version, m.name) {
+            let _ = (move tx).rollback();
+            return Err(e);
+        }
+        applied += 1usize;
+    }
+
+    try (move tx).commit() else |e| return Err(SqliteErr.Finish(e));
+    return Ok(applied);
+}
+
+linear struct SqlitePoolState {
+    idle: LinearVec[SqliteDb],
+    capacity: usize,
+    source: StrBuf,
+    flags: i32,
+    checked_out: usize,
+    checkout_timeout_ms: u64,
+}
+
+// Thread-safe (`Send + Sync`) fixed-capacity SQLite connection pool with Condvar wait queue
+// and configurable checkout timeout. Dirty or excess connections are closed on release.
+@trusted_send
+@trusted_sync
+pub linear struct SqlitePool {
+    lock: RawMutex,
+    cond: Condvar,
+    state: UnsafeCell[SqlitePoolState],
+}
+
 impl SqlitePool {
     pub fn new(source: Slice[u8], flags: i32, capacity: usize) -> Result[SqlitePool, SqliteErr] can(Alloc, Ffi, Block) {
+        return SqlitePool.with_timeout(source, flags, capacity, DEFAULT_CHECKOUT_TIMEOUT_MS);
+    }
+
+    pub fn with_timeout(source: Slice[u8], flags: i32, capacity: usize, checkout_timeout_ms: u64) -> Result[SqlitePool, SqliteErr] can(Alloc, Ffi, Block) {
         let saved = try StrBuf.from_slice(source) else |e| return Err(SqliteErr.OutOfMemory);
-        var pool = SqlitePool { source: move saved, flags: flags, checked_out: 0usize, idle: LinearVec::[SqliteDb].new(), capacity: capacity };
-        errdefer { if let Err(e) = (move pool).close() { return Err(e); } }
-        try pool.idle.reserve(capacity) else |e| return Err(SqliteErr.OutOfMemory);
+        errdefer (move saved).dispose();
+        var idle = LinearVec::[SqliteDb].new();
+        errdefer {
+            (move idle).into_each(|own db| { let _ = (move db).close(); });
+        }
+        try idle.reserve(capacity) else |e| return Err(SqliteErr.OutOfMemory);
         for i in 0usize..capacity {
             let db = try SqliteDb.open_timed(source, flags);
-            ensure(try pool.release(move db), SqliteErr.OutOfMemory);
+            match idle.push(move db) {
+                Ok(_) => {},
+                Err(e) => {
+                    let Unstored { item, reason: _ } = move e;
+                    let _ = (move item).close();
+                    return Err(SqliteErr.OutOfMemory);
+                }
+            }
         }
-        return Ok(move pool);
-    }
-    pub fn acquire(inout self) -> Result[Option[SqliteDb], SqliteErr] can(Alloc, Ffi, Block) {
-        if self.checked_out >= self.capacity { return Ok(None); }
-        let db = match self.idle.pop() {
-            Some(value) => move value,
-            None => try SqliteDb.open_timed(self.source.as_slice(), self.flags),
+        let lock = try RawMutex.new() else |code| return Err(SqliteErr.SyncError(code));
+        errdefer (move lock).dispose();
+        let cond = try Condvar.new() else |code| return Err(SqliteErr.SyncError(code));
+        let st = SqlitePoolState {
+            idle: move idle,
+            capacity: capacity,
+            source: move saved,
+            flags: flags,
+            checked_out: 0usize,
+            checkout_timeout_ms: checkout_timeout_ms,
         };
-        self.checked_out += 1usize;
-        return Ok(Some(move db));
+        return Ok(SqlitePool {
+            lock: move lock,
+            cond: move cond,
+            state: UnsafeCell::[SqlitePoolState].new(move st),
+        });
     }
-    pub fn release(inout self, own db: SqliteDb) -> Result[bool, SqliteErr] can(Alloc, Ffi, Block) {
-        if self.checked_out > 0usize { self.checked_out -= 1usize; }
-        if self.idle.len() >= self.capacity || db.transaction_active() {
-            try (move db).close();
-            return Ok(false);
+
+    pub fn checkout_timeout_ms(self) -> Result[u64, SqliteErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(SqliteErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        return Ok(trust(RawPtr) { (*p).checkout_timeout_ms });
+    }
+
+    pub fn set_checkout_timeout_ms(self, timeout_ms: u64) -> Result[(), SqliteErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(SqliteErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        trust(RawPtr) { (*p).checkout_timeout_ms = timeout_ms; }
+        return Ok(());
+    }
+
+    pub fn capacity(self) -> Result[usize, SqliteErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(SqliteErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        return Ok(trust(RawPtr) { (*p).capacity });
+    }
+
+    pub fn checked_out(self) -> Result[usize, SqliteErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(SqliteErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        return Ok(trust(RawPtr) { (*p).checked_out });
+    }
+
+    pub fn idle_count(self) -> Result[usize, SqliteErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(SqliteErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        return Ok(trust(RawPtr) { (*p).idle.len() });
+    }
+
+    pub fn acquire(self) -> Result[Option[SqliteDb], SqliteErr] can(Alloc, Ffi, Block) {
+        let timeout_ms = try self.checkout_timeout_ms();
+        return self.acquire_timeout(timeout_ms);
+    }
+
+    pub fn acquire_timeout(self, timeout_ms: u64) -> Result[Option[SqliteDb], SqliteErr] can(Alloc, Ffi, Block) {
+        var guard = try self.lock.guard() else |code| return Err(SqliteErr.SyncError(code));
+        let p = self.state.get();
+        let start = try trust(Ffi) { monotonic() } else |code| {
+            (move guard).unlock();
+            return Err(SqliteErr.SyncError(code));
+        };
+        let timeout_ns = match Duration.from_ms(timeout_ms) { Some(d) => d.as_ns(), None => u64.MAX };
+        let deadline_ns = saturating_add(start.as_ns(), timeout_ns);
+
+        var source_copy = StrBuf.new();
+        defer (move source_copy).dispose();
+        var flags: i32 = 0i32;
+
+        loop {
+            let full = trust(RawPtr) { (*p).checked_out >= (*p).capacity };
+            if !full {
+                let popped = trust(RawPtr) { (*p).idle.pop() };
+                trust(RawPtr) { (*p).checked_out += 1usize; }
+                if let Some(conn) = move popped {
+                    (move guard).unlock();
+                    return Ok(Some(move conn));
+                }
+                flags = trust(RawPtr) { (*p).flags };
+                let copy_res = trust(RawPtr) { source_copy.push_slice((*p).source.as_slice()) };
+                if copy_res != Ok(()) {
+                    trust(RawPtr) { (*p).checked_out -= 1usize; }
+                    self.cond.notify_one();
+                    (move guard).unlock();
+                    return Err(SqliteErr.OutOfMemory);
+                }
+                break;
+            }
+            if timeout_ms == 0u64 {
+                (move guard).unlock();
+                return Ok(None);
+            }
+            let now = try trust(Ffi) { monotonic() } else |code| {
+                (move guard).unlock();
+                return Err(SqliteErr.SyncError(code));
+            };
+            if now.as_ns() >= deadline_ns {
+                (move guard).unlock();
+                return Ok(None);
+            }
+            let rem_ns = deadline_ns - now.as_ns();
+            let waited = self.cond.wait_timeout(inout guard, Duration.from_ns(rem_ns));
+            match waited {
+                Ok(true) => {},
+                Ok(false) => {
+                    let still_full = trust(RawPtr) { (*p).checked_out >= (*p).capacity };
+                    if still_full {
+                        (move guard).unlock();
+                        return Ok(None);
+                    }
+                }
+                Err(code) => {
+                    (move guard).unlock();
+                    return Err(SqliteErr.SyncError(code));
+                }
+            }
         }
-        match self.idle.push(move db) {
-            Ok(_) => return Ok(true),
+        (move guard).unlock();
+
+        match SqliteDb.open_timed(source_copy.as_slice(), flags) {
+            Ok(conn) => return Ok(Some(move conn)),
             Err(e) => {
-                let Unstored { item, reason: _ } = move e;
-                try (move item).close();
-                return Err(SqliteErr.OutOfMemory);
+                if let Ok(g2) = self.lock.guard() {
+                    trust(RawPtr) {
+                        if (*p).checked_out > 0usize { (*p).checked_out -= 1usize; }
+                    }
+                    self.cond.notify_one();
+                    (move g2).unlock();
+                }
+                return Err(e);
             }
         }
     }
+
+    pub fn release(self, own db: SqliteDb) -> Result[bool, SqliteErr] can(Alloc, Ffi, Block) {
+        let dirty = db.transaction_active();
+        let guard = match self.lock.guard() {
+            Ok(g) => move g,
+            Err(code) => {
+                let _ = (move db).close();
+                return Err(SqliteErr.SyncError(code));
+            }
+        };
+        let p = self.state.get();
+        var result: Result[bool, SqliteErr] = Ok(false);
+        trust(RawPtr) {
+            if (*p).checked_out > 0usize { (*p).checked_out -= 1usize; }
+            if !dirty && (*p).idle.len() < (*p).capacity {
+                match (*p).idle.push(move db) {
+                    Ok(_) => { result = Ok(true); }
+                    Err(e) => {
+                        let Unstored { item, reason: _ } = move e;
+                        let _ = (move item).close();
+                        result = Err(SqliteErr.OutOfMemory);
+                    }
+                }
+            } else {
+                match (move db).close() {
+                    Ok(_) => { result = Ok(false); }
+                    Err(e) => { result = Err(e); }
+                }
+            }
+        }
+        self.cond.notify_one();
+        (move guard).unlock();
+        return result;
+    }
+
     pub fn close(own self) -> Result[(), SqliteErr] can(Alloc, Ffi, Block) {
-        let SqlitePool { idle, capacity: _, source, flags: _, checked_out: _ } = move self;
+        let SqlitePool { lock, cond, state } = move self;
+        let inner = (move state).into_inner();
+        let SqlitePoolState { idle, capacity: _, source, flags: _, checked_out: _, checkout_timeout_ms: _ } = move inner;
         (move source).dispose();
         var result: Result[(), SqliteErr] = Ok(());
         (move idle).into_each(|own db| {
             let closed = (move db).close();
             if result == Ok(()) { result = closed; }
         });
+        (move cond).dispose();
+        (move lock).dispose();
         return result;
     }
 }

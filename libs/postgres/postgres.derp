@@ -3,13 +3,27 @@
 //   - Linear `PgConn` (must call `.dispose()`)
 //   - Linear `PgResult` (must call `.dispose()`)
 //   - Linear `PgTx` (must call `.commit()` or `.rollback()`)
-//   - Parameterized queries via `PQexecParams` (SQL-injection safe)
+//   - Typed parameterized queries (`PgParam`) and prepared statements (`PQprepare` / `PQexecPrepared`)
+//   - Thread-safe (`Sync`) `PgPool` with `Condvar` wait queue and configurable checkout timeout
+//   - Async `LISTEN` / `NOTIFY` consumption (`consume_input` / `poll_notify`)
 
 import std.alloc.str.{StrBuf};
-import std.core.text.{PathBytes, slice_eq};
-import std.linux.ffi.{cstr_len, cstr_to_slice};
 import std.alloc.vec.{LinearVec, Vec};
+import std.core.float.{parse_f64};
 import std.core.storage.{Unstored};
+import std.core.text.{PathBytes, parse_i64, slice_eq};
+import std.core.time.{Duration};
+import std.linux.ffi.{cstr_len, cstr_to_slice};
+import std.linux.mutex.{Condvar, RawMutex};
+import std.linux.time.{monotonic};
+
+@repr(C)
+struct PgNotifyRaw {
+    relname: *u8,
+    be_pid: i32,
+    extra: *u8,
+    next: *mut u8,
+}
 
 @extern("C") fn PQconnectdb(conninfo: *u8) -> *mut u8;
 @extern("C") fn PQstatus(conn: *mut u8) -> i32;
@@ -25,6 +39,25 @@ import std.core.storage.{Unstored};
     paramFormats: *i32,
     resultFormat: i32,
 ) -> *mut u8;
+@extern("C") fn PQprepare(
+    conn: *mut u8,
+    stmtName: *u8,
+    query: *u8,
+    nParams: i32,
+    paramTypes: *u32,
+) -> *mut u8;
+@extern("C") fn PQexecPrepared(
+    conn: *mut u8,
+    stmtName: *u8,
+    nParams: i32,
+    paramValues: **u8,
+    paramLengths: *i32,
+    paramFormats: *i32,
+    resultFormat: i32,
+) -> *mut u8;
+@extern("C") fn PQconsumeInput(conn: *mut u8) -> i32;
+@extern("C") fn PQnotifies(conn: *mut u8) -> *mut PgNotifyRaw;
+@extern("C") fn PQfreemem(ptr: *mut u8);
 @extern("C") fn PQcmdStatus(res: *mut u8) -> *u8;
 @extern("C") fn PQtransactionStatus(conn: *mut u8) -> i32;
 @extern("C") fn PQresultStatus(res: *mut u8) -> i32;
@@ -35,10 +68,13 @@ import std.core.storage.{Unstored};
 @extern("C") fn PQgetlength(res: *mut u8, row: i32, col: i32) -> i32;
 @extern("C") fn PQgetisnull(res: *mut u8, row: i32, col: i32) -> i32;
 @extern("C") fn PQlibVersion() -> i32;
+@extern("C") fn PQerrorMessage(conn: *mut u8) -> *u8;
+@extern("C") fn PQfname(result: *mut u8, col: i32) -> *u8;
 
 const CONNECTION_OK: i32 = 0i32;
 const PGRES_COMMAND_OK: i32 = 1i32;
 const PGRES_TUPLES_OK: i32 = 2i32;
+const DEFAULT_CHECKOUT_TIMEOUT_MS: u64 = 5000u64;
 
 pub enum PgErr {
     RecoveryFailed(i32, i32),
@@ -48,17 +84,34 @@ pub enum PgErr {
     AlreadyInTransaction,
     RolledBack,
     QueryFailed(i32),
+    InvalidColumn,
+    TypeMismatch,
+    SyncError(i32),
     OutOfMemory,
+}
+
+@view
+pub enum PgParam {
+    Null,
+    Text(Slice[u8]),
+    Bytes(Slice[u8]),
+    Int64(i64),
+    Float64(f64),
+    Bool(bool),
 }
 
 pub fn libpq_version() -> i32 can(Ffi) {
     return PQlibVersion();
 }
 
+@trusted_send
+@not_sync
 pub linear struct PgConn {
     handle: *mut u8,
 }
 
+@trusted_send
+@not_sync
 pub linear struct PgResult {
     handle: *mut u8,
 }
@@ -70,12 +123,153 @@ pub linear struct PgTx {
     conn: *mut u8,
 }
 
+pub linear struct PgNotification {
+    pub channel: StrBuf,
+    pub payload: StrBuf,
+    pub backend_pid: i32,
+}
+
+impl PgNotification {
+    pub fn dispose(own self) can(Alloc) {
+        let PgNotification { channel, payload, backend_pid: _ } = move self;
+        (move channel).dispose();
+        (move payload).dispose();
+    }
+}
+
 fn text_argument(value: Slice[u8]) -> Result[(), PgErr] {
     return match PathBytes.checked(value) { Some(_) => Ok(()), None => Err(PgErr.InvalidText) };
 }
 
-@extern("C") fn PQerrorMessage(conn: *mut u8) -> *u8;
-@extern("C") fn PQfname(result: *mut u8, col: i32) -> *u8;
+linear struct MarshaledParams {
+    storage: StrBuf,
+    values: Vec[*u8],
+    lengths: Vec[i32],
+    formats: Vec[i32],
+}
+
+impl MarshaledParams {
+    fn dispose(own self) can(Alloc) {
+        let MarshaledParams { storage, values, lengths, formats } = move self;
+        (move formats).dispose();
+        (move lengths).dispose();
+        (move values).dispose();
+        (move storage).dispose();
+    }
+}
+
+fn marshal_params(params: Slice[PgParam]) -> Result[MarshaledParams, PgErr] can(Alloc) {
+    ensure(params.len() <= 65535usize, PgErr.TooManyParameters);
+    var storage = StrBuf.new();
+    errdefer (move storage).dispose();
+    var offsets = Vec::[usize].new();
+    defer (move offsets).dispose();
+    var lengths = Vec::[i32].new();
+    errdefer (move lengths).dispose();
+    var formats = Vec::[i32].new();
+    errdefer (move formats).dispose();
+    var is_null = Vec::[bool].new();
+    defer (move is_null).dispose();
+
+    // Reserve a leading NUL byte so empty non-null text/bytes have a valid non-null address.
+    try storage.push_byte(0u8) else |e| return Err(PgErr.OutOfMemory);
+
+    for param in params {
+        match param {
+            PgParam.Null => {
+                try offsets.push(0usize) else |e| return Err(PgErr.OutOfMemory);
+                try lengths.push(0i32) else |e| return Err(PgErr.OutOfMemory);
+                try formats.push(0i32) else |e| return Err(PgErr.OutOfMemory);
+                try is_null.push(true) else |e| return Err(PgErr.OutOfMemory);
+            }
+            PgParam.Text(s) => {
+                try text_argument(s);
+                let start = storage.len();
+                try storage.push_slice(s) else |e| return Err(PgErr.OutOfMemory);
+                try storage.push_byte(0u8) else |e| return Err(PgErr.OutOfMemory);
+                try offsets.push(start) else |e| return Err(PgErr.OutOfMemory);
+                try lengths.push(s.len() as i32) else |e| return Err(PgErr.OutOfMemory);
+                try formats.push(0i32) else |e| return Err(PgErr.OutOfMemory);
+                try is_null.push(false) else |e| return Err(PgErr.OutOfMemory);
+            }
+            PgParam.Bytes(b) => {
+                ensure(b.len() <= i32.MAX as usize, PgErr.TooManyParameters);
+                let start = if b.len() == 0usize { 0usize } else { storage.len() };
+                if b.len() > 0usize {
+                    try storage.push_slice(b) else |e| return Err(PgErr.OutOfMemory);
+                }
+                try offsets.push(start) else |e| return Err(PgErr.OutOfMemory);
+                try lengths.push(b.len() as i32) else |e| return Err(PgErr.OutOfMemory);
+                try formats.push(1i32) else |e| return Err(PgErr.OutOfMemory);
+                try is_null.push(false) else |e| return Err(PgErr.OutOfMemory);
+            }
+            PgParam.Int64(v) => {
+                let start = storage.len();
+                try storage.push_i64(v) else |e| return Err(PgErr.OutOfMemory);
+                let len = storage.len() - start;
+                try storage.push_byte(0u8) else |e| return Err(PgErr.OutOfMemory);
+                try offsets.push(start) else |e| return Err(PgErr.OutOfMemory);
+                try lengths.push(len as i32) else |e| return Err(PgErr.OutOfMemory);
+                try formats.push(0i32) else |e| return Err(PgErr.OutOfMemory);
+                try is_null.push(false) else |e| return Err(PgErr.OutOfMemory);
+            }
+            PgParam.Float64(v) => {
+                let start = storage.len();
+                try storage.push_f64(v) else |e| return Err(PgErr.OutOfMemory);
+                let len = storage.len() - start;
+                try storage.push_byte(0u8) else |e| return Err(PgErr.OutOfMemory);
+                try offsets.push(start) else |e| return Err(PgErr.OutOfMemory);
+                try lengths.push(len as i32) else |e| return Err(PgErr.OutOfMemory);
+                try formats.push(0i32) else |e| return Err(PgErr.OutOfMemory);
+                try is_null.push(false) else |e| return Err(PgErr.OutOfMemory);
+            }
+            PgParam.Bool(v) => {
+                let lit = if v { "true" } else { "false" };
+                let start = storage.len();
+                try storage.push_slice(lit) else |e| return Err(PgErr.OutOfMemory);
+                try storage.push_byte(0u8) else |e| return Err(PgErr.OutOfMemory);
+                try offsets.push(start) else |e| return Err(PgErr.OutOfMemory);
+                try lengths.push(lit.len() as i32) else |e| return Err(PgErr.OutOfMemory);
+                try formats.push(0i32) else |e| return Err(PgErr.OutOfMemory);
+                try is_null.push(false) else |e| return Err(PgErr.OutOfMemory);
+            }
+        }
+    }
+
+    // Take pointers only after `storage` has stopped growing.
+    var values = Vec::[*u8].new();
+    errdefer (move values).dispose();
+    let bytes = storage.as_slice();
+    for i in 0usize..params.len() {
+        let null_flag = is_null.get(i) ?? true;
+        if null_flag {
+            try values.push(null_ptr::[u8]()) else |e| return Err(PgErr.OutOfMemory);
+        } else {
+            let off = offsets.get(i) ?? 0usize;
+            let p = trust(RawPtr) { raw_ptr(bytes[off]) };
+            try values.push(p) else |e| return Err(PgErr.OutOfMemory);
+        }
+    }
+
+    return Ok(MarshaledParams {
+        storage: move storage,
+        values: move values,
+        lengths: move lengths,
+        formats: move formats,
+    });
+}
+
+fn check_result(r: *mut u8) -> Result[PgResult, PgErr] can(Ffi) {
+    if ptr_is_null(r) {
+        return Err(PgErr.QueryFailed(-1i32));
+    }
+    let st = PQresultStatus(r);
+    if st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK {
+        PQclear(r);
+        return Err(PgErr.QueryFailed(st));
+    }
+    return Ok(PgResult { handle: r });
+}
 
 impl PgConn {
     pub fn last_error_message(self, inout out: StrBuf) -> Result[(), PgErr] can(Alloc, Ffi) {
@@ -106,43 +300,103 @@ impl PgConn {
     }
 
     pub fn exec_param1(self, sql: Slice[u8], p1: Slice[u8]) -> Result[PgResult, PgErr] can(Alloc, Ffi, Block) {
-        let params = [p1];
+        let params = [PgParam.Text(p1)];
         return self.exec_params(sql, params[..]);
     }
 
-    pub fn exec_params(self, sql: Slice[u8], params: Slice[Slice[u8]]) -> Result[PgResult, PgErr] can(Alloc, Ffi, Block) {
+    pub fn exec_params(self, sql: Slice[u8], params: Slice[PgParam]) -> Result[PgResult, PgErr] can(Alloc, Ffi, Block) {
         try text_argument(sql);
-        ensure(params.len() <= 65535usize, PgErr.TooManyParameters);
         let command = try StrBuf.from_slice(sql) else |e| return Err(PgErr.OutOfMemory);
         defer (move command).dispose();
-        var storage = StrBuf.new();
-        defer (move storage).dispose();
-        for param in params {
-            try text_argument(param);
-            try storage.push_slice(param) else |e| return Err(PgErr.OutOfMemory);
-            try storage.push_byte(0u8) else |e| return Err(PgErr.OutOfMemory);
-        }
-        // Take addresses only after the backing buffer has stopped growing.
-        var values = Vec::[*u8].new();
-        defer (move values).dispose();
-        let bytes = storage.as_slice();
-        var offset = 0usize;
-        for param in params {
-            let p = trust(RawPtr) { raw_ptr(bytes[offset]) };
-            try values.push(p) else |e| return Err(PgErr.OutOfMemory);
-            offset += param.len() + 1usize;
-        }
-        let r = PQexecParams(self.handle, command.as_ptr(), params.len() as i32, null_ptr::[u32](),
-            values.as_ptr(), null_ptr::[i32](), null_ptr::[i32](), 0i32);
-        if ptr_is_null(r) {
+        let marshaled = try marshal_params(params);
+        defer (move marshaled).dispose();
+        let r = PQexecParams(
+            self.handle,
+            command.as_ptr(),
+            params.len() as i32,
+            null_ptr::[u32](),
+            marshaled.values.as_ptr(),
+            marshaled.lengths.as_ptr(),
+            marshaled.formats.as_ptr(),
+            0i32,
+        );
+        return check_result(r);
+    }
+
+    pub fn prepare(self, name: Slice[u8], sql: Slice[u8]) -> Result[(), PgErr] can(Alloc, Ffi, Block) {
+        try text_argument(name);
+        try text_argument(sql);
+        let stmt_name = try StrBuf.from_slice(name) else |e| return Err(PgErr.OutOfMemory);
+        defer (move stmt_name).dispose();
+        let query = try StrBuf.from_slice(sql) else |e| return Err(PgErr.OutOfMemory);
+        defer (move query).dispose();
+        let r = PQprepare(self.handle, stmt_name.as_ptr(), query.as_ptr(), 0i32, null_ptr::[u32]());
+        let res = try check_result(r);
+        (move res).dispose();
+        return Ok(());
+    }
+
+    pub fn exec_prepared(self, name: Slice[u8], params: Slice[PgParam]) -> Result[PgResult, PgErr] can(Alloc, Ffi, Block) {
+        try text_argument(name);
+        let stmt_name = try StrBuf.from_slice(name) else |e| return Err(PgErr.OutOfMemory);
+        defer (move stmt_name).dispose();
+        let marshaled = try marshal_params(params);
+        defer (move marshaled).dispose();
+        let r = PQexecPrepared(
+            self.handle,
+            stmt_name.as_ptr(),
+            params.len() as i32,
+            marshaled.values.as_ptr(),
+            marshaled.lengths.as_ptr(),
+            marshaled.formats.as_ptr(),
+            0i32,
+        );
+        return check_result(r);
+    }
+
+    pub fn consume_input(self) -> Result[(), PgErr] can(Ffi, Block) {
+        if PQconsumeInput(self.handle) == 0i32 {
             return Err(PgErr.QueryFailed(-1i32));
         }
-        let st = PQresultStatus(r);
-        if st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK {
-            PQclear(r);
-            return Err(PgErr.QueryFailed(st));
+        return Ok(());
+    }
+
+    pub fn poll_notify(self) -> Result[Option[PgNotification], PgErr] can(Alloc, Ffi) {
+        let raw = PQnotifies(self.handle);
+        if ptr_is_null(raw) {
+            return Ok(None);
         }
-        return Ok(PgResult { handle: r });
+        defer PQfreemem(raw as *mut u8);
+        let rel_ptr = trust(RawPtr) { (*raw).relname };
+        let pid = trust(RawPtr) { (*raw).be_pid };
+        let extra_ptr = trust(RawPtr) { (*raw).extra };
+
+        var channel = StrBuf.new();
+        errdefer (move channel).dispose();
+        if !ptr_is_null(rel_ptr) {
+            let rel_slice = trust(RawPtr) { cstr_to_slice(rel_ptr) };
+            try channel.push_slice(rel_slice) else |e| return Err(PgErr.OutOfMemory);
+        }
+
+        var payload = StrBuf.new();
+        errdefer (move payload).dispose();
+        if !ptr_is_null(extra_ptr) {
+            let extra_slice = trust(RawPtr) { cstr_to_slice(extra_ptr) };
+            try payload.push_slice(extra_slice) else |e| return Err(PgErr.OutOfMemory);
+        }
+
+        return Ok(Some(PgNotification {
+            channel: move channel,
+            payload: move payload,
+            backend_pid: pid,
+        }));
+    }
+
+    pub fn notify(self, channel: Slice[u8], payload: Slice[u8]) -> Result[(), PgErr] can(Alloc, Ffi, Block) {
+        let params = [PgParam.Text(channel), PgParam.Text(payload)];
+        let res = try self.exec_params("SELECT pg_notify($1, $2)", params[..]);
+        (move res).dispose();
+        return Ok(());
     }
 
     pub fn transaction(inout self, body: inout scoped fn(inout PgTx) -> Result[(), PgErr] can(Alloc, Ffi, Block))
@@ -188,9 +442,17 @@ impl PgConn {
 // Negative codes distinguish client errors from libpq result statuses.
 fn error_code(error: PgErr) -> i32 {
     return match error {
-        PgErr.QueryFailed(code) => code, PgErr.ConnectFailed => -2i32, PgErr.InvalidText => -3i32,
-        PgErr.TooManyParameters => -4i32, PgErr.AlreadyInTransaction => -5i32, PgErr.RolledBack => -6i32,
-        PgErr.OutOfMemory => -7i32, PgErr.RecoveryFailed(code, _) => code,
+        PgErr.QueryFailed(code) => code,
+        PgErr.ConnectFailed => -2i32,
+        PgErr.InvalidText => -3i32,
+        PgErr.TooManyParameters => -4i32,
+        PgErr.AlreadyInTransaction => -5i32,
+        PgErr.RolledBack => -6i32,
+        PgErr.OutOfMemory => -7i32,
+        PgErr.RecoveryFailed(code, _) => code,
+        PgErr.InvalidColumn => -8i32,
+        PgErr.TypeMismatch => -9i32,
+        PgErr.SyncError(_) => -10i32,
     };
 }
 
@@ -200,15 +462,7 @@ fn execute(handle: *mut u8, sql: Slice[u8]) -> Result[PgResult, PgErr] can(Alloc
     defer (move sb).dispose();
     match sb.push_slice(sql) { Ok(_) => {}, Err(_) => return Err(PgErr.OutOfMemory) }
     let r = PQexec(handle, sb.as_ptr());
-    if ptr_is_null(r) {
-        return Err(PgErr.QueryFailed(-1i32));
-    }
-    let st = PQresultStatus(r);
-    if st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK {
-        PQclear(r);
-        return Err(PgErr.QueryFailed(st));
-    }
-    return Ok(PgResult { handle: r });
+    return check_result(r);
 }
 
 impl PgTx {
@@ -243,16 +497,49 @@ impl PgTx {
     }
 }
 
+fn parse_pg_bool(raw: Slice[u8]) -> Option[bool] {
+    if slice_eq(raw, "t") || slice_eq(raw, "true") || slice_eq(raw, "1") || slice_eq(raw, "yes") || slice_eq(raw, "on") {
+        return Some(true);
+    }
+    if slice_eq(raw, "f") || slice_eq(raw, "false") || slice_eq(raw, "0") || slice_eq(raw, "no") || slice_eq(raw, "off") {
+        return Some(false);
+    }
+    return None;
+}
+
 impl PgResult {
+    fn check_cell(self, row: i32, col: i32) -> Result[(), PgErr] can(Ffi) {
+        if row < 0i32 || row >= self.ntuples() || col < 0i32 || col >= self.nfields() {
+            return Err(PgErr.InvalidColumn);
+        }
+        return Ok(());
+    }
+
+    fn cell_slice(self, row: i32, col: i32) -> Option[Slice[u8]] can(Ffi) {
+        if self.is_null(row, col) { return None; }
+        let n = PQgetlength(self.handle, row, col);
+        if n <= 0i32 { return Some(""); }
+        let p = PQgetvalue(self.handle, row, col);
+        if ptr_is_null(p) { return Some(""); }
+        return Some(trust(RawPtr) { slice_from_raw(p, n as usize) });
+    }
+
     pub fn column_name(self, col: usize) -> Option[Slice[u8]] can(Ffi) {
         if col >= self.nfields() as usize { return None; }
         let p = PQfname(self.handle, col as i32);
         if ptr_is_null(p) { return None; }
         return Some(trust(RawPtr) { cstr_to_slice(p) });
     }
+
     pub fn ntuples(self) -> i32 can(Ffi) { return PQntuples(self.handle); }
     pub fn nfields(self) -> i32 can(Ffi) { return PQnfields(self.handle); }
-    pub fn is_null(self, row: i32, col: i32) -> bool can(Ffi) { return PQgetisnull(self.handle, row, col) != 0i32; }
+
+    pub fn is_null(self, row: i32, col: i32) -> bool can(Ffi) {
+        if row < 0i32 || row >= self.ntuples() || col < 0i32 || col >= self.nfields() {
+            return true;
+        }
+        return PQgetisnull(self.handle, row, col) != 0i32;
+    }
 
     pub fn get_value_append(self, row: i32, col: i32, inout out: StrBuf) -> Result[(), PgErr] can(Alloc, Ffi) {
         let n = PQgetlength(self.handle, row, col);
@@ -263,6 +550,52 @@ impl PgResult {
         match out.push_slice(s) { Ok(_) => return Ok(()), Err(_) => return Err(PgErr.OutOfMemory) }
     }
 
+    pub fn get_str_append(self, row: i32, col: i32, inout out: StrBuf) -> Result[bool, PgErr] can(Alloc, Ffi) {
+        try self.check_cell(row, col);
+        let raw = match self.cell_slice(row, col) {
+            Some(s) => s,
+            None => return Ok(false),
+        };
+        try out.push_slice(raw) else |e| return Err(PgErr.OutOfMemory);
+        return Ok(true);
+    }
+
+    pub fn get_i64(self, row: i32, col: i32) -> Result[Option[i64], PgErr] can(Ffi) {
+        try self.check_cell(row, col);
+        let raw = match self.cell_slice(row, col) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        return match parse_i64(raw) {
+            Some(v) => Ok(Some(v)),
+            None => Err(PgErr.TypeMismatch),
+        };
+    }
+
+    pub fn get_f64(self, row: i32, col: i32) -> Result[Option[f64], PgErr] can(Ffi) {
+        try self.check_cell(row, col);
+        let raw = match self.cell_slice(row, col) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        return match parse_f64(raw) {
+            Some(v) => Ok(Some(v)),
+            None => Err(PgErr.TypeMismatch),
+        };
+    }
+
+    pub fn get_bool(self, row: i32, col: i32) -> Result[Option[bool], PgErr] can(Ffi) {
+        try self.check_cell(row, col);
+        let raw = match self.cell_slice(row, col) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        return match parse_pg_bool(raw) {
+            Some(v) => Ok(Some(v)),
+            None => Err(PgErr.TypeMismatch),
+        };
+    }
+
     pub fn dispose(own self) can(Ffi) {
         let PgResult { handle } = move self;
         if !ptr_is_null(handle) {
@@ -271,48 +604,226 @@ impl PgResult {
     }
 }
 
-// Fixed capacity, exclusive checkout. Return only idle connections from this pool.
-// Dirty or excess connections are closed. Session settings survive reuse.
-pub linear struct PgPool { idle: LinearVec[PgConn], capacity: usize, source: StrBuf, checked_out: usize }
+linear struct PgPoolState {
+    idle: LinearVec[PgConn],
+    capacity: usize,
+    source: StrBuf,
+    checked_out: usize,
+    checkout_timeout_ms: u64,
+}
+
+impl PgPoolState {
+    fn dispose(own self) can(Alloc, Ffi) {
+        let PgPoolState { idle, capacity: _, source, checked_out: _, checkout_timeout_ms: _ } = move self;
+        (move source).dispose();
+        (move idle).dispose();
+    }
+}
+
+// Thread-safe (`Send + Sync`) fixed-capacity connection pool with Condvar wait queue
+// and configurable checkout timeout. Dirty or excess connections are closed on release.
+@trusted_send
+@trusted_sync
+pub linear struct PgPool {
+    lock: RawMutex,
+    cond: Condvar,
+    state: UnsafeCell[PgPoolState],
+}
+
 impl PgPool {
     pub fn new(source: Slice[u8], capacity: usize) -> Result[PgPool, PgErr] can(Alloc, Ffi, Block) {
+        return PgPool.with_timeout(source, capacity, DEFAULT_CHECKOUT_TIMEOUT_MS);
+    }
+
+    pub fn with_timeout(source: Slice[u8], capacity: usize, checkout_timeout_ms: u64) -> Result[PgPool, PgErr] can(Alloc, Ffi, Block) {
+        try text_argument(source);
         let saved = try StrBuf.from_slice(source) else |e| return Err(PgErr.OutOfMemory);
-        var pool = PgPool { source: move saved, checked_out: 0usize, idle: LinearVec::[PgConn].new(), capacity: capacity };
-        errdefer (move pool).dispose();
-        try pool.idle.reserve(capacity) else |e| return Err(PgErr.OutOfMemory);
+        errdefer (move saved).dispose();
+        var idle = LinearVec::[PgConn].new();
+        errdefer (move idle).dispose();
+        try idle.reserve(capacity) else |e| return Err(PgErr.OutOfMemory);
         for i in 0usize..capacity {
             let db = try PgConn.connect(source);
-            ensure(pool.release(move db), PgErr.OutOfMemory);
+            match idle.push(move db) {
+                Ok(_) => {},
+                Err(e) => {
+                    let Unstored { item, reason: _ } = move e;
+                    (move item).dispose();
+                    return Err(PgErr.OutOfMemory);
+                }
+            }
         }
-        return Ok(move pool);
-    }
-    pub fn acquire(inout self) -> Result[Option[PgConn], PgErr] can(Alloc, Ffi, Block) {
-        if self.checked_out >= self.capacity { return Ok(None); }
-        let db = match self.idle.pop() {
-            Some(value) => move value,
-            None => try PgConn.connect(self.source.as_slice()),
+        let lock = try RawMutex.new() else |code| return Err(PgErr.SyncError(code));
+        errdefer (move lock).dispose();
+        let cond = try Condvar.new() else |code| return Err(PgErr.SyncError(code));
+        let st = PgPoolState {
+            idle: move idle,
+            capacity: capacity,
+            source: move saved,
+            checked_out: 0usize,
+            checkout_timeout_ms: checkout_timeout_ms,
         };
-        self.checked_out += 1usize;
-        return Ok(Some(move db));
+        return Ok(PgPool {
+            lock: move lock,
+            cond: move cond,
+            state: UnsafeCell::[PgPoolState].new(move st),
+        });
     }
-    pub fn release(inout self, own db: PgConn) -> bool can(Alloc, Ffi, Block) {
-        if self.checked_out > 0usize { self.checked_out -= 1usize; }
-        if self.idle.len() >= self.capacity || PQstatus(db.handle) != CONNECTION_OK || PQtransactionStatus(db.handle) != 0i32 {
-            (move db).dispose();
-            return false;
+
+    pub fn checkout_timeout_ms(self) -> Result[u64, PgErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(PgErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        return Ok(trust(RawPtr) { (*p).checkout_timeout_ms });
+    }
+
+    pub fn set_checkout_timeout_ms(self, timeout_ms: u64) -> Result[(), PgErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(PgErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        trust(RawPtr) { (*p).checkout_timeout_ms = timeout_ms; }
+        return Ok(());
+    }
+
+    pub fn capacity(self) -> Result[usize, PgErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(PgErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        return Ok(trust(RawPtr) { (*p).capacity });
+    }
+
+    pub fn checked_out(self) -> Result[usize, PgErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(PgErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        return Ok(trust(RawPtr) { (*p).checked_out });
+    }
+
+    pub fn idle_count(self) -> Result[usize, PgErr] can(Block) {
+        let guard = try self.lock.guard() else |code| return Err(PgErr.SyncError(code));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        return Ok(trust(RawPtr) { (*p).idle.len() });
+    }
+
+    pub fn acquire(self) -> Result[Option[PgConn], PgErr] can(Alloc, Ffi, Block) {
+        let timeout_ms = try self.checkout_timeout_ms();
+        return self.acquire_timeout(timeout_ms);
+    }
+
+    pub fn acquire_timeout(self, timeout_ms: u64) -> Result[Option[PgConn], PgErr] can(Alloc, Ffi, Block) {
+        var guard = try self.lock.guard() else |code| return Err(PgErr.SyncError(code));
+        let p = self.state.get();
+        let start = try trust(Ffi) { monotonic() } else |code| {
+            (move guard).unlock();
+            return Err(PgErr.SyncError(code));
+        };
+        let timeout_ns = match Duration.from_ms(timeout_ms) { Some(d) => d.as_ns(), None => u64.MAX };
+        let deadline_ns = saturating_add(start.as_ns(), timeout_ns);
+
+        var source_copy = StrBuf.new();
+        defer (move source_copy).dispose();
+
+        loop {
+            let full = trust(RawPtr) { (*p).checked_out >= (*p).capacity };
+            if !full {
+                let popped = trust(RawPtr) { (*p).idle.pop() };
+                trust(RawPtr) { (*p).checked_out += 1usize; }
+                if let Some(conn) = move popped {
+                    (move guard).unlock();
+                    return Ok(Some(move conn));
+                }
+                let copy_res = trust(RawPtr) { source_copy.push_slice((*p).source.as_slice()) };
+                if copy_res != Ok(()) {
+                    trust(RawPtr) { (*p).checked_out -= 1usize; }
+                    self.cond.notify_one();
+                    (move guard).unlock();
+                    return Err(PgErr.OutOfMemory);
+                }
+                break;
+            }
+            if timeout_ms == 0u64 {
+                (move guard).unlock();
+                return Ok(None);
+            }
+            let now = try trust(Ffi) { monotonic() } else |code| {
+                (move guard).unlock();
+                return Err(PgErr.SyncError(code));
+            };
+            if now.as_ns() >= deadline_ns {
+                (move guard).unlock();
+                return Ok(None);
+            }
+            let rem_ns = deadline_ns - now.as_ns();
+            let waited = self.cond.wait_timeout(inout guard, Duration.from_ns(rem_ns));
+            match waited {
+                Ok(true) => {},
+                Ok(false) => {
+                    // Re-check once after timeout in case a connection was released just before wakeup.
+                    let still_full = trust(RawPtr) { (*p).checked_out >= (*p).capacity };
+                    if still_full {
+                        (move guard).unlock();
+                        return Ok(None);
+                    }
+                }
+                Err(code) => {
+                    (move guard).unlock();
+                    return Err(PgErr.SyncError(code));
+                }
+            }
         }
-        match self.idle.push(move db) {
-            Ok(_) => return true,
+        (move guard).unlock();
+
+        match PgConn.connect(source_copy.as_slice()) {
+            Ok(conn) => return Ok(Some(move conn)),
             Err(e) => {
-                let Unstored { item, reason: _ } = move e;
-                (move item).dispose();
-                return false;
+                if let Ok(g2) = self.lock.guard() {
+                    trust(RawPtr) {
+                        if (*p).checked_out > 0usize { (*p).checked_out -= 1usize; }
+                    }
+                    self.cond.notify_one();
+                    (move g2).unlock();
+                }
+                return Err(e);
             }
         }
     }
+
+    pub fn release(self, own db: PgConn) -> bool can(Alloc, Ffi, Block) {
+        let healthy = PQstatus(db.handle) == CONNECTION_OK && PQtransactionStatus(db.handle) == 0i32;
+        let guard = match self.lock.guard() {
+            Ok(g) => move g,
+            Err(_) => {
+                (move db).dispose();
+                return false;
+            }
+        };
+        let p = self.state.get();
+        var kept = false;
+        trust(RawPtr) {
+            if (*p).checked_out > 0usize { (*p).checked_out -= 1usize; }
+            if healthy && (*p).idle.len() < (*p).capacity {
+                match (*p).idle.push(move db) {
+                    Ok(_) => { kept = true; }
+                    Err(e) => {
+                        let Unstored { item, reason: _ } = move e;
+                        (move item).dispose();
+                    }
+                }
+            } else {
+                (move db).dispose();
+            }
+        }
+        self.cond.notify_one();
+        (move guard).unlock();
+        return kept;
+    }
+
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let PgPool { idle, capacity: _, source, checked_out: _ } = move self;
-        (move source).dispose();
-        (move idle).dispose();
+        let PgPool { lock, cond, state } = move self;
+        let inner = (move state).into_inner();
+        (move inner).dispose();
+        (move cond).dispose();
+        (move lock).dispose();
     }
 }

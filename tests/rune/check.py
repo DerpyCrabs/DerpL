@@ -141,6 +141,11 @@ with tempfile.TemporaryDirectory() as work:
         if driver.is_file():
             env["VK_DRIVER_FILES"] = str(driver)
             env["LD_LIBRARY_PATH"] = os.pathsep.join([str(prefix / "lib"), *filter(None, [env.get("LD_LIBRARY_PATH")])])
+            # Mesa Lavapipe leaves internal worker-thread allocations after dlclose on vkDestroyInstance;
+            # keep LSan active on all DerpL/client code while suppressing unloaded ICD frames.
+            lsan_sup = tmp / "lsan.supp"
+            lsan_sup.write_text("leak:<unknown module>\n")
+            env["LSAN_OPTIONS"] = f"suppressions={lsan_sup}"
             break
     sp.run([compiler, "build", "tests/fixtures/rune/derp.toml", "--sanitize", "-o", client],
            cwd=root, check=True)

@@ -91,6 +91,58 @@ def summarize(derp_lines: dict[str, dict[int, int]]):
     }
 
 
+def find_manifest(target_path: Path) -> Path | None:
+    if target_path.name == "derp.toml" and target_path.is_file():
+        return target_path
+    cur = target_path.parent if target_path.is_file() else target_path
+    for d in (cur, *cur.parents):
+        cand = d / "derp.toml"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def collect_build_flags(manifest_path: Path | None) -> tuple[list[str], list[str]]:
+    """Return (cflags, link_flags) parsed from [build] in derp.toml."""
+    cflags: list[str] = []
+    link_flags: list[str] = []
+    if manifest_path is None:
+        return cflags, link_flags
+    import shlex
+    import tomllib
+    manifest = tomllib.loads(manifest_path.read_text())
+    build = manifest.get("build", {})
+    for cf in build.get("cflags", []):
+        if cf not in cflags:
+            cflags.append(cf)
+    for ldir in build.get("lib_dirs", []):
+        resolved = str((manifest_path.parent / ldir).resolve())
+        flag = f"-L{resolved}"
+        if flag not in link_flags:
+            link_flags.append(flag)
+    for ldf in build.get("ldflags", []):
+        if ldf not in link_flags:
+            link_flags.append(ldf)
+    for lib in build.get("libs", []):
+        flag = f"-l{lib}"
+        if flag not in link_flags:
+            link_flags.append(flag)
+    for pc in build.get("pkg_config", []):
+        r_cf = run_cmd(["pkg-config", "--cflags", pc])
+        if r_cf.returncode != 0:
+            raise RuntimeError(f"pkg-config --cflags failed for '{pc}': {r_cf.stderr.strip()}")
+        for tok in shlex.split(r_cf.stdout):
+            if tok not in cflags:
+                cflags.append(tok)
+        r_lb = run_cmd(["pkg-config", "--libs", pc])
+        if r_lb.returncode != 0:
+            raise RuntimeError(f"pkg-config --libs failed for '{pc}': {r_lb.stderr.strip()}")
+        for tok in shlex.split(r_lb.stdout):
+            if tok not in link_flags:
+                link_flags.append(tok)
+    return cflags, link_flags
+
+
 def main():
     ap = argparse.ArgumentParser(description="Generate source-mapped JSON line coverage for DerpL tests")
     ap.add_argument("target", help="Path to .derp test file or derp.toml manifest")
@@ -104,13 +156,19 @@ def main():
     target_path = Path(args.target).resolve()
     entry_for_emit = str(target_path)
     extra_inc: list[str] = []
+    manifest_path = find_manifest(target_path)
     if target_path.name == "derp.toml":
         import tomllib
         manifest = tomllib.loads(target_path.read_text())
-        test_entry = manifest.get("package", {}).get("test")
+        test_entry = manifest.get("package", {}).get("test") or manifest.get("package", {}).get("entry")
         if test_entry:
             entry_for_emit = str((target_path.parent / test_entry).resolve())
             extra_inc = ["-I", str(target_path.parent)]
+    try:
+        build_cflags, build_link_flags = collect_build_flags(manifest_path)
+    except RuntimeError as exc:
+        sys.stderr.write(f"coverage error: {exc}\n")
+        return 1
 
     with tempfile.TemporaryDirectory(prefix="derp-cov-") as tmp:
         tmp_path = Path(tmp)
@@ -127,11 +185,18 @@ def main():
         emit = run_cmd([derp_bin, "emit-c", "--test", *extra_inc, entry_for_emit, "-o", str(c_file)], env=cov_env)
         if emit.returncode == 0 and c_file.exists():
             c_map = build_c_to_derp_map(c_file)
-            cc = run_cmd([
+            cc_cmd = [
                 "clang", "-std=c23", "-fno-strict-aliasing", "-fwrapv",
                 "-fprofile-instr-generate", "-fcoverage-mapping", "-O0", "-g",
-                str(c_file), "-o", str(exe), "-lm", "-lpthread",
-            ], env=cov_env)
+                *build_cflags,
+                str(c_file), "-o", str(exe),
+                *build_link_flags,
+            ]
+            if "-lm" not in build_link_flags:
+                cc_cmd.append("-lm")
+            if "-lpthread" not in build_link_flags and "-pthread" not in build_link_flags:
+                cc_cmd.append("-lpthread")
+            cc = run_cmd(cc_cmd, env=cov_env)
             if cc.returncode != 0:
                 sys.stderr.write(f"coverage error: clang failed:\n{cc.stderr}\n")
                 return 1
@@ -144,7 +209,7 @@ def main():
                 return run_exe.returncode
         else:
             cmd = [
-                derp_bin, "test", target_path,
+                derp_bin, "test", str(target_path),
                 "--cflag", "-fprofile-instr-generate",
                 "--cflag", "-fcoverage-mapping",
                 "--cflag", "-O0",

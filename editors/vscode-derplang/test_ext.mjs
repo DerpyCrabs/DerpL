@@ -66,23 +66,37 @@ function parseFrames(buf) {
 }
 
 const sampleUri = 'file:///tmp/vscode_sample.derp';
-const sampleText = 'pub fn compute_sum(a: u64, b: u64) -> u64 {\n    return a + b;\n}\n';
+const sampleText = 'pub fn compute_sum(a: u64, b: u64) -> u64 {\n    return a + b;\n}\npub fn caller() -> u64 {\n    return compute_sum(1u64, 2u64);\n}\n';
 const input = Buffer.concat([
     frame({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { processId: process.pid, rootUri: null, capabilities: {} } }),
     frame({ jsonrpc: '2.0', method: 'initialized', params: {} }),
     frame({ jsonrpc: '2.0', method: 'textDocument/didOpen', params: { textDocument: { uri: sampleUri, languageId: 'derp', version: 1, text: sampleText } } }),
     frame({ jsonrpc: '2.0', id: 2, method: 'textDocument/hover', params: { textDocument: { uri: sampleUri }, position: { line: 0, character: 10 } } }),
-    frame({ jsonrpc: '2.0', id: 3, method: 'textDocument/definition', params: { textDocument: { uri: sampleUri }, position: { line: 0, character: 10 } } }),
-    frame({ jsonrpc: '2.0', id: 4, method: 'shutdown', params: null }),
+    frame({ jsonrpc: '2.0', id: 3, method: 'textDocument/definition', params: { textDocument: { uri: sampleUri }, position: { line: 4, character: 14 } } }),
+    frame({ jsonrpc: '2.0', id: 4, method: 'textDocument/documentSymbol', params: { textDocument: { uri: sampleUri } } }),
+    frame({ jsonrpc: '2.0', id: 5, method: 'textDocument/references', params: { textDocument: { uri: sampleUri }, position: { line: 0, character: 10 }, context: { includeDeclaration: true } } }),
+    frame({ jsonrpc: '2.0', id: 6, method: 'textDocument/completion', params: { textDocument: { uri: sampleUri }, position: { line: 4, character: 14 } } }),
+    frame({ jsonrpc: '2.0', id: 7, method: 'textDocument/signatureHelp', params: { textDocument: { uri: sampleUri }, position: { line: 4, character: 26 } } }),
+    frame({ jsonrpc: '2.0', id: 8, method: 'textDocument/formatting', params: { textDocument: { uri: sampleUri }, options: { tabSize: 4, insertSpaces: true } } }),
+    frame({ jsonrpc: '2.0', id: 9, method: 'shutdown', params: null }),
     frame({ jsonrpc: '2.0', method: 'exit', params: null }),
 ]);
 const res = cp.spawnSync(DERP, ['lsp'], { input });
 assert.equal(res.status, 0, `derp lsp exit 0 (stderr: ${res.stderr.toString()})`);
 const frames = parseFrames(res.stdout);
-assert.equal(frames.length, 5, `expected 5 frames, got ${frames.length}`);
+assert.equal(frames.length, 10, `expected 10 frames, got ${frames.length}`);
 assert.equal(frames[0].result.serverInfo.name, 'derp-lsp');
+assert.equal(frames[0].result.capabilities.documentSymbolProvider, true);
+assert.equal(frames[0].result.capabilities.referencesProvider, true);
+assert.equal(frames[0].result.capabilities.documentFormattingProvider, true);
 assert.deepEqual(frames[1].params.diagnostics, []);
 assert.ok(frames[2].result.contents.value.includes('pub fn compute_sum(a: u64, b: u64) -> u64'));
 assert.equal(frames[3].result.range.start.line, 0);
-assert.equal(frames[4].result, null);
-console.log('[PASS] live derp lsp JSON-RPC roundtrip verified (initialize, diagnostics, hover, definition, shutdown)');
+assert.equal(frames[3].result.range.start.character, 7);
+assert.ok(Array.isArray(frames[4].result) && frames[4].result.some((s) => s.name === 'compute_sum'));
+assert.ok(Array.isArray(frames[5].result) && frames[5].result.length >= 2);
+assert.ok(Array.isArray(frames[6].result) && frames[6].result.some((c) => c.label === 'compute_sum'));
+assert.ok(frames[7].result && frames[7].result.signatures[0].label.includes('compute_sum'));
+assert.ok(Array.isArray(frames[8].result));
+assert.equal(frames[9].result, null);
+console.log('[PASS] live derp lsp JSON-RPC roundtrip verified (initialize, diagnostics, hover, definition, documentSymbol, references, completion, signatureHelp, formatting, shutdown)');

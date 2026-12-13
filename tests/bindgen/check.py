@@ -59,3 +59,27 @@ fn main() -> i32 can(Ffi, RawPtr, Panic) {
                    cwd=work, check=True, timeout=60)
     subprocess.run([exe], check=True, timeout=10)
     print("PASS bindgen host ABI, constants, callbacks, unions and safe wrappers")
+
+    # Verify typedefs, anonymous typedef structs, extern globals, FAM, bitfields, union setters, and error prefix.
+    extra_h = Path(work) / "extra.h"
+    extra_h.write_text("""typedef struct { int x; int y; } Point;
+typedef unsigned int MyId;
+extern int g_counter;
+struct Flex { unsigned int len; unsigned char data[]; };
+struct Flags { unsigned int a : 3; unsigned int b : 5; int c : 4; unsigned int raw; };
+""")
+    extra_src = Path(work) / "extra.derp"
+    subprocess.run([sys.executable, root / "bootstrap/clang_bindgen.py", extra_h, "-o", extra_src], check=True)
+    extra_out = extra_src.read_text()
+    assert "pub struct Point {" in extra_out and "anon_" not in extra_out, extra_out
+    assert "pub distinct type MyId = u32;" in extra_out, extra_out
+    assert '@extern("C") pub static g_counter: i32;' in extra_out, extra_out
+    assert "pub fn data_ptr(self) -> *u8" in extra_out, extra_out
+    assert "pub fn a(self) -> u32" in extra_out and "pub fn set_a(inout self, val: u32)" in extra_out, extra_out
+    assert "pub fn set_number(inout self, val: u32)" in bindings, bindings
+    bad_h = Path(work) / "bad.h"
+    bad_h.write_text("int broken(;")
+    bad_proc = subprocess.run([sys.executable, root / "bootstrap/clang_bindgen.py", bad_h], capture_output=True, text=True)
+    assert bad_proc.returncode != 0 and bad_proc.stderr.startswith("derp bindgen:"), bad_proc.stderr
+    subprocess.run([derp, "check", extra_src], check=True, timeout=30)
+    print("PASS bindgen typedefs, extern vars, FAM, bitfields, union setters and error prefix")

@@ -218,15 +218,18 @@ def build(compiler, std, sources):
             matches = sorted(uses[name, symbol["line"], symbol["name"]])
             examples = symbol["examples"] = []
             seen = set()
-            for helper, indirect, _, file, line, caller, operation, entry, entry_line, root in matches:
-                if (file, line) in seen:
-                    continue
-                seen.add((file, line))
-                examples.append(dict(file=file, line=line, caller=caller, test=not helper, direct=not indirect,
-                                     operation=operation, entry_file=entry, entry_line=entry_line, entry=root,
-                                     matrix_check=matrix_check(entry)))
-                if len(examples) == 5:
-                    break
+            seen_files = set()
+            for unique_file in (True, False):
+                for helper, indirect, _, file, line, caller, operation, entry, entry_line, root in matches:
+                    if len(examples) == 5:
+                        break
+                    if (file, line) in seen or (unique_file and file in seen_files):
+                        continue
+                    seen.add((file, line))
+                    seen_files.add(file)
+                    examples.append(dict(file=file, line=line, caller=caller, test=not helper, direct=not indirect,
+                                         operation=operation, entry_file=entry, entry_line=entry_line, entry=root,
+                                         matrix_check=matrix_check(entry)))
             group = coverage["callables" if "parameters" in symbol else "other"]
             linked += bool(examples)
             group["total"] += 1

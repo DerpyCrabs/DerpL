@@ -106,6 +106,12 @@ class DerpLspClient {
                         hover: { contentFormat: ['markdown', 'plaintext'] },
                         publishDiagnostics: {},
                         definition: {},
+                        references: {},
+                        documentSymbol: {},
+                        completion: { completionItem: { snippetSupport: false } },
+                        signatureHelp: {},
+                        codeAction: {},
+                        formatting: {},
                     },
                 },
             });
@@ -345,6 +351,119 @@ class DerpLspClient {
             return null;
         }
     }
+
+    async references(doc, position, includeDeclaration) {
+        if (!this.ready) return null;
+        try {
+            const res = await this.sendRequest('textDocument/references', {
+                textDocument: { uri: doc.uri.toString() },
+                position: { line: position.line, character: position.character },
+                context: { includeDeclaration: !!includeDeclaration },
+            });
+            if (!Array.isArray(res)) return null;
+            return res.filter((item) => item && item.uri && item.range).map((item) => new vscode.Location(
+                vscode.Uri.parse(item.uri),
+                new vscode.Range(item.range.start.line, item.range.start.character, item.range.end.line, item.range.end.character),
+            ));
+        } catch (_) {
+            return null;
+        }
+    }
+
+    async documentSymbols(doc) {
+        if (!this.ready) return null;
+        try {
+            const res = await this.sendRequest('textDocument/documentSymbol', {
+                textDocument: { uri: doc.uri.toString() },
+            });
+            if (!Array.isArray(res)) return null;
+            return res.filter((s) => s && s.name && s.range && s.selectionRange).map((s) => new vscode.DocumentSymbol(
+                s.name,
+                s.detail || '',
+                Math.max(0, (s.kind || 1) - 1),
+                new vscode.Range(s.range.start.line, s.range.start.character, s.range.end.line, s.range.end.character),
+                new vscode.Range(s.selectionRange.start.line, s.selectionRange.start.character, s.selectionRange.end.line, s.selectionRange.end.character),
+            ));
+        } catch (_) {
+            return null;
+        }
+    }
+
+    async completion(doc, position) {
+        if (!this.ready) return null;
+        try {
+            const res = await this.sendRequest('textDocument/completion', {
+                textDocument: { uri: doc.uri.toString() },
+                position: { line: position.line, character: position.character },
+            });
+            const items = Array.isArray(res) ? res : (res && Array.isArray(res.items) ? res.items : []);
+            return items.map((it) => {
+                const ci = new vscode.CompletionItem(it.label, it.kind ? Math.max(0, it.kind - 1) : vscode.CompletionItemKind.Text);
+                if (it.detail) ci.detail = it.detail;
+                return ci;
+            });
+        } catch (_) {
+            return null;
+        }
+    }
+
+    async signatureHelp(doc, position) {
+        if (!this.ready) return null;
+        try {
+            const res = await this.sendRequest('textDocument/signatureHelp', {
+                textDocument: { uri: doc.uri.toString() },
+                position: { line: position.line, character: position.character },
+            });
+            if (!res || !Array.isArray(res.signatures) || res.signatures.length === 0) return null;
+            const sh = new vscode.SignatureHelp();
+            sh.activeSignature = res.activeSignature || 0;
+            sh.activeParameter = res.activeParameter || 0;
+            sh.signatures = res.signatures.map((s) => {
+                const info = new vscode.SignatureInformation(s.label);
+                if (Array.isArray(s.parameters)) {
+                    info.parameters = s.parameters.map((p) => new vscode.ParameterInformation(p.label));
+                }
+                return info;
+            });
+            return sh;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    async codeActions(doc, range) {
+        if (!this.ready) return null;
+        try {
+            const res = await this.sendRequest('textDocument/codeAction', {
+                textDocument: { uri: doc.uri.toString() },
+                range: {
+                    start: { line: range.start.line, character: range.start.character },
+                    end: { line: range.end.line, character: range.end.character },
+                },
+                context: { diagnostics: [] },
+            });
+            if (!Array.isArray(res)) return null;
+            const actions = [];
+            for (const act of res) {
+                if (!act || !act.title) continue;
+                const ca = new vscode.CodeAction(act.title, vscode.CodeActionKind.QuickFix);
+                if (act.edit && act.edit.changes) {
+                    const ws = new vscode.WorkspaceEdit();
+                    for (const [uri, edits] of Object.entries(act.edit.changes)) {
+                        const target = vscode.Uri.parse(uri);
+                        for (const e of edits) {
+                            ws.replace(target, new vscode.Range(e.range.start.line, e.range.start.character, e.range.end.line, e.range.end.character), e.newText);
+                        }
+                    }
+                    ca.edit = ws;
+                }
+                actions.push(ca);
+            }
+            return actions;
+        } catch (_) {
+            return null;
+        }
+    }
 }
 
 /**
@@ -419,7 +538,7 @@ async function activate(context) {
         }),
     );
 
-    // Hover & Go-to-Definition providers backed by `derp lsp`
+    // Hover, Definition, References, Symbols, Completion, SignatureHelp & CodeAction providers backed by `derp lsp`
     const selector = { scheme: 'file', language: 'derp' };
     context.subscriptions.push(
         vscode.languages.registerHoverProvider(selector, {
@@ -430,6 +549,31 @@ async function activate(context) {
         vscode.languages.registerDefinitionProvider(selector, {
             provideDefinition(doc, pos) {
                 return lspClient ? lspClient.definition(doc, pos) : null;
+            },
+        }),
+        vscode.languages.registerReferenceProvider(selector, {
+            provideReferences(doc, pos, ctx) {
+                return lspClient ? lspClient.references(doc, pos, ctx && ctx.includeDeclaration) : null;
+            },
+        }),
+        vscode.languages.registerDocumentSymbolProvider(selector, {
+            provideDocumentSymbols(doc) {
+                return lspClient ? lspClient.documentSymbols(doc) : null;
+            },
+        }),
+        vscode.languages.registerCompletionItemProvider(selector, {
+            provideCompletionItems(doc, pos) {
+                return lspClient ? lspClient.completion(doc, pos) : null;
+            },
+        }, '.'),
+        vscode.languages.registerSignatureHelpProvider(selector, {
+            provideSignatureHelp(doc, pos) {
+                return lspClient ? lspClient.signatureHelp(doc, pos) : null;
+            },
+        }, '(', ','),
+        vscode.languages.registerCodeActionsProvider(selector, {
+            provideCodeActions(doc, range) {
+                return lspClient ? lspClient.codeActions(doc, range) : null;
             },
         }),
     );

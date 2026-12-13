@@ -87,18 +87,6 @@ def workspace(directory):
     return None, {}, None
 
 
-def workspace_query(directory, *args):
-    root, members, default = workspace(directory)
-    if not root:
-        raise ValueError("workspace not found")
-    if args:
-        print(members[args[0]], end="")
-    else:
-        print(default or "")
-        for path in members.values():
-            print(path)
-
-
 def main(action, root, sdk, compiler, triple, platform, allocation, graph):
     root, sdk = Path(root), Path(sdk)
     ws, members, _ = workspace(root)
@@ -117,10 +105,14 @@ def main(action, root, sdk, compiler, triple, platform, allocation, graph):
     if next(args, None) is not None:
         raise ValueError("unexpected lock argument")
     target = ["--target=" + triple] if triple else []
-    result = dict(schema=3, platform=platform, allocation=allocation, compiler=digest(Path(compiler)), std=sources(sdk),
+    portable = os.environ.get("DERP_PORTABLE_LOCK") == "1"
+    compiler_fp = command(compiler, "--version") if portable else digest(Path(compiler))
+    result = dict(schema=3, platform=platform, allocation=allocation, compiler=compiler_fp, std=sources(sdk),
                   clang=command("clang", "--version").splitlines()[0],
                   target=triple or command("clang", "-dumpmachine"), flags=flags,
                   generators={}, dependencies={}, packages={}, libraries={})
+    if portable:
+        result["portable"] = True
     helper = sdk.parent / "bootstrap" / "codegen.sh"
     for alias, directory in [(".", root), *deps.items()]:
         manifest = directory / "derp.toml"
@@ -164,7 +156,7 @@ def main(action, root, sdk, compiler, triple, platform, allocation, graph):
     result["link_order"] = libs
     for name in libs:
         path = library(name, dirs, target)
-        item = dict(file=path.name, sha256=digest(path))
+        item = dict(file=path.name) if portable else dict(file=path.name, sha256=digest(path))
         with path.open("rb") as f:
             if f.read(4) == b"\x7fELF":
                 found = re.search(r"\(SONAME\).*?\[(.*?)\]", command("readelf", "-d", path))
@@ -195,9 +187,6 @@ def main(action, root, sdk, compiler, triple, platform, allocation, graph):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1] == "workspace":
-            workspace_query(*sys.argv[2:])
-        else:
-            main(*sys.argv[1:])
+        main(*sys.argv[1:])
     except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.CalledProcessError) as error:
         sys.exit(f"derp lock: {error}")

@@ -71,6 +71,8 @@ class Bindings:
             return self.typ(t.get_declaration().enum_type)
         if k == T.CONSTANTARRAY:
             return f"[{self.typ(t.element_type)}; {t.element_count}]"
+        if k == T.INCOMPLETEARRAY:
+            return f"*{self.typ(t.element_type)}"
         if k == T.RECORD:
             return self.record(t.get_declaration())
         if k == T.POINTER:
@@ -93,23 +95,79 @@ class Bindings:
             return ("*" if base.is_const_qualified() else "*mut ") + pointee
         raise ValueError(f"unsupported C type: {t.spelling}")
 
+    def storage_field_members(self, field, byte_off):
+        ty = self.typ(field.type)
+        name = ident(field.spelling)
+        # A pointer to a function slot needs a raw address representation.
+        callback = ty.startswith("fn(")
+        slot = "*u8" if callback else ty
+        value = f"(*self.{name}_ptr()) as {ty}" if callback else f"*self.{name}_ptr()"
+        assign = "val as *u8" if callback else "val"
+        yield f"    pub fn {name}_ptr(self) -> *{slot} {{"
+        yield f"        trust(RawPtr) {{ return raw_ptr(self.storage[{byte_off}usize]) as *{slot}; }}"
+        yield "    }"
+        yield f"    pub fn {name}_mut_ptr(inout self) -> *mut {slot} {{"
+        yield f"        trust(RawPtr) {{ return raw_mut(inout self.storage[{byte_off}usize]) as *mut {slot}; }}"
+        yield "    }"
+        yield f"    pub fn {name}_value(self) -> {ty} can(RawPtr) {{"
+        yield f"        return {value};"
+        yield "    }"
+        yield f"    pub fn set_{name}(inout self, val: {ty}) can(RawPtr) {{"
+        yield f"        *self.{name}_mut_ptr() = {assign};"
+        yield "    }"
+
+    def bitfield_members(self, field):
+        bit_off = field.get_field_offsetof()
+        bit_width = field.get_bitfield_width()
+        if bit_off < 0 or bit_width <= 0 or bit_width > 64:
+            return
+        first_byte = bit_off // 8
+        last_byte = (bit_off + bit_width - 1) // 8
+        if last_byte - first_byte >= 8:
+            return
+        bit_in_first = bit_off % 8
+        mask = (1 << bit_width) - 1
+        ty = self.typ(field.type)
+        name = ident(field.spelling)
+        # Getter
+        yield f"    pub fn {name}(self) -> {ty} {{"
+        yield "        var acc: u64 = 0u64;"
+        for idx, b in enumerate(range(first_byte, last_byte + 1)):
+            yield f"        acc = acc | ((self.storage[{b}usize] as u64) << {idx * 8}u64);"
+        yield f"        let raw = (acc >> {bit_in_first}u64) & {mask}u64;"
+        if ty == "bool":
+            yield "        return raw != 0u64;"
+        elif ty.startswith("i") and bit_width < 64:
+            sign = 1 << (bit_width - 1)
+            yield f"        let ext = if (raw & {sign}u64) != 0u64 {{ raw | (~{mask}u64) }} else {{ raw }};"
+            yield f"        return (ext as i64) as {ty};"
+        else:
+            yield f"        return raw as {ty};"
+        yield "    }"
+        # Setter
+        yield f"    pub fn set_{name}(inout self, val: {ty}) {{"
+        if ty == "bool":
+            yield "        let bits: u64 = if val { 1u64 } else { 0u64 };"
+        else:
+            yield f"        let bits: u64 = (val as u64) & {mask}u64;"
+        yield "        var acc: u64 = 0u64;"
+        for idx, b in enumerate(range(first_byte, last_byte + 1)):
+            yield f"        acc = acc | ((self.storage[{b}usize] as u64) << {idx * 8}u64);"
+        yield f"        acc = (acc & ~({mask}u64 << {bit_in_first}u64)) | (bits << {bit_in_first}u64);"
+        for idx, b in enumerate(range(first_byte, last_byte + 1)):
+            yield f"        self.storage[{b}usize] = ((acc >> {idx * 8}u64) & 255u64) as u8;"
+        yield "    }"
+
     def union_members(self, decl):
-        # Replace this storage view with native @repr(C) union fields when available.
         for field in decl.type.get_fields():
-            if field.is_bitfield() or not field.spelling:
+            if not field.spelling:
                 continue
-            ty = self.typ(field.type)
-            name = ident(field.spelling)
-            # A pointer to a function slot needs a raw address representation.
-            callback = ty.startswith("fn(")
-            slot = "*u8" if callback else ty
-            value = f"(*self.{name}_ptr()) as {ty}" if callback else f"*self.{name}_ptr()"
-            yield f"    pub fn {name}_ptr(self) -> *{slot} {{"
-            yield f"        trust(RawPtr) {{ return raw_ptr(self.storage[0]) as *{slot}; }}"
-            yield "    }"
-            yield f"    pub fn {name}_value(self) -> {ty} can(RawPtr) {{"
-            yield f"        return {value};"
-            yield "    }"
+            if field.is_bitfield():
+                yield from self.bitfield_members(field)
+            else:
+                byte_off = field.get_field_offsetof() // 8
+                if byte_off >= 0:
+                    yield from self.storage_field_members(field, byte_off)
 
     def record(self, decl):
         decl = decl.get_definition() or decl
@@ -129,12 +187,23 @@ class Bindings:
             if not size or align < 1 or size % align:
                 raise ValueError(f"unrepresentable union/bitfield layout: {name}")
             fields.append(f"    storage: [u8; {size}],")
-            if decl.kind == C.UNION_DECL:
-                members.extend(self.union_members(decl))
+            members.extend(self.union_members(decl))
             assertions.append(f"static_assert(offset_of::[{name}, storage]() == 0);")
         else:
             for field in decl.type.get_fields():
                 if field.type.kind == T.INCOMPLETEARRAY:
+                    if field.spelling:
+                        try:
+                            elem_ty = self.typ(field.type.element_type)
+                            off = field.get_field_offsetof() // 8
+                            fname = ident(field.spelling)
+                            members.extend([
+                                f"    pub fn {fname}_ptr(self) -> *{elem_ty} {{",
+                                f"        trust(RawPtr) {{ return ptr_add(raw_ptr(self) as *u8, {off}usize) as *{elem_ty}; }}",
+                                "    }",
+                            ])
+                        except ValueError:
+                            pass
                     continue
                 field_name = ident(field.spelling)
                 if not re.fullmatch(r"[a-zA-Z_]\w*", field_name):
@@ -272,20 +341,56 @@ class Bindings:
     def constant(self, name, value, ty):
         self.lines.append(f"pub const {ident(name)}: {ty} = {value}{ty};")
 
+    def typedef_decl(self, c):
+        alias_name = ident(c.spelling)
+        if alias_name in self.emitted:
+            return
+        try:
+            target = self.typ(c.underlying_typedef_type)
+        except ValueError:
+            return
+        if target == alias_name or target == "()":
+            return
+        self.emitted.add(alias_name)
+        self.lines.append(f"pub distinct type {alias_name} = {target};")
+
+    def var_decl(self, c):
+        name = ident(c.spelling)
+        if name in self.emitted:
+            return
+        try:
+            ty = self.typ(c.type)
+        except ValueError:
+            return
+        self.emitted.add(name)
+        self.lines.append(f'@extern("C") pub static {name}: {ty};')
+
     def generate(self, wrappers):
-        for c in self.tu.cursor.get_children():
-            if not self.local(c):
-                continue
+        children = [c for c in self.tu.cursor.get_children() if self.local(c)]
+        # Pre-register typedef names for anonymous structs/unions so they get clean names.
+        for c in children:
+            if c.kind == C.TYPEDEF_DECL and c.spelling:
+                canon = c.underlying_typedef_type.get_canonical()
+                if canon.kind == T.RECORD:
+                    decl = canon.get_declaration()
+                    decl = decl.get_definition() or decl
+                    if not re.fullmatch(r"[a-zA-Z_]\w*", decl.spelling):
+                        self.names.setdefault(decl.get_usr(), ident(c.spelling))
+        for c in children:
             if c.kind == C.MACRO_DEFINITION:
                 self.macros.add(c.spelling)
             elif c.kind in (C.STRUCT_DECL, C.UNION_DECL):
                 self.record(c)
+            elif c.kind == C.TYPEDEF_DECL:
+                self.typedef_decl(c)
             elif c.kind == C.ENUM_DECL:
                 for e in c.get_children():
                     if e.kind == C.ENUM_CONSTANT_DECL:
                         self.constant(e.spelling, e.enum_value, self.typ(e.type))
             elif c.kind == C.FUNCTION_DECL and c.linkage.name == "EXTERNAL" and not c.is_definition():
                 self.function(c, wrappers)
+            elif c.kind == C.VAR_DECL and c.linkage.name == "EXTERNAL" and c.storage_class.name == "EXTERN":
+                self.var_decl(c)
         self.constants()
         return "\n".join(self.lines) + "\n"
 
@@ -309,4 +414,4 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, subprocess.SubprocessError) as error:
-        sys.exit(f"derpc bindgen: {error}")
+        sys.exit(f"derp bindgen: {error}")

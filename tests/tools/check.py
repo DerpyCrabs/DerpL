@@ -101,11 +101,11 @@ pub fn generic[T](x: T) -> u64 can(Clock) { return Clock.now(); }
 
     fix_src = tmp / "fix_sample.derp"
     fix_src.write_text("fn helper() -> Result[i32, i32] { return Ok(1i32); }\nfn use_it() -> Result[i32, i32] { let x = helper()?; return Ok(x); }\n")
-    fix_out = run(sys.executable, root / "tools/derp_fix.py", fix_src, "--derp", derp, "--json")
-    fix_data = json.loads(fix_out)
-    assert fix_data["edits_applied"] >= 1 and fix_data["remaining_diagnostics"] == 0, fix_data
+    fix_out = run(derp, "fix", fix_src, "--json")
+    fix_records = [json.loads(line) for line in fix_out.splitlines() if line.strip().startswith("{")]
+    assert fix_records and fix_records[-1]["kind"] == "summary" and fix_records[-1]["applied"] >= 1, fix_records
     assert "try helper()" in fix_src.read_text()
-    print("PASS derp_fix.py atomic source_version edit apply + recheck")
+    print("PASS derp fix atomic source_version edit apply + recheck")
 
     q_idx = tmp / "proj_idx.json"
     run(sys.executable, root / "tools/query_project.py", "index", root / "libs/regex", "--derp", derp, "-o", q_idx)

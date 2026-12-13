@@ -178,8 +178,8 @@ def main() -> None:
                 derp_mod_o0_bin.unlink()
             ms, _, err = run_cmd([
                 str(DERP_BIN), "build", str(DERP_MAIN),
-                "--modular", "--cache-dir", str(derp_mod_o0_cache),
-                "--stats", "-o", str(derp_mod_o0_bin),
+                "--modular", "--target-dir", str(derp_mod_o0_cache),
+                "-o", str(derp_mod_o0_bin),
             ])
             derp_mod_o0_samples.append(ms)
             st = parse_derp_stats(err)
@@ -238,8 +238,8 @@ def main() -> None:
             set_mod49_tweak(DERP_MOD49, tweak_val)
             ms, _, err = run_cmd([
                 str(DERP_BIN), "build", str(DERP_MAIN),
-                "--modular", "--cache-dir", str(derp_mod_o0_cache),
-                "--stats", "-o", str(derp_mod_o0_bin),
+                "--modular", "--target-dir", str(derp_mod_o0_cache),
+                "-o", str(derp_mod_o0_bin),
             ])
             derp_inc_mod_o0_samples.append(ms)
             st = parse_derp_stats(err)
@@ -278,17 +278,22 @@ def main() -> None:
         # 3. Check-only latency (warm deps, after editing leaf mod_49)
         # ------------------------------------------------------------------
         print("[3/6] Check-only latency (warm, leaf mod_49 edit)...")
-        # Warm cargo check once
+        derp_check_cache = WORK_DIR / "cache_check"
+        clean_dir(derp_check_cache)
+        # Warm cargo check and derp modular check once
         run_cmd(["cargo", "check"], cwd=RUST_PROJ)
-        run_cmd([str(DERP_BIN), "check", str(DERP_MAIN)])
+        run_cmd([str(DERP_BIN), "check", "--modular", "--target-dir", str(derp_check_cache), str(DERP_MAIN)])
 
         derp_check_samples: list[float] = []
+        derp_check_mod_samples: list[float] = []
         rust_check_samples: list[float] = []
         for r in range(RUNS):
             tweak_val = 0x200 + r
             set_mod49_tweak(DERP_MOD49, tweak_val)
             ms_d, _, _ = run_cmd([str(DERP_BIN), "check", str(DERP_MAIN)])
             derp_check_samples.append(ms_d)
+            ms_dm, _, _ = run_cmd([str(DERP_BIN), "check", "--modular", "--target-dir", str(derp_check_cache), str(DERP_MAIN)])
+            derp_check_mod_samples.append(ms_dm)
 
             set_mod49_tweak(RUST_MOD49, tweak_val)
             ms_r, _, _ = run_cmd(["cargo", "check"], cwd=RUST_PROJ)
@@ -296,6 +301,7 @@ def main() -> None:
 
         results["benchmarks"]["check_only_warm"] = {
             "derp_check": summarize(derp_check_samples),
+            "derp_check_modular": summarize(derp_check_mod_samples),
             "rust_cargo_check": summarize(rust_check_samples),
         }
 
@@ -317,8 +323,8 @@ def main() -> None:
                 derp_mod_o3_bin.unlink()
             ms, _, err = run_cmd([
                 str(DERP_BIN), "build", str(DERP_MAIN),
-                "--modular", "--release", "--cache-dir", str(derp_mod_o3_cache),
-                "--stats", "-o", str(derp_mod_o3_bin),
+                "--modular", "--release", "--target-dir", str(derp_mod_o3_cache),
+                "-o", str(derp_mod_o3_bin),
             ])
             derp_mod_o3_samples.append(ms)
             st = parse_derp_stats(err)
@@ -376,8 +382,8 @@ def main() -> None:
             set_mod49_tweak(DERP_MOD49, tweak_val)
             ms, _, err = run_cmd([
                 str(DERP_BIN), "build", str(DERP_MAIN),
-                "--modular", "--release", "--cache-dir", str(derp_mod_o3_cache),
-                "--stats", "-o", str(derp_mod_o3_bin),
+                "--modular", "--release", "--target-dir", str(derp_mod_o3_cache),
+                "-o", str(derp_mod_o3_bin),
             ])
             derp_inc_mod_o3_samples.append(ms)
             st = parse_derp_stats(err)

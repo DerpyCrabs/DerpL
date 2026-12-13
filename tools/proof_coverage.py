@@ -68,7 +68,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--derp", default=os.environ.get("DERPC", sdk / "bin/derp"))
+    parser.add_argument("--derp", default=os.environ.get("DERP") or os.environ.get("DERPC") or (sdk / "bin/derp"))
     args = parser.parse_args()
     os.environ.setdefault("DERP_STD_DIR", str(sdk / "std"))
     groups = tomllib.loads(args.manifest.read_text())["proof"]

@@ -10,7 +10,7 @@ It is designed around **explicit local reasoning**: mutations (`inout`), ownersh
 
 ### Linear Ownership & Explicit Cleanup
 
-Resources declared as `linear struct` must be consumed exactly once on every control-flow path. `defer` runs on every block exit; `errdefer` runs only on error exits (`try` / `return Err(...)`) and is **statically disarmed** as soon as its guarded value is moved.
+Resources declared as `linear struct` must be consumed exactly once on every control-flow path (or opt into deterministic scope-exit cleanup via `@auto_dispose`). `defer` runs on every block exit; `errdefer` runs only on error exits (`try` / `return Err(...)`) and is **statically disarmed** as soon as its guarded value is moved. Owned heap trait objects `Box[dyn Interface]` can be stored in structs and `LinearVec`.
 
 ```derp
 linear struct Buffer {
@@ -74,10 +74,10 @@ fn test_uptime() {
 DerpL compiles cleanly under `--freestanding --no-alloc` and provides first-class low-level layout and stack controls:
 
 - Deterministic `bitfield`s lowered to explicit shifts and masks (never C bitfields)
-- Zero-cost `distinct type` newtypes and `@repr(C)` / `@repr(transparent)` / `@align(N)` / `@offset(N)` / `@derive(Pod)`
-- In-place `out` initialization and placement returns for large structs
+- Zero-cost `distinct type` newtypes, `@repr(u8|u16|i32|u32|u64)` enums, `@repr(C)` / `@repr(transparent)` / `@align(N)` / `@offset(N)` / `@derive(Pod)`
+- Const-generic arithmetic (`[T; N + 1]`), in-place `out` initialization, and placement returns for large structs
 - `@max_stack(N)` compile-time stack-frame budgets checked via LLVM `.stack_sizes`
-- `@irq_handler` (forbids `Alloc`, `Block`, `IrqUnsafe`), `@naked`, `@abi(...)`, and inline `asm`
+- `@irq_handler` (forbids `Alloc`, `Block`, `IrqUnsafe`), `@naked`, `@abi(...)`, `@export("C") static`, `@used`, `@weak`, `global_asm`, inline `asm`, `--no-sse`, and `x86_64` / `aarch64` / `riscv64` freestanding targets
 
 ```derp
 distinct type PhysAddr = u64;
@@ -129,12 +129,12 @@ pub fn gauss_sum(n: u32) -> u32
 
 | Layer | Purpose | Allowed Dependencies |
 |---|---|---|
-| `std.core` | Portable primitives, fixed containers, bit/byte cursors, effects, sync | none (`--freestanding --no-alloc`) |
-| `std.kernel` | MMIO, addresses, DMA/kernel contracts | `std.core` |
-| `std.alloc` | Heap allocators, `Vec`, `LinearVec`, `HashMap`, `OrderedMap`, `StrBuf`, `Arc` | `std.core` |
-| `std.codec` | JSON, TOML, schemas/OpenAPI/TypeScript codegen, base64, hex, crypto | `std.core`, `std.alloc` |
-| `std.protocol` | Transport-independent HTTP/1.1 framing and URL parsing | `std.core`, `std.alloc`, `std.codec` |
-| `std.linux` | Files, epoll/reactor, TCP/UDP/Unix sockets, processes, threads, signals, timers | `std.core`, `std.alloc` |
+| `std.core` | Portable primitives, fixed containers, sync (`Linear*` locks, `TicketLock`, `SeqLock`, `PerCpuSlot`, `WaitQueue`), crypto (`SHA-*`, `BLAKE3`, `ChaCha20-Poly1305`, `AES-256-GCM`, `X25519`, `Ed25519`, `Argon2id`), `tar`, `elf`, `test`, `telemetry` | none (`--freestanding --no-alloc`) |
+| `std.kernel` | MMIO, addresses, DMA, `paging` (x86_64/AArch64/Sv48), `arch`, `alloc` (Bitmap/Buddy/Slab/Bump/FreeList), `bus` (PCIe ECAM), `virtio`, `acpi`, `fdt` | `std.core` |
+| `std.alloc` | `Allocator` / `AllocProvider` effect, `AllocVec`, `Vec`, `LinearVec`, `HashMap`, `OrderedMap`, `StrBuf`, `Arc` / `Weak` | `std.core` |
+| `std.codec` | JSON, TOML, schemas/OpenAPI/TypeScript codegen, `base64`, localized messages | `std.core`, `std.alloc` |
+| `std.protocol` | Transport-independent HTTP/1.1 framing, URL parsing, `mime`, `multipart`, `sse` | `std.core`, `std.alloc`, `std.codec` |
+| `std.linux` | Files, `epoll`/`io_uring`/reactor, TCP/UDP/Unix sockets, processes, threads, signals, timers, `config` (`LayeredConfig`), `telemetry` (`PromRegistry`) | `std.core`, `std.alloc` |
 
 ### Official Packages (`libs/`)
 
@@ -160,6 +160,7 @@ bin/derp-test
 # 3. Common compiler commands
 bin/derp check  path/to/file.derp       # type, borrow, linearity & capability check
 bin/derp build  path/to/derp.toml       # compile binary or workspace
+bin/derp run    path/to/file.derp -- …  # compile and run directly, forwarding arguments
 bin/derp test   path/to/file.derp       # run @test functions (--sanitize for ASan/UBSan/LSan)
 bin/derp verify examples/verified_theorems.derp
 bin/derp miri   --test tests/pass/http_stream.derp
@@ -170,7 +171,7 @@ bin/derp fmt    --write path/to/dir
 
 - Every core command (`check`, `test`, `verify`, `miri`, `fix`) supports `--json` for editors and coding agents.
 - `bin/derp inspect <file> --state --line L --column C` reports live bindings, pending linear obligations, and active loans even on files that do not yet compile.
-- `bin/derp fix` applies verified machine fixes; `bin/derp lsp` starts the built-in language server.
+- `bin/derp fix` applies verified machine fixes (with cascading multi-pass convergence); `bin/derp lsp` starts the built-in language server (diagnostics, hover, definition, references, completion, signature help, document symbols, code actions, formatting).
 - Workspaces (`[workspace]` in `derp.toml`), incremental modular builds (`--modular`), and offline lockfiles (`--write-lock` / `--locked`) are built into `bin/derp`.
 - For full standalone SDK verification (all packages, QEMU freestanding guests, Rune, FFI, CLI/LSP contracts), run `python3 tests/matrix.py --sdk-only`.
 
