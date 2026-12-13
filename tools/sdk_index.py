@@ -24,6 +24,57 @@ def inspect(compiler, std, module, mode, flags):
         yield item
 
 
+# Ignore delimiters in literals and comments while balancing contract expressions.
+HEADER_TOKEN = re.compile(r"""//[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\w+|[(){};]""")
+
+
+def source_details(item, source, lines, offsets):
+    line = item["line"] - 1
+    while line and lines[line - 1].lstrip().startswith("@") and "pub " not in lines[line - 1]:
+        line -= 1
+    comments = []
+    while line and lines[line - 1].lstrip().startswith("//"):
+        line -= 1
+        comments.append(lines[line].strip()[2:].lstrip())
+    item["doc"] = "\n".join(reversed(comments))
+    contracts = item["contracts"] = {"requires": [], "ensures": []}
+    start = offsets[item["line"] - 1]
+    if item["signature"].startswith("pub interface "):
+        item["methods"] = []
+        begin = None
+        for match in HEADER_TOKEN.finditer(source, start):
+            if match[0] == "{":
+                begin = match.end()
+            elif match[0] == "}":
+                break
+            elif match[0] == ";" and begin is not None:
+                method = re.sub(r"//[^\n]*", "", source[begin:match.start()])
+                item["methods"].append(" ".join(method.split()))
+                begin = match.end()
+    if "parameters" not in item:
+        return
+    # The compiler supplies the resolved effect list and signature.
+    depth = 0
+    clause = None
+    for match in HEADER_TOKEN.finditer(source, start):
+        token = match[0]
+        if token == "(":
+            if depth == 0:
+                begin = match.end()
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth == 0 and clause:
+                expression = source[begin:match.start()].strip()
+                contracts[clause].append(expression)
+                clause = None
+        elif depth == 0:
+            if token in ("{", ";"):
+                break
+            if token in contracts:
+                clause = token
+
+
 def declarations(compiler, std, module, layer, relative, includes, profile=None):
     flags = []
     if profile != "linux" and layer != "linux":
@@ -31,7 +82,13 @@ def declarations(compiler, std, module, layer, relative, includes, profile=None)
     if layer in {"core", "kernel"} or profile == "no-alloc":
         flags.append("--no-alloc")
     symbols = []
-    digest = hashlib.sha256(module.read_bytes()).hexdigest()
+    raw = module.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    source = raw.decode()
+    lines = source.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
     for item in inspect(compiler, std, module, "--public", [*flags, *includes]):
         if Path(item.pop("file")).resolve() == module:
             if item.pop("source_version") != "sha256:" + digest:
@@ -40,6 +97,7 @@ def declarations(compiler, std, module, layer, relative, includes, profile=None)
                 raise ValueError(f"Missing signature in {module}")
             if "parameters" in item:
                 item["transfers"] = [p["name"] for p in item["parameters"] if p["mode"] == "own"]
+            source_details(item, source, lines, offsets)
             symbols.append(item)
     return dict(layer=layer, profile=flags, file=relative,
                 sha256=digest, symbols=symbols)

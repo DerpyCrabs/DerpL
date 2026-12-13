@@ -53,6 +53,36 @@ def lsp_diagnostic(main, source):
     return item["params"]["diagnostics"][0]
 
 
+keys = root / "tests/pass/w2c_effect_keys.derp"
+source = keys.read_text()
+line, text = next((i, t) for i, t in enumerate(source.splitlines()) if t.startswith("fn read()"))
+params = dict(textDocument=dict(uri=keys.as_uri()), position=dict(line=line, character=text.index("First.get") + 1))
+responses = lsp_replies(keys, source, dict(id=3, method="textDocument/hover", params=params),
+                       dict(id=4, method="textDocument/definition", params=params))
+info = next(r["result"]["serverInfo"] for r in responses if r.get("id") == 1)
+assert info == {"name": "derp-lsp", "version": "0.26.0"}, info
+answers = {r["id"]: r["result"] for r in responses if r.get("id") in (3, 4)}
+assert "pub effect First = Value[u64]" in answers[3]["contents"]["value"]
+assert answers[4]["uri"] == (keys.parent / "w2c/source.derp").as_uri()
+assert answers[4]["range"]["start"]["line"] == 1
+assert check("--no-alloc", keys.parent / "w2c_private.derp", ok=False)[0][0]["code"] == "DL4007"
+
+with tempfile.TemporaryDirectory() as temp:
+    folder = Path(temp)
+    manifest = folder / "derp.toml"
+    manifest.write_text('[package]\nname = "effects"\nentry = "main.derp"\n[policy]\nforbid_caps = ["Ffi"]\n')
+    (folder / "main.derp").write_text("""import std.core.effect.{Clock};
+import std.linux.effect.{SystemClock};
+fn main() -> i32 can(Ffi) {
+    with Clock = SystemClock {};
+    let _ = Clock.monotonic_ns();
+    return 0i32;
+}
+""")
+    errors, _ = check(manifest, ok=False)
+    assert any(e["code"] == "DL4006" and "in effect handler" in e["message"] for e in errors), errors
+
+
 for flags in ([], ["--sanitize"], ["--release", "--single-unit"], ["--release", "--modular"]):
     subprocess.run([derp, "test", *flags, root / "tests/pass/integer_semantics.derp"],
                    timeout=30, check=True)
@@ -148,7 +178,9 @@ import second.{Same as Other};
     assert errors[0]["code"] == "DL2002", errors
     for expr, code in (("Frame {}", "DL2002"), ("Frame { ctx: null_mut::[u8]() }", "DL2001")):
         probe.write_text("import rune.{Frame};\nfn forge() -> Frame { return " + expr + "; }")
-        errors, _ = check(probe, "-I", root / "libs/rune", ok=False)
+        errors, _ = check(probe, "-I", root / "libs/rune", "-I", root / "libs/image",
+                          "-I", root / "libs/unicode", "-I", root / "libs/input",
+                          "-I", root / "libs/dbus", "-I", root / "libs/wayland", ok=False)
         assert errors[0]["code"] == code, errors
     # All order pairs, including the incomparable Release / Acquire case.
     orders = ("Relaxed", "Acquire", "Release", "AcqRel", "SeqCst")
@@ -193,7 +225,7 @@ fn stack_probe(i: usize, n: u64) -> u64 can(Asm) {
             assert frame and int(frame[1], 0) >= 64, asm
         else:
             assert not re.search(r"\b[qvd][0-9]+\b", asm), asm
-    for fixture in ("early_boot", "http_stream"):
+    for fixture in ("early_boot", "http_stream", "flow_and_fmt"):
         early = root / f"tests/pass/{fixture}.derp"
         for arch in ("x86_64", "aarch64"):
             triple = arch + "-unknown-none-elf"
@@ -288,7 +320,7 @@ fn stack_probe(i: usize, n: u64) -> u64 can(Asm) {
     owned = json.loads(subprocess.check_output([derp, "inspect", root / "tests/pass/owned_thread.derp",
                                                  "--line", "5", "--column", "5"]))
     assert owned["effects"] == ["Alloc"] and owned["parameters"][0]["must_consume"]
-    assert any("free(own self" in c["signature"] for c in owned["direct_calls"])
+    assert any("dispose(own self" in c["signature"] for c in owned["direct_calls"])
     def inspect(path, line, token):
         row = path.read_text().splitlines()[line - 1]
         prefix = row[:row.index(token)]
@@ -350,6 +382,7 @@ fn stack_probe(i: usize, n: u64) -> u64 can(Asm) {
         row = json.loads(subprocess.check_output([derp, "inspect", path, "--state", "--line", str(line),
                                                   "--column", str(col)]))
         assert (row["encoding"], row["base"], row["source_version"]) == ("utf-8", 1, version(path))
+        assert row["has_errors"] is False and row["error_count"] == 0
         (point,) = row["points"]
         assert point["range"]["line"] == line
         return point
@@ -401,6 +434,14 @@ fn f(own first: Token, own second: Token, inout n: u32) -> Result[u32, u32] {
     assert view["last_use"]["line"] == 11 and view["origin"]["line"] == 6 and not view["lexical"]
     assert alias["owner"] == slots["n"]["id"] and alias["lexical"] and alias["last_use"] is None
     assert state(point_file, 12)["loans"] == [alias]
+    point_file.write_text(point_file.read_text().replace("let at = view[0];", "n += 1u32; let at = view[0];"))
+    conflict = json.loads(subprocess.check_output([derp, "inspect", point_file, "--state", "--line", "11", "--column", "5"]))
+    assert conflict["has_errors"] and conflict["error_count"] >= 1, conflict
+    (failed_point,) = conflict["points"]
+    assert failed_point["cleanups"] == point["cleanups"] and len(failed_point["loans"]) == 2, failed_point
+    assert any(v["must_consume"] and v["name"] == "second" for v in failed_point["bindings"])
+    diag = next(d for d in check(point_file, ok=False)[0] if d["code"] == "DL3002")
+    assert diag["state_hint"]["name"] == "n" and diag["state_hint"]["borrow_line"] == 9, diag
     owned = root / "tests/pass/owned_array.derp"
     loop = owned.read_text().splitlines().index("        let n = inspect(value);") + 1
     assert state(owned, loop, 9)["function"] == "each_ticket_once"
@@ -559,6 +600,7 @@ conditions."array index out of bounds" = {minimum}
     bad = subprocess.run([derp, "verify", "--json", root / "tests/verify_fail/div_by_zero.derp"],
                          capture_output=True, timeout=10)
     assert bad.returncode == 1 and json.loads(bad.stdout)["status"] == "counterexample"
+    assert "b = 0" in json.loads(bad.stdout)["counterexample"], bad.stdout
     errors, _ = check(root / "tests/fail/dma_mmio.derp", ok=False)
     assert errors[0]["related"][0]["file"].endswith("/std/kernel/hw.derp")
     assert errors[0]["related"][0]["line"] > 0
@@ -886,7 +928,7 @@ import std.alloc.str.{StrBuf};
 import std.protocol.url.{percent_decode};
 pub fn main() -> i32 can(Alloc) {
     var out = StrBuf.new();
-    defer (move out).free();
+    defer (move out).dispose();
     return match percent_decode("%41", inout out) {
         Err(MemErr.OutOfMemory) => 0i32,
         _ => 1i32,
@@ -906,7 +948,7 @@ with tempfile.TemporaryDirectory() as work:
     source = Path(work) / "early.derp"
     for package, connection, close, column in (
         ("sqlite", "SqliteDb", 'if let Err(_) = (move db).close() { panic("close"); }', 21),
-        ("postgres", "PgConn", "(move db).close();", 5),
+        ("postgres", "PgConn", "(move db).dispose();", 5),
     ):
         source.write_text(f"""import {package}.{{{connection}}};
 fn bad(own db: {connection}) can(Ffi, Block, Alloc, Panic) {{
@@ -927,10 +969,10 @@ fn bad(own db: {connection}) can(Ffi, Block, Alloc, Panic) {{
 fn test(own db:PgConn) can(Alloc,Ffi,Block,Panic) {
     match db.begin_tx() {
         Ok(tx) => {
-            (move db).close();
+            (move db).dispose();
             if let Err(_) = (move tx).rollback() { panic("rollback"); }
         }
-        Err(_) => (move db).close(),
+        Err(_) => (move db).dispose(),
     }
 }
 """),

@@ -1,6 +1,6 @@
-# DerpLang for VS Code
+# DerpL for VS Code
 
-Rich syntax highlighting, document formatting (`derp fmt`), and live Language Server Protocol support (`derp lsp`) for **DerpLang** (`.derp`), backed directly by the 0%-Rust Stage 2 compiler `/home/crab/Projects/DerpLang/bin/derp`.
+Rich syntax highlighting, document formatting (`derp fmt`), and live Language Server Protocol support (`derp lsp`) for **DerpL** (`.derp`), backed directly by the 0%-Rust Stage 2 compiler `derp`.
 
 ## Features
 
@@ -16,14 +16,14 @@ Rich syntax highlighting, document formatting (`derp fmt`), and live Language Se
   - Go to Definition (`F12` / Ctrl+Click, `textDocument/definition`)
   - Status bar indicator & one-click restart
 - **Commands**:
-  - `DerpLang: Format Document`
-  - `DerpLang: Restart Language Server`
-  - `DerpLang: Run derp check on Active File`
-  - `DerpLang: Run derp test --sanitize on Active File`
+  - `DerpL: Format Document`
+  - `DerpL: Restart Language Server`
+  - `DerpL: Run derp check on Active File`
+  - `DerpL: Run derp test --sanitize on Active File`
 
 ## Settings
 
-- `derplang.derpPath` (default: `/home/crab/Projects/DerpLang/bin/derp`)
-- `derplang.stdPath` (default: `/home/crab/Projects/DerpLang/std`)
+- `derplang.derpPath` (default: `derp`)
+- `derplang.stdPath` (default: empty, use compiler discovery)
 - `derplang.enableLsp` (default: `true`)
 - `derplang.traceLsp` (default: `false`)

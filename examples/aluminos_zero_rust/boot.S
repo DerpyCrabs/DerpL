@@ -22,7 +22,7 @@ _start:
     b    .Lbss_loop
 .Lbss_done:
 
-    /* Call pure DerpLang kernel entry */
+    /* Call pure DerpL kernel entry */
     bl   aluminos_derp_kernel_main
 
     /* Cleanly power off QEMU virt via PSCI SYSTEM_OFF */

@@ -1,0 +1,686 @@
+import std.linux.epoll.{Epoll, EpollEvent, EPOLLIN, EPOLLRDHUP};
+import std.linux.concurrency.{BoundedChannel, Unsent};
+import std.core.registration.{Target};
+import std.core.time.{Instant};
+import std.linux.time.{monotonic};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.core.effect.{Clock, Logger};
+import std.core.log.{Level};
+import std.core.text.{slice_eq, slice_eq_ascii_ci, slice_trim, slice_find_byte, slice_split};
+import std.core.io.{IoError};
+import std.core.storage.{Unstored};
+import std.linux.net.{TcpStream, TcpListener, Reuse};
+import std.linux.fd.{BorrowedFd, OwnedFd};
+import std.linux.fs.{File, stat, O_CLOEXEC, SEEK_SET};
+import std.linux.mutex.{Mutex};
+import std.linux.thread.{ThreadPool};
+import std.linux.posix.{Rejected, EAGAIN, EINTR, errno_value};
+import std.linux.reactor.{Interest, Cancellation, WaitError, wait_for, send_stream};
+import std.linux.signal.{Shutdown, shutdown_requested};
+import std.linux.time.{deadline_after_ms};
+import std.protocol.http.{EventError, feed_head, feed_body, match_route, parse_byte_range, sse_frame, write_chunk, write_final_chunk};
+import std.protocol.http1.{Head, HeadDecoder, BodyDecoder, Role, HttpErr, find_header, valid_header_name, valid_header_value};
+import std.protocol.mime.{mime_for_path};
+import compress.{GzipEncoder, DeflateFormat};
+
+pub enum ServerError { Protocol(HttpErr), Io(IoError), System(i32), Allocation, Compression, InvalidState, Closed }
+
+@view
+pub struct ServerConfig {
+    pub host: Slice[u8] = "127.0.0.1",
+    pub port: u16 = 8080u16,
+    pub max_header_bytes: usize = 65536usize,
+    pub max_body_bytes: u64 = 8388608u64,
+    pub idle_timeout_ms: u64 = 30000u64,
+    pub min_workers: usize = 2usize,
+    pub max_workers: usize = 32usize,
+    pub heartbeat_ms: u64 = 15000u64,
+    pub liveness_ms: u64 = 1000u64,
+    pub keep_alive: bool = true,
+}
+
+@view
+pub struct RequestView {
+    pub method: Slice[u8], pub target: Slice[u8], pub path: Slice[u8], pub query: Slice[u8],
+    pub headers: Slice[u8], pub body: Slice[u8], pub received_ns: u64,
+}
+impl RequestView {
+    pub fn header(self, name: Slice[u8]) -> Option[Slice[u8]] { return find_header(self.headers, name); }
+}
+
+@view
+pub struct RouteMatcher { pub pattern: Slice[u8] }
+impl RouteMatcher {
+    pub fn matches(self, request: RequestView) -> bool {
+        return match match_route(request.method, request.target, self.pattern) { Some(_) => true, None => false };
+    }
+
+    pub fn param(self, request: RequestView, name: Slice[u8]) -> Option[Slice[u8]] {
+        let route = try match_route(request.method, request.target, self.pattern);
+        let cap = try route.param(self.pattern, request.target, name);
+        return Some(request.target[cap.start..cap.end]);
+    }
+}
+
+enum Phase { Headers, Streaming, Finished, Failed, Subscribed }
+pub linear struct ResponseWriter {
+    socket: TcpStream, headers: StrBuf, code: u16, keep: bool, head_only: bool, idle: u64, phase: Phase,
+}
+
+fn transmit(fd: BorrowedFd, bytes: Slice[u8], idle: u64) -> Result[(), ServerError] can(Ffi, Block) {
+    let parts = [bytes];
+    try send_stream(fd, parts[..], idle, || shutdown_requested()) else |e| return Err(ServerError.Io(e));
+    return Ok(());
+}
+
+fn reason(code: u16) -> Slice[u8] {
+    return match code {
+        200u16 => "OK", 201u16 => "Created", 204u16 => "No Content", 206u16 => "Partial Content",
+        304u16 => "Not Modified", 400u16 => "Bad Request", 403u16 => "Forbidden", 404u16 => "Not Found",
+        413u16 => "Content Too Large", 416u16 => "Range Not Satisfiable", 431u16 => "Request Header Fields Too Large",
+        500u16 => "Internal Server Error", _ => "",
+    };
+}
+
+fn gzip_allowed(value: Slice[u8]) -> bool {
+    var gzip: Option[bool] = None;
+    var wildcard = false;
+    slice_split(value, ',', |part| {
+        let split = slice_find_byte(part, ';') ?? part.len();
+        let name = slice_trim(part[..split]);
+        var enabled = true;
+        if split < part.len() {
+            let param = slice_trim(part[split + 1usize..]);
+            enabled = false;
+            if param.len() >= 3usize && slice_eq_ascii_ci(param[..2usize], "q=") {
+                let q = param[2usize..];
+                if q[0] == '1' { enabled = true; }
+                else if q.len() >= 3usize && q[0] == '0' && q[1] == '.' {
+                    for digit in q[2usize..] { if digit >= '1' && digit <= '9' { enabled = true; } }
+                }
+            }
+        }
+        if slice_eq_ascii_ci(name, "gzip") { gzip = Some(enabled); }
+        if slice_eq(name, "*") { wildcard = enabled; }
+    });
+    return gzip ?? wildcard;
+}
+
+impl ResponseWriter {
+    /// For an accepted socket managed by an external accept loop.
+    pub fn new(own socket: TcpStream, idle_ms: u64) -> ResponseWriter {
+        return ResponseWriter { socket: move socket, headers: StrBuf.new(), idle: idle_ms,
+            phase: Phase.Headers, head_only: false, code: 200u16, keep: false };
+    }
+
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let ResponseWriter { socket, headers, code: _, keep: _, head_only: _, idle: _, phase: _ } = move self;
+        (move headers).dispose();
+        let _ = (move socket).close();
+    }
+
+    pub fn status(inout self, code: u16) -> Result[(), ServerError] {
+        ensure(self.phase == Phase.Headers && code >= 200u16 && code <= 599u16, ServerError.InvalidState);
+        self.code = code;
+        return Ok(());
+    }
+
+    pub fn header(inout self, name: Slice[u8], value: Slice[u8]) -> Result[(), ServerError] can(Alloc) {
+        ensure(self.phase == Phase.Headers, ServerError.InvalidState);
+        ensure(valid_header_name(name) && valid_header_value(value), ServerError.Protocol(HttpErr.InvalidSyntax));
+        for key in ["Content-Length", "Transfer-Encoding", "Connection"] {
+            ensure(!slice_eq_ascii_ci(name, key), ServerError.Protocol(HttpErr.InvalidSyntax));
+        }
+        try fmt_into(inout self.headers, "{}: {}\r\n", name, value) else |e| return Err(ServerError.Allocation);
+        return Ok(());
+    }
+
+    fn begin(inout self, media: Slice[u8], length: Option[u64]) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+        ensure(self.phase == Phase.Headers, ServerError.InvalidState);
+        let empty = self.code == 204u16 || self.code == 304u16;
+        ensure(!empty || length == Some(0u64), ServerError.InvalidState);
+        if media.len() > 0usize { try self.header("Content-Type", media); }
+        self.phase = Phase.Failed;
+        var line = StrBuf.new(); defer (move line).dispose();
+        try fmt_into(inout line, "HTTP/1.1 {} {}\r\n", self.code, reason(self.code)) else |e| return Err(ServerError.Allocation);
+        line.append(self.headers.as_slice());
+        if !empty {
+            match length {
+                Some(n) => { line.append("Content-Length: "); line.write_u64(n); line.append("\r\n"); }
+                None => line.append("Transfer-Encoding: chunked\r\n"),
+            }
+        }
+        line.append(if self.keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" });
+        ensure(!line.failed() && !self.headers.failed(), ServerError.Allocation);
+        try transmit(self.socket.borrow(), line.as_slice(), self.idle);
+        self.phase = if length == None { Phase.Streaming } else { Phase.Finished };
+        return Ok(());
+    }
+
+    fn send(inout self, bytes: Slice[u8]) -> Result[(), ServerError] can(Ffi, Block) {
+        if !self.head_only {
+            errdefer { self.phase = Phase.Failed; }
+            try transmit(self.socket.borrow(), bytes, self.idle);
+        }
+        return Ok(());
+    }
+
+    pub fn bytes(inout self, media: Slice[u8], body: Slice[u8]) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+        try self.begin(media, Some(body.len() as u64));
+        return self.send(body);
+    }
+
+    pub fn text(inout self, body: Slice[u8]) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+        return self.bytes("text/plain; charset=utf-8", body);
+    }
+
+    pub fn json(inout self, body: Slice[u8]) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+        return self.bytes("application/json", body);
+    }
+
+    pub fn start_chunks(inout self, media: Slice[u8]) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+        return self.begin(media, None);
+    }
+
+    pub fn chunk(inout self, data: Slice[u8]) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+        ensure(self.phase == Phase.Streaming && data.len() > 0usize, ServerError.InvalidState);
+        var out = StrBuf.new(); defer (move out).dispose();
+        try write_chunk(inout out, data) else |e| return Err(ServerError.Allocation);
+        return self.send(out.as_slice());
+    }
+
+    pub fn finish(inout self) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+        ensure(self.phase == Phase.Streaming, ServerError.InvalidState);
+        var out = StrBuf.new(); defer (move out).dispose();
+        try write_final_chunk(inout out) else |e| return Err(ServerError.Allocation);
+        try self.send(out.as_slice());
+        self.phase = Phase.Finished;
+        return Ok(());
+    }
+
+    pub fn compressed(inout self, req: RequestView, media: Slice[u8], data: Slice[u8]) -> Result[(), ServerError] can(Alloc, Block, Ffi) {
+        try self.header("Vary", "Accept-Encoding");
+        if !gzip_allowed(req.header("Accept-Encoding") ?? "") { return self.bytes(media, data); }
+        var encoder = try GzipEncoder.new(DeflateFormat.Gzip, 6i32, usize.MAX) else |e| return Err(ServerError.Compression);
+        defer (move encoder).close();
+        try self.header("Content-Encoding", "gzip");
+        try self.start_chunks(media);
+        var failure: Option[ServerError] = None;
+        try encoder.feed(data, true, |part| {
+            if let Err(e) = self.chunk(part) { failure = Some(e); return false; }
+            return true;
+        }) else |e| return Err(failure ?? ServerError.Compression);
+        return self.finish();
+    }
+}
+
+// Resolve each segment from an open directory. O_NOFOLLOW applies at every
+// hop, so renames and symlinks cannot redirect a later lookup outside root.
+fn open_asset(root: Slice[u8], path: Slice[u8]) -> Result[File, i32] can(Alloc, Block, Ffi) {
+    ensure(path.len() > 0usize && path[0] != '/', 22i32);
+    for b in path { ensure(b != 0u8 && b != '%' && b != '\\', 22i32); }
+    let directory = 65536i32;
+    let nofollow = 131072i32;
+    var dir = try File.open(root, directory | O_CLOEXEC, 0u32);
+    defer { let _ = (move dir).close(); }
+    var name = StrBuf.new(); defer (move name).dispose();
+    var start = 0usize;
+    loop {
+        let end = start + (slice_find_byte(path[start..], '/') ?? (path.len() - start));
+        let part: Slice[u8] = path[start..end];
+        ensure(part.len() > 0usize && !slice_eq(part, ".") && !slice_eq(part, ".."), 22i32);
+        name.clear();
+        try fmt_into(inout name, "/proc/self/fd/{}/{}", dir.raw_fd(), part) else |e| return Err(12i32);
+        ensure(!name.failed(), 12i32);
+        if end == path.len() { return File.open(name.as_slice(), O_CLOEXEC | nofollow | 2048i32, 0u32); }
+        let next = try File.open(name.as_slice(), O_CLOEXEC | nofollow | directory, 0u32);
+        let _ = (move dir).close();
+        dir = move next;
+        start = end + 1usize;
+    }
+}
+
+fn matches_tag(list: Slice[u8], tag: Slice[u8]) -> bool {
+    var matched = false;
+    slice_split(list, ',', |part| {
+        let s = slice_trim(part);
+        if slice_eq(s, "*") || slice_eq(s, tag) || (s.len() > 2usize && slice_eq(s[..2usize], "W/") && slice_eq(s[2usize..], tag)) {
+            matched = true;
+        }
+    });
+    return matched;
+}
+
+impl ResponseWriter {
+    /// Pass an undecoded relative path, excluding the query and leading slash.
+    pub fn file(inout self, req: RequestView, root: Slice[u8], path: Slice[u8]) -> Result[(), ServerError] can(Alloc, Block, Ffi) {
+        let file = match open_asset(root, path) {
+            Ok(f) => move f,
+            Err(e) => {
+                if e == 12i32 { return Err(ServerError.Allocation); }
+                try self.status(if e == 22i32 || e == 40i32 { 403u16 } else { 404u16 });
+                return self.text("");
+            }
+        };
+        defer { let _ = (move file).close(); }
+        var tmp = StrBuf.new(); defer (move tmp).dispose();
+        let meta = try file.metadata() else |e| return Err(ServerError.System(e));
+        if !meta.is_file || meta.size < 0i64 { try self.status(404u16); return self.text(""); }
+        let size = meta.size as u64;
+        tmp.clear();
+        try fmt_into(inout tmp, "\"{}-{}-{}-{}\"", meta.ino, size, meta.mtime_sec, meta.mtime_nsec) else |e| return Err(ServerError.Allocation);
+        try self.header("ETag", tmp.as_slice());
+        try self.header("Accept-Ranges", "bytes");
+        if matches_tag(req.header("If-None-Match") ?? "", tmp.as_slice()) {
+            try self.status(304u16);
+            return self.bytes("", "");
+        }
+        var left = size;
+        tmp.clear();
+        match parse_byte_range(req.header("Range") ?? "", size) {
+            Ok(None) => try self.status(200u16),
+            Ok(Some(range)) => {
+                try self.status(206u16);
+                try fmt_into(inout tmp, "bytes {}-{}/{}", range.start as u64, range.end as u64, size) else |e| return Err(ServerError.Allocation);
+                try self.header("Content-Range", tmp.as_slice());
+                left = range.end - range.start + 1u64;
+                let _ = try file.seek(range.start as i64, SEEK_SET) else |e| return Err(ServerError.System(e));
+            }
+            Err(_) => {
+                try self.status(416u16);
+                try fmt_into(inout tmp, "bytes */{}", size) else |e| return Err(ServerError.Allocation);
+                try self.header("Content-Range", tmp.as_slice());
+                return self.bytes("", "");
+            }
+        }
+        try self.begin(mime_for_path(path), Some(left));
+        if self.head_only { return Ok(()); }
+        var buf = [0u8; 16384];
+        while left > 0u64 {
+            let n = try file.read(buf.as_mut_slice()[..min(left as usize, buf.len())]) else |e| return Err(ServerError.Io(e));
+            ensure(n > 0usize, ServerError.Closed);
+            try self.send(buf[..n]);
+            left -= n as u64;
+        }
+        return Ok(());
+    }
+}
+
+@extern("C") fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+linear struct Subscriber { channel: StrBuf, socket: OwnedFd }
+impl Subscriber {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Subscriber { channel, socket } = move self;
+        (move channel).dispose();
+        let _ = (move socket).close();
+    }
+}
+
+linear struct Clients { closed: bool, entries: LinearVec[Subscriber] }
+pub linear struct SseHub { clients: Mutex[Clients] }
+
+impl SseHub {
+    pub fn new() -> Result[SseHub, ServerError] can(Alloc, Block, Ffi) {
+        let state = Clients { closed: false, entries: LinearVec::[Subscriber].new() };
+        match Mutex::[Clients].new(move state) {
+            Ok(lock) => return Ok(SseHub { clients: move lock }),
+            Err(failure) => {
+                let Rejected { code, item } = move failure;
+                let Clients { entries, closed: _ } = move item;
+                (move entries).dispose();
+                return Err(ServerError.System(code));
+            }
+        }
+    }
+
+    /// Keep a CLOEXEC duplicate after the HTTP worker releases its connection.
+    pub fn add_client(self, channel: Slice[u8], inout w: ResponseWriter) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+        ensure(!w.head_only, ServerError.InvalidState);
+        return self.clients.with::[Result[(), ServerError]](|inout clients| {
+            ensure(!clients.closed, ServerError.Closed);
+            let name = try StrBuf.from_slice(channel) else |e| return Err(ServerError.Allocation);
+            errdefer (move name).dispose();
+            let socket = try w.socket.borrow().duplicate() else |e| return Err(ServerError.System(e));
+            errdefer close_socket(move socket);
+            try w.header("Cache-Control", "no-cache");
+            try w.start_chunks("text/event-stream");
+            if let Err(failure) = clients.entries.push(Subscriber { channel: move name, socket: move socket }) {
+                let Unstored { item, reason: _ } = move failure;
+                (move item).dispose();
+                return Err(ServerError.Allocation);
+            }
+            w.phase = Phase.Subscribed;
+            return Ok(());
+        });
+    }
+
+    // One writer per connection. Drop slow or disconnected subscribers on
+    // EAGAIN instead of blocking every channel behind one reader.
+    fn publish(self, channel: Option[Slice[u8]], frame: Slice[u8]) -> Result[usize, ServerError] can(Alloc, Block, Ffi) {
+        var wire = StrBuf.new(); defer (move wire).dispose();
+        try write_chunk(inout wire, frame) else |e| return Err(ServerError.Allocation);
+        return self.clients.with::[Result[usize, ServerError]](|inout clients| {
+            ensure(!clients.closed, ServerError.Closed);
+            var count = 0usize;
+            var index = clients.entries.len();
+            while index > 0usize {
+                index -= 1usize;
+                var drop = false;
+                let _ = clients.entries.with(index, |entry| {
+                    let send = match channel { Some(c) => entry.channel.eq_slice(c), None => true };
+                    if send {
+                        match transmit(entry.socket.borrow(), wire.as_slice(), 0u64) {
+                            Ok(_) => count += 1usize, Err(_) => drop = true,
+                        }
+                    }
+                });
+                if drop { if let Some(old) = clients.entries.swap_remove(index) { (move old).dispose(); } }
+            }
+            return Ok(count);
+        });
+    }
+
+    pub fn broadcast(self, channel: Slice[u8], event: Slice[u8], data: Slice[u8]) -> Result[usize, ServerError] can(Alloc, Ffi, Block) {
+        let frame = try sse_frame(event, data) else |e| return Err(match e {
+            EventError.InvalidName => ServerError.Protocol(HttpErr.InvalidSyntax),
+            EventError.Allocation => ServerError.Allocation,
+        });
+        defer (move frame).dispose();
+        return self.publish(Some(channel), frame.as_slice());
+    }
+
+    // Peek without consuming data or waiting for the next outgoing event.
+    fn reap(self) can(Alloc, Block, Ffi) {
+        self.clients.with::[()](|inout clients| {
+            var i = clients.entries.len();
+            while i > 0usize {
+                i -= 1usize;
+                var closed = false;
+                let _ = clients.entries.with(i, |sub| {
+                    var byte = 0u8;
+                    let n = trust(RawPtr) { recv(sub.socket.raw_fd(), raw_mut(inout byte), 1usize, 0x42i32) };
+                    if n < 0isize {
+                        let error = errno_value();
+                        closed = error != EAGAIN && error != EINTR;
+                    } else { closed = n == 0isize; }
+                });
+                if closed { if let Some(old) = clients.entries.swap_remove(i) { (move old).dispose(); } }
+            }
+        });
+    }
+
+    pub fn keepalive(self) -> Result[usize, ServerError] can(Alloc, Ffi, Block) {
+        return self.publish(None, ": keepalive\n\n");
+    }
+
+    pub fn shutdown(self) can(Alloc, Ffi, Block) {
+        self.clients.with::[()](|inout clients| {
+            clients.closed = true;
+            while true {
+                let entry = match clients.entries.pop() { Some(v) => move v, None => break };
+                let _ = transmit(entry.socket.borrow(), "0\r\n\r\n", 0u64);
+                (move entry).dispose();
+            }
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        self.shutdown();
+        let SseHub { clients } = move self;
+        let Clients { closed: _, entries } = (move clients).into_inner();
+        (move entries).dispose();
+    }
+}
+fn close_socket(own socket: OwnedFd) can(Ffi, Block) { let _ = (move socket).close(); }
+
+struct Input { buf: [u8; 8192], pos: usize, end: usize }
+impl Input {
+    fn refill(inout self, fd: BorrowedFd, idle: u64) -> Result[(), ServerError] can(Ffi, Block) {
+        if self.pos < self.end { return Ok(()); }
+        let deadline = try deadline_after_ms(idle) else |e| return Err(ServerError.System(e));
+        try wait_for(Interest.read(fd), Cancellation.shutdown(), Some(deadline)) else |e| return Err(ServerError.Closed);
+        self.pos = 0usize;
+        self.end = try fd.try_recv(self.buf.as_mut_slice()) else |e| return Err(ServerError.Io(e));
+        ensure(self.end > 0usize, ServerError.Closed);
+        return Ok(());
+    }
+
+    fn request(inout self, fd: BorrowedFd, inout raw: StrBuf, limits: Limits) -> Result[Head, ServerError] can(Alloc, Ffi, Block) {
+        var scan = HeadDecoder.new(limits.header);
+        loop {
+            try self.refill(fd, limits.idle);
+            let (n, parsed) = try feed_head(inout scan, inout raw, self.buf[self.pos..self.end], Role.Request)
+                else |e| return Err(ServerError.Protocol(e));
+            self.pos += n;
+            let head = match parsed { Some(v) => v, None => continue };
+            var body = try BodyDecoder.new(head.framing, limits.body) else |e| return Err(ServerError.Protocol(e));
+            if !body.is_done() && slice_eq_ascii_ci(find_header(head.headers(raw.as_slice()), "Expect") ?? "", "100-continue") {
+                try transmit(fd, "HTTP/1.1 100 Continue\r\n\r\n", limits.idle);
+            }
+            while !body.is_done() {
+                try self.refill(fd, limits.idle);
+                let used = try feed_body(inout body, inout raw, self.buf[self.pos..self.end], false)
+                    else |e| return Err(ServerError.Protocol(e));
+                self.pos += used;
+            }
+            return Ok(head);
+        }
+    }
+}
+
+struct Limits { header: usize, body: u64, idle: u64, keep: bool }
+fn connection[cap E](inout w: ResponseWriter, limits: Limits, handler: scoped fn(RequestView, inout ResponseWriter) -> Result[(), ServerError] can(E)) -> bool can(Alloc, Ffi, Block, Clock, Logger, E) {
+    var input = Input { buf: [0u8; 8192], pos: 0usize, end: 0usize };
+    var raw = StrBuf.new(); defer (move raw).dispose();
+    while !shutdown_requested() {
+        raw.clear();
+        w.headers.clear();
+        w.phase = Phase.Headers;
+        w.code = 200u16;
+        w.keep = false;
+        w.head_only = false;
+        let head = match input.request(w.socket.borrow(), inout raw, limits) {
+            Ok(h) => h,
+            Err(ServerError.Protocol(e)) => {
+                w.code = e.request_status() as u16;
+                let _ = w.text(reason(w.code));
+                return false;
+            }
+            Err(_) => return false,
+        };
+        let data = raw.as_slice();
+        let req = RequestView { method: head.method(data), target: head.target(data), path: head.path(data),
+            query: head.query(data), headers: head.headers(data), body: data[head.size..], received_ns: match Clock.monotonic_ns() { Ok(v) => v, Err(_) => return false } };
+        w.keep = limits.keep && head.keep_alive;
+        w.head_only = slice_eq(req.method, "HEAD");
+        let result = handler(req, inout w);
+        if result != Ok(()) || w.phase == Phase.Headers {
+            Logger.log(Level.Error, "http_server", "request handler failed");
+            if w.phase == Phase.Headers { w.keep = false; w.code = 500u16; w.headers.clear(); let _ = w.text("Internal Server Error"); }
+            return false;
+        }
+        if w.phase != Phase.Finished || !w.keep { return false; }
+        if input.pos == input.end { return true; }
+    }
+    return false;
+}
+
+linear struct Returned { socket: TcpStream }
+impl Returned {
+    pub fn dispose(own self) can(Ffi, Block) {
+        let Returned { socket } = move self;
+        let _ = (move socket).close();
+    }
+}
+
+linear struct Idle { socket: TcpStream, target: Target, expires: Instant }
+impl Idle {
+    pub fn dispose(own self) can(Ffi, Block) {
+        let Idle { socket, target: _, expires: _ } = move self;
+        let _ = (move socket).close();
+    }
+}
+
+fn park(ep: Epoll, inout idle: LinearVec[Idle], own socket: TcpStream, timeout: u64)
+    -> Result[(), i32] can(Alloc, Block, Ffi) {
+    let entry = try register_idle(ep, idle.len(), move socket, timeout);
+    if let Err(f) = idle.push(move entry) {
+        let Unstored { item, reason: _ } = move f;
+        (move item).dispose();
+        return Err(12i32);
+    }
+    return Ok(());
+}
+
+fn register_idle(ep: Epoll, slot: usize, own socket: TcpStream, timeout: u64) -> Result[Idle, i32] can(Ffi, Block) {
+    errdefer { let _ = (move socket).close(); }
+    let expires = try deadline_after_ms(timeout);
+    let target = match Target.fresh(slot) { Some(t) => t, None => return Err(75i32) };
+    try socket.borrow().set_nonblocking(true);
+    try ep.add(socket.borrow(), EPOLLIN | EPOLLRDHUP, target);
+    return Ok(Idle { socket: move socket, target: target, expires: expires });
+}
+
+// A moved slot gets a fresh serial. Already delivered events for its old
+// location are stale, and level-triggered readiness will be delivered again.
+fn take_idle(ep: Epoll, inout idle: LinearVec[Idle], i: usize) -> Result[TcpStream, i32] can(Ffi, Block) {
+    let entry = match idle.swap_remove(i) { Some(v) => move v, None => return Err(22i32) };
+    errdefer (move entry).dispose();
+    try ep.del(entry.socket.borrow());
+    if i < idle.len() {
+        let target = match Target.fresh(i) { Some(t) => t, None => return Err(75i32) };
+        var rc: Result[(), i32] = Ok(());
+        let _ = idle.with_mut(i, |inout other| {
+            other.target = target;
+            rc = ep.modify(other.socket.borrow(), EPOLLIN | EPOLLRDHUP, target);
+        });
+        try rc;
+    }
+    let Idle { socket, target: _, expires: _ } = move entry;
+    return Ok(move socket);
+}
+
+/// Own a bound listener when the application needs to inspect its local
+/// address before starting workers (for example with an ephemeral port).
+pub linear struct HttpServer { pub listener: TcpListener }
+impl HttpServer {
+    /// H.handle(self, RequestView, inout ResponseWriter) returns Result[(), ServerError].
+    pub fn serve[linear H: Sync](config: ServerConfig, shutdown: Shutdown, handler: H)
+        -> Result[(), i32] can(Alloc, Block, Ffi, Panic, Clock, Logger, H.handle) {
+        let listener = try TcpListener.bind_host(config.host, config.port, false, Reuse.Address)
+            else |e| return Err(if e.system == 0i32 { 22i32 } else { e.system });
+        let server = HttpServer { listener: move listener };
+        defer (move server).dispose();
+        return server.serve_on::[H](config, shutdown, handler);
+    }
+
+    pub fn dispose(own self) can(Ffi, Block) {
+        let HttpServer { listener } = move self;
+        let _ = (move listener).close();
+    }
+
+    /// The bound listener determines the address. Config controls request and worker limits.
+    pub fn serve_on[linear H: Sync](self, config: ServerConfig, shutdown: Shutdown, handler: H)
+        -> Result[(), i32] can(Alloc, Block, Ffi, Panic, Clock, Logger, H.handle) {
+        return self.event_loop::[H](config, shutdown, handler, |heartbeat| {});
+    }
+
+    pub fn serve_epoll[linear H: Sync](self, config: ServerConfig, shutdown: Shutdown, handler: H, hub: SseHub)
+        -> Result[(), i32] can(Alloc, Block, Ffi, Panic, Clock, Logger, H.handle) {
+        return self.event_loop::[H](config, shutdown, handler, |heartbeat| { if heartbeat { let _ = hub.keepalive(); } else { hub.reap(); } });
+    }
+
+    fn event_loop[linear H: Sync](self, config: ServerConfig, shutdown: Shutdown, handler: H,
+        beat: scoped fn(bool) can(Alloc, Block, Ffi)) -> Result[(), i32] can(Alloc, Block, Ffi, Panic, Clock, Logger, H.handle) {
+        ensure(config.max_header_bytes > 0usize && config.idle_timeout_ms > 0u64 && config.liveness_ms > 0u64, 22i32);
+        let limits = Limits { header: config.max_header_bytes, body: config.max_body_bytes,
+            idle: config.idle_timeout_ms, keep: config.keep_alive };
+        let ep = try Epoll.new();
+        defer { let _ = (move ep).close(); }
+        var idle = LinearVec::[Idle].new();
+        defer (move idle).dispose();
+        let returned = try BoundedChannel::[Returned, 128].new();
+        defer { let _ = (move returned).finish(); }
+        let accept = match Target.fresh(0usize) { Some(t) => t, None => return Err(75i32) };
+        let stop = match Target.fresh(1usize) { Some(t) => t, None => return Err(75i32) };
+        let wake = match Target.fresh(2usize) { Some(t) => t, None => return Err(75i32) };
+        try self.listener.borrow().set_nonblocking(true);
+        try ep.add(self.listener.borrow(), EPOLLIN, accept);
+        try ep.add(shutdown.borrow(), EPOLLIN, stop);
+        try ep.add(returned.readable(), EPOLLIN, wake);
+        Logger.log(Level.Info, "http_server", "listening");
+        return ThreadPool::[TcpStream, 128].scoped(config.min_workers, config.max_workers, |own socket| {
+            var w = ResponseWriter.new(move socket, limits.idle);
+            if !connection(inout w, limits, |r, inout writer| { return handler.handle(r, inout writer); }) {
+                (move w).dispose();
+                return;
+            }
+            let ResponseWriter { socket: reusable, headers, code: _, keep: _, head_only: _, idle: _, phase: _ } = move w;
+            (move headers).dispose();
+            if let Err(f) = returned.try_send(Returned { socket: move reusable }) {
+                let Unsent { item, reason: _ } = move f;
+                (move item).dispose();
+            }
+        }, |inout pool| {
+            var events = [EpollEvent.empty(); 64];
+            var sweep = try deadline_after_ms(config.liveness_ms);
+            var heartbeat = try deadline_after_ms(config.heartbeat_ms);
+            loop {
+                let deadline = if config.heartbeat_ms != 0u64 && heartbeat.before(sweep) { heartbeat } else { sweep };
+                var ready = events.as_mut_slice();
+                let n = try ep.wait(inout ready, Some(deadline));
+                for k in 0usize..n {
+                    let event = ready[k];
+                    if event.matches(stop) { return Ok(()); }
+                    if event.matches(accept) {
+                        match self.listener.accept() {
+                            Ok(socket) => try park(ep, inout idle, move socket, limits.idle),
+                            Err(_) => {
+                                let error = errno_value();
+                                if error != EAGAIN && error != EINTR && error != 103i32 { return Err(error); }
+                            }
+                        }
+                    } else if event.matches(wake) {
+                        for j in 0usize..128usize {
+                            let old = match returned.try_recv() { Ok(v) => move v, Err(_) => break };
+                            let Returned { socket } = move old;
+                            try park(ep, inout idle, move socket, limits.idle);
+                        }
+                    } else {
+                        let i = event.slot();
+                        var valid = false;
+                        let _ = idle.with(i, |v| { valid = event.matches(v.target); });
+                        if !valid { continue; }
+                        let socket = try take_idle(ep, inout idle, i);
+                        if let Err(failure) = pool.submit(move socket) {
+                            let Rejected { code, item } = move failure;
+                            let _ = (move item).close();
+                            if code != EAGAIN { return Err(code); }
+                        }
+                    }
+                }
+                let now = try monotonic();
+                if !now.before(sweep) {
+                    var i = idle.len();
+                    while i > 0usize {
+                        i -= 1usize;
+                        var expired = false;
+                        let _ = idle.with(i, |v| { expired = !now.before(v.expires); });
+                        if expired {
+                            let socket = try take_idle(ep, inout idle, i);
+                            let _ = (move socket).close();
+                        }
+                    }
+                    beat(false);
+                    sweep = try deadline_after_ms(config.liveness_ms);
+                }
+                if config.heartbeat_ms != 0u64 && !now.before(heartbeat) {
+                    beat(true);
+                    heartbeat = try deadline_after_ms(config.heartbeat_ms);
+                }
+            }
+            Ok(())
+        });
+    }
+}

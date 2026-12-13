@@ -59,7 +59,7 @@ class DerpLspClient {
         this.stopping = false;
         const bin = resolveDerpcPath();
         this.log(`Starting: ${bin} lsp`);
-        this.statusBar.text = '$(sync~spin) DerpLang LSP';
+        this.statusBar.text = '$(sync~spin) DerpL LSP';
         this.statusBar.show();
 
         try {
@@ -69,7 +69,7 @@ class DerpLspClient {
             });
         } catch (err) {
             this.log(`Failed to spawn ${bin}: ${err.message}`);
-            this.statusBar.text = '$(error) DerpLang LSP';
+            this.statusBar.text = '$(error) DerpL LSP';
             return;
         }
 
@@ -81,7 +81,7 @@ class DerpLspClient {
         this.proc.on('error', (err) => {
             this.log(`process error: ${err.message}`);
             this.ready = false;
-            this.statusBar.text = '$(error) DerpLang LSP';
+            this.statusBar.text = '$(error) DerpL LSP';
             this._rejectAll(err);
         });
         this.proc.on('exit', (code, signal) => {
@@ -90,7 +90,7 @@ class DerpLspClient {
             this.proc = null;
             this._rejectAll(new Error(`derp lsp exited (${code})`));
             if (!this.stopping) {
-                this.statusBar.text = '$(warning) DerpLang LSP stopped';
+                this.statusBar.text = '$(warning) DerpL LSP stopped';
             }
         });
 
@@ -113,8 +113,8 @@ class DerpLspClient {
             this.ready = true;
             const name = res && res.serverInfo ? `${res.serverInfo.name} ${res.serverInfo.version || ''}`.trim() : 'derp-lsp';
             this.log(`Initialized (${name})`);
-            this.statusBar.text = '$(check) DerpLang';
-            this.statusBar.tooltip = `DerpLang LSP active (${name}) — click to restart`;
+            this.statusBar.text = '$(check) DerpL';
+            this.statusBar.tooltip = `DerpL LSP active (${name}) — click to restart`;
 
             // Sync already-open .derp documents
             for (const doc of vscode.workspace.textDocuments) {
@@ -124,7 +124,7 @@ class DerpLspClient {
             }
         } catch (err) {
             this.log(`Initialize failed: ${err.message}`);
-            this.statusBar.text = '$(error) DerpLang LSP';
+            this.statusBar.text = '$(error) DerpL LSP';
         }
     }
 
@@ -253,7 +253,7 @@ class DerpLspClient {
             if (d.severity === 2) sev = vscode.DiagnosticSeverity.Warning;
             else if (d.severity === 3) sev = vscode.DiagnosticSeverity.Information;
             else if (d.severity === 4) sev = vscode.DiagnosticSeverity.Hint;
-            const diag = new vscode.Diagnostic(range, d.message || 'DerpLang error', sev);
+            const diag = new vscode.Diagnostic(range, d.message || 'DerpL error', sev);
             diag.source = d.source || 'derp';
             return diag;
         });
@@ -348,7 +348,7 @@ class DerpLspClient {
 }
 
 /**
- * Format a DerpLang document via `derp fmt <tmpfile>`.
+ * Format a DerpL document via `derp fmt <tmpfile>`.
  */
 function formatWithDerpc(text, output) {
     return new Promise((resolve, reject) => {
@@ -383,7 +383,7 @@ function formatWithDerpc(text, output) {
 let lspClient = null;
 
 async function activate(context) {
-    const output = vscode.window.createOutputChannel('DerpLang');
+    const output = vscode.window.createOutputChannel('DerpL');
     const diagnostics = vscode.languages.createDiagnosticCollection('derp');
     const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     statusBar.command = 'derplang.restartServer';
@@ -450,7 +450,7 @@ async function activate(context) {
                         );
                         return [vscode.TextEdit.replace(fullRange, formatted)];
                     } catch (err) {
-                        vscode.window.showErrorMessage(`DerpLang format failed: ${err.message}`);
+                        vscode.window.showErrorMessage(`DerpL format failed: ${err.message}`);
                         return [];
                     }
                 },
@@ -467,7 +467,7 @@ async function activate(context) {
             if (lspClient) {
                 await lspClient.stop();
                 await lspClient.start();
-                vscode.window.showInformationMessage('DerpLang LSP restarted.');
+                vscode.window.showInformationMessage('DerpL LSP restarted.');
             } else {
                 lspClient = new DerpLspClient(output, diagnostics, statusBar);
                 await lspClient.start();
@@ -477,7 +477,7 @@ async function activate(context) {
             const editor = vscode.window.activeTextEditor;
             if (!editor || editor.document.languageId !== 'derp') return;
             const bin = resolveDerpcPath();
-            const term = vscode.window.createTerminal('DerpLang Check');
+            const term = vscode.window.createTerminal('DerpL Check');
             term.show();
             term.sendText(`"${bin}" check "${editor.document.fileName}"`);
         }),
@@ -485,7 +485,7 @@ async function activate(context) {
             const editor = vscode.window.activeTextEditor;
             if (!editor || editor.document.languageId !== 'derp') return;
             const bin = resolveDerpcPath();
-            const term = vscode.window.createTerminal('DerpLang Test');
+            const term = vscode.window.createTerminal('DerpL Test');
             term.show();
             term.sendText(`ASAN_OPTIONS=detect_leaks=1 "${bin}" test "${editor.document.fileName}" --sanitize`);
         }),

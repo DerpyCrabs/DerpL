@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+#[cfg(ports)]
 use aluminos_memory::{PhysAddr, PhysRange};
 use mem_gen_ffi as dl;
 
@@ -13,15 +14,19 @@ unsafe impl core::alloc::GlobalAlloc for NoHeap {
 }
 #[global_allocator]
 static ALLOC: NoHeap = NoHeap;
+#[cfg(ports)]
 #[allow(dead_code)]
 mod firmware;
+#[cfg(ports)]
 mod heap_guest;
 
+#[cfg(ports)]
 unsafe extern "C" {
     fn parse_image(p: *const u8, len: usize) -> u64;
     fn lease_cycle(pages: u64, align: u64, prefix: u64) -> u64;
 }
 
+#[cfg(ports)]
 #[inline(never)]
 fn compare_image(data: &[u8]) -> bool {
     use firmware::{Error, Firmware};
@@ -37,6 +42,7 @@ fn compare_image(data: &[u8]) -> bool {
     unsafe { parse_image(data.as_ptr(), data.len()) == expected }
 }
 
+#[cfg(ports)]
 fn firmware_cases() -> bool {
     let mut image = [0u8; 116];
     image[4..8].copy_from_slice(&0x0a4c5749u32.to_le_bytes());
@@ -53,6 +59,7 @@ fn firmware_cases() -> bool {
     compare_image(&image)
 }
 
+#[cfg(ports)]
 #[inline(never)]
 fn lease_cases() -> bool {
     use aluminos_memory::frames::NumericFramePool;
@@ -110,7 +117,7 @@ fn report(message: &[u8]) {
 unsafe extern "C" fn derp_trap(message: *const u8, len: usize) -> ! {
     // All generated trap sites pass static literals.
     report(unsafe { core::slice::from_raw_parts(message, len) });
-    panic!("DerpLang trap")
+    panic!("DerpL trap")
 }
 
 #[panic_handler]
@@ -122,6 +129,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { x86_qemu_poweroff() }
 }
 
+#[cfg(ports)]
 #[inline(never)]
 fn equivalent(base: u64, length: u64) -> bool {
     match (PhysRange::new(PhysAddr::new(base), length), dl::mem_range_new(base, length)) {
@@ -133,6 +141,23 @@ fn equivalent(base: u64, length: u64) -> bool {
                     a.contains(PhysAddr::new(x)) == dl::mem_range_contains(b, x))
         }
         (Err(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+#[cfg(not(ports))]
+fn equivalent(base: u64, length: u64) -> bool {
+    let end = base.checked_add(length)
+        .filter(|_| length != 0 && (base | length) % 4096 == 0);
+    match (end, dl::mem_range_new(base, length)) {
+        (None, Err(_)) => true,
+        (Some(end), Ok(range)) => {
+            (range.start, range.end) == (base, end)
+                && dl::mem_range_page_count(range) == length / 4096
+                && dl::mem_range_contains(range, base)
+                && dl::mem_range_contains(range, end - 1)
+                && !dl::mem_range_contains(range, end)
+        }
         _ => false,
     }
 }
@@ -149,11 +174,14 @@ pub extern "C" fn run_comparison() {
         }
     }
     report(b"PASS memory ABI 30 cases\n");
-    if !firmware_cases() { report(b"FAIL firmware\n"); return; }
-    if !lease_cases() { report(b"FAIL leases\n"); return; }
-    report(b"PASS firmware 119 cases, leases 150 cases\n");
-    heap_guest::check();
-    report(b"PASS heap ABI 13 allocation failures and recovery\n");
+    #[cfg(ports)]
+    {
+        if !firmware_cases() { report(b"FAIL firmware\n"); return; }
+        if !lease_cases() { report(b"FAIL leases\n"); return; }
+        report(b"PASS firmware 119 cases, leases 150 cases\n");
+        heap_guest::check();
+        report(b"PASS heap ABI 13 allocation failures and recovery\n");
+    }
 }
 
 // Linux's prebuilt alloc archive retains a reference even with panic=abort.

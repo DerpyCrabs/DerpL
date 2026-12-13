@@ -47,7 +47,7 @@ def mod_base_addr(k: int) -> int:
 
 def gen_derp_mod_00() -> str:
     return """\
-// Module 00: core_types (DerpLang)
+// Module 00: core_types (DerpL)
 // Shared OS kernel primitives, hardware bitfields, C-ABI descriptors, and checksums.
 
 pub distinct type PhysAddr = u64;
@@ -1005,7 +1005,7 @@ def gen_derp_mod_k(k: int) -> str:
     )
 
     return f"""\
-// Module {ks}: {sub} (DerpLang)
+// Module {ks}: {sub} (DerpL)
 // Subsystem descriptor ring, slot table, register policy, and checksum pipeline.
 
 import mod_00.{{
@@ -1968,7 +1968,7 @@ def gen_derp_main() -> str:
     acc = fnv1a_step(acc, mix64(r_{ks} ^ {k}u64));""")
 
     return (
-        "// Entry point for 50-module OS-style benchmark (DerpLang)\n\n"
+        "// Entry point for 50-module OS-style benchmark (DerpL)\n\n"
         + "\n".join(imports)
         + """
 
@@ -2089,7 +2089,7 @@ def main() -> None:
     rust_loc += len(rm.splitlines())
 
     print(f"Generated 50-module projects:")
-    print(f"  DerpLang: {derp_loc} LOC ({len(list(DERP_DIR.glob('*.derp')))} files) in {DERP_DIR}")
+    print(f"  DerpL: {derp_loc} LOC ({len(list(DERP_DIR.glob('*.derp')))} files) in {DERP_DIR}")
     print(f"  Rust:     {rust_loc} LOC ({len(list(RUST_SRC.glob('*.rs')))} files) in {RUST_DIR}")
 
 

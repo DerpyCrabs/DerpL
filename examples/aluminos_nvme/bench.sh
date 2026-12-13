@@ -29,9 +29,9 @@ DERP_O3_MS=$(time_avg_ms 5 "$DERP" build "$DIR/nvme_c_abi.derp" --obj --freestan
 RUST_O0_MS=$(time_avg_ms 5 rustc --edition=2021 --crate-type=lib --emit=obj -C opt-level=0 -C panic=abort "$DIR/rust_nvme_c_abi.rs" -o "$out/bench_rust_o0.o")
 RUST_O3_MS=$(time_avg_ms 5 rustc --edition=2021 --crate-type=lib --emit=obj -C opt-level=3 -C panic=abort "$DIR/rust_nvme_c_abi.rs" -o "$out/bench_rust_o3.o")
 
-echo "DerpLang (-O0, --obj --freestanding): ${DERP_O0_MS} ms"
+echo "DerpL (-O0, --obj --freestanding): ${DERP_O0_MS} ms"
 echo "Rust     (-O0, --crate-type=lib):     ${RUST_O0_MS} ms"
-echo "DerpLang (-O3, --obj --freestanding): ${DERP_O3_MS} ms"
+echo "DerpL (-O3, --obj --freestanding): ${DERP_O3_MS} ms"
 echo "Rust     (-O3, --crate-type=lib):     ${RUST_O3_MS} ms"
 
 echo ""
@@ -45,7 +45,7 @@ rustc --edition=2021 -C opt-level=3 "$DIR/bench_rust.rs" -o "$out/bench_rust_bin
 
 DERP_CKSUM=$("$out/bench_derp_bin")
 RUST_CKSUM=$("$out/bench_rust_bin")
-echo "DerpLang checksum: $DERP_CKSUM"
+echo "DerpL checksum: $DERP_CKSUM"
 echo "Rust     checksum: $RUST_CKSUM"
 if [ "$DERP_CKSUM" != "$RUST_CKSUM" ]; then
     echo "ERROR: checksum mismatch!"
@@ -56,5 +56,5 @@ DERP_RUN_MS=$(time_avg_ms 5 "$out/bench_derp_bin")
 RUST_RUN_MS=$(time_avg_ms 5 "$out/bench_rust_bin")
 DERP_MOPS=$(python3 -c "print(f'{1.0 / ($DERP_RUN_MS / 1000.0):.2f}')")
 RUST_MOPS=$(python3 -c "print(f'{1.0 / ($RUST_RUN_MS / 1000.0):.2f}')")
-echo "DerpLang (-O3): ${DERP_RUN_MS} ms (${DERP_MOPS} M cycles/sec)"
+echo "DerpL (-O3): ${DERP_RUN_MS} ms (${DERP_MOPS} M cycles/sec)"
 echo "Rust     (-O3): ${RUST_RUN_MS} ms (${RUST_MOPS} M cycles/sec)"

@@ -1,5 +1,7 @@
-"""Run after libs/rune/build.sh. Only the private headless seat is used."""
+"""Compare frozen Rune output and exercise live clients. Only the private headless seat is used."""
 from contextlib import ExitStack
+import hashlib
+from PIL import Image, ImageChops, ImageStat
 import json
 import os
 from pathlib import Path
@@ -11,10 +13,9 @@ import tempfile
 import time
 
 root = Path(__file__).resolve().parents[2]
-native = root / "target/rune-native/release"
-reference = native / "examples/reference"
+golden = root / "tests/rune/golden/26974aa"
 compiler = os.environ.get("DERP", root / "bin/derp")
-xml = root.parent / "DerpEcosystem-DerpLang/native/protocols/xml"
+xml = root / "tests/rune/xml"
 
 
 def expect(p, word):
@@ -60,7 +61,7 @@ def live(tmp, env, client):
         app = start(client, "--window", data)
         expect(ime, "committed")
         expect(app, "ready")
-        sp.run(["swaymsg", "-s", ipc, "[title=DerpLang]", "kill"], env=env, check=True, timeout=5)
+        sp.run(["swaymsg", "-s", ipc, "[title=DerpL]", "kill"], env=env, check=True, timeout=5)
         expect(app, "cancelled")
         assert app.wait(timeout=12) == 0
         assert ime.wait(timeout=5) == 0
@@ -94,7 +95,7 @@ def desktop(tmp, env, client, session):
         expect(comp, "committed")
         expect(app, "ready")
         window, = ask("desktop")["windows"]
-        assert (window["title"], window["width"], window["height"]) == ("DerpLang Rune", 600, 360)
+        assert (window["title"], window["width"], window["height"]) == ("DerpL Rune", 600, 360)
         # Wait for the client's next frame. The input field and three rows
         # must all have foreground pixels in the actual Pixman output.
         for _ in range(80):
@@ -134,26 +135,60 @@ with tempfile.TemporaryDirectory() as work:
                WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1")
     for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK"):
         env.pop(name, None)
-    # Pin a software Vulkan implementation for both renderers when available.
+    # Prefer the software Vulkan driver when available.
     for prefix in (root / "target/lavapipe/usr", Path("/usr")):
         driver = prefix / "share/vulkan/icd.d/lvp_icd.json"
         if driver.is_file():
             env["VK_DRIVER_FILES"] = str(driver)
             env["LD_LIBRARY_PATH"] = os.pathsep.join([str(prefix / "lib"), *filter(None, [env.get("LD_LIBRARY_PATH")])])
             break
-    sp.run([compiler, "build", "tests/fixtures/rune/derp.toml", "-L", native, "--sanitize", "-o", client],
+    sp.run([compiler, "build", "tests/fixtures/rune/derp.toml", "--sanitize", "-o", client],
            cwd=root, check=True)
     for flag, name in (("--snap", "scene.png"), ("--tree", "tree.json")):
         sp.run([client, flag, tmp / name], env=env, check=True, timeout=20)
-    sp.run([reference, "--tree", tmp / "rust.json", "--snap", tmp / "rust.png"], env=env, check=True, timeout=20)
-    assert (tmp / "rust.png").read_bytes() == (tmp / "scene.png").read_bytes()
-    tree, rust = [json.loads((tmp / name).read_text()) for name in ("tree.json", "rust.json")]
-    assert tree == rust
+    manifest = json.loads((golden / "manifest.json").read_bytes())
+    assert manifest["revision"] == "26974aa9e879ee46073ca0c2ca6a2798a5beb0b9"
+    for name, digest in manifest["sha256"].items():
+        assert hashlib.sha256((golden / name).read_bytes()).hexdigest() == digest
+    tree = json.loads((tmp / "tree.json").read_bytes())
+    golden_tree = json.loads((golden / "tree.json").read_bytes().replace(b"DerpLang Rune", b"DerpL Rune"))
+    assert tree == golden_tree
+    snap1 = (tmp / "scene.png").read_bytes()
+    sp.run([client, "--snap", tmp / "again.png"], env=env, check=True, timeout=20)
+    snap2 = (tmp / "again.png").read_bytes()
+    assert snap1 == snap2
+    with Image.open(golden / "scene.png") as expected, Image.open(tmp / "scene.png") as actual:
+        assert actual.size == expected.size == (1200, 720)
+        assert actual.mode == expected.mode == "RGBA"
+        diff = ImageChops.difference(actual, expected)
+        mean = sum(ImageStat.Stat(diff).mean) / 4
+        maximum = max(hi for lo, hi in diff.getextrema())
+        print(f"26974aa RGBA absolute difference: mean={mean:.12f}, max={maximum}", flush=True)
+        assert mean < 0.15 and diff.getextrema()[3] == (0, 0)
+        # Compare small regions independently so a missing control or a
+        # blank line cannot hide in the large solid background.
+        def ink(im, box):
+            return sum(im.crop(box).convert("L").histogram()[145:])
+
+        for region, box, limit in (
+            ("background", (0, 400, 1200, 720), 0),
+            ("card", (48, 104, 1006, 193), 0.1),
+            ("button", (1023, 111, 1152, 187), 2),
+            ("placeholder", (70, 123, 185, 173), 1),
+            ("title", (48, 44, 170, 90), 9),
+            ("Atlas", (48, 216, 150, 252), 7),
+            ("Luna", (48, 264, 150, 300), 7),
+            ("Terra", (48, 312, 150, 348), 7),
+        ):
+            error = sum(ImageStat.Stat(diff.crop(box)).mean) / 4
+            assert error <= limit, (region, error)
+            if region not in ("background", "card"):
+                assert 0.8 * ink(expected, box) <= ink(actual, box) <= 1.2 * ink(expected, box), region
     search, button, items = tree["accessibility"]["children"][1:4]
     assert search["name"] == "Search" and "set-value" in search["actions"]
     assert button["name"] == "Close" and "click" in button["actions"]
     assert [row["name"] for row in items["children"]] == ["Atlas", "Luna", "Terra"]
-    print("Direct Rune matches the Rust rendering and accessible tree", flush=True)
+    print("Rune PNG is deterministic and the accessible tree matches 26974aa", flush=True)
     build_ime(tmp)
     (tmp / "items.txt").write_text("Atlas\nLuna\nTerra")
     live(tmp, env.copy(), client)

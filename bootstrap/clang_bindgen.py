@@ -1,5 +1,6 @@
-"""Translate a C header using the active host Clang ABI."""
+"""Translate a C header using the selected Clang ABI."""
 import argparse
+import ast
 import json
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ def clang(*args, source=None):
     return subprocess.check_output(["clang", *args], input=source, text=True)
 
 
-keywords = set("fn pub let var const struct linear enum impl import if else while for in loop break continue return match defer errdefer try trust can inout own move as true false mut self distinct type bitfield static requires ensures".split())
+keywords = set("fn pub let var const struct linear enum impl import if else while for in loop break continue return match defer errdefer try trust can inout own move as true false mut self distinct type bitfield static requires ensures interface dyn with cap scoped opaque".split())
 
 
 def ident(name):
@@ -21,8 +22,10 @@ def ident(name):
 
 
 class Bindings:
-    def __init__(self, header, includes):
+    def __init__(self, header, includes, target=None):
         self.flags = ["-x", "c", "-std=gnu11", "-Wno-pragma-once-outside-header", *("-I" + p for p in includes)]
+        if target:
+            self.flags.append("--target=" + target)
         resource = clang("-print-resource-dir").strip()
         self.tu = Index.create().parse(str(header), args=[*self.flags, "-resource-dir", resource],
                                        options=TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD)
@@ -62,6 +65,8 @@ class Bindings:
             return f"i{8*t.get_size()}"
         if k in (T.CHAR_U, T.UCHAR, T.USHORT, T.UINT, T.ULONG, T.ULONGLONG):
             return f"u{8*t.get_size()}"
+        if k in (T.FLOAT, T.DOUBLE):
+            return f"f{8*t.get_size()}"
         if k == T.ENUM:
             return self.typ(t.get_declaration().enum_type)
         if k == T.CONSTANTARRAY:
@@ -70,12 +75,41 @@ class Bindings:
             return self.record(t.get_declaration())
         if k == T.POINTER:
             base = t.get_pointee()
+            if base.kind == T.FUNCTIONNOPROTO:
+                return "*u8"
             if base.kind == T.FUNCTIONPROTO:
-                args = ", ".join(self.typ(a) for a in base.argument_types())
-                return f"fn({args}) -> {self.typ(base.get_result())} can(Ffi)"
+                if base.is_function_variadic() or "__attribute__" in base.spelling:
+                    return "*u8"
+                # Derp passes aggregate inputs by reference, unlike a C callback.
+                if any(a.get_canonical().kind in (T.RECORD, T.CONSTANTARRAY)
+                       for a in base.argument_types()):
+                    return "*u8"
+                try:
+                    args = ", ".join(self.typ(a) for a in base.argument_types())
+                    return f"fn({args}) -> {self.typ(base.get_result())} can(Ffi)"
+                except ValueError:
+                    return "*u8"
             pointee = "u8" if base.kind == T.VOID else self.typ(base)
             return ("*" if base.is_const_qualified() else "*mut ") + pointee
         raise ValueError(f"unsupported C type: {t.spelling}")
+
+    def union_members(self, decl):
+        # Replace this storage view with native @repr(C) union fields when available.
+        for field in decl.type.get_fields():
+            if field.is_bitfield() or not field.spelling:
+                continue
+            ty = self.typ(field.type)
+            name = ident(field.spelling)
+            # A pointer to a function slot needs a raw address representation.
+            callback = ty.startswith("fn(")
+            slot = "*u8" if callback else ty
+            value = f"(*self.{name}_ptr()) as {ty}" if callback else f"*self.{name}_ptr()"
+            yield f"    pub fn {name}_ptr(self) -> *{slot} {{"
+            yield f"        trust(RawPtr) {{ return raw_ptr(self.storage[0]) as *{slot}; }}"
+            yield "    }"
+            yield f"    pub fn {name}_value(self) -> {ty} can(RawPtr) {{"
+            yield f"        return {value};"
+            yield "    }"
 
     def record(self, decl):
         decl = decl.get_definition() or decl
@@ -92,17 +126,12 @@ class Bindings:
         members = []
         assertions = []
         if decl.kind == C.UNION_DECL or any(f.is_bitfield() for f in decl.type.get_fields()):
-            if align not in (1, 2, 4, 8) or size % align:
+            if not size or align < 1 or size % align:
                 raise ValueError(f"unrepresentable union/bitfield layout: {name}")
-            fields.append(f"    storage: [u{8*align}; {size//align}],")
+            fields.append(f"    storage: [u8; {size}],")
             if decl.kind == C.UNION_DECL:
-                for field in decl.type.get_fields():
-                    if field.is_bitfield() or not field.spelling:
-                        continue
-                    ty = self.typ(field.type)
-                    members.extend([f"    pub fn {ident(field.spelling)}_ptr(self) -> *{ty} {{",
-                                    f"        trust(RawPtr) {{ return raw_ptr(self.storage[0]) as *{ty}; }}", "    }"])
-                assertions.append(f"static_assert(offset_of::[{name}, storage]() == 0);")
+                members.extend(self.union_members(decl))
+            assertions.append(f"static_assert(offset_of::[{name}, storage]() == 0);")
         else:
             for field in decl.type.get_fields():
                 if field.type.kind == T.INCOMPLETEARRAY:
@@ -110,10 +139,11 @@ class Bindings:
                 field_name = ident(field.spelling)
                 if not re.fullmatch(r"[a-zA-Z_]\w*", field_name):
                     field_name = f"anonymous_{field.get_field_offsetof()//8}"
-                fields.append(f"    pub {field_name}: {self.typ(field.type)},")
+                fields.append(f"    @offset({field.get_field_offsetof()//8}) pub {field_name}: {self.typ(field.type)},")
                 assertions.append(f"static_assert(offset_of::[{name}, {field_name}]() == {field.get_field_offsetof()//8});")
-        self.lines.extend([f"@repr(C) pub struct {name} {{", *fields, "}",
-                           f"static_assert(size_of::[{name}]() == {size});", *assertions])
+        self.lines.extend([f"@repr(C) @align({align}) pub struct {name} {{", *fields, "}",
+                           f"static_assert(size_of::[{name}]() == {size});",
+                           f"static_assert(align_of::[{name}]() == {align});", *assertions])
         if members:
             self.lines.extend([f"impl {name} {{", *members, "}"])
         return name
@@ -186,38 +216,60 @@ class Bindings:
         call = f"{c.spelling}(p, n as {self.typ(params[1].type)})"
         result = f"return {call};" if ret != "()" else f"{call};"
         self.lines.extend([f"pub fn {c.spelling}_slice({param}) -> {ret}{cap} {{",
-                           "    let n = slice_len(data);",
+                           "    let n = data.len();",
                            f"    let p = if n == 0 {{ {null} }} else {{ trust(RawPtr) {{ {addr} }} }};",
                            "    " + ("trust(Ffi) { " + result + " }" if borrowed else result), "}"])
 
     def constants(self):
         defines = clang(*self.flags, "-dM", "-E", str(self.header))
-        names = [name for name, value in re.findall(r"^#define (\w+) (.+)$", defines, re.M)
-                 if name in self.macros and not value.startswith('"')]
+        values = dict(re.findall(r"^#define (\w+) (.*)$", defines, re.M))
+        names = sorted(self.macros.intersection(values))
         if not names:
             return
-        # Clang evaluates casts, sizeof, aliases and target-specific integer promotions.
-        # Reject individual non-integer macros by diagnostic line rather than guessing values.
+        # Probe both forms so aliases, concatenation and casts are evaluated by
+        # Clang. Each probe occupies one line for diagnostic isolation.
         source = "".join(f"enum {{ derp_probe_{i} = ({name}) }};\n" for i, name in enumerate(names))
+        source += "".join(f"static const char derp_string_{i}[] = ({name});\n" for i, name in enumerate(names))
         probe = subprocess.run(["clang", *self.flags, "-include", str(self.header), "-ferror-limit=0",
                                 "-Xclang", "-ast-dump=json", "-fsyntax-only", "-"], input=source,
                                text=True, capture_output=True)
         invalid = {int(i)-1 for i in re.findall(r"<stdin>:(\d+):\d+: error:", probe.stderr)}
         for decl in json.loads(probe.stdout)["inner"]:
+            if decl["kind"] == "VarDecl" and decl.get("name", "").startswith("derp_string_"):
+                i = int(decl["name"].removeprefix("derp_string_"))
+                if i + len(names) in invalid:
+                    continue
+                expr = decl["inner"][0]
+                while expr["kind"] == "ParenExpr":
+                    expr = expr["inner"][0]
+                if expr["kind"] == "StringLiteral":
+                    data = ast.literal_eval("b" + expr["value"].removeprefix("u8"))
+                    literal = "".join(chr(b) if 32 <= b < 127 and b not in (34, 92)
+                                      else f"\\x{b:02x}" for b in data)
+                    self.lines.append(f'pub const {ident(names[i])}: Slice[u8] = "{literal}";')
+            if decl["kind"] != "EnumDecl":
+                continue
             for enum in decl.get("inner", []):
                 name = enum.get("name", "")
                 if enum["kind"] != "EnumConstantDecl" or not name.startswith("derp_probe_"):
                     continue
                 i = int(name.removeprefix("derp_probe_"))
-                if i in invalid:
+                if i in invalid or not enum.get("inner"):
                     continue
                 expr = enum["inner"][0]
-                while "value" not in expr:
+                while expr["kind"] == "ImplicitCastExpr":
                     expr = expr["inner"][0]
-                self.constant(names[i], int(expr["value"]))
+                if expr["kind"] == "ConstantExpr" and "value" in expr:
+                    typ = expr["type"]
+                    spelling = typ.get("desugaredQualType", typ["qualType"])
+                    width = spelling.replace("unsigned ", "").replace(" ", "_").upper()
+                    size = 1 if width in {"CHAR", "SIGNED_CHAR", "_BOOL"} else int(
+                        values.get(f"__SIZEOF_{width}__", values["__SIZEOF_INT__"]))
+                    unsigned = spelling.startswith("unsigned") or (width == "CHAR" and "__CHAR_UNSIGNED__" in values)
+                    ty = ("u" if unsigned else "i") + str(size * 8)
+                    self.constant(names[i], int(expr["value"]), ty)
 
-    def constant(self, name, value):
-        ty = "i64" if value < 0 else "u64"
+    def constant(self, name, value, ty):
         self.lines.append(f"pub const {ident(name)}: {ty} = {value}{ty};")
 
     def generate(self, wrappers):
@@ -231,7 +283,7 @@ class Bindings:
             elif c.kind == C.ENUM_DECL:
                 for e in c.get_children():
                     if e.kind == C.ENUM_CONSTANT_DECL:
-                        self.constant(e.spelling, e.enum_value)
+                        self.constant(e.spelling, e.enum_value, self.typ(e.type))
             elif c.kind == C.FUNCTION_DECL and c.linkage.name == "EXTERNAL" and not c.is_definition():
                 self.function(c, wrappers)
         self.constants()
@@ -243,9 +295,10 @@ def main():
     parser.add_argument("header", type=Path)
     parser.add_argument("-I", action="append", default=[])
     parser.add_argument("-o", type=Path)
+    parser.add_argument("--target", metavar="TRIPLE")
     parser.add_argument("--safe-wrappers", action="store_true")
     args = parser.parse_args()
-    output = Bindings(args.header.resolve(), args.I).generate(args.safe_wrappers)
+    output = Bindings(args.header.resolve(), args.I, args.target).generate(args.safe_wrappers)
     if args.o:
         args.o.write_text(output)
     else:

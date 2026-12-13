@@ -1,4 +1,4 @@
-"""Differential checks for body-level cache reuse, without running test programs."""
+"""Differential body checks and native artifact cache regressions."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as work:
     code = """fn first() -> u64 { return VALUE; }
 struct Item { value: u64 }
 fn second() -> u64 { let a = Item { value: 3u64 }; return a.value; }
-fn third() -> u64 { let b = [1u8]; let v = as_slice(b); return first() + second() + v[0] as u64; }
+fn third() -> u64 { let b = [1u8]; let v = b[..]; return first() + second() + v[0] as u64; }
 """
     source.write_text(code.replace("VALUE", "1u64"))
     assert check(source, cache)[0] == (0, b"")
@@ -134,7 +134,7 @@ fn forward(v: Option[[u32; 4]]) -> Option[[u32; 4]] { return pick(v); }
     var n: u32;
     if flag { n = 1u32; } else { n = 2u32; }
     var buf = [1u8];
-    let view = as_slice(buf);
+    let view = buf[..];
     let value = view[0];
     buf[0] = 9u8;
     return n + value as u32;
@@ -173,3 +173,45 @@ pub fn countdown(n: u32) -> u32 {{
     assert images[0] and images[0] == images[1]
 
 print(f"Modular and full checks agree for {len(sources)} sources")
+
+# Reuse the exact same source, cache, linker arguments, and input timestamps.
+with tempfile.TemporaryDirectory() as work:
+    folder = Path(work)
+    source = folder / "main.derp"
+    binary = folder / "program"
+    archive = folder / "libw11a.a"
+    header = folder / "selection.h"
+    source.write_text('@extern("C") fn w11a_number() -> i32;\nfn main() -> i32 can(Ffi) { return w11a_number(); }\n')
+    (folder / "entry.h").write_text('#include "selection.h"\n')
+    header.write_text("extern int w11a_first(void); int w11a_number(void) { return w11a_first(); }\n")
+    args = [compiler, "build", source, "--single-unit", "--target-dir", folder / "cache",
+            "--stats", "-L", folder, "-lw11a", "-I", folder,
+            "--cflag", "-include", "--cflag", "entry.h", "-o", binary]
+
+    def rebuild(value):
+        obj = folder / "number.o"
+        sp.run(["clang", "-x", "c", "-c", "-", "-o", obj], check=True, timeout=15,
+               input=f"int w11a_first(void) {{ return {value}; }} int w11a_second(void) {{ return 33; }}".encode())
+        sp.run(["ar", "rcs", archive, obj], check=True, timeout=15)
+
+    def build_and_run(expected, status):
+        result = sp.run(args, capture_output=True, timeout=30)
+        assert result.returncode == 0 and b"[derp cache] " + status in result.stderr, result
+        assert sp.run([binary], timeout=5).returncode == expected
+
+    rebuild(11)
+    build_and_run(11, b"MISS")
+    build_and_run(11, b"HIT")
+    before = archive.stat()
+    rebuild(22)
+    os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+    build_and_run(22, b"MISS")
+    before = header.stat()
+    header.write_text("extern int w11a_second(void); int w11a_number(void) { return w11a_second(); }\n")
+    os.utime(header, ns=(before.st_atime_ns, before.st_mtime_ns))
+    build_and_run(33, b"MISS")
+    artifacts = set((folder / "cache").glob("*.bin"))
+    native = sp.run([*args, "-march=native"], capture_output=True, timeout=30)
+    assert native.returncode == 0 and b"[derp cache] HIT" not in native.stderr, native
+    assert set((folder / "cache").glob("*.bin")) == artifacts
+    print("PASS single-unit archive and transitive header invalidation")

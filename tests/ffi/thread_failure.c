@@ -39,8 +39,8 @@ int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*entry)(
 
 int main(void) {
     // Includes both worker starts. Failure to create worker 2 must join worker 1.
-    const unsigned counts[] = {2, 2, 3, 11};
-    for (unsigned kind = 0; kind < 4; ++kind) {
+    const unsigned counts[] = {2, 2, 3, 11, 11};
+    for (unsigned kind = 0; kind < 5; ++kind) {
         for (fail = 0; fail <= counts[kind]; ++fail) {
             seen = 0;
             injected = 0;

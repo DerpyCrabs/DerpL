@@ -36,6 +36,13 @@ for module in doc["modules"].values():
 def uses(module, name):
     return next(s["examples"] for s in doc["modules"][module]["symbols"] if s["name"] == name)
 
+for name in ("Clock", "Logger", "Rng", "Queue", "RingQueue"):
+    assert uses("std.core.effect", name)
+for db in ("sqlite", "postgres"):
+    assert any(e["file"].endswith("_tests.derp") for e in uses(db, "transaction"))
+scopes = [i for i in doc["modules"]["std.linux.thread"]["symbols"] if i["name"] == "scoped"]
+assert len(scopes) == 2 and all(any(e["file"].endswith("w2c_workers.derp") for e in i["examples"]) for i in scopes)
+
 assert any(e["operation"] == "derive" and "@derive" in (home / e["file"]).read_text().splitlines()[e["line"] - 1]
            for e in uses("std.codec.json", "Json"))
 assert any(e["operation"] == "type_argument" and e["test"] for e in uses("std.kernel.hw", "Physical"))
@@ -78,7 +85,8 @@ assert {e["name"] for e in fixed} >= {"push", "push_front"}, fixed
 assert "with_front" not in {e["name"] for e in query(nested, "bool", "no-alloc", "", "in")}
 assert "rune" in doc["packages"] and "sqlite" in doc["packages"]
 assert all(p["errors"] and p["scenario"] and (home / p["test"]).is_file() for p in doc["packages"].values())
-assert doc["packages"]["rune"]["prepare"] == "libs/rune/build.sh"
+assert "prepare" not in doc["packages"]["rune"]
+assert doc["packages"]["rune"]["dependencies"] == ["dbus", "image", "input", "unicode", "wayland"]
 assert doc["packages"]["pipewire"]["level"] == "resource"
 period, = query("DrmMode", "u64", "no-alloc", "", "in")
 assert period["name"] == "fixed_period_ns" and period["contract"]["level"] == "abi"

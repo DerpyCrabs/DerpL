@@ -54,21 +54,70 @@ def library(name, paths, target):
     raise ValueError(f"library {name} not found")
 
 
-def main(action, root, sdk, compiler, triple, platform, allocation, *argv):
+def workspace(directory):
+    directory = Path(directory).resolve()
+    for root in (directory, *directory.parents):
+        file = root / "derp.toml"
+        if not file.is_file():
+            continue
+        spec = tomllib.loads(file.read_text())
+        if "workspace" not in spec:
+            continue
+        ws = spec["workspace"]
+        members = {}
+        for rel in ws["members"]:
+            path = (root / rel).resolve(strict=True)
+            if path == root or not path.is_relative_to(root) or Path(rel).is_absolute() or "\n" in str(path):
+                raise ValueError(f"invalid workspace member {rel}")
+            member = tomllib.loads((path / "derp.toml").read_text())
+            name = member["package"]["name"]
+            if "workspace" in member or name in members or any(path == p or p in path.parents or path in p.parents for p in members.values()):
+                raise ValueError(f"duplicate or nested workspace member {rel}")
+            members[name] = path
+        if not members or directory != root and directory not in members.values():
+            raise ValueError(f"{directory} is not a workspace member")
+        default = ws.get("default_member")
+        if default is not None:
+            default = members.get(default, (root / default).resolve())
+            if default not in members.values():
+                raise ValueError("unknown workspace default_member")
+        elif len(members) == 1:
+            default = next(iter(members.values()))
+        return root, members, default
+    return None, {}, None
+
+
+def workspace_query(directory, *args):
+    root, members, default = workspace(directory)
+    if not root:
+        raise ValueError("workspace not found")
+    if args:
+        print(members[args[0]], end="")
+    else:
+        print(default or "")
+        for path in members.values():
+            print(path)
+
+
+def main(action, root, sdk, compiler, triple, platform, allocation, graph):
     root, sdk = Path(root), Path(sdk)
-    lock = root / "derp.lock"
-    args = iter(argv)
+    ws, members, _ = workspace(root)
+    lock = (ws or root) / "derp.lock"
+    records = Path(graph).read_bytes()
+    if not records.endswith(b"\0"):
+        raise ValueError("truncated dependency graph")
+    args = iter(os.fsdecode(records[:-1]).split("\0"))
     deps = {}
     for _ in range(int(next(args))):
         name, path = next(args), Path(next(args))
-        if name in deps or len(deps) >= 64:
-            raise ValueError(f"ambiguous dependency or graph over limit at {name}")
+        if name in deps:
+            raise ValueError(f"ambiguous dependency at {name}")
         deps[name] = path
     packages, libs, dirs, flags = [[next(args) for _ in range(int(next(args)))] for _ in range(4)]
     if next(args, None) is not None:
         raise ValueError("unexpected lock argument")
     target = ["--target=" + triple] if triple else []
-    result = dict(schema=2, platform=platform, allocation=allocation, compiler=digest(Path(compiler)), std=sources(sdk),
+    result = dict(schema=3, platform=platform, allocation=allocation, compiler=digest(Path(compiler)), std=sources(sdk),
                   clang=command("clang", "--version").splitlines()[0],
                   target=triple or command("clang", "-dumpmachine"), flags=flags,
                   generators={}, dependencies={}, packages={}, libraries={})
@@ -85,6 +134,8 @@ def main(action, root, sdk, compiler, triple, platform, allocation, *argv):
                 # String dependencies resolve local paths before package versions.
                 local = directory / request
                 request = {"path": request} if local.exists() or "/" in request or request.startswith(".") else {"version": request}
+            if request.get("workspace") and members.get(key) != deps[key].resolve():
+                raise ValueError(f"conflicting workspace dependency {key}")
             if "path" in request and (directory / request["path"]).resolve() != deps[key].resolve():
                 raise ValueError(f"conflicting paths for {key}")
             if "version" in request and request["version"] not in ("", "*", "latest"):
@@ -120,8 +171,18 @@ def main(action, root, sdk, compiler, triple, platform, allocation, *argv):
                 if found:
                     item["soname"] = found[1]
         result["libraries"][name] = item
+    if ws:
+        name = next(key for key, path in members.items() if path == root.resolve())
+        membership = {key: [path.relative_to(ws).as_posix(), digest(path / "derp.toml")] for key, path in members.items()}
+        group = dict(schema=3, workspace=digest(ws / "derp.toml"), members=membership, graphs={})
+        if lock.exists():
+            old = json.loads(lock.read_bytes())
+            if old.get("members") == membership and old.get("workspace") == group["workspace"]:
+                group["graphs"] = old["graphs"]
+        group["graphs"][name] = result
+        result = group
     if action == "write":
-        with tempfile.NamedTemporaryFile("w", dir=root, delete=False) as out:
+        with tempfile.NamedTemporaryFile("w", dir=lock.parent, delete=False) as out:
             json.dump(result, out, sort_keys=True, indent=2)
             out.write("\n")
         os.replace(out.name, lock)
@@ -134,6 +195,9 @@ def main(action, root, sdk, compiler, triple, platform, allocation, *argv):
 
 if __name__ == "__main__":
     try:
-        main(*sys.argv[1:])
+        if sys.argv[1] == "workspace":
+            workspace_query(*sys.argv[2:])
+        else:
+            main(*sys.argv[1:])
     except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.CalledProcessError) as error:
         sys.exit(f"derp lock: {error}")

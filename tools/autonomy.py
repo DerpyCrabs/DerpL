@@ -16,7 +16,7 @@ def sha(data):
 def grade(compiler, root, name, task, source):
     includes = []
     if name == "ext4":
-        includes = ["-I", root.parent / "AluminOS-DerpLang/services/ext4"]
+        includes = ["-I", root / "examples/aluminos_ext4"]
     if name == "transaction":
         includes = ["-I", root / "libs/sqlite"]
     profile = {"no-alloc": ["--freestanding", "--no-alloc"], "freestanding": ["--freestanding"], "linux": []}

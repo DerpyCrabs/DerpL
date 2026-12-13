@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """50-module (~22k LOC) OS-style compile-speed & incremental-rebuild benchmark.
 
-Compares DerpLang (--modular and single-TU) vs Rust (cargo) across:
+Compares DerpL (--modular and single-TU) vs Rust (cargo) across:
   1. Check-only latency (warm deps, after 1-line edit in leaf mod_49)
   2. Cold build (-O0 debug)
   3. Cold build (-O3 release)
   4. 1-module incremental rebuild (-O0 debug, body edit in mod_49)
   5. 1-module incremental rebuild (-O3 release, body edit in mod_49)
-  6. Single-TU vs --modular comparison for DerpLang
+  6. Single-TU vs --modular comparison for DerpL
   7. Binary sizes and --modular cache hit stats
 
 Saves structured results to target/scale_50mod/results.json and restores mod_49 cleanly.
@@ -165,7 +165,7 @@ def main() -> None:
 
     try:
         # ------------------------------------------------------------------
-        # 1. Cold build (-O0 debug): DerpLang modular, DerpLang single-TU, Rust
+        # 1. Cold build (-O0 debug): DerpL modular, DerpL single-TU, Rust
         # ------------------------------------------------------------------
         print("[1/6] Cold build (-O0 debug)...")
         derp_mod_o0_samples: list[float] = []
@@ -304,7 +304,7 @@ def main() -> None:
         RUST_MOD49.write_text(orig_rust_mod49)
 
         # ------------------------------------------------------------------
-        # 4. Cold build (-O3 release): DerpLang modular, DerpLang single-TU, Rust
+        # 4. Cold build (-O3 release): DerpL modular, DerpL single-TU, Rust
         # ------------------------------------------------------------------
         print("[4/6] Cold build (-O3 release)...")
         derp_mod_o3_samples: list[float] = []
