@@ -1395,27 +1395,6 @@ impl<'a> Parser<'a> {
                     span: start.merge(end),
                 })
             }
-            TokenKind::Ident(s)
-                if s == "lock_scope" && matches!(self.peek_nth_kind(1), TokenKind::LParen) =>
-            {
-                self.bump();
-                self.expect(&TokenKind::LParen, "`(`");
-                let level = if let TokenKind::Int { value, .. } = self.peek_kind().clone() {
-                    self.bump();
-                    value.min(u16::MAX as u128) as u16
-                } else {
-                    let sp = self.peek_span();
-                    self.diags.error("DL1001", sp, "expected integer lock level in `lock_scope(...)`");
-                    0
-                };
-                self.expect(&TokenKind::RParen, "`)`");
-                let body = self.parse_block();
-                let end = body.span;
-                Some(Stmt {
-                    kind: StmtKind::LockScope { level, body },
-                    span: start.merge(end),
-                })
-            }
             TokenKind::LBrace => {
                 let block = self.parse_block();
                 let span = block.span;
@@ -1711,6 +1690,23 @@ impl<'a> Parser<'a> {
                             callee: Box::new(lhs),
                             args,
                         },
+                        span,
+                    };
+                    continue;
+                }
+                TokenKind::Colon if self.peek_nth_kind(1) == &TokenKind::Colon
+                    && self.peek_nth_kind(2) == &TokenKind::LBracket => {
+                    self.bump();
+                    self.bump();
+                    self.bump();
+                    let mut args = vec![self.parse_expr()];
+                    while self.eat(&TokenKind::Comma) && !self.at(&TokenKind::RBracket) {
+                        args.push(self.parse_expr());
+                    }
+                    let end = self.expect(&TokenKind::RBracket, "`]`");
+                    let span = lhs.span.merge(end);
+                    lhs = Expr {
+                        kind: ExprKind::Specialize { lhs: Box::new(lhs), args },
                         span,
                     };
                     continue;
@@ -2503,7 +2499,7 @@ fn try_expr_to_path(expr: &Expr) -> Option<Vec<Ident>> {
 
 fn try_expr_to_struct_head(expr: &Expr) -> Option<(Vec<Ident>, Vec<GenericArg>)> {
     match &expr.kind {
-        ExprKind::Bracket { lhs, args } => {
+        ExprKind::Specialize { lhs, args } => {
             let path = try_expr_to_path(lhs)?;
             let generic_args = args.iter().map(expr_to_generic_arg).collect();
             Some((path, generic_args))

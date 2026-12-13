@@ -43,7 +43,7 @@ check_path "$cache"
 [[ -d $cache ]] || mkdir -p -- "$cache"
 exec {lock}<"$cache"
 flock "$lock"
-tool_digest=$({ sha256sum -- "$compiler" "$stdlib"/*.derp | cut -d' ' -f1; clang --version; } | sha256sum)
+tool_digest=$({ sha256sum -- "$compiler" | cut -d' ' -f1; (cd "$stdlib" && find . -type f -name '*.derp' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); clang --version; } | sha256sum)
 output_digest() {
     sha256sum -- "${outputs[@]/#/.\/}" | sha256sum
 }

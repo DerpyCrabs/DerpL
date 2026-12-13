@@ -774,8 +774,7 @@ impl<'a> LinearCtx<'a> {
                 })
             }
             TypedStmt::Block(b)
-            | TypedStmt::Trust { body: b, .. }
-            | TypedStmt::LockScope { body: b, .. } => {
+            | TypedStmt::Trust { body: b, .. } => {
                 Some(HirStmt::Block(self.lower_block(b, false)))
             }
             TypedStmt::StaticAssert { cond, msg, span } => Some(HirStmt::StaticAssert {

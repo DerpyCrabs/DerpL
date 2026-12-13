@@ -1,0 +1,233 @@
+"""Reproduce the release checks against pinned sibling projects and reference binaries."""
+import argparse
+from graphlib import TopologicalSorter
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+root = Path(__file__).resolve().parents[1]
+projects = root.parent
+os_port = projects / "AluminOS-DerpLang"
+eco = projects / "DerpEcosystem-DerpLang"
+media = eco / "vendor/derp-media-server"
+llm = projects / "derp-llm-provider-derp"
+fuzz = projects / "DerpLang-fuzzers"
+reference = projects / "DerpEcosystem/vendor/derp-media-server"
+media_ref = reference / "target/release/derp-media-server"
+llm_ref = projects / "derp-llm-provider/target/release/derp-llm-provider"
+rune = root / "target/rune-native/release"
+pins = root / "tests/consumers.json"
+out = root / "target/matrix"
+py = sys.executable
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def tree(path):
+    if not path.is_dir():
+        raise FileNotFoundError(path)
+    entries = {}
+    for here, dirs, files in os.walk(path, onerror=raise_error):
+        dirs[:] = [d for d in dirs if d not in (".git", "build", "target", "__pycache__", "node_modules")]
+        for name in files:
+            file = Path(here) / name
+            if file.suffix in {".derp", ".toml", ".rs", ".sh", ".py", ".S", ".ld", ".mjs", ".c", ".h", ".xml"}:
+                entries[file.relative_to(path).as_posix()] = digest(file)
+    if not entries:
+        raise ValueError(f"No sources in {path}")
+    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+
+
+def raise_error(error):
+    raise error
+
+
+def inputs():
+    paths = [os_port, eco, llm, fuzz, projects / "AluminOS/kernel/memory",
+             projects / "AluminOS/drivers/iwlwifi/src/firmware.rs", reference / "server/logical_path.rs",
+             media_ref, llm_ref]
+    return {p.relative_to(projects).as_posix(): tree(p) if p.is_dir() else digest(p) for p in paths}
+
+
+def write_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def run():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--pin", action="store_true", help="record reviewed consumer and reference hashes, then exit")
+    args = parser.parse_args()
+    os.chdir(root)
+    out.mkdir(parents=True, exist_ok=True)
+    if args.pin:
+        write_json(pins, inputs())
+        return
+    results = {}
+    report = dict(schema=1, checks=results, status="running")
+    dest = out / "report.json"
+    write_json(dest, report)
+    try:
+        actual = inputs()
+        report["inputs"] = actual
+        expected = json.loads(pins.read_text())
+        diff = [k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k)]
+        if diff:
+            raise ValueError("consumer input mismatch: " + ", ".join(sorted(diff)))
+        # These SDK examples mirror the implementations covered by proofs.toml.
+        # Compare before compiling so that a stale implementation cannot pass
+        # simply because the example also has stale tests.
+        for name, sibling in (("memory", "kernel"), ("nvme", "drivers"), ("virtio", "drivers")):
+            folder = root / "examples" / ("aluminos_" + name)
+            source = os_port / sibling / name
+            for filename in sorted({p.name for base in (folder, source) for p in base.glob("*.derp")}):
+                if digest(folder / filename) != digest(source / filename):
+                    raise ValueError(f"{folder / filename} differs from {source / filename}")
+        with tempfile.TemporaryDirectory(dir=out) as work:
+            stage = Path(work)
+            for name in ("bootstrap", "std", "tools"):
+                shutil.copytree(root / name, stage / name, ignore=shutil.ignore_patterns("__pycache__"))
+            compiler = stage / "bin/derp"
+            env = dict(os.environ, DERP=str(compiler), DERPC=str(compiler), DERP_STD_DIR=str(stage / "std"),
+                       DERP_PKG_HOME=str(stage / "packages"), ALUMINOS_DERP=str(os_port),
+                       ALUMINOS_RUST=str(projects / "AluminOS"), BUILD_DIR=str(stage / "apps"))
+            env["LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(rune), env.get("LIBRARY_PATH")]))
+            env.pop("DERP_TARGET_DIR", None)
+            env.pop("DERP_CFLAGS", None)
+            env.setdefault("JOBS", "5")
+            qemu = root / "target/qemu/usr"
+            if not shutil.which("qemu-system-aarch64") and (qemu / "bin/qemu-system-aarch64").is_file():
+                env["PATH"] = str(qemu / "bin") + os.pathsep + env["PATH"]
+                env["QEMU_MODULE_DIR"] = str(qemu / "lib/qemu")
+
+            def check(name, *command):
+                log = out / (name + ".log")
+                print(f"[matrix] {name}", flush=True)
+                start = time.monotonic()
+                with log.open("wb") as stream:
+                    code = sp.run(command, env=env, stdout=stream, stderr=sp.STDOUT).returncode
+                results[name] = dict(exit=code, seconds=round(time.monotonic() - start, 3), log=log.name)
+                write_json(dest, report)
+                if code:
+                    print(log.read_text(errors="replace")[-2000:], file=sys.stderr)
+                    raise RuntimeError(f"{name} exited with {code}, see {log}")
+
+            check("bootstrap", "bash", stage / "bootstrap/build.sh")
+            report["compiler"] = digest(compiler)
+            check("rune-native", "bash", "libs/rune/build.sh")
+            report["rune"] = dict(revision=sp.check_output(["git", "-C", root / "target/rune-src",
+                                                          "rev-parse", "HEAD"], text=True).strip(),
+                                  patch=digest(root / "libs/rune/native/orderly-exit.patch"),
+                                  lock=digest(root / "libs/rune/native/Cargo.lock"),
+                                  library=digest(rune / "libderp_rune.a"),
+                                  reference=digest(rune / "examples/reference"))
+            check("sdk", stage / "bin/derp-test", "--all", "--derp", compiler, "--std-dir", stage / "std")
+            check("http-miri", compiler, "miri", "--test", "tests/pass/http_stream.derp")
+            for manifest in sorted((root / "examples").glob("*/derp.toml")):
+                check("example-" + manifest.parent.name, compiler, "check", manifest)
+            demo = "examples/derp_media_server/derp.toml"
+            check("media-example-tests", compiler, "test", demo, "--sanitize")
+            check("media-example-build", compiler, "build", demo, "--sanitize", "-o", stage / "media-example")
+            check("media-example", stage / "media-example", "--self-test")
+            check("json-cli-build", compiler, "build", "examples/derp_json_cli/derp.toml", "-o", stage / "json-cli")
+            sample = root / "examples/derp_json_cli/sample.json"
+            check("json-cli", stage / "json-cli", sample, "drivers")
+            observed = (out / "json-cli.log").read_text().splitlines()
+            if not any(row.startswith("[") and json.loads(row) == json.loads(sample.read_text())["drivers"] for row in observed):
+                raise ValueError("JSON CLI output differs from fixture")
+            check("sdk-index", py, stage / "tools/sdk_index.py", "--derp", compiler, "--sources", root, "-o", out / "sdk-index.json")
+            check("sdk-query", py, "tests/sdk_query.py", out / "sdk-index.json")
+            for suite in ("cli_contract", "check_incremental", "check_locked"):
+                check(suite, py, f"tests/{suite}.py", compiler)
+            check("autonomy", py, stage / "tools/autonomy.py", "--derp", compiler, "--sources", root,
+                  "--reference", "-o", out / "autonomy.json")
+            report["autonomy"] = json.loads((out / "autonomy.json").read_bytes())
+            check("autonomy-controls", py, "tests/autonomy/check.py", stage / "tools/autonomy.py", compiler)
+            check("database", "bash", "tests/database/check.sh")
+            check("tls", py, "tests/tls/check.py", compiler)
+            check("dbus-private", "dbus-run-session", "--", compiler, "test", "libs/dbus/derp.toml", "--sanitize")
+            check("ffi", "bash", "tests/ffi/check.sh")
+            for arch in ("x86_64", "aarch64"):
+                check("guest-" + arch, "bash", "tests/ffi/guest.sh", arch)
+            check("irq", "bash", "tests/ffi/irq.sh")
+            check("os", "bash", os_port / "scripts/verify_all.sh")
+            frames = {}
+            for row in (out / "os.log").read_text().splitlines():
+                if row.startswith("ext4-frame "):
+                    _, name, size, limit, kind = row.split()
+                    frames[name] = dict(bytes=int(size), budget=int(limit), kind=kind)
+            if set(frames) != {"ReadMount_poll", "ReadSession_empty", "Mux_new"}:
+                raise RuntimeError("missing ext4 frame measurements")
+            report["ext4_sanitized_frames"] = frames
+            report["proofs"] = json.loads((os_port / "build/proofs.json").read_text())["summary"]
+            report["images"] = json.loads((os_port / "build/image-check.json").read_text())
+            check("ecosystem", "bash", eco / "scripts/test.sh")
+            check("media-lock", compiler, "check", media / "derp.toml", "--locked", "-march=native")
+            check("desktop-build", "bash", eco / "scripts/build.sh")
+            check("session", stage / "apps/derpecosystem-session", "--self-test")
+            check("desktop-live", py, "tests/desktop/check.py", stage / "apps/derpecosystem-session")
+            check("media-http", py, media / "http_test.py", stage / "apps/derp-media-server", media_ref)
+            check("media-paths", py, media / "path_parity.py")
+            check("gateway", compiler, "build", llm / "derp.toml", "--locked", "--release", "-o", stage / "gateway")
+            check("gateway-parity", py, llm / "tests/parity.py", stage / "gateway", llm_ref)
+            check("gateway-events", "bash", llm / "tests/events.sh")
+            check("gateway-service", py, llm / "tests/service.py", stage / "gateway")
+            check("gateway-plan", py, llm / "tests/concurrent_plan.py", stage / "gateway", llm_ref)
+            check("gateway-bridge", py, llm / "tests/bridge.py", stage / "gateway")
+            check("relay", compiler, "build", llm / "bench/derp.toml", "--release", "-o", stage / "relay")
+            check("stream", py, llm / "tests/stream.py", stage / "relay")
+            check("rune", py, "tests/rune/check.py", stage / "apps/derpecosystem-session", out / "desktop.ppm")
+            report["rune"]["desktop"] = digest(out / "desktop.ppm")
+            index = json.loads((out / "sdk-index.json").read_text())
+            packages = index["packages"]
+            graph = TopologicalSorter({k: v["dependencies"] for k, v in packages.items()})
+            report["packages"] = {}
+            for lib in graph.static_order():
+                package = packages[lib]
+                check("package-" + lib, compiler, "pkg", "install", root / "libs" / lib)
+                manifest = stage / "packages" / lib / package["version"] / "derp.toml"
+                flags = ["-L", rune] if lib == "rune" else []
+                check("lock-" + lib, compiler, "check", manifest, "--write-lock", *flags)
+                check("installed-" + lib, compiler, "test", manifest, "--locked", "--sanitize", *flags)
+                report["packages"][lib] = dict(version=package["version"],
+                    level=package["level"], profile=package["profile"], lock=digest(manifest.with_name("derp.lock")))
+            check("rust-ast", "cargo", "test", "--workspace", "--locked", "--offline")
+            ast_test = "fuzz_in_process_ast_checker_no_panic"
+            check("rust-ast-consumer", "cargo", "test", "--locked", "--offline", "--manifest-path",
+                  fuzz / "Cargo.toml", ast_test, "--", "--exact")
+            if f"test {ast_test} ... ok" not in (out / "rust-ast-consumer.log").read_text():
+                raise RuntimeError("external AST test did not run")
+            check("fuzz-driver", compiler, "build", fuzz / "fuzz/derp.toml", "-o", stage / "fuzzer")
+            report["fuzz"] = dict(seed=211211, cases=5000)
+            check("fuzz-library", stage / "fuzzer", "--derp", compiler, "--inproc", "5000",
+                  "--seed-base", "211211", "--fail-dir", out / "failures")
+            if "5000 cases (0 failed, 25 families)" not in (out / "fuzz-library.log").read_text():
+                raise RuntimeError("native suite did not run the expected cases")
+            missing = {e["matrix_check"] for m in index["modules"].values()
+                       for s in m["symbols"] for e in s["examples"]} - results.keys()
+            if missing:
+                raise RuntimeError(f"unverified SDK example suites: {sorted(missing)}")
+            report["linkage"] = index["linkage"]
+        if inputs() != actual:
+            raise RuntimeError("consumer inputs changed during verification")
+        report["status"] = "passed"
+    except (OSError, ValueError, RuntimeError) as e:
+        report.update(status="failed", reason=str(e))
+        sys.exit(str(e))
+    finally:
+        write_json(dest, report)
+    print(f"{len(results)} checks passed, see {dest}")
+
+
+if __name__ == "__main__":
+    run()

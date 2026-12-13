@@ -777,13 +777,13 @@ fn test_positive_intrinsics_trust_and_test_assert() {
     // @test fn test_intrinsics() -> () {
     //     assert(true); // allowed in @test without can(Panic)
     //     let opt = checked_add(1u64, 2u64);
-    //     let sz = size_of[u64]();
-    //     let al = align_of[u64]();
+    //     let sz = size_of::[u64]();
+    //     let al = align_of::[u64]();
     //     trust(RawPtr, Transmute) {
     //         let p = 0x1000usize as *mut u32;
     //         volatile_write(p, 42u32);
     //         let _v = volatile_read(p);
-    //         let _bits = transmute[u32](1.0f32);
+    //         let _bits = transmute::[u32](1.0f32);
     //     }
     // }
     let m = Module {
@@ -813,7 +813,7 @@ fn test_positive_intrinsics_trust_and_test_assert() {
                     None,
                     expr_call(
                         Expr {
-                            kind: ExprKind::Bracket {
+                            kind: ExprKind::Specialize {
                                 lhs: Box::new(expr_ident("size_of")),
                                 args: vec![expr_ident("u64")],
                             },
@@ -827,7 +827,7 @@ fn test_positive_intrinsics_trust_and_test_assert() {
                     None,
                     expr_call(
                         Expr {
-                            kind: ExprKind::Bracket {
+                            kind: ExprKind::Specialize {
                                 lhs: Box::new(expr_ident("align_of")),
                                 args: vec![expr_ident("u64")],
                             },
@@ -865,7 +865,7 @@ fn test_positive_intrinsics_trust_and_test_assert() {
                                 None,
                                 expr_call(
                                     Expr {
-                                        kind: ExprKind::Bracket {
+                                        kind: ExprKind::Specialize {
                                             lhs: Box::new(expr_ident("transmute")),
                                             args: vec![expr_ident("u32")],
                                         },
@@ -2562,6 +2562,10 @@ fn expr_move(inner: Expr) -> Expr {
     }
 }
 
+fn specialize(lhs: Expr, args: Vec<Expr>) -> Expr {
+    Expr { kind: ExprKind::Specialize { lhs: Box::new(lhs), args }, span: sp() }
+}
+
 fn expr_bracket(lhs: Expr, args: Vec<Expr>) -> Expr {
     Expr {
         kind: ExprKind::Bracket {
@@ -3231,7 +3235,7 @@ fn test_assert_eq_intrinsic() {
 
 #[test]
 fn test_raw_ptr_intrinsics() {
-    // 1. Pure: null_ptr[T](), null_mut[T](), ptr_is_null(p) require NO capabilities
+    // 1. Pure: null_ptr::[T](), null_mut::[T](), ptr_is_null(p) require NO capabilities
     let m_pure = Module {
         items: vec![item_fn(
             Vec::new(),
@@ -3245,12 +3249,12 @@ fn test_raw_ptr_intrinsics() {
                 stmt_let(
                     "p",
                     Some(ty_ptr(false, ty_named("u32"))),
-                    expr_call(expr_bracket(expr_ident("null_ptr"), vec![expr_ident("u32")]), vec![]),
+                    expr_call(specialize(expr_ident("null_ptr"), vec![expr_ident("u32")]), vec![]),
                 ),
                 stmt_let(
                     "pm",
                     Some(ty_ptr(true, ty_named("u64"))),
-                    expr_call(expr_bracket(expr_ident("null_mut"), vec![expr_ident("u64")]), vec![]),
+                    expr_call(specialize(expr_ident("null_mut"), vec![expr_ident("u64")]), vec![]),
                 ),
                 stmt_let(
                     "a",
@@ -4011,15 +4015,13 @@ fn test_p0_c5_c6_fn_ptr_lock_level_and_trusted_sync_shared() {
     );
     assert_has_error(&d_coerce, "DL4005");
 
-    // C5: CallIndirect checks fp.lock_level against active lock_scope -> DL4005
+    // C5: CallIndirect checks fp.lock_level against the caller budget -> DL4005
     let (_, d_call) = check_src(
         r#"
         fn high_lock() can(LockLevel <= 2) {}
-        fn bad() can(LockLevel <= 2) {
+        fn bad() can(LockLevel <= 1) {
             let fp: fn() can(LockLevel <= 2) = high_lock;
-            lock_scope(2) {
-                fp();
-            }
+            fp();
         }
         "#,
     );
@@ -4155,7 +4157,7 @@ fn test_p0_c8_offset_generic_method_and_ensures_purity() {
     );
     assert_has_error(&d_impure, "DL4002");
 
-    // 3. Explicit generic method call `va.as_ptr[u64]()` AND return-type inference `let p: *u64 = va.as_ptr();`
+    // 3. Explicit generic method call `va.as_ptr::[u64]()` AND return-type inference `let p: *u64 = va.as_ptr();`
     let (_, d_va) = check_src(
         r#"
         distinct type VirtAddr = u64;
@@ -4163,7 +4165,7 @@ fn test_p0_c8_offset_generic_method_and_ensures_purity() {
             fn as_ptr[T](self) -> *T can(RawPtr) { return (self.0 as usize) as *T; }
         }
         fn ok(va: VirtAddr) -> (*u64, *u32) can(RawPtr) {
-            let p1 = va.as_ptr[u64]();
+            let p1 = va.as_ptr::[u64]();
             let p2: *u32 = va.as_ptr();
             return (p1, p2);
         }
@@ -4345,7 +4347,7 @@ fn test_c23_ffi_opaque_extern_static_variadics_and_abi() {
         @no_red_zone
         fn sysv_helper(d: *WlDisplay, s: *mut WlSurface) -> *WlDisplay can(Ffi, RawPtr) {
             let _ = s;
-            let _ = c_printf(null_ptr[u8](), 42i32, d);
+            let _ = c_printf(null_ptr::[u8](), 42i32, d);
             return raw_ptr(wl_display_interface);
         }
 
@@ -4372,11 +4374,11 @@ fn test_c23_ffi_opaque_extern_static_variadics_and_abi() {
     );
     assert_has_error(&d_nom, "DL2002");
 
-    // size_of[Opaque]() -> DL2002
+    // size_of::[Opaque]() -> DL2002
     let (_, d_sz) = check_src(
         r#"
         @extern("C") opaque type WlDisplay;
-        fn bad() -> usize { return size_of[WlDisplay](); }
+        fn bad() -> usize { return size_of::[WlDisplay](); }
         "#,
     );
     assert_has_error(&d_sz, "DL2002");
@@ -4413,7 +4415,7 @@ fn test_c23_ffi_opaque_extern_static_variadics_and_abi() {
         r#"
         @extern("C") fn c_printf(fmt: *u8, ...) -> i32;
         fn bad(s: Slice[u8]) -> i32 can(Ffi, RawPtr) {
-            return c_printf(null_ptr[u8](), s);
+            return c_printf(null_ptr::[u8](), s);
         }
         "#,
     );

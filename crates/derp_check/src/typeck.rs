@@ -1446,14 +1446,6 @@ impl<'a, 'b> FnChecker<'a, 'b> {
             StmtKind::StaticAssert { cond, msg } => {
                 self.check_static_assert(cond, msg.as_deref(), stmt.span)
             }
-            StmtKind::LockScope { level, body } => {
-                let b = self.check_block(body);
-                TypedStmt::LockScope {
-                    level: *level,
-                    body: b,
-                    span: stmt.span,
-                }
-            }
         }
     }
 
@@ -2016,6 +2008,10 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                     ty: Ty::UNIT,
                     span: expr.span,
                 }
+            }
+            ExprKind::Specialize { .. } => {
+                self.checker.diags.error("DL2002", expr.span, "specialization requires a call or constructor");
+                TypedExpr { kind: TypedExprKind::Unit, ty: Ty::UNIT, span: expr.span }
             }
             ExprKind::Bracket { lhs, args } => {
                 if args.len() == 1 {
@@ -3151,7 +3147,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
                 let tid = self.checker.lookup_type_template_path(self.mod_id, &path)?;
                 Some((tid, Vec::new()))
             }
-            ExprKind::Bracket { lhs, args } => {
+            ExprKind::Specialize { lhs, args } => {
                 let path = extract_ident_path(lhs)?;
                 if self.lookup_local(&path[0].name).is_some() {
                     return None;
@@ -3330,7 +3326,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
     ) -> TypedExpr {
         // 1. Builtin intrinsics with generic arg: `size_of[T]()`, `align_of[T]()`, `transmute[T](x)`, `null_ptr[T]()`, `null_mut[T]()`
         //    (module-local / imported generic functions shadow prelude builtins)
-        if let ExprKind::Bracket { lhs, args: gargs } = &callee.kind {
+        if let ExprKind::Specialize { lhs, args: gargs } = &callee.kind {
             if let ExprKind::Ident(id) = &lhs.kind {
                 if self.lookup_local(&id.name).is_none()
                     && self
@@ -3408,7 +3404,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         }
 
         // 3. Explicit generic function or method call: `foo[T, N](args)` or `recv.method[T](args)`
-        if let ExprKind::Bracket { lhs, args: gargs } = &callee.kind {
+        if let ExprKind::Specialize { lhs, args: gargs } = &callee.kind {
             if let Some(path) = extract_ident_path(lhs) {
                 if self.lookup_local(&path[0].name).is_none() {
                     if let Some(fid) = self.checker.lookup_fn_template_path(self.mod_id, &path) {
@@ -3460,7 +3456,7 @@ impl<'a, 'b> FnChecker<'a, 'b> {
         // 4. `base.name(args)`: atomic/UnsafeCell static ctor, enum variant ctor, bitfield static/instance method, static impl method, module fn, or instance method
         if let ExprKind::Field { base, field } = &callee.kind {
             // 4.0a. UnsafeCell static constructor: `UnsafeCell[T].new(val)`
-            if let ExprKind::Bracket { lhs, args: gargs } = &base.kind {
+            if let ExprKind::Specialize { lhs, args: gargs } = &base.kind {
                 if let ExprKind::Ident(id) = &lhs.kind {
                     if id.name == "UnsafeCell" && self.lookup_local(&id.name).is_none() {
                         if field.name == "new" {
@@ -8164,8 +8160,7 @@ fn stmt_always_diverges(stmt: &TypedStmt) -> bool {
         } => block_always_diverges(then_block) && block_always_diverges(eb),
         TypedStmt::Loop { body, .. } => !block_has_break(body),
         TypedStmt::Block(b)
-        | TypedStmt::Trust { body: b, .. }
-        | TypedStmt::LockScope { body: b, .. } => block_always_diverges(b),
+        | TypedStmt::Trust { body: b, .. } => block_always_diverges(b),
         _ => false,
     }
 }

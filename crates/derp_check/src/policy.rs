@@ -245,7 +245,7 @@ fn check_trust_policy_in_stmt(
             check_trust_policy_in_expr(iterable, forbidden, allowed, diags);
             check_trust_policy_in_block(body, forbidden, allowed, diags);
         }
-        TypedStmt::Block(b) | TypedStmt::LockScope { body: b, .. } => {
+        TypedStmt::Block(b) => {
             check_trust_policy_in_block(b, forbidden, allowed, diags);
         }
         TypedStmt::Trust { caps, body } => {

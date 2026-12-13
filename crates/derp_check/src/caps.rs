@@ -362,13 +362,6 @@ impl<'a> CapChecker<'a> {
             TypedStmt::StaticAssert { cond, .. } => {
                 self.check_expr(cond);
             }
-            TypedStmt::LockScope { level, body, span } => {
-                self.require_lock_level(*level, *span, &format!("`lock_scope({})`", level));
-                let saved = self.active_lock_level;
-                self.active_lock_level = if *level == 0 { None } else { Some(level - 1) };
-                self.check_block(body);
-                self.active_lock_level = saved;
-            }
         }
     }
 

@@ -1029,8 +1029,7 @@ impl<'a> BorrowChecker<'a> {
             }
             TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
             TypedStmt::Block(b)
-            | TypedStmt::Trust { body: b, .. }
-            | TypedStmt::LockScope { body: b, .. } => {
+            | TypedStmt::Trust { body: b, .. } => {
                 self.check_block(b);
             }
             TypedStmt::StaticAssert { cond, .. } => {
@@ -1393,8 +1392,7 @@ fn collect_locals_in_stmt(stmt: &TypedStmt, out: &mut HashSet<LocalId>) {
         }
         TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
         TypedStmt::Block(b)
-        | TypedStmt::Trust { body: b, .. }
-        | TypedStmt::LockScope { body: b, .. } => collect_locals_in_block(b, out),
+        | TypedStmt::Trust { body: b, .. } => collect_locals_in_block(b, out),
         TypedStmt::StaticAssert { cond, .. } => collect_locals_in_expr(cond, out),
         TypedStmt::Asm {
             inputs, outputs, ..

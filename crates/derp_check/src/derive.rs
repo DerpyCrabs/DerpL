@@ -670,7 +670,7 @@ fn gen_default_expr(ty: &TypeExpr, span: Span) -> Expr {
         TypeExprKind::Ptr { is_mut, elem } => {
             let intr = if *is_mut { "null_mut" } else { "null_ptr" };
             let callee = Expr {
-                kind: ExprKind::Bracket {
+                kind: ExprKind::Specialize {
                     lhs: Box::new(expr_ident(intr, span)),
                     args: vec![type_expr_to_expr(elem, span)],
                 },

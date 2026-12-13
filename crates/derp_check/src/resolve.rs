@@ -1004,7 +1004,7 @@ impl<'a> Checker<'a> {
                     if let ExprKind::Field { base, field } = &callee.kind {
                         let is_uc = match &base.kind {
                             ExprKind::Ident(id) => id.name == "UnsafeCell",
-                            ExprKind::Bracket { lhs, .. } => {
+                            ExprKind::Specialize { lhs, .. } => {
                                 matches!(&lhs.kind, ExprKind::Ident(id) if id.name == "UnsafeCell")
                             }
                             _ => false,

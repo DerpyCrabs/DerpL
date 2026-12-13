@@ -85,4 +85,26 @@ with tempfile.TemporaryDirectory() as tmp:
         shutil.rmtree(exact)
         manifest.write_text(original)
         run("--write-lock")
+    # A relocated install must keep the dependency version after the
+    # source tree disappears, including dependencies originally using paths.
+    (base / "leaf/leaf.derp").write_text("pub fn value() -> u32 { return 7u32; }")
+    (base / "first/first.derp").write_text("import leaf.{value}; pub fn get() -> u32 { return value(); }")
+    def install(name, ok=True):
+        result = subprocess.run([derp, "pkg", "install", base / name], env=env, text=True, capture_output=True)
+        assert (result.returncode == 0) == ok, result
+    install("first", ok=False)
+    install("leaf")
+    install("first")
+    shutil.rmtree(base / "leaf")
+    shutil.rmtree(base / "first")
+    consumer = base / "consumer"
+    consumer.mkdir()
+    (consumer / "derp.toml").write_text('[package]\nname="consumer"\nentry="app.derp"\n[dependencies]\nfirst="1"\n')
+    (consumer / "app.derp").write_text("import first.{get}; fn main() -> i32 { return get() as i32; }")
+    subprocess.run([derp, "check", "--write-lock", consumer], check=True, env=env)
+    for option in ("--no-alloc", "--freestanding"):
+        result = subprocess.run([derp, "check", "--locked", option, consumer], env=env, text=True, capture_output=True)
+        assert result.returncode and "derp.lock mismatch" in result.stderr, result
+    subprocess.run([derp, "build", "--locked", consumer, "-o", base / "pinned"], check=True, env=env)
+    assert subprocess.run([base / "pinned"]).returncode == 7
 print("Offline locked SDK passed")

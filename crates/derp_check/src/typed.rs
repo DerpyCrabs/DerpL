@@ -128,11 +128,6 @@ pub enum TypedStmt {
         msg: String,
         span: Span,
     },
-    LockScope {
-        level: u16,
-        body: TypedBlock,
-        span: Span,
-    },
 }
 
 #[derive(Clone, Debug)]

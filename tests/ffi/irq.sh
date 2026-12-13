@@ -16,6 +16,11 @@ board = { path = "$(realpath --relative-to="$out" "$os/board/qemu_virt")" }
 TOML
 cat >"$out/irq.derp" <<'DERP'
 import board.gic_timer_hw.{run_live_gic_timer_hw};
+import board.uart_pl011.{kernel_panic};
+@export("C")
+pub fn derp_trap(message: *u8, length: usize) can(Mmio, Ffi, RawPtr) {
+    kernel_panic(slice_from_raw(message, length));
+}
 @export("C")
 pub fn aluminos_derp_kernel_main() can(Mmio, RawPtr, Ffi) {
     run_live_gic_timer_hw();

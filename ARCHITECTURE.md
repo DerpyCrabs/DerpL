@@ -1,10 +1,22 @@
 # DerpLang Compiler Architecture
 
+## Bootstrap
+
+Run [bootstrap/build.sh](bootstrap/build.sh) from a source checkout. The trust root consists of Clang, the build environment and the [pinned C snapshot](bootstrap/seed.sha256). The checksum detects corruption. Review the snapshot with the source that produced it. The script builds the seed, a first compiler from the current DerpLang sources and a release compiler. Each stage has its own cache. Both compilers must emit identical C for the current compiler with line directives disabled. Only then does the script build the test runner and install both tools in `bin`.
+
+For a change the seed cannot parse, first use a development compiler that understands the changed language and library layout. Run `bootstrap/refresh_seed.sh path/to/derp`. It compiles the new snapshot and checks that it reproduces itself before updating the compressed source and checksum. Recheck with the clean bootstrap.
+
+The non-release `--sanitize` profile uses Clang ASan and UBSan at O1 with function inlining and sibling-call optimization disabled and frame pointers retained. This permits stack slot reuse for the MIR temporaries of large aggregates. Release builds use O3. Freestanding objects include LLVM stack size records. A static frame measurement excludes nested calls, recursion, dynamic stack allocation and interrupt frames.
+
+The Rust workspace under `crates/` is a test dependency for the external generated-AST suite in `DerpLang-fuzzers/soundness_fuzz.rs`. Its parser and checker cover a subset of the language. The release matrix runs their unit tests and the in-process AST test separately from the native DerpLang workload. Only the self-hosted compiler implements the release language and emits code.
+
 ## Pipeline
 
 The [driver](bootstrap/main.derp) loads the package manifest, resolves module paths and parses each canonical file once. [The lexer](bootstrap/lexer.derp) records the first invalid token. The parser builds an [AST](bootstrap/ast.derp) with interned names. Hash collisions require a byte comparison. Name chains keep declaration order, including appended specializations.
 
 [Monomorphization](bootstrap/mono.derp), compile-time evaluation and [format expansion](bootstrap/format_expand.derp) feed [type and effect checking](bootstrap/check.derp). [MIR](bootstrap/mir.derp) lowers cleanup and performs dataflow analysis. Linear initialization and scoped borrows use changed blocks and reach a fixed point before diagnostics are issued. The CLI and LSP both check MIR.
+
+For state inspection the parser identifies a statement in the entry module and preserves its identity through template cloning and compile-time expansion. Only that query inserts MIR markers. After convergence, the ordinary initialization and liveness passes record the incoming state at the markers. Call inspection uses resolved MIR targets and follows specialization records back to source declarations. Templated calls resolve helper names against the definition module. Each written type keeps its lexical module through substitution, constant evaluation, layout and read-only lookups. A concrete struct belongs to the module declaring the generic. Two generic owners with the same spelling use separate specialization names. Receiver inference propagates through a successful `try` and through a match returning its successful binding. The module table carries a digest of the bytes actually parsed, including unsaved LSP text.
 
 For inferred read views the type checker records candidate functions and resolved direct call targets. Before normal lowering, [MIR](bootstrap/mir.derp) builds a temporary graph of candidate bodies. Escape analysis probes independence and then each permitted parameter. The summaries progress from independent (`NO_NODE`) to one parameter (one-based) to conservative (zero). A reverse call worklist revisits dependent bodies, including recursive groups. If the result cannot be traced to a single input, the compiler diagnoses ambiguity or a local escape. Copied primitive values carry no borrow. Raw slice constructors cannot prove independence. The normal lowering creates the actual borrow edges with the final summaries and checks escapes again. The body cache hashes both caller and callee summaries. An edit that changes only a return expression can therefore invalidate an unchanged caller. The analysis is conservative across assignments and indirect calls.
 
@@ -38,6 +50,8 @@ The CLI and LSP share signature and body cache code. A signature slot suggests a
 
 The check-only body key omits source locations, trailing padding and global expression indices used solely for code generation. It retains lowered statements, projection identities, call origins, indirect targets and type properties. Each integer word below 254 takes one byte, all ones takes marker 254 and other values use marker 255 plus four bytes. Table lengths and row widths delimit the data hashed with SHA-256. Changes to dataflow inputs must also be reflected in record_dataflow. LSP diagnostics retain only clean generations, so errors are located afresh on each edit.
 
+The driver applies the freestanding stack and register restrictions after user flags. The single-unit cache hashes the effective compiler command, including these restrictions. Target-specific ABI checks precede any check-cache hit.
+
 For modular hosted builds the driver splits C definitions into groups behind a common preamble. Object keys incorporate the emitted code, flags, compiler identity and Clang preprocessing of the shared preamble including macro definitions. Cache publication uses rename. Linking runs after the object jobs. This cache serves a different purpose from [derp.lock](bootstrap/lock.py), which records SDK inputs and does not pin the entire system header tree or dynamic loader environment. Private temporary directories allow deterministic source basenames across simultaneous builds.
 
 ## C23 Lowering Invariants
@@ -53,3 +67,10 @@ The generated C and its native dependencies must agree on layout, aliasing and c
 7. **Slices**: `Slice[T]` lowers to `struct { const T* ptr; size_t len; }`, `MutSlice[T]` to `struct { T* ptr; size_t len; }`. Bounds checks trap via a configurable handler (`dl_trap`).
 8. **Static capabilities**: erased completely at codegen time (zero runtime bytes, zero instructions).
 9. **Source mapping**: `#line <line> "<file>"` emitted before functions and statements for GDB/QEMU/UBSan diagnostics.
+
+
+## Native Rune integration
+
+The Linux [static library](libs/rune/native/src/lib.rs) receives one opaque driver and a synchronous function pointer. The driver borrows the Derp model for the duration of `run`. Rune owns the event loop, text editing, accessibility and rendering. A frame stages a replacement tree. The binding releases its input borrow before synchronizing the next tree and retains edit state only for live input IDs. A callback failure stops dispatch and returns through the caller's cleanup path.
+
+The pinned source needs two shutdown changes for the in-process lifetime. Release the Wayland session-lock queue while its display is still connected and release the cached font collection after the loop returns. The test runs with sanitizers on a private compositor and compares a native [reference](libs/rune/native/examples/reference.rs) against the Derp application.

@@ -102,7 +102,7 @@ class Bindings:
                     ty = self.typ(field.type)
                     members.extend([f"    pub fn {ident(field.spelling)}_ptr(self) -> *{ty} {{",
                                     f"        trust(RawPtr) {{ return raw_ptr(self.storage[0]) as *{ty}; }}", "    }"])
-                assertions.append(f"static_assert(offset_of[{name}, storage]() == 0);")
+                assertions.append(f"static_assert(offset_of::[{name}, storage]() == 0);")
         else:
             for field in decl.type.get_fields():
                 if field.type.kind == T.INCOMPLETEARRAY:
@@ -111,9 +111,9 @@ class Bindings:
                 if not re.fullmatch(r"[a-zA-Z_]\w*", field_name):
                     field_name = f"anonymous_{field.get_field_offsetof()//8}"
                 fields.append(f"    pub {field_name}: {self.typ(field.type)},")
-                assertions.append(f"static_assert(offset_of[{name}, {field_name}]() == {field.get_field_offsetof()//8});")
+                assertions.append(f"static_assert(offset_of::[{name}, {field_name}]() == {field.get_field_offsetof()//8});")
         self.lines.extend([f"@repr(C) pub struct {name} {{", *fields, "}",
-                           f"static_assert(size_of[{name}]() == {size});", *assertions])
+                           f"static_assert(size_of::[{name}]() == {size});", *assertions])
         if members:
             self.lines.extend([f"impl {name} {{", *members, "}"])
         return name
@@ -181,7 +181,7 @@ class Bindings:
         mutable = pointer == "*mut u8"
         param = "inout data: MutSlice[u8]" if mutable else "data: Slice[u8]"
         addr = "raw_mut(inout data[0])" if mutable else "raw_ptr(data[0])"
-        null = "null_mut[u8]()" if mutable else "null_ptr[u8]()"
+        null = "null_mut::[u8]()" if mutable else "null_ptr::[u8]()"
         cap = "" if borrowed else " can(Ffi)"
         call = f"{c.spelling}(p, n as {self.typ(params[1].type)})"
         result = f"return {call};" if ret != "()" else f"{call};"

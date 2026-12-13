@@ -54,7 +54,7 @@ def library(name, paths, target):
     raise ValueError(f"library {name} not found")
 
 
-def main(action, root, sdk, compiler, triple, *argv):
+def main(action, root, sdk, compiler, triple, platform, allocation, *argv):
     root, sdk = Path(root), Path(sdk)
     lock = root / "derp.lock"
     args = iter(argv)
@@ -68,7 +68,7 @@ def main(action, root, sdk, compiler, triple, *argv):
     if next(args, None) is not None:
         raise ValueError("unexpected lock argument")
     target = ["--target=" + triple] if triple else []
-    result = dict(schema=1, compiler=digest(Path(compiler)), std=sources(sdk),
+    result = dict(schema=2, platform=platform, allocation=allocation, compiler=digest(Path(compiler)), std=sources(sdk),
                   clang=command("clang", "--version").splitlines()[0],
                   target=triple or command("clang", "-dumpmachine"), flags=flags,
                   generators={}, dependencies={}, packages={}, libraries={})

@@ -15,6 +15,7 @@ unsafe impl core::alloc::GlobalAlloc for NoHeap {
 static ALLOC: NoHeap = NoHeap;
 #[allow(dead_code)]
 mod firmware;
+mod heap_guest;
 
 unsafe extern "C" {
     fn parse_image(p: *const u8, len: usize) -> u64;
@@ -105,6 +106,13 @@ fn report(message: &[u8]) {
     }
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn derp_trap(message: *const u8, len: usize) -> ! {
+    // All generated trap sites pass static literals.
+    report(unsafe { core::slice::from_raw_parts(message, len) });
+    panic!("DerpLang trap")
+}
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     report(b"PANIC\n");
@@ -144,6 +152,8 @@ pub extern "C" fn run_comparison() {
     if !firmware_cases() { report(b"FAIL firmware\n"); return; }
     if !lease_cases() { report(b"FAIL leases\n"); return; }
     report(b"PASS firmware 119 cases, leases 150 cases\n");
+    heap_guest::check();
+    report(b"PASS heap ABI 13 allocation failures and recovery\n");
 }
 
 // Linux's prebuilt alloc archive retains a reference even with panic=abort.

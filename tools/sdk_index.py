@@ -1,0 +1,326 @@
+"""Index checked SDK declarations and find calls compatible with a resource."""
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import tomllib
+
+
+def inspect(compiler, std, module, mode, flags):
+    result = subprocess.run([compiler, "inspect", module, mode, *flags],
+                            env=dict(os.environ, DERP_STD_DIR=str(std)),
+                            stdout=subprocess.PIPE, text=True, timeout=60)
+    if result.returncode:
+        raise RuntimeError(f"{module} failed inspection\n{result.stdout[-1500:]}")
+    for line in result.stdout.splitlines():
+        item = json.loads(line)
+        if item.get("schema") != 1 or not item.get("line"):
+            raise ValueError(f"{module} returned invalid record {item}")
+        yield item
+
+
+def declarations(compiler, std, module, layer, relative, includes, profile=None):
+    flags = []
+    if profile != "linux" and layer != "linux":
+        flags.append("--freestanding")
+    if layer in {"core", "kernel"} or profile == "no-alloc":
+        flags.append("--no-alloc")
+    symbols = []
+    digest = hashlib.sha256(module.read_bytes()).hexdigest()
+    for item in inspect(compiler, std, module, "--public", [*flags, *includes]):
+        if Path(item.pop("file")).resolve() == module:
+            if item.pop("source_version") != "sha256:" + digest:
+                raise ValueError(f"{module} changed during inspection")
+            if not item.get("signature"):
+                raise ValueError(f"Missing signature in {module}")
+            if "parameters" in item:
+                item["transfers"] = [p["name"] for p in item["parameters"] if p["mode"] == "own"]
+            symbols.append(item)
+    return dict(layer=layer, profile=flags, file=relative,
+                sha256=digest, symbols=symbols)
+
+
+def matrix_check(entry):
+    """The release command that owns the entry, including non-@test integrations."""
+    if entry.startswith("libs/"):
+        return "installed-" + entry.split("/")[1]
+    if entry.startswith("tests/ffi/"):
+        return "ffi"
+    if entry.startswith(("tests/pass/", "tests/os_examples/", "tests/std")) or entry == "tools/test_runner.derp":
+        return "sdk"
+    return {
+        "bootstrap/main.derp": "bootstrap",
+        "tests/tls/client.derp": "tls",
+        "tests/database/transactions.derp": "database",
+        "tests/fixtures/rune/client.derp": "rune",
+        "examples/derp_media_server/media_tests.derp": "media-example-tests",
+        "examples/derp_media_server/server_main.derp": "media-example",
+        "examples/derp_json_cli/main.derp": "json-cli",
+    }[entry]
+
+
+def build(compiler, std, sources):
+    modules, packages, files = {}, {}, {}
+    samples = {p: [] for folder in ("tests", "tests/pass", "tests/os_examples", "tests/ffi")
+               for p in (sources / folder).glob("*.derp")}
+    samples[sources / "tests/fixtures/rune/client.derp"] = ["-I", sources / "libs/rune"]
+    samples[sources / "tests/database/transactions.derp"] = ["-I", sources / "libs/postgres"]
+    samples[sources / "tests/tls/client.derp"] = ["-I", sources / "libs/tls"]
+    for entry in ("bootstrap/main.derp", "tools/test_runner.derp", "examples/derp_media_server/media_tests.derp",
+                  "examples/derp_media_server/server_main.derp", "examples/derp_json_cli/main.derp"):
+        samples[sources / entry] = []
+    for path in sorted(std.rglob("*.derp")):
+        relative = path.relative_to(std.parent)
+        name = ".".join(relative.with_suffix("").parts)
+        files[path] = name
+        modules[name] = declarations(compiler, std, path, relative.parts[1], relative.as_posix(), [])
+    for manifest in sorted((sources / "libs").glob("*/derp.toml")):
+        data = tomllib.loads(manifest.read_text())
+        pkg = data["package"]
+        if pkg["name"] != manifest.parent.name or not (manifest.parent / pkg["entry"]).is_file():
+            raise ValueError(f"Invalid SDK entry in {manifest}")
+        contract = data["sdk"]
+        if (contract.get("level") not in {"abi", "resource", "protocol", "service"}
+                or contract.get("profile") not in {"linux", "freestanding", "no-alloc"}
+                or any(not contract.get(k, "").strip() for k in ("errors", "scenario"))):
+            raise ValueError(f"Incomplete SDK contract in {manifest}")
+        if "prepare" in contract and not (sources / contract["prepare"]).is_file():
+            raise ValueError(f"Missing native build step for {manifest}")
+        if contract["profile"] != "linux" and any(data.get("build", {}).get(k) for k in ("pkg_config", "libs")):
+            raise ValueError(f"Hosted linkage in a portable SDK contract in {manifest}")
+        deps = data.get("dependencies", {})
+        include = [arg for dep in deps.values() for arg in ("-I", (manifest.parent / dep["path"]).resolve())]
+        sample = manifest.parent / pkg["test"]
+        samples[sample] = include
+        packages[pkg["name"]] = dict(**contract, version=pkg["version"], dependencies=sorted(deps),
+                                     entry=(manifest.parent / pkg["entry"]).relative_to(sources).as_posix(),
+                                     build=data.get("build", {}), test=sample.relative_to(sources).as_posix())
+        for path in sorted(manifest.parent.glob("*.derp")):
+            if path == sample:
+                continue
+            name = pkg["name"] if path.stem == pkg["name"] else pkg["name"] + "." + path.stem
+            files[path] = name
+            modules[name] = declarations(compiler, std, path, "package", path.relative_to(sources).as_posix(), include, contract["profile"])
+            modules[name]["package"] = pkg["name"]
+    # Resolve actual checked uses. A static path from a test is evidence
+    # of a concrete instantiation, not a claim about runtime branch coverage.
+    uses = defaultdict(set)
+    evidence = {}
+    paths = {}
+
+    def record(filename):
+        if filename not in paths:
+            absolute = Path(filename).resolve()
+            if absolute in files:
+                relative = modules[files[absolute]]["file"]
+            else:
+                relative = absolute.relative_to(sources).as_posix()
+            raw = (sources / relative).read_bytes()
+            evidence[relative] = "sha256:" + hashlib.sha256(raw).hexdigest()
+            paths[filename] = (relative, len(raw.splitlines()))
+        return paths[filename]
+
+    for path, include in sorted(samples.items()):
+        entry, length = record(str(path))
+        for call in inspect(compiler, std, path, "--calls", include):
+            target = files.get(Path(call["file"]))
+            if not target:
+                continue
+            caller, lines = record(call["caller_file"])
+            if (call["source_version"] != "sha256:" + modules[target]["sha256"]
+                    or evidence[caller] != call["caller_version"]
+                    or not 1 <= call["line"] <= lines or not 1 <= call["entry_line"] <= length):
+                raise ValueError(f"Inconsistent source for {target} in {path}: {call}")
+            key = (target, call["declaration_line"], call["name"])
+            uses[key].add((not call["test"], not call["direct"], caller != entry, caller,
+                           call["line"], call["caller"], call["operation"], entry, call["entry_line"], call["entry"]))
+    # Diagnostics nested in signatures (including instantiation origins)
+    # can refer to either the installed std or the package source tree.
+    def relocate(value):
+        if isinstance(value, dict):
+            if "file" in value:
+                name = files[Path(value["file"])]
+                value["file"] = modules[name]["file"]
+            for child in value.values():
+                relocate(child)
+        elif isinstance(value, list):
+            for child in value:
+                relocate(child)
+
+    linked = 0
+    coverage = {key: dict(total=0, linked=0, from_test=0, direct_test=0) for key in ("callables", "other")}
+    for name, module in modules.items():
+        for symbol in module["symbols"]:
+            relocate(symbol)
+            matches = sorted(uses[name, symbol["line"], symbol["name"]])
+            examples = symbol["examples"] = []
+            seen = set()
+            for helper, indirect, _, file, line, caller, operation, entry, entry_line, root in matches:
+                if (file, line) in seen:
+                    continue
+                seen.add((file, line))
+                examples.append(dict(file=file, line=line, caller=caller, test=not helper, direct=not indirect,
+                                     operation=operation, entry_file=entry, entry_line=entry_line, entry=root,
+                                     matrix_check=matrix_check(entry)))
+                if len(examples) == 5:
+                    break
+            group = coverage["callables" if "parameters" in symbol else "other"]
+            linked += bool(examples)
+            group["total"] += 1
+            group["linked"] += bool(examples)
+            group["from_test"] += any(e["test"] for e in examples)
+            group["direct_test"] += any(e["test"] and e["direct"] for e in examples)
+    if not modules or not linked or not packages:
+        raise ValueError("Missing SDK declarations, packages or checked uses")
+    spec = (sources / "SPEC.md").read_bytes()
+    blocks = re.findall(r"```derp\n(.*?)\s*```", spec.decode(), re.S)
+    if not blocks:
+        raise ValueError("No specification examples")
+    with tempfile.TemporaryDirectory() as tmp:
+        fixture = Path(tmp) / "spec.derp"
+        fixture.write_text("\n".join(blocks) + """
+fn identity(x: u64) -> u64 { return x; }
+@test fn test_spec() can(Panic) {
+    match after_marker("a", "abc") { Some(s) => assert(s.len() == 2usize), None => panic("missing") }
+    match after_marker("z", "abc") { None => {}, Some(_) => panic("extra") }
+    assert_eq(apply(PhysAddr.new(42u64).raw(), identity), 42u64);
+    assert_eq(advance_to_end(17usize), 17usize);
+}
+""")
+        subprocess.run([compiler, "test", "--sanitize", fixture],
+                       env=dict(os.environ, DERP_STD_DIR=str(std)), check=True, timeout=45)
+    version = subprocess.check_output([compiler, "--version"], text=True).strip()
+    return dict(schema=6, compiler=version, modules=modules, packages=packages,
+                linkage=coverage, example_versions=evidence,
+                specification=dict(sha256=hashlib.sha256(spec).hexdigest(), blocks=len(blocks)),
+                linked_declarations=linked)
+
+
+def tokens(value):
+    return re.findall(r"\w+|->|[^\s]", value)
+
+
+def unify(pattern, target, variables, bindings):
+    """Match complete generic arguments including nested tuples and arrays."""
+    pattern, target = tokens(pattern), tokens(target)
+    pos = 0
+    for part in pattern:
+        if pos == len(target):
+            return False
+        if part not in variables:
+            if target[pos] != part:
+                return False
+            pos += 1
+            continue
+        start = pos
+        depth = 0
+        while pos < len(target):
+            word = target[pos]
+            if not depth and word in (",", ";", "]", ")"):
+                break
+            depth += int(word in ("(", "[")) - int(word in (")", "]"))
+            pos += 1
+        arg = target[start:pos]
+        if depth or not arg or bindings.setdefault(part, arg) != arg:
+            return False
+    return pos == len(target)
+
+
+def permits_lock(bound, bindings, maximum):
+    if not bound:
+        return True
+    if "maximum" in bound:
+        required = bound["maximum"]
+    else:
+        value = bindings.get(bound["parameter"], [])
+        if len(value) != 1 or not value[0].isdecimal():
+            return False
+        level = int(value[0])
+        if level > 65535:
+            return False
+        required = level - int(bound["strict"])
+    return required <= maximum
+
+
+def search(index, resource, mode, result, profile, allow, lock_level):
+    if index["schema"] != 6:
+        raise ValueError("Regenerate the SDK index")
+    for name, module in index["modules"].items():
+        if profile != "hosted" and "--freestanding" not in module["profile"]:
+            continue
+        if profile == "no-alloc" and "--no-alloc" not in module["profile"]:
+            continue
+        for symbol in module["symbols"]:
+            if "parameters" not in symbol or (allow is not None and not set(symbol["effects"]) <= allow):
+                continue
+            if allow is not None and any(v.get("propagated") for v in symbol.get("generic_parameters", [])):
+                continue
+            generics = {v["name"] for v in symbol.get("generic_parameters", []) if v["kind"] != "effect"}
+            bindings = {}
+            if result and not unify(symbol["result_type"], result, generics, bindings):
+                continue
+            limit = lock_level if lock_level is not None else -1
+            bound = symbol["lock_bound"] if lock_level is not None or allow is not None else None
+            matches = []
+            if resource:
+                for p in symbol["parameters"]:
+                    if mode and mode != p["mode"]:
+                        continue
+                    sub = bindings.copy()
+                    if unify(p["type"], resource, generics, sub) and permits_lock(bound, sub, limit):
+                        matches.append(p["name"])
+                if not matches:
+                    continue
+            elif not permits_lock(bound, bindings, limit):
+                continue
+            package = module.get("package")
+            evidence = {item[key] for item in symbol["examples"] for key in ("file", "entry_file")}
+            yield dict(module=name, file=module["file"], matching_parameters=matches,
+                       source_version="sha256:" + module["sha256"],
+                       example_versions={key: index["example_versions"][key] for key in sorted(evidence)},
+                       profile=module["profile"], package=package,
+                       contract=index["packages"].get(package), **symbol)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    home = Path(__file__).resolve().parents[1]
+    parser.add_argument("--derp", type=Path, default=home / "bin/derp")
+    parser.add_argument("--sources", type=Path, default=home)
+    parser.add_argument("-o", type=Path, default=home / "target/sdk-index.json")
+    parser.add_argument("--query", type=Path, metavar="INDEX")
+    parser.add_argument("--resource")
+    parser.add_argument("--mode", choices=["in", "inout", "own"])
+    parser.add_argument("--result")
+    parser.add_argument("--profile", choices=["hosted", "freestanding", "no-alloc"], default="hosted")
+    parser.add_argument("--allow", help="comma-separated effect budget, empty for no declared effects")
+    parser.add_argument("--lock-level", type=int, help="maximum available ordered lock level, 0 to 65535")
+    args = parser.parse_args()
+    if args.lock_level is not None and not 0 <= args.lock_level <= 65535:
+        parser.error("--lock-level must be in 0..65535")
+    if args.query:
+        if args.mode and not args.resource:
+            parser.error("--mode requires --resource")
+        allow = None if args.allow is None else {e.strip() for e in args.allow.split(",") if e.strip()}
+        for match in search(json.loads(args.query.read_text()), args.resource, args.mode, args.result, args.profile, allow, args.lock_level):
+            print(json.dumps(match, sort_keys=True))
+        return
+    compiler = args.derp.resolve(strict=True)
+    std = (compiler.parents[1] / "std").resolve(strict=True)
+    doc = build(compiler, std, args.sources.resolve(strict=True))
+    args.o.parent.mkdir(parents=True, exist_ok=True)
+    tmp = args.o.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n")
+    tmp.replace(args.o)
+    print(f"{len(doc['modules'])} modules, {len(doc['packages'])} packages, "
+          f"{sum(len(m['symbols']) for m in doc['modules'].values())} declarations, "
+          f"{doc['linked_declarations']} with checked uses")
+
+
+if __name__ == "__main__":
+    main()

@@ -360,11 +360,6 @@ pub enum StmtKind {
         cond: Expr,
         msg: Option<String>,
     },
-    /// Static lock-ordering scope: `lock_scope(N) { ... }` lowers active max LockLevel to `N - 1`.
-    LockScope {
-        level: u16,
-        body: Block,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -429,7 +424,12 @@ pub enum ExprKind {
         callee: Box<Expr>,
         args: Vec<CallArg>,
     },
-    /// `lhs[args...]` — indexing or explicit generic instantiation, disambiguated in HIR.
+    /// Explicit expression specialization, written `lhs::[args...]`.
+    Specialize {
+        lhs: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    /// Indexing, or nested type arguments in a type position.
     Bracket {
         lhs: Box<Expr>,
         args: Vec<Expr>,

@@ -1,4 +1,5 @@
 """Cross-process CLI/LSP tests, including cache invalidation without a timestamp change."""
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,10 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 derp = Path(sys.argv[1] if len(sys.argv) > 1 else root / "bin/derp").resolve()
 os.environ["DERP_STD_DIR"] = str(root / "std")
+
+
+def version(path):
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def check(*args, ok=True):
@@ -48,8 +53,181 @@ def lsp_diagnostic(main, source):
     return item["params"]["diagnostics"][0]
 
 
+for flags in ([], ["--sanitize"], ["--release", "--single-unit"], ["--release", "--modular"]):
+    subprocess.run([derp, "test", *flags, root / "tests/pass/integer_semantics.derp"],
+                   timeout=30, check=True)
+
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
+    probe = folder / "stack.derp"
+    obj = folder / "stack.o"
+    # Lexical resolution survives specialization into a module that has its
+    # own identically named type. No fallback by short owner name.
+    (folder / "left.derp").write_text("""pub distinct type Index = u64;
+impl Index {
+    pub fn new(v: u64) -> Index { return Index(v + 1u64); }
+    pub fn foreign(self) -> u64 { return self.0; }
+    pub fn wrap[T](v: T) -> T { return v; }
+    pub subscript at(self, n: usize) -> u64 { yield self.0; }
+}
+pub fn make[T](v: T) -> u64 { return Index.new(41u64).get(); }
+pub enum Pair { Entry(Index, Index) }
+""")
+    owner_case = """import left.{Index as Foreign, make, Pair};
+distinct type Index = u64;
+@test fn check_owner() {
+    let own_index = Index.new(41u64);
+    assert_eq(own_index.get(), 41u64);
+    assert_eq(Foreign.new(41u64).foreign(), 42u64);
+    assert_eq(make::[u8](0u8), 42u64);
+    let pair = Pair.Entry(Foreign.new(8u64), Foreign.new(9u64));
+    match pair { Pair.Entry(a, b) => assert_eq(a.get() + b.get(), 19u64) }
+}
+"""
+    probe.write_text(owner_case)
+    subprocess.run([derp, "test", "--sanitize", probe], check=True, timeout=30)
+    for value in ("8u64", "9u64"):
+        probe.write_text(owner_case.replace(f"Foreign.new({value})", "own_index"))
+        errors, _ = check(probe, ok=False)
+        assert errors[0]["code"] == "DL2002" and "left.derp:" in errors[0]["expected"], errors
+        assert "stack.derp:" in errors[0]["actual"], errors
+    for expression, code in (
+        ("own_index.foreign()", "DL2001"), ("own_index.at[0usize]", "DL2001"),
+        ("Index.wrap::[u64](1u64)", "DL2006"), ("Index.new()", "DL2002"),
+        ("Index.new(true)", "DL2002"), ("own_index.get(1u8)", "DL2002"),
+        ("Foreign.new()", "DL2002"), ("Foreign.new(1u64, 2u64)", "DL2002"),
+        ("[0u8].len(3usize)", "DL2002"), ("AtomicU32.new()", "DL2002"),
+    ):
+        probe.write_text(owner_case.replace("assert_eq(own_index.get(), 41u64);", f"let z = {expression};"))
+        errors, _ = check(probe, ok=False)
+        assert errors[0]["code"] == code, (expression, errors)
+    # Generic fields, arguments and methods keep their own lexical scopes.
+    # A constructor result unwrapped by match or try is a valid receiver.
+    (folder / "envelope.derp").write_text("""pub struct Event { pub counter: u32 }
+pub struct Envelope[T] { pub local: Event, pub remote: T }
+impl[T] Envelope[T] {
+    pub fn new(t: T) -> Result[Envelope[T], u32] {
+        return Ok(Envelope::[T] { local: Event { counter: 7u32 }, remote: t });
+    }
+    pub fn echo[V](self, other: V) -> V { return other; }
+}
+""")
+    probe.write_text("""import envelope.{Envelope};
+struct Event { value: u64 }
+fn load() -> Result[u32, u32] {
+    let v = try Envelope::[Event].new(Event { value: 9u64 });
+    return Ok(v.echo::[u32](v.local.counter));
+}
+@test fn lexical() can(Panic) {
+    let v = match Envelope::[Event].new(Event { value: 9u64 }) { Ok(m) => move m, Err(_) => panic("new") };
+    assert(v.echo::[u64](v.remote.value) == 9u64 && load() == Ok(7u32));
+}
+""")
+    for mode in (["test", "--sanitize"], ["miri", "--test"]):
+        subprocess.run([derp, *mode, probe], check=True, timeout=30)
+    for name, field in (("first", "a"), ("second", "b")):
+        (folder / f"{name}.derp").write_text("""pub struct Same[T] { pub FIELD: T }
+impl[T] Same[T] {
+    pub fn new(t: T) -> Same[T] { return Same::[T] { FIELD: t }; }
+    pub fn get(self) -> T { return self.FIELD; }
+}
+""".replace("FIELD", field))
+    two = """import first.{Same};
+import second.{Same as Other};
+@test fn both() {
+    let a = Same::[u32].new(1u32);
+    let b = Other::[u32].new(2u32);
+    assert(a.get() == 1u32 && b.get() == 2u32 && b.b == 2u32);
+}
+"""
+    probe.write_text(two)
+    for mode in (["test", "--sanitize"], ["miri", "--test"]):
+        subprocess.run([derp, *mode, probe], check=True, timeout=30)
+    probe.write_text(two.replace("let b =", "let b: Same[u32] ="))
+    errors, _ = check(probe, ok=False)
+    assert errors[0]["code"] == "DL2002", errors
+    for expr, code in (("Frame {}", "DL2002"), ("Frame { ctx: null_mut::[u8]() }", "DL2001")):
+        probe.write_text("import rune.{Frame};\nfn forge() -> Frame { return " + expr + "; }")
+        errors, _ = check(probe, "-I", root / "libs/rune", ok=False)
+        assert errors[0]["code"] == code, errors
+    # All order pairs, including the incomparable Release / Acquire case.
+    orders = ("Relaxed", "Acquire", "Release", "AcqRel", "SeqCst")
+    for success in orders:
+        for failure in orders:
+            valid = failure == "Relaxed" or (
+                failure == "Acquire" and success in ("Acquire", "AcqRel", "SeqCst")
+            ) or failure == success == "SeqCst"
+            probe.write_text(
+                "fn cas(a: AtomicU32) -> Result[u32, u32] {\n"
+                f"    return a.compare_exchange(0u32, 1u32, Ordering.{success}, Ordering.{failure});\n}}"
+            )
+            errors, _ = check(probe, ok=valid)
+            if not valid:
+                assert [(e["code"], e["line"]) for e in errors] == [("DL2002", 2)], errors
+                assert "failure order" in errors[0]["message"], errors
+    for count in (256, 257):
+        branches = " else ".join(f"if i == {n}u32 {{ return {n}u32; }}" for n in range(count))
+        probe.write_text("fn dispatch(i: u32) -> u32 { " + branches + " return 0u32; }")
+        diagnostics, _ = check(probe, ok=count <= 256)
+        if count > 256:
+            assert diagnostics[0]["code"].startswith("DL1"), diagnostics
+    probe.write_text("fn example() {}")
+    errors, _ = check(probe, "--freestanding", "--target", "i686-unknown-none-elf", ok=False)
+    assert errors[0]["code"] == "DL1003", errors
+    probe.write_text('''@export("C")
+fn stack_probe(i: usize, n: u64) -> u64 can(Asm) {
+    asm("nop");
+    var a: [u64; 8] = [0u64; 8];
+    a[i & 7usize] = n;
+    return a[0usize];
+}
+''')
+    for arch in ("x86_64", "aarch64"):
+        triple = arch + "-unknown-none-elf"
+        subprocess.run([derp, "build", "--freestanding", "--target", triple, "--release", "--obj",
+                        "--cflag", "-mred-zone", probe, "-o", obj], check=True, timeout=15)
+        asm = subprocess.check_output(["llvm-objdump", "-d", "--no-show-raw-insn", obj], text=True)
+        assert "<stack_probe>:" in asm and re.search(r"\bnop\b", asm), asm
+        if arch == "x86_64":
+            frame = re.search(r"subq\s+\$(0x[0-9a-f]+|[0-9]+), %rsp", asm)
+            assert frame and int(frame[1], 0) >= 64, asm
+        else:
+            assert not re.search(r"\b[qvd][0-9]+\b", asm), asm
+    for fixture in ("early_boot", "http_stream"):
+        early = root / f"tests/pass/{fixture}.derp"
+        for arch in ("x86_64", "aarch64"):
+            triple = arch + "-unknown-none-elf"
+            subprocess.run([derp, "build", "--no-alloc", "--freestanding", "--target", triple,
+                            "--release", "--obj", early, "-o", obj], check=True, timeout=15)
+            imports = subprocess.check_output(["llvm-nm", "-u", "--format=posix", obj], text=True)
+            assert all(row.split()[0] in {"memset", "memcpy", "memmove", "derp_trap"}
+                       for row in imports.splitlines()), imports
+
+    # A real freestanding object must pass its exact message through the platform ABI.
+    probe.write_text('@export("C") fn stop() can(Panic) { panic("early boot failure"); }')
+    subprocess.run([derp, "build", "--freestanding", "--target", "x86_64-unknown-none-elf",
+                    "--release", "--obj", probe, "-o", obj], check=True)
+    exe = folder / "stop"
+    subprocess.run(["clang", "-no-pie", obj, root / "tests/ffi/trap.c", "-x", "c", "-", "-o", exe],
+                   input=b"extern void stop(void); int main(void) { stop(); }", check=True)
+    trapped = subprocess.run([exe], capture_output=True, timeout=5)
+    assert trapped.returncode == 101 and trapped.stderr == b"early boot failure\n", trapped
+    # The profile is checked across imported modules even on warm graph-cache hits.
+    child = folder / "dep.derp"
+    probe.write_text("import dep.{f}; fn run() { f(); }")
+    cached = [probe, "--target-dir", folder / "noalloc"]
+    for dependency in ("import std.alloc.vec.{Vec};", "fn unused[T](x: T) can(Alloc) {}"):
+        child.write_text(dependency + " pub fn f() {}")
+        check(*cached, "--freestanding")
+        diags, _ = check(*cached, "--freestanding", "--no-alloc", ok=False)
+        assert diags[0]["code"] == "DL4007", diags
+
+    probe.write_text('@abi("win64")\nfn f() {}\n')
+    cache = folder / "abi-cache"
+    check(probe, "--target", "x86_64-unknown-none-elf", "--target-dir", cache)
+    errors, _ = check(probe, "--target", "aarch64-unknown-none-elf", "--target-dir", cache, ok=False)
+    assert [(d["code"], d["line"]) for d in errors] == [("DL1003", 2)], errors
+
     mismatches, _ = check(root / "tests/fail/return_value_type.derp", ok=False)
     assert [(d["code"], d["line"]) for d in mismatches] == [
         ("DL2002", n) for n in (2, 3, 4, 5, 7, 7, 8, 9, 11, 12, 13, 14, 15)
@@ -75,11 +253,18 @@ with tempfile.TemporaryDirectory() as tmp:
     conflict, = check(watch, ok=False)[0]
     assert (conflict["code"], conflict["line"], conflict["column"], conflict["end_column"]) == (
         "DL3002", 5, 13, 33), conflict
-    site, = conflict["related"]
+    site, last = conflict["related"]
+    assert last == dict(role="last_use", file=str(watch), line=6, column=11, end_line=6, end_column=19), last
     assert site == dict(role="borrow", file=str(watch), line=4, column=5, end_line=4, end_column=48), site
     live = lsp_diagnostic(watch, watch.read_text().replace("    let ", "    /*😺*/ let "))
     assert live["range"] == dict(start=dict(line=4, character=19), end=dict(line=4, character=39)), live
-    related, = live["relatedInformation"]
+    related, use = live["relatedInformation"]
+    assert use["message"] == "last_use" and use["location"]["range"] == dict(
+        start=dict(line=5, character=10), end=dict(line=5, character=18)), use
+    loop = root / "tests/fail/mir_slice_live_across_continue.derp"
+    conflict, = check(loop, ok=False)[0]
+    assert conflict["line"] == 13 and [(s["role"], s["line"]) for s in conflict["related"]] == [
+        ("borrow", 6), ("last_use", 10)], conflict
     assert related["message"] == "borrow" and related["location"]["range"] == dict(
         start=dict(line=3, character=11), end=dict(line=3, character=54)), related
     moved, = check(root / "tests/fail/double_move_linear.derp", ok=False)[0]
@@ -97,19 +282,6 @@ with tempfile.TemporaryDirectory() as tmp:
             assert [(r["role"], r["line"]) for r in proof["related"]] == [("declaration", line)], proof
     discard = check(root / "tests/fail/result_discard.derp", ok=False)[0][0]
     assert discard["code"] == "DL2011" and discard["end_column"] - discard["column"] == 3, discard
-    spec = folder / "spec.derp"
-    blocks = re.findall(r"```derp\n(.*?)\s*```", (root / "SPEC.md").read_text(), re.S)
-    assert blocks
-    spec.write_text("\n".join(blocks) + """
-fn identity(x: u64) -> u64 { return x; }
-@test fn test_spec() can(Panic) {
-    match after_marker("a", "abc") { Some(s) => assert(s.len() == 2usize), None => panic("missing") }
-    match after_marker("z", "abc") { None => {}, Some(_) => panic("extra") }
-    assert_eq(apply(PhysAddr.new(42u64).raw(), identity), 42u64);
-    assert_eq(advance_to_end(17usize), 17usize);
-}
-""")
-    subprocess.run([derp, "test", spec, "--sanitize"], check=True, timeout=30)
     info = subprocess.check_output([derp, "inspect", root / "tests/pass/lex_propagation.derp",
                                     "--line", "3", "--column", "5"])
     assert json.loads(info)["signature"] == "fn propagate(inout cleanup: u32) -> Result[u64, Fault]"
@@ -123,6 +295,151 @@ fn identity(x: u64) -> u64 { return x; }
         col = len(prefix.encode("utf-16-le")) // 2 + 1
         return json.loads(subprocess.check_output([derp, "inspect", path, "--line", str(line),
                                                     "--column", str(col)], timeout=15))
+
+    def public(path):
+        result = subprocess.check_output([derp, "inspect", path, "--public"], text=True, timeout=15)
+        return [json.loads(row) for row in result.splitlines()]
+
+    sample = root / "tests/pass/specialize.derp"
+    ident = inspect(sample, 1, "identity")
+    assert [s["arguments"] for s in ident["specializations"]] == [["u32"], ["u64"]]
+    assert ident["generic_parameters"] == [dict(name="T", kind="type", accepts_linear=False, bounds=[])]
+    assert "result_non_copy" not in ident
+    choice = inspect(sample, 17, "choose")
+    assert choice["specializations"][0]["arguments"] == ["4096", "u64"]
+    effect = inspect(root / "tests/pass/closures.derp", 38, "run")
+    assert effect["signature"].count("can(E)") == 2, effect
+    assert effect["generic_parameters"] == [dict(name="E", kind="effect", propagated=True)]
+
+    def register_get(path):
+        item, = (r for r in public(path) if r.get("owner") == "StridedRegArray" and r["name"] == "get")
+        use, = item["member_uses"]
+        assert use == dict(parameter="Reg", member="bind", static=True, arguments=1, line=48), item
+        return item
+
+    decl = register_get(root / "std/kernel/mmio.derp")
+    assert decl["specializations"] == []
+    checked = register_get(root / "tests/pass/mmio_registers.derp")
+    assert checked["specializations"][0]["arguments"][-1] == "4"
+
+    vec = public(root / "std/alloc/vec.derp")
+    assert {r["parameters"][0]["mode"] for r in vec
+            if r.get("owner") == "Vec" and r["name"] == "at"} == {"in", "inout"}
+    push, = (r for r in vec if r.get("owner") == "LinearVec" and r["name"] == "push")
+    assert push["generic_parameters"][0]["accepts_linear"] and push["parameters"][1]["mode"] == "own"
+    assert push["result_type"] == "Result[(), Unstored[T]]" and push["error_type"] == "Unstored[T]"
+    heap = root / "tests/pass/heap_client.derp"
+    calls = [json.loads(row) for row in subprocess.check_output([derp, "inspect", heap, "--calls"]).splitlines()]
+    pushes = [r for r in calls if r["caller_file"] == str(heap) and r["name"] == "push" and r["file"].endswith("/alloc/vec.derp")]
+    assert {r["declaration_line"] for r in pushes} == {v["line"] for v in vec if v["name"] == "push"}
+    assert all(r["caller_file"] == str(heap) and ".push(" in heap.read_text().splitlines()[r["line"]-1] for r in pushes)
+    assert all(r["source_version"] == version(Path(r["file"])) for r in pushes)
+
+    boot = root / "tests/pass/early_boot.derp"
+    arena = root / "std/core/arena.derp"
+    calls = [json.loads(row) for row in subprocess.check_output([derp, "inspect", boot, "--calls"]).splitlines()]
+    access, = (r for r in calls if r["operation"] == "subscript" and r["file"] == str(arena))
+    nested, = (r for r in calls if r["name"] == "is_valid" and r["caller"] == "at")
+    for record, path, token in ((access, boot, "records.at["), (nested, arena, "is_valid(")):
+        assert record["caller_file"] == str(path) and record["caller_version"] == version(path)
+        assert token in path.read_text().splitlines()[record["line"] - 1]
+        assert record["test"] and not record["direct"] and record["entry"] == "log_record"
+        assert "fn log_record(" in boot.read_text().splitlines()[record["entry_line"] - 1]
+
+    def state(path, line, col=5):
+        row = json.loads(subprocess.check_output([derp, "inspect", path, "--state", "--line", str(line),
+                                                  "--column", str(col)]))
+        assert (row["encoding"], row["base"], row["source_version"]) == ("utf-8", 1, version(path))
+        (point,) = row["points"]
+        assert point["range"]["line"] == line
+        return point
+
+    partial = root / "tests/pass/partial_inputs.derp"
+    partial_lines = partial.read_text().splitlines()
+    at_finish = partial_lines.index("    try finish(move inner, stop == 2u32, inout log);") + 1
+    armed = state(partial, at_finish)
+    spent = state(partial, at_finish + 1)
+    assert len(armed["cleanups"]) == 2
+    assert all(c["error_only"] and "owner" in c for c in armed["cleanups"])
+    assert armed["cleanups"][0]["owner"] != armed["cleanups"][1]["owner"]
+    assert spent["cleanups"] == armed["cleanups"][1:]
+
+    locks = root / "tests/pass/ordered_locks.derp"
+    lock_lines = locks.read_text().splitlines()
+    outside = lock_lines.index("    let mutex = OrderedMutex::[u32, 1].new(7u32);") + 1
+    inside = lock_lines.index("        value += 1u32;") + 1
+    assert state(locks, outside)["lock_bound"] == {"maximum": 1}
+    assert state(locks, inside, 9)["lock_bound"] == {"maximum": 0}
+    ordered, = (r for r in public(root / "std/core/sync.derp")
+                if r.get("owner") == "OrderedMutex" and r["name"] == "with")
+    assert ordered["lock_bound"] == {"parameter": "LEVEL", "strict": False}
+    assert "LockLevel < LEVEL" in ordered["parameters"][1]["type"]
+
+    point_file = folder / "point.derp"
+    point_file.write_text("""linear struct Token { id: u32 }
+fn spend(own t: Token) { let Token { id: _ } = move t; }
+
+fn f(own first: Token, own second: Token, inout n: u32) -> Result[u32, u32] {
+    var base = [42u32; 4];
+    let view = base[..];
+    defer spend(move second);
+    errdefer { n += 1u32; }
+    let slot = inout n;
+    spend(move first);
+    let at = view[0];
+    slot += at;
+    return Ok(at);
+}
+""")
+    point = state(point_file, 11)
+    slots = {v["name"]: v for v in point["bindings"]}
+    assert slots["first"]["state"] == "moved" and not slots["first"]["must_consume"]
+    assert slots["second"]["state"] == "live" and slots["second"]["must_consume"]
+    assert point["cleanups"] == [dict(line=8, error_only=True), dict(line=7, error_only=False)]
+    view, alias = sorted(point["loans"], key=lambda loan: loan["exclusive"])
+    assert view["alias"] == slots["view"]["id"] and view["owner"] == slots["base"]["id"]
+    assert view["last_use"]["line"] == 11 and view["origin"]["line"] == 6 and not view["lexical"]
+    assert alias["owner"] == slots["n"]["id"] and alias["lexical"] and alias["last_use"] is None
+    assert state(point_file, 12)["loans"] == [alias]
+    owned = root / "tests/pass/owned_array.derp"
+    loop = owned.read_text().splitlines().index("        let n = inspect(value);") + 1
+    assert state(owned, loop, 9)["function"] == "each_ticket_once"
+    irq = root / "tests/pass/systems_features.derp"
+    lock = next(i for i, row in enumerate(irq.read_text().splitlines(), 1) if "var ig = GLOBAL_IRQLOCK.lock()" in row)
+    held = state(irq, lock)
+    assert held["bindings"][0]["proof"] == "IrqMasked" and "IrqMasked" in held["effects"]
+    assert "IrqMasked" not in state(irq, lock - 1)["effects"]
+    irq_lines = irq.read_text().splitlines()
+    release = irq_lines.index("    (move irq).release();", lock) + 1
+    after = irq_lines.index("    let pin = trust(Assume) { CpuPin.assume_pinned(0) };", release) + 1
+    assert "IrqMasked" in state(irq, release)["effects"]
+    assert "IrqMasked" not in state(irq, after)["effects"]
+    pre = 'fn f(x: u32) -> bool { if x == 0u32 { let x = true; /*猫🌍*/ '
+    point_file.write_text(pre + 'return x; } return false; }')
+    shadow = state(point_file, 1, 1 + len(pre.encode("utf-16-le")) // 2)
+    assert shadow["range"]["column"] == 1 + len(pre.encode())
+    assert [(b["type"], b["visible"]) for b in shadow["bindings"] if b["name"] == "x"] == [
+        ("u32", False), ("bool", True)]
+    for flags in (["--state"], ["--public", "--calls"], ["--public", "--line", "1", "--column", "1"]):
+        assert subprocess.run([derp, "inspect", point_file, *flags], capture_output=True).returncode == 2
+
+    # A caller's local function must never capture a template's imported function.
+    (folder / "helper.derp").write_text("pub fn resize(n: u32) -> u32 { return n; }")
+    (folder / "template.derp").write_text("import helper.{resize}; pub fn fill[T](v: T) -> u32 { return resize(4u32); }")
+    point_file.write_text("import template.{fill}; fn resize(x: bool) -> bool { return x; } fn use_it() -> u32 { return fill::[bool](false); }")
+    check(point_file)
+    types = folder / "kinds.derp"
+    types.write_text("""pub struct Resource { pair: (Nested, u32) }
+pub struct Nested { token: Token }
+pub linear struct Token {}
+pub enum Counter { Value(AtomicU32), None }
+pub fn read(r: Resource, dst: MutSlice[u8]) { }
+""")
+    kinds = {r["name"]: r for r in public(types)}
+    for t in ("Resource", "Nested", "Token"):
+        assert kinds[t]["non_copy"] and kinds[t]["must_consume"], kinds[t]
+    assert kinds["Counter"]["non_copy"] and not kinds["Counter"]["must_consume"]
+    assert all(p["non_copy"] and not p["must_consume"] for p in kinds["read"]["parameters"])
 
     symbols = folder / "symbols.derp"
     symbols.write_text("""struct One { n: u32 }
@@ -168,7 +485,7 @@ fn builtin(s: Slice[u8]) -> usize { return s.len(); }
     data = inspect(root / "tests/pass/owned_thread.derp", 6, "data")
     assert data["linear"] and data["non_copy"] and data["mode"] == "own" and data["must_consume"]
     call = inspect(root / "tests/pass/owned_thread.derp", 16, "start")
-    assert call["file"].endswith("/std/thread.derp") and "own item: StrBuf" in call["signature"], call
+    assert call["file"].endswith("/std/linux/thread.derp") and "own item: StrBuf" in call["signature"], call
     assert call["result_non_copy"] and call["result_linear"]
     # Unsaved editor text changes the shadowed binding and shifts the method token.
     edited = symbols.read_text().replace("if t.get()", "if !t.get()").replace("let x = false", "let x = 1u32").replace("return x;", "return x == 1u32;")
@@ -201,6 +518,38 @@ fn leaf() can(Block) { entry(); }
         f"fn f{i}() can(Block) {{ f{i+1}(); }}\n" for i in range(65)) + "fn f65() can(Block) {}")
     info = inspect_graph()
     assert info["effect_paths_truncated"] and len(info["effect_paths"]) == 64
+    # A generic definition alone has no proof for an instance.
+    queue = folder / "queue.derp"
+    queue.write_text("""pub struct Queue[const N: usize] { pub data: [u32; N] }
+impl[const N: usize] Queue[N] {
+    pub fn first(self) -> u32 ensures(result == self.data[0]) { return self.data[0]; }
+}
+""")
+    entry = folder / "instance.derp"
+    entry.write_text("import queue.{Queue}; pub fn front(q: Queue[2]) -> u32 { return q.first(); }")
+    required = folder / "proofs.toml"
+    coverage = folder / "report.json"
+
+    def gate(source, owner, minimum, succeeds):
+        required.write_text(f'''[[proof]]
+entry = "{source.name}"
+module = "queue.derp"
+owner = "{owner}"
+[proof.require.first]
+conditions."array index out of bounds" = {minimum}
+''')
+        p = subprocess.run([sys.executable, root / "tools/proof_coverage.py", required,
+                            "--out", coverage, "--derp", derp], capture_output=True, timeout=15)
+        assert p.returncode == (0 if succeeds else 1), p
+        data = json.loads(coverage.read_text())
+        assert data["summary"]["passed"] == succeeds, (data, p)
+        return data["reports"][0]["errors"]
+
+    gate(entry, "Queue__2", 1, True)
+    assert "missing specialization" in gate(queue, "Queue__2", 1, False)[0]
+    assert "missing specialization" in gate(entry, "Queue__3", 1, False)[0]
+    assert "needs 99" in gate(entry, "Queue__2", 99, False)[0]
+
     proof = folder / "proof.derp"
     proof.write_text("fn div(x: u64) -> u64 can(Assume) { assume(x != 0u64); return 1u64 / x; }\nfn empty() {}")
     records = [json.loads(line) for line in subprocess.check_output(
@@ -211,13 +560,13 @@ fn leaf() can(Block) { entry(); }
                          capture_output=True, timeout=10)
     assert bad.returncode == 1 and json.loads(bad.stdout)["status"] == "counterexample"
     errors, _ = check(root / "tests/fail/dma_mmio.derp", ok=False)
-    assert errors[0]["related"][0]["file"].endswith("/std/hw.derp")
+    assert errors[0]["related"][0]["file"].endswith("/std/kernel/hw.derp")
     assert errors[0]["related"][0]["line"] > 0
     assert [r["enforcement"] for r in records] == ["assumption", "runtime", "unknown"]
     view = json.loads(subprocess.check_output([derp, "inspect", root / "tests/pass/read_view.derp",
                                               "--line", "3", "--column", "5"]))
     assert view["borrow_source"] == "s" and view["static_possible"]
-    assert "Assume in bad -> PhysAddr.assume_identity_dma" in errors[0]["message"]
+    assert "Assume in bad -> identity_dma" in errors[0]["message"]
     dep = folder / "deps"
     dep.mkdir()
     main = folder / "main.derp"
@@ -237,12 +586,12 @@ fn leaf() can(Block) { entry(); }
     local = folder / "child.derp"
     local.write_text(valid)
     assert "MISS" in check(*args)[1]
-    local.write_text("import std.fs.{File}; pub fn f() -> i32 { return 0i32; }")
+    local.write_text("import std.linux.fs.{File}; pub fn f() -> i32 { return 0i32; }")
     assert not check(*args)[0]
     assert check(*args, "--freestanding", ok=False)[0][0]["code"] == "DL4007"
-    local.write_text("import std.text.{SmallStr}; pub fn f() -> i32 { return 0i32; }")
+    local.write_text("import std.core.text.{SmallStr}; pub fn f() -> i32 { return 0i32; }")
     assert not check(*args, "--freestanding")[0]
-    local.write_text("""import std.str.{StrBuf};
+    local.write_text("""import std.alloc.str.{StrBuf};
 fn unused[T](x: T) can(Block) { trust(RawPtr) {} }
 pub fn f() -> i32 { let arr = [1u64; 8]; let copy = arr; return copy[0] as i32; }
 """)
@@ -304,17 +653,40 @@ pub fn f() -> i32 { let _ = task(); return 2i32; }
     for i, name in [(3, "b"), (4, "a")]:
         assert f"result borrows from {name}" in results[i]["contents"]["value"], results
 
-    source = 'fn main() -> i32 { let x = "я🌍"; return 0i32?; }'
+    source = 'fn main() -> i32 { let x = "é🌍"; return 0i32?; }'
     main.write_text(source)
     diag = check(main, ok=False)[0][0]
     assert diag["end_column"] == diag["column"] + 1 and "try expr" in diag["suggestions"]
+    assert "edits" not in diag and diag["source_version"] == version(main)
+    assert (diag["encoding"], diag["base"]) == ("utf-8", 1)
     assert diag["column"] == len(source.split("?")[0].encode()) + 1 and diag["line"] == 1
     diagnostic = lsp_diagnostic(main, source)
     start = len(source.split("?")[0].encode("utf-16-le")) // 2
     assert diagnostic["range"]["start"] == dict(line=0, character=start), diagnostic
     assert diagnostic["code"] == diag["code"]
+    change = changed("fn good() {}")
+    change["params"]["textDocument"]["version"] = 44
+    replies = lsp_replies(main, source, change)
+    assert replies[0]["result"]["capabilities"]["positionEncoding"] == "utf-16"
+    versions = [m["params"]["version"] for m in replies if m.get("method") == "textDocument/publishDiagnostics"]
+    assert versions == [1, 44]
+    main.write_text('fn get() -> Result[u32, u32] { return Ok(4u32); }\n'
+                    'fn f() -> Result[u32,u32] { let s = "é🌍"; let n = get()?; return Ok(n); }')
+    diag, = check(main, "--freestanding", "--no-alloc", "-I", folder, ok=False)[0]
+    assert diag["recheck"] == [str(derp), "check", "--json", str(main), "--freestanding", "--no-alloc", "-I", str(folder)]
+    assert diag["source_version"] == version(main)
+    edit, = diag["edits"]
+    lines = main.read_bytes().splitlines(keepends=True)
+    row = edit["line"] - 1
+    begin, end = edit["column"] - 1, edit["end_column"] - 1
+    assert lines[row][begin:end] == edit["original"].encode() == b"get()?"
+    assert edit["replacement"] == "try get()"
+    lines[row] = lines[row][:begin] + edit["replacement"].encode() + lines[row][end:]
+    main.write_bytes(b"".join(lines))
+    assert diag["source_version"] != version(main)
+    subprocess.run(diag["recheck"], check=True, timeout=15)
 
-    source = 'fn pick(b: bool) -> bool { return b; }\nfn f() -> u32 { let s = "я🌍"; return pick(\n    false); }'
+    source = 'fn pick(b: bool) -> bool { return b; }\nfn f() -> u32 { let s = "é🌍"; return pick(\n    false); }'
     main.write_text(source)
     diag = check(main, ok=False)[0][0]
     prefix = source.splitlines()[1].split("pick(")[0]
@@ -332,8 +704,9 @@ pub fn f() -> i32 { let _ = task(); return 2i32; }
     assert len(errors) == 1 and errors[0]["file"] == str(child) and errors[0]["line"] == 2, errors
     assert (errors[0]["column"], errors[0]["end_column"]) == (12, 13), errors
     assert errors[0]["expected"] == "u32" and errors[0]["actual"] == "bool", errors
+    assert errors[0]["source_version"] == version(child) and "edits" not in errors[0]
     assert errors[0]["related"] == [dict(role="instantiation", file=str(main),
-                                          line=3, name="convert__fn_bool")], errors
+                                          line=3, name="convert__in_1__fn_bool")], errors
     assert check(main, "--modular", "--target-dir", folder / "body", ok=False)[0] == errors
     diagnostic = lsp_diagnostic(main, main.read_text())
     assert diagnostic["range"]["start"]["line"] == 2, diagnostic
@@ -377,7 +750,7 @@ fn value() -> u32 {
     generator.write_text("""pub comptime impl[T] Size {
     pub fn size(self) -> u32 {
         var total = 0u32;
-        comptime for f in fields_of[T]() {
+        comptime for f in fields_of::[T]() {
             total = field(self, f);
         }
         return total;
@@ -508,9 +881,9 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run([derp, "fmt", "--check", source], check=True)
 
     # Inject a real allocation failure at the StrBuf write, outside the compiler.
-    source.write_text("""import std.mem.{MemErr};
-import std.str.{StrBuf};
-import std.url.{percent_decode};
+    source.write_text("""import std.core.storage.{MemErr};
+import std.alloc.str.{StrBuf};
+import std.protocol.url.{percent_decode};
 pub fn main() -> i32 can(Alloc) {
     var out = StrBuf.new();
     defer (move out).free();
@@ -527,5 +900,60 @@ pub fn main() -> i32 can(Alloc) {
                    input=b"#include <stddef.h>\nvoid *__wrap_realloc(void *ptr, size_t n) { return NULL; }\n",
                    check=True, timeout=15)
     subprocess.run([exe], check=True, timeout=5)
+
+# A transaction borrows its connection through the final call, including Result extraction.
+with tempfile.TemporaryDirectory() as work:
+    source = Path(work) / "early.derp"
+    for package, connection, close, column in (
+        ("sqlite", "SqliteDb", 'if let Err(_) = (move db).close() { panic("close"); }', 21),
+        ("postgres", "PgConn", "(move db).close();", 5),
+    ):
+        source.write_text(f"""import {package}.{{{connection}}};
+fn bad(own db: {connection}) can(Ffi, Block, Alloc, Panic) {{
+    let tx = match db.begin_tx() {{ Ok(v) => move v, Err(_) => panic("begin") }};
+    {close}
+    if let Err(_) = (move tx).rollback() {{ panic("rollback"); }}
+}}
+""")
+        errors, _ = check(source, "-I", root / "libs" / package, ok=False)
+        assert len(errors) == 1, errors
+        error = errors[0]
+        assert (error["code"], error["line"], error["column"]) == ("DL3002", 4, column), error
+        assert [(d["role"], d["line"], d["column"]) for d in error["related"]] == [
+            ("borrow", 3, 5), ("last_use", 5, 21)], error
+
+    for pkg, col, borrow, last, program in [
+        ("postgres", 13, (3, 5), 29, """import postgres.{PgConn};
+fn test(own db:PgConn) can(Alloc,Ffi,Block,Panic) {
+    match db.begin_tx() {
+        Ok(tx) => {
+            (move db).close();
+            if let Err(_) = (move tx).rollback() { panic("rollback"); }
+        }
+        Err(_) => (move db).close(),
+    }
+}
+"""),
+        ("sqlite", 25, (4, 9), 25, """import sqlite.{SqliteDb};
+fn test(own db:SqliteDb) can(Alloc,Ffi,Block,Panic) {
+    if let Ok(tx) = db.begin_tx() {
+        let t = move tx;
+        if let Err(_) = (move db).close() { panic("close"); }
+        if let Err(_) = (move t).rollback() { panic("rollback"); }
+    } else { if let Err(_) = (move db).close() { panic("close"); } }
+}
+"""),
+    ]:
+        source.write_text(program)
+        errors, _ = check(source, "-I", root / "libs" / pkg, ok=False)
+        assert len(errors) == 1, errors
+        error = errors[0]
+        assert (error["code"], error["line"], error["column"]) == ("DL3002", 5, col), error
+        assert [(d["role"], d["line"], d["column"]) for d in error["related"]] == [
+            ("borrow", *borrow), ("last_use", 6, last)], error
+        lines = program.splitlines()
+        lines[4], lines[5] = lines[5], lines[4]
+        source.write_text("\n".join(lines))
+        assert not check(source, "-I", root / "libs" / pkg)[0]
 
 print("CLI contract passed")

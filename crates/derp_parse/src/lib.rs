@@ -39,6 +39,20 @@ mod tests {
     }
 
     #[test]
+    fn specialization_and_indexing_have_distinct_callees() {
+        let module = parse_ok("fn run() { let x = f::[T](arg); let y = f[T](arg); }");
+        let ItemKind::Fn(f) = &module.items[0].kind else { panic!() };
+        let statements = &f.body.as_ref().unwrap().stmts;
+        let callee = |index: usize| {
+            let StmtKind::Let { value, .. } = &statements[index].kind else { panic!() };
+            let ExprKind::Call { callee, .. } = &value.kind else { panic!() };
+            &callee.kind
+        };
+        assert!(matches!(callee(0), ExprKind::Specialize { .. }));
+        assert!(matches!(callee(1), ExprKind::Bracket { .. }));
+    }
+
+    #[test]
     fn parse_imports_and_consts() {
         let m = parse_ok(
             r#"

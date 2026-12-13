@@ -24,7 +24,7 @@ def reject(reason):
 
 if not re.fullmatch(r"[a-zA-Z_]\w*", args.function, re.ASCII):
     reject("expected a top-level function name")
-proof = subprocess.run([args.derp, "verify", "--json", "--freestanding", args.entry],
+proof = subprocess.run([args.derp, "verify", "--json", "--freestanding", "--target", args.target, args.entry],
                        stdout=subprocess.PIPE, text=True, timeout=90)
 if proof.returncode not in (0, 1):
     reject("verifier failed")
@@ -35,7 +35,7 @@ if not selected or any(r["kind"] != "condition" or r["status"] != "proved" or r[
 symbol = "dl_fn_m0_" + args.function
 with tempfile.TemporaryDirectory() as work:
     c = Path(work) / "leaf.c"
-    subprocess.run([args.derp, "emit-c", "--freestanding", args.entry, "-o", c], check=True)
+    subprocess.run([args.derp, "emit-c", "--freestanding", "--target", args.target, args.entry, "-o", c], check=True)
     source = c.read_text()
     definition = re.findall(r"^static [^\n]*?\b" + symbol + r"\([^;\n]*\) \{\n(.*?)^\}", source, re.M | re.S)
     if len(definition) != 1 or re.search(r"\b(dl_fn_|dl_ext_|__builtin_unreachable)", definition[0]):
@@ -45,7 +45,9 @@ with tempfile.TemporaryDirectory() as work:
         out.write(f"\n__attribute__((used)) static __typeof__(&{symbol}) keep_leaf = &{symbol};\n")
     ir = subprocess.check_output(["clang", "--target=" + args.target, "-ffreestanding", "-std=c23",
                                   "-O3", "-fwrapv", "-fno-strict-aliasing", "-fno-builtin", "-fno-stack-protector",
-                                  *(["-mgeneral-regs-only"] if args.target.startswith("aarch64") else []), "-S", "-emit-llvm", c, "-o", "-"], text=True)
+                                  *(["-march=armv8-a", "-mcmodel=small", "-mno-outline-atomics", "-mgeneral-regs-only", "-mstrict-align"]
+                                    if args.target.startswith("aarch64") else ["-march=x86-64", "-mno-mmx", "-mno-avx", "-mcmodel=kernel"]),
+                                  "-mno-red-zone", "-S", "-emit-llvm", c, "-o", "-"], text=True)
     body = re.search(r"^define [^\n]*@" + symbol + r"\(.*?^\}", ir, re.S | re.M)
     if not body:
         reject("missing LLVM body")

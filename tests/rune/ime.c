@@ -1,0 +1,75 @@
+// Private test seat only. Wait for the focused Rune text-input to enable IME,
+// then compose and commit through the Wayland input-method-v2 protocol.
+#include "input-method-unstable-v2.h"
+#include "virtual-keyboard-unstable-v1.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <xkbcommon/xkbcommon.h>
+
+static struct wl_seat *seat;
+static struct zwp_input_method_manager_v2 *manager;
+static struct zwp_virtual_keyboard_manager_v1 *keyboard;
+static void global(void *data, struct wl_registry *registry, uint32_t name, const char *type, uint32_t version) {
+    if (!strcmp(type, "wl_seat")) seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
+    if (!strcmp(type, "zwp_input_method_manager_v2"))
+        manager = wl_registry_bind(registry, name, &zwp_input_method_manager_v2_interface, 1);
+    if (!strcmp(type, "zwp_virtual_keyboard_manager_v1"))
+        keyboard = wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
+}
+static void removed(void *data, struct wl_registry *r, uint32_t id) {}
+static const struct wl_registry_listener globals = {global, removed};
+typedef struct zwp_input_method_v2 Method;
+static int active;
+static uint32_t serial;
+static void activate(void *data, Method *im) { active = 1; }
+static void deactivate(void *data, Method *im) { active = 0; }
+static void surrounding(void *data, Method *im, const char *text, uint32_t cursor, uint32_t anchor) {}
+static void cause(void *data, Method *im, uint32_t why) {}
+static void content(void *data, Method *im, uint32_t hint, uint32_t purpose) {}
+static void done(void *data, Method *im) { ++serial; }
+static void unavailable(void *data, Method *im) { exit(3); }
+static const struct zwp_input_method_v2_listener listener = {
+    activate, deactivate, surrounding, cause, content, done, unavailable
+};
+int main(void) {
+    // Managed seats start a replacement IME whenever the previous one
+    // exits. Stay attached through focus loss until that seat shuts down.
+    int managed = getenv("WAYLAND_SOCKET") != NULL;
+    struct wl_display *d = wl_display_connect(NULL);
+    assert(d);
+    struct wl_registry *r = wl_display_get_registry(d);
+    wl_registry_add_listener(r, &globals, NULL);
+    assert(wl_display_roundtrip(d) >= 0);
+    assert(seat && manager && keyboard);
+    struct zwp_virtual_keyboard_v1 *vk = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(keyboard, seat);
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    struct xkb_keymap *km = xkb_keymap_new_from_names(ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    char *keys = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
+    FILE *f = tmpfile();
+    size_t n = strlen(keys) + 1;
+    assert(f && fwrite(keys, 1, n, f) == n && !fflush(f));
+    zwp_virtual_keyboard_v1_keymap(vk, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fileno(f), n);
+    free(keys);
+    fclose(f);
+    xkb_keymap_unref(km);
+    xkb_context_unref(ctx);
+    Method *im = zwp_input_method_manager_v2_get_input_method(manager, seat);
+    zwp_input_method_v2_add_listener(im, &listener, NULL);
+    assert(wl_display_roundtrip(d) >= 0);
+    puts("ready");
+    fflush(stdout);
+    while (!active || !serial) assert(wl_display_dispatch(d) >= 0);
+    zwp_input_method_v2_set_preedit_string(im, "ねこ", 6, 6);
+    zwp_input_method_v2_commit(im, serial);
+    assert(wl_display_roundtrip(d) >= 0);
+    zwp_input_method_v2_commit_string(im, "猫");
+    zwp_input_method_v2_commit(im, serial);
+    assert(wl_display_roundtrip(d) >= 0);
+    puts("committed");
+    fflush(stdout);
+    while ((managed || active) && wl_display_dispatch(d) >= 0) {}
+    wl_display_disconnect(d);
+    return 0;
+}
