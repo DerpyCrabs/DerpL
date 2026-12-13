@@ -1,68 +1,185 @@
 # DerpL
 
-DerpL is a self-hosted, zero-GC systems language targeting ISO C23 for OS kernels, drivers, native GUI apps, and hosted servers. It pairs linear ownership, second-class lexical borrows, static capabilities, first-class contextual effects (`effect` / `with`), compiler-enforced stack budgets (`@max_stack`), Z3 contract verification, and an AI-native JSON tooling loop with a batteries-included 6-layer standard library (`std.core` → `std.kernel` → `std.alloc` → `std.codec` → `std.protocol` → `std.linux`) and 17 official system/protocol/UI libraries (`libs/*`, 0% Rust). Use `bin/derp --version` to identify the CLI, language, standard library, and diagnostic schema.
+**DerpL** is a self-hosted, zero-GC systems programming language targeting ISO C23 for OS kernels, drivers, native desktop apps, and Linux servers.
 
-## Workspace Layout
+It is designed around **explicit local reasoning**: mutations (`inout`), ownership transfers (`move`), early exits (`try`), cleanup (`defer` / `errdefer`), and unsafe privilege boundaries (`trust(...)`) are always visible at the call site. There is no garbage collector, no implicit `Drop`, no exceptions or unwinding, no `'a` lifetime annotations, and no trait solver.
 
-- [Language specification](SPEC.md) and [compiler architecture](ARCHITECTURE.md)
-- [Self-hosted compiler and LSP](bootstrap), [standard library](std), and [official libraries](libs) (`archive`, `compress`, `dbus`, `drm`, `http_client`, `http_server`, `image`, `input`, `pipewire`, `postgres`, `regex`, `rune`, `sqlite`, `tls`, `unicode`, `wayland`, `websocket`)
-- [Examples](examples), [regression tests](tests), [native parallel test runner](tools/test_runner.derp), and [AI-native tools](tools)
+---
 
-## AI-Native Feedback Loop
+## Language Features
 
-Start with `bootstrap/build.sh` on a fresh checkout. Add `--freestanding --no-alloc` to check a kernel component with fixed storage.
+### Linear Ownership & Explicit Cleanup
 
-```sh
-bin/derp check --json tests/pass/lex_propagation.derp
-bin/derp fix --dry-run --json path/to/file.derp
-bin/derp inspect tests/pass/lex_propagation.derp --line 3 --column 5
-bin/derp inspect tests/pass/mmio_registers.derp --public
-bin/derp inspect tests/pass/owned_array.derp --state --line 19 --column 9
-bin/derp inspect tests/pass/heap_client.derp --calls
-bin/derp test --json tests/pass/integer_semantics.derp
-bin/derp verify --json examples/verified_theorems.derp
-bin/derp miri --json --test tests/pass/http_stream.derp
-python3 tools/sdk_index.py
-python3 tools/sdk_index.py --query target/sdk-index.json --resource 'LinearVec[Ticket]' --mode inout \
-  --result 'Result[(),Unstored[Ticket]]' --allow Alloc --profile freestanding
-python3 tools/coverage.py libs/regex/derp.toml
-python3 tools/query_project.py index libs/regex -o target/project-index.json
-python3 tools/query_project.py impacted-tests target/project-index.json regex.derp
-python3 bench/run_ab.py
+Resources declared as `linear struct` must be consumed exactly once on every control-flow path. `defer` runs on every block exit; `errdefer` runs only on error exits (`try` / `return Err(...)`) and is **statically disarmed** as soon as its guarded value is moved.
+
+```derp
+linear struct Buffer {
+    len: usize,
+}
+
+impl Buffer {
+    fn free(own self) can(Alloc) {
+        let Buffer { len: _ } = move self;
+    }
+}
+
+fn load_config(path: Slice[u8]) -> Result[Buffer, IoErr] can(Alloc, Block) {
+    var buf = try alloc_buffer(4096usize);
+    errdefer (move buf).free(); // runs only on error; disarmed once moved
+
+    try read_into(path, inout buf) else |e| return Err(e);
+    return Ok(move buf);
+}
 ```
 
-`inspect --state` is error-tolerant and emits live bindings, `must_consume` linear obligations, pending cleanups, and active loans even on files with borrow/linearity errors. `derp check --json` and `derp fix` (and `tools/derp_fix.py`) apply `source_version`-verified machine edits atomically. `derp fmt` supports `--stdin`, `--check`, `--write`, and multi-file/directory formatting.
+### Second-Class Lexical Borrows (No `'a` Lifetimes)
 
-## Workspaces, Caching & Offline Locks
+Borrowed views — `Slice[T]`, `MutSlice[T]`, `dyn Interface`, and `@scoped_guard` lock/transaction guards — are second-class values tied to lexical scopes. They cannot escape a function or be stored in structs or heap containers, eliminating lifetime parameters while preventing dangling references and aliased mutation statically.
 
-Multi-crate repositories use `[workspace]` (`members = [...]`, optional `default_member`, `{ workspace = true }` dependencies) with cycle-checked DFS dependency resolution and no fixed package cap.
+### Static Capabilities & Contextual Effects
 
-Use `check --target-dir target/check` on Linux for unchanged source graphs, and `--modular` to reuse successful per-function MIR analyses after edits. Hosted builds support `build --modular --target-dir target/objects` or `modular = true` under `[build]`. All caches and lockfiles are keyed by resolved `TargetInfo` (`target_arch()`, `target_os()`, `is_freestanding()`).
+Functions declare their requirements in `can(...)`, checked at compile time with zero runtime cost:
 
-Run `bin/derp check path/to/derp.toml --write-lock` on a prepared SDK and `bin/derp build path/to/derp.toml --locked` with the same target and platform flags. Run `python3 tests/check_locked.py bin/derp` to exercise offline builds on Linux with bubblewrap.
+- **Privilege capabilities** (`RawPtr`, `Ffi`, `Asm`, `Transmute`, `Assume`) can be locally scoped and audited with `trust(...)`.
+- **Architectural effects** (`Alloc`, `Block`, `Mmio`, `IrqUnsafe`, `IrqMasked`, `PinnedCpu`, `LockLevel <= N`) propagate to callers and can **never** be hidden inside `trust`.
+- **Contextual effects** (`effect` / `with`) inject interface implementations lexically (e.g., `Clock`, `Logger`, `Rng`, `Queue[T]`, custom tags) without global state or threading parameters through every call.
 
-## Rune Port in Pure DerpL (Linux, 0% Rust)
+```derp
+import std.core.effect.{Clock, FixedClock};
+import std.core.time.{WallTime};
 
-[libs/rune](libs/rune) is a native DerpL Linux port of **[anomalyco/rune](https://github.com/anomalyco/rune)** (the MIT-licensed UI framework by Anomaly), targeting and verified against upstream revision [`26974aa`](https://github.com/anomalyco/rune/tree/26974aa9e879ee46073ca0c2ca6a2798a5beb0b9). It implements the Linux subset in pure DerpL (Flexbox/CSS Grid layout, spring/Bézier motion, grapheme-aware UTF-8/IME text editing, FreeType/HarfBuzz/Fontconfig text shaping with embedded SIL OFL [Inter](https://rsms.me/inter/) + CJK fallback, CPU/Pixman & direct `libvulkan` 2D renderers, Wayland `xdg-shell` + `zwp_text_input_v3` IME, and live AT-SPI2 D-Bus accessibility). See [libs/rune/README.md](libs/rune/README.md) for upstream credits and licensing.
+// RawPtr is scoped locally; Mmio still propagates to callers.
+fn write_mmio(addr: usize, val: u32) can(Mmio) {
+    trust(RawPtr) {
+        volatile_write(addr as *mut u32, val);
+    }
+}
 
-```sh
-bin/derp build tests/fixtures/rune/derp.toml -o target/rune-client
-target/rune-client --tree target/rune-tree.json
-python3 tests/rune/check.py
+fn uptime_ms() -> Result[u64, i32] can(Clock) {
+    let ns = try Clock.monotonic_ns();
+    return Ok(ns / 1_000_000u64);
+}
+
+@test
+fn test_uptime() {
+    let Some(epoch) = WallTime.from_unix(0i64, 0u32) else { assert(false); return; };
+    let clock = FixedClock.new(250_000_000u64, epoch);
+    let ms = with Clock = clock { uptime_ms() };
+    assert(ms == Ok(250u64));
+}
 ```
 
-## Release Checks
+### Hardware & Kernel Primitives
 
-- `bin/derp-test` (`--fast`, `--all`, `--libs`, `--examples`, `--bootstrap`, `--json`) runs the parallel native test runner.
-- `python3 tests/matrix.py --sdk-only` runs the complete standalone SDK verification suite (bootstrap fixed-point, pure DerpL Rune + Sway/IME, `derp-test --all`, examples, SDK index/query, CLI/LSP contracts, incremental/locked checks, autonomy, PostgreSQL, TLS, D-Bus, FFI, x86_64/AArch64 QEMU guests, GICv2/GICv3 IRQ, bindgen, tools, Wave 4 AI tooling, VS Code extension, and isolated install/lock/test of all 17 `libs/*` packages) without requiring sibling consumer repos.
-- `python3 tests/matrix.py` runs the full release matrix including pinned downstream consumers (`AluminOS-DerpL`, `DerpEcosystem-DerpL` + `derp-media-server`, `derp-llm-provider-derp`, `DerpL-fuzzers`). Run `python3 tests/matrix.py --pin` only after reviewing consumer changes.
+DerpL compiles cleanly under `--freestanding --no-alloc` and provides first-class low-level layout and stack controls:
+
+- Deterministic `bitfield`s lowered to explicit shifts and masks (never C bitfields)
+- Zero-cost `distinct type` newtypes and `@repr(C)` / `@repr(transparent)` / `@align(N)` / `@offset(N)` / `@derive(Pod)`
+- In-place `out` initialization and placement returns for large structs
+- `@max_stack(N)` compile-time stack-frame budgets checked via LLVM `.stack_sizes`
+- `@irq_handler` (forbids `Alloc`, `Block`, `IrqUnsafe`), `@naked`, `@abi(...)`, and inline `asm`
+
+```derp
+distinct type PhysAddr = u64;
+
+bitfield Pte(u64) {
+    present:  0,
+    writable: 1,
+    paddr:    12..52,
+    nx:       63,
+}
+
+struct Page { bytes: [u8; 4096] }
+
+// Fails the build if the compiled frame exceeds 256 bytes.
+@max_stack(256)
+fn zero_page(out dst: Page) {
+    dst = Page { bytes: [0u8; 4096] };
+}
+```
+
+### Formal Verification (Z3) & MIRI
+
+Functions can attach `requires`, `ensures`, `invariant`, and `decreases` clauses verified automatically by Z3 via `bin/derp verify`, with `--verify-elide-checks` to strip proven-safe bounds and overflow checks. `bin/derp miri` interprets MIR directly to catch undefined behavior, aliasing violations, and leaks deterministically.
+
+```derp
+pub fn gauss_sum(n: u32) -> u32
+    requires(n <= 250u32)
+    ensures(2u32 * result == n * (n + 1u32))
+{
+    var sum: u32 = 0u32;
+    var i: u32 = 0u32;
+    while i < n
+        invariant(i <= n && sum <= 32000u32)
+        invariant(2u32 * sum == i * (i + 1u32))
+        decreases(n - i)
+    {
+        i = i + 1u32;
+        sum = sum + i;
+    }
+    return sum;
+}
+```
+
+---
+
+## Standard Library & Official Packages
+
+### 6-Layer Standard Library (`std/`)
+
+| Layer | Purpose | Allowed Dependencies |
+|---|---|---|
+| `std.core` | Portable primitives, fixed containers, bit/byte cursors, effects, sync | none (`--freestanding --no-alloc`) |
+| `std.kernel` | MMIO, addresses, DMA/kernel contracts | `std.core` |
+| `std.alloc` | Heap allocators, `Vec`, `LinearVec`, `HashMap`, `OrderedMap`, `StrBuf`, `Arc` | `std.core` |
+| `std.codec` | JSON, TOML, schemas/OpenAPI/TypeScript codegen, base64, hex, crypto | `std.core`, `std.alloc` |
+| `std.protocol` | Transport-independent HTTP/1.1 framing and URL parsing | `std.core`, `std.alloc`, `std.codec` |
+| `std.linux` | Files, epoll/reactor, TCP/UDP/Unix sockets, processes, threads, signals, timers | `std.core`, `std.alloc` |
+
+### Official Packages (`libs/`)
+
+- **Networking & Web:** `http_client`, `http_server`, `tls`, `websocket`
+- **Data & Text:** `sqlite`, `postgres`, `compress`, `archive`, `regex`, `unicode`
+- **Desktop, Graphics & Media (Linux):** `wayland`, `drm`, `input`, `dbus`, `pipewire`, `image`, and `rune`
+
+`libs/rune` is a native DerpL Linux port of **[anomalyco/rune](https://github.com/anomalyco/rune)** (MIT-licensed UI framework by Anomaly), targeting upstream revision [`26974aa`](https://github.com/anomalyco/rune/tree/26974aa9e879ee46073ca0c2ca6a2798a5beb0b9) with embedded SIL OFL [Inter](https://rsms.me/inter/). See [libs/rune/README.md](libs/rune/README.md) for upstream credits and licensing.
+
+---
 
 ## Quick Start
 
-On Linux install Bash, Clang with C23 support (tested with 23.1.5), xz, and GNU coreutils. Full release checks also use LLVM tools (`llvm-profdata`, `llvm-cov`), Python 3, Z3, Node.js, QEMU (`x86_64` and `aarch64`), bubblewrap, headless Sway, `dbus-run-session`, OpenSSL, PostgreSQL, and FFmpeg.
+**Requirements (Linux):** Bash, Clang with C23 support, `xz`, and GNU coreutils. Optional: Z3 (for `derp verify`), Python 3 (for tooling and integration suites).
 
 ```sh
+# 1. Bootstrap the self-hosted compiler from the C23 seed
 bootstrap/build.sh
+
+# 2. Run the native parallel test suite
 bin/derp-test
-tools/install_git_hooks.sh
+
+# 3. Common compiler commands
+bin/derp check  path/to/file.derp       # type, borrow, linearity & capability check
+bin/derp build  path/to/derp.toml       # compile binary or workspace
+bin/derp test   path/to/file.derp       # run @test functions (--sanitize for ASan/UBSan/LSan)
+bin/derp verify examples/verified_theorems.derp
+bin/derp miri   --test tests/pass/http_stream.derp
+bin/derp fmt    --write path/to/dir
 ```
+
+### Tooling & Machine-Readable Output
+
+- Every core command (`check`, `test`, `verify`, `miri`, `fix`) supports `--json` for editors and coding agents.
+- `bin/derp inspect <file> --state --line L --column C` reports live bindings, pending linear obligations, and active loans even on files that do not yet compile.
+- `bin/derp fix` applies verified machine fixes; `bin/derp lsp` starts the built-in language server.
+- Workspaces (`[workspace]` in `derp.toml`), incremental modular builds (`--modular`), and offline lockfiles (`--write-lock` / `--locked`) are built into `bin/derp`.
+- For full standalone SDK verification (all packages, QEMU freestanding guests, Rune, FFI, CLI/LSP contracts), run `python3 tests/matrix.py --sdk-only`.
+
+---
+
+## Documentation & Layout
+
+- [SPEC.md](SPEC.md) — complete language specification
+- [ARCHITECTURE.md](ARCHITECTURE.md) — compiler architecture, MIR, and C23 codegen
+- [bootstrap/](bootstrap) — self-hosted compiler, LSP, and compressed C23 bootstrap seed
+- [std/](std) & [libs/](libs) — standard library and official packages
+- [examples/](examples) & [tests/](tests) — example programs, Z3 theorems, and regression tests
