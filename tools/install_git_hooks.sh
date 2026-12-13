@@ -10,4 +10,4 @@ git config core.hooksPath .githooks
 
 echo "git hooks enabled: core.hooksPath=.githooks"
 echo "  pre-commit: staged derp check + Z3 verification + fast suite (~2s)"
-echo "  pre-push:   python3 tests/matrix.py (release checks and downstream ports)"
+echo "  pre-push:   bin/derp-test --all (~30s; full release gate: python3 tests/matrix.py)"
