@@ -13,11 +13,11 @@ import time
 
 root = Path(__file__).resolve().parents[1]
 projects = root.parent
-os_port = projects / "AluminOS-DerpLang"
-eco = projects / "DerpEcosystem-DerpLang"
+os_port = projects / "AluminOS-DerpL"
+eco = projects / "DerpEcosystem-DerpL"
 media = eco / "vendor/derp-media-server"
 llm = projects / "derp-llm-provider-derp"
-fuzz = projects / "DerpLang-fuzzers"
+fuzz = projects / "DerpL-fuzzers"
 reference = projects / "DerpEcosystem/vendor/derp-media-server"
 media_ref = reference / "target/release/derp-media-server"
 llm_ref = projects / "derp-llm-provider/target/release/derp-llm-provider"
