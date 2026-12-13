@@ -41,9 +41,9 @@ Use `check --target-dir target/check` on Linux for unchanged source graphs, and 
 
 Run `bin/derp check path/to/derp.toml --write-lock` on a prepared SDK and `bin/derp build path/to/derp.toml --locked` with the same target and platform flags. Run `python3 tests/check_locked.py bin/derp` to exercise offline builds on Linux with bubblewrap.
 
-## Pure DerpL Rune on Linux (0% Rust)
+## Rune Port in Pure DerpL (Linux, 0% Rust)
 
-[libs/rune](libs/rune) is a native DerpL Linux UI engine (Flexbox/CSS Grid layout, spring/Bézier motion, grapheme-aware UTF-8/IME text editing, FreeType/HarfBuzz/Fontconfig text shaping with embedded Inter + CJK fallback, CPU/Pixman & direct `libvulkan` 2D renderers, Wayland `xdg-shell` + `zwp_text_input_v3` IME, and live AT-SPI2 D-Bus accessibility) verified against the frozen `anomalyco/rune@26974aa` reference.
+[libs/rune](libs/rune) is a native DerpL Linux port of **[anomalyco/rune](https://github.com/anomalyco/rune)** (the MIT-licensed UI framework by Anomaly), targeting and verified against upstream revision [`26974aa`](https://github.com/anomalyco/rune/tree/26974aa9e879ee46073ca0c2ca6a2798a5beb0b9). It implements the Linux subset in pure DerpL (Flexbox/CSS Grid layout, spring/Bézier motion, grapheme-aware UTF-8/IME text editing, FreeType/HarfBuzz/Fontconfig text shaping with embedded SIL OFL [Inter](https://rsms.me/inter/) + CJK fallback, CPU/Pixman & direct `libvulkan` 2D renderers, Wayland `xdg-shell` + `zwp_text_input_v3` IME, and live AT-SPI2 D-Bus accessibility). See [libs/rune/README.md](libs/rune/README.md) for upstream credits and licensing.
 
 ```sh
 bin/derp build tests/fixtures/rune/derp.toml -o target/rune-client
