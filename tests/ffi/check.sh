@@ -38,6 +38,16 @@ grep -Fq 'pub fn update(out: &mut u32) -> i32' "$out/contracts.rs"
 grep -Fq 'pub fn produce() -> Result<u32, i32>' "$out/contracts.rs"
 grep -Fq 'pub unsafe fn raw_bytes(p: *const u8, n: usize)' "$out/contracts.rs"
 rustc --edition 2024 -D warnings --crate-type rlib "$out/contracts.rs" -o "$out/libcontracts.rlib"
+"$derp" emit-rust-ffi --module tests/ffi/ffi_soundness_cases.derp -o "$out/contracts_mod.rs"
+! grep -Eq '^#!\[' "$out/contracts_mod.rs"
+cat > "$out/contracts_mod_host.rs" <<EOF
+#![no_std]
+#[allow(non_camel_case_types)]
+pub mod included {
+    include!("$out/contracts_mod.rs");
+}
+EOF
+rustc --edition 2024 -D warnings --crate-type rlib "$out/contracts_mod_host.rs" -o "$out/libcontracts_mod_host.rlib"
 rustc --edition 2024 -D warnings tests/ffi/callback_consumer.rs --extern "contracts=$out/libcontracts.rlib" \
     -C relocation-model=static -C link-arg="$out/trap.o" -C link-arg="$out/contracts-x86_64.o" -o "$out/callback"
 "$out/callback"
