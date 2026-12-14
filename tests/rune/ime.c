@@ -2,6 +2,7 @@
 // then compose and commit through the Wayland input-method-v2 protocol.
 #include "input-method-unstable-v2.h"
 #include "virtual-keyboard-unstable-v1.h"
+#include "wlr-virtual-pointer-unstable-v1.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,9 +10,12 @@
 #include <xkbcommon/xkbcommon.h>
 
 static struct wl_seat *seat;
+static struct zwlr_virtual_pointer_manager_v1 *pointer;
 static struct zwp_input_method_manager_v2 *manager;
 static struct zwp_virtual_keyboard_manager_v1 *keyboard;
 static void global(void *data, struct wl_registry *registry, uint32_t name, const char *type, uint32_t version) {
+    if (!strcmp(type, "zwlr_virtual_pointer_manager_v1"))
+        pointer = wl_registry_bind(registry, name, &zwlr_virtual_pointer_manager_v1_interface, 1);
     if (!strcmp(type, "wl_seat")) seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
     if (!strcmp(type, "zwp_input_method_manager_v2"))
         manager = wl_registry_bind(registry, name, &zwp_input_method_manager_v2_interface, 1);
@@ -33,7 +37,7 @@ static void unavailable(void *data, Method *im) { exit(3); }
 static const struct zwp_input_method_v2_listener listener = {
     activate, deactivate, surrounding, cause, content, done, unavailable
 };
-int main(void) {
+int main(int argc, char **argv) {
     // Managed seats start a replacement IME whenever the previous one
     // exits. Stay attached through focus loss until that seat shuts down.
     int managed = getenv("WAYLAND_SOCKET") != NULL;
@@ -55,6 +59,32 @@ int main(void) {
     fclose(f);
     xkb_keymap_unref(km);
     xkb_context_unref(ctx);
+    if (argc == 2 && !strcmp(argv[1], "--controls")) {
+        assert(pointer);
+        struct zwlr_virtual_pointer_v1 *mouse = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(pointer, seat);
+        assert(wl_display_roundtrip(d) >= 0);
+        puts("ready");
+        fflush(stdout);
+        int x, y, button;
+        uint32_t time = 0;
+        while (scanf("%d %d %d", &x, &y, &button) == 3) {
+            if (x < 0) {
+                zwp_virtual_keyboard_v1_modifiers(vk, button, 0, 0, 0);
+                zwp_virtual_keyboard_v1_key(vk, time++, y, WL_KEYBOARD_KEY_STATE_PRESSED);
+                if (x != -2) zwp_virtual_keyboard_v1_key(vk, time++, y, WL_KEYBOARD_KEY_STATE_RELEASED);
+                zwp_virtual_keyboard_v1_modifiers(vk, 0, 0, 0, 0);
+            } else {
+                zwlr_virtual_pointer_v1_motion_absolute(mouse, time++, x, y, 800, 450);
+                if (button >= 0) zwlr_virtual_pointer_v1_button(mouse, time++, 272, button);
+                zwlr_virtual_pointer_v1_frame(mouse);
+            }
+            assert(wl_display_roundtrip(d) >= 0);
+        }
+        zwlr_virtual_pointer_v1_destroy(mouse);
+        zwp_virtual_keyboard_v1_destroy(vk);
+        wl_display_disconnect(d);
+        return 0;
+    }
     Method *im = zwp_input_method_manager_v2_get_input_method(manager, seat);
     zwp_input_method_v2_add_listener(im, &listener, NULL);
     assert(wl_display_roundtrip(d) >= 0);

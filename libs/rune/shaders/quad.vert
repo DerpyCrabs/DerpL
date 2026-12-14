@@ -3,7 +3,7 @@
 // Positive-height Vulkan viewport, top-left origin, physical pixels.
 // Draw six vertices (triangle list, firstVertex=0). Instance stride 144 bytes,
 // nine R32G32B32A32_SFLOAT attributes at successive 16-byte offsets.
-layout(push_constant) uniform Target { vec2 extent; } target;
+layout(push_constant) uniform Target { vec2 extent; float encoded; } target;
 layout(location=0) in vec4 rect;       // xy, width/height
 layout(location=1) in vec4 radii;      // TL TR BR BL, clamped to half shortest side
 layout(location=2) in vec4 clip;       // intersected left, top, right, bottom
@@ -35,7 +35,7 @@ void main() {
     axis = gradient;
     texBounds = uv;
     style = params;
-    shade = shadow;
+    shade = vec4(shadow.xyz, target.encoded);
     vec2 center = rect.xy + 0.5 * rect.zw;
     vec2 halfSize = 0.5 * rect.zw;
     if (params.x == 2.0 && params.w == 0.0) {

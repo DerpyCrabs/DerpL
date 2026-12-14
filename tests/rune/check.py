@@ -11,6 +11,7 @@ import sys
 import subprocess as sp
 import tempfile
 import time
+from icd import sanitized, select_driver, window_args
 
 root = Path(__file__).resolve().parents[2]
 golden = root / "tests/rune/golden/26974aa"
@@ -27,7 +28,7 @@ def expect(p, word):
 
 def build_ime(tmp):
     sources = []
-    for name in ("input-method-unstable-v2", "virtual-keyboard-unstable-v1"):
+    for name in ("input-method-unstable-v2", "virtual-keyboard-unstable-v1", "wlr-virtual-pointer-unstable-v1"):
         for mode, ext in (("client-header", ".h"), ("private-code", ".c")):
             sp.run(["wayland-scanner", mode, xml / (name + ".xml"), tmp / (name + ext)], check=True)
         sources.append(tmp / (name + ".c"))
@@ -41,11 +42,14 @@ def live(tmp, env, client):
     data = tmp / "items.txt"
     with ExitStack() as stack:
         def start(*args):
-            p = stack.enter_context(sp.Popen(args, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, text=True))
+            p = stack.enter_context(sp.Popen(args, env=sanitized(env) if args[0] == client else env, stdin=sp.DEVNULL, stdout=sp.PIPE, text=True))
             stack.callback(p.terminate)
             return p
 
-        sway = start("sway", "-c", config)
+        sway_args = ["sway", "-c", config]
+        if env["WLR_RENDERER"] != "pixman":
+            sway_args.append("--unsupported-gpu")
+        sway = start(*sway_args)
         for _ in range(120):
             assert sway.poll() is None
             socket = next((p for p in tmp.glob("wayland-*") if p.is_socket()), None)
@@ -58,13 +62,17 @@ def live(tmp, env, client):
         env["WAYLAND_DISPLAY"] = socket.name
         ime = start(tmp / "ime")
         expect(ime, "ready")
-        app = start(client, "--window", data)
+        app = start(client, "--window", data, *window_args())
         expect(ime, "committed")
         expect(app, "ready")
         sp.run(["swaymsg", "-s", ipc, "[title=DerpL]", "kill"], env=env, check=True, timeout=5)
         expect(app, "cancelled")
         assert app.wait(timeout=12) == 0
         assert ime.wait(timeout=5) == 0
+        local = dict(env, GIO_USE_VFS="local", HOME=str(tmp), XDG_CONFIG_HOME=str(tmp), XDG_CACHE_HOME=str(tmp))
+        local.pop("DBUS_SESSION_BUS_ADDRESS")
+        sp.run(["dbus-run-session", "--", sys.executable, root / "tests/rune/controls.py", client, ipc],
+               env=local, check=True, timeout=30)
 
 
 def desktop(tmp, env, client, session):
@@ -76,7 +84,7 @@ def desktop(tmp, env, client, session):
                HOME=str(run), XDG_CONFIG_HOME=str(run))
     with ExitStack() as stack:
         def start(*args):
-            p = stack.enter_context(sp.Popen(args, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, text=True))
+            p = stack.enter_context(sp.Popen(args, env=sanitized(env) if args[0] == client else env, stdin=sp.DEVNULL, stdout=sp.PIPE, text=True))
             stack.callback(p.terminate)
             return p
 
@@ -91,7 +99,7 @@ def desktop(tmp, env, client, session):
             control.sendto(cmd.encode(), str(artifacts / "control.sock"))
             return json.loads(control.recv(65536))
 
-        app = start(client, "--window", tmp / "items.txt")
+        app = start(client, "--window", tmp / "items.txt", *window_args())
         expect(comp, "committed")
         expect(app, "ready")
         window, = ask("desktop")["windows"]
@@ -106,17 +114,24 @@ def desktop(tmp, env, client, session):
             image.unlink()
             w, h = map(int, size.split())
             assert (header, maximum, len(rgb)) == (b"P6", b"255", w * h * 3)
-            def visible(y, left, right):
+            def visible(y, left, right, threshold=160):
                 start = (window["y"] + y) * w + window["x"]
-                return any(max(rgb[3*(start+dy*w+left):3*(start+dy*w+right)]) > 160 for dy in range(18))
-            # The placeholder and caret together occupy seven columns.
-            # Wait for the full-width CJK glyph after async font discovery.
-            ink = sum(visible(64, x, x + 1) for x in range(37, 52))
-            if ink >= 10 and all(visible(y, 24, 75) for y in (108, 132, 156)):
+                return any(max(rgb[3*(start+dy*w+left):3*(start+dy*w+right)]) > threshold for dy in range(18))
+            # ready is a model notification. The compositor may still show
+            # Search or the two-glyph preedit. Require the bright committed
+            # glyph and an empty tail before closing the window.
+            ink = sum(visible(64, x, x + 1, 190) for x in range(37, 52))
+            tail = visible(64, 56, 84, 125)
+            if ink >= 10 and not tail and all(visible(y, 24, 75) for y in (108, 132, 156)):
                 break
             time.sleep(.025)
         else:
             raise AssertionError(f"incomplete live Rune frame, {ink} input columns")
+        # Translucent white over the card must match the captured UNORM
+        # reference. Linear blending makes the same button much brighter.
+        pos = 3*((window["y"]+74)*w+519+window["x"])
+        button = tuple(rgb[pos:pos+3])
+        assert all(abs(a-b)<=1 for a,b in zip(button, (38,39,40))), button
         if len(sys.argv) > 2:
             Path(sys.argv[2]).write_bytes(snapshot)
         assert ask("close-members " + json.dumps({"window": window["id"]}))["ok"]
@@ -132,21 +147,10 @@ with tempfile.TemporaryDirectory() as work:
     tmp = Path(work)
     client = tmp / "client"
     env = dict(os.environ, XDG_RUNTIME_DIR=work, DBUS_SESSION_BUS_ADDRESS="disabled:",
-               WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1")
+               WLR_BACKENDS="headless", WLR_RENDERER=os.environ.get("WLR_RENDERER", "pixman"), WLR_HEADLESS_OUTPUTS="1")
     for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK"):
         env.pop(name, None)
-    # Prefer the software Vulkan driver when available.
-    for prefix in (root / "target/lavapipe/usr", Path("/usr")):
-        driver = prefix / "share/vulkan/icd.d/lvp_icd.json"
-        if driver.is_file():
-            env["VK_DRIVER_FILES"] = str(driver)
-            env["LD_LIBRARY_PATH"] = os.pathsep.join([str(prefix / "lib"), *filter(None, [env.get("LD_LIBRARY_PATH")])])
-            # Mesa Lavapipe leaves internal worker-thread allocations after dlclose on vkDestroyInstance;
-            # keep LSan active on all DerpL/client code while suppressing unloaded ICD frames.
-            lsan_sup = tmp / "lsan.supp"
-            lsan_sup.write_text("leak:<unknown module>\n")
-            env["LSAN_OPTIONS"] = f"suppressions={lsan_sup}"
-            break
+    select_driver(root, env)
     sp.run([compiler, "build", "tests/fixtures/rune/derp.toml", "--sanitize", "-o", client],
            cwd=root, check=True)
     for flag, name in (("--snap", "scene.png"), ("--tree", "tree.json")):
@@ -157,6 +161,10 @@ with tempfile.TemporaryDirectory() as work:
         assert hashlib.sha256((golden / name).read_bytes()).hexdigest() == digest
     tree = json.loads((tmp / "tree.json").read_bytes())
     golden_tree = json.loads((golden / "tree.json").read_bytes().replace(b"DerpLang Rune", b"DerpL Rune"))
+    # The frozen sample marked the single-line search field as multiline.
+    search = golden_tree["accessibility"]["children"][1]
+    assert (search["name"], search["role"]) == ("Search", "multiline-text-input")
+    search["role"] = "text-input"
     assert tree == golden_tree
     snap1 = (tmp / "scene.png").read_bytes()
     sp.run([client, "--snap", tmp / "again.png"], env=env, check=True, timeout=20)
@@ -193,7 +201,17 @@ with tempfile.TemporaryDirectory() as work:
     assert search["name"] == "Search" and "set-value" in search["actions"]
     assert button["name"] == "Close" and "click" in button["actions"]
     assert [row["name"] for row in items["children"]] == ["Atlas", "Luna", "Terra"]
-    print("Rune PNG is deterministic and the accessible tree matches 26974aa", flush=True)
+    print("Rune PNG is deterministic and the accessible tree matches 26974aa with a single-line search role", flush=True)
+    edited = json.loads(sp.check_output([client, "--edit", tmp / "edited.png"], env=env, timeout=20))
+    field = edited["accessibility"]["children"][1]
+    assert field["value"] == "Rune TES" and field["states"] == ["focused"]
+    assert field["selection"] == [2, 8, 2, 8]
+    with Image.open(tmp / "edited.png") as screen:
+        # Caret after the last S, snapped to three physical pixels at 2x.
+        assert [x for x in range(190, 201) if screen.getpixel((x, 145))[0] > 170] == [191, 192, 193]
+    if checkout := os.environ.get("RUNE_UPSTREAM"):
+        from upstream import compare
+        compare(checkout, tmp, env, edited)
     build_ime(tmp)
     (tmp / "items.txt").write_text("Atlas\nLuna\nTerra")
     live(tmp, env.copy(), client)

@@ -1,8 +1,13 @@
 #version 450
 
-// Bind a valid sampler even for untextured draws. Use R8 for glyphs and
-// straight RGBA (sRGB view for encoded RGB) for images. Blend ONE,
-// ONE_MINUS_SRC_ALPHA into a linear or hardware sRGB attachment.
+// The atlas uses straight RGBA with white RGB and glyph coverage in alpha.
+// On a UNORM surface, blend and tint in encoded sRGB like the CPU renderer.
+// A hardware sRGB surface instead uses a decoding atlas view and linear output.
+vec3 encode(vec3 c) {
+    vec3 x = clamp(c, 0.0, 1.0);
+    return mix(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, 12.92 * x,
+               lessThanEqual(x, vec3(0.0031308)));
+}
 layout(set=0, binding=0) uniform sampler2D atlas;
 layout(location=0) flat in vec4 box;
 layout(location=1) flat in vec4 corners;
@@ -72,13 +77,17 @@ void main() {
         vec2 uv = mix(texBounds.xy, texBounds.zw, clamp((pixel - box.xy) / box.zw, 0.0, 1.0));
         vec4 sampleColor = textureLod(atlas, uv, 0.0);
         if (kind == 3) mask *= sampleColor.r;
-        else color *= sampleColor;
+        else {
+            if (shade.w != 0.0) color.rgb = encode(color.rgb);
+            color *= sampleColor;
+        }
     } else {
         if (kind == 1) mask = max(0.0, mask - coverage(p, h - style.y, corners - style.y));
         vec2 v = axis.zw - axis.xy;
         float length2 = dot(v, v);
         if (length2 > 0.0) color = mix(first, last, clamp(dot(pixel - axis.xy, v) / length2, 0.0, 1.0));
     }
+    if (kind != 4 && shade.w != 0.0) color.rgb = encode(color.rgb);
     float alpha = color.a * mask;
     result = vec4(color.rgb * alpha, alpha);
 }
