@@ -48,6 +48,20 @@ pub mod included {
 }
 EOF
 rustc --edition 2024 -D warnings --crate-type rlib "$out/contracts_mod_host.rs" -o "$out/libcontracts_mod_host.rlib"
+cat > "$out/scalar_only.derp" <<'EOF'
+@export("C")
+pub fn add_pair(a: u64, b: u64) -> u64 { return a +% b; }
+EOF
+"$derp" emit-rust-ffi --module "$out/scalar_only.derp" -o "$out/scalar_only.rs"
+! grep -Fq 'use super::*;' "$out/scalar_only.rs"
+cat > "$out/scalar_only_host.rs" <<EOF
+#![no_std]
+pub mod scalar {
+    include!("$out/scalar_only.rs");
+}
+EOF
+rustc --edition 2024 -D warnings --crate-type rlib "$out/scalar_only_host.rs" -o "$out/libscalar_only_host.rlib"
+grep -Fq 'Default' "$out/contracts.rs"
 rustc --edition 2024 -D warnings tests/ffi/callback_consumer.rs --extern "contracts=$out/libcontracts.rlib" \
     -C relocation-model=static -C link-arg="$out/trap.o" -C link-arg="$out/contracts-x86_64.o" -o "$out/callback"
 "$out/callback"
