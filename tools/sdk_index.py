@@ -137,7 +137,10 @@ def build(compiler, std, sources):
         name = ".".join(relative.with_suffix("").parts)
         files[path] = name
         modules[name] = declarations(compiler, std, path, relative.parts[1], relative.as_posix(), [])
-    for manifest in sorted((sources / "libs").glob("*/derp.toml")):
+    libraries = sources / "libs"
+    inventory = {p for p in libraries.rglob("*.derp")
+                 if not {"target", ".git"}.intersection(p.relative_to(libraries).parts)}
+    for manifest in sorted(libraries.glob("*/derp.toml")):
         data = tomllib.loads(manifest.read_text())
         pkg = data["package"]
         if pkg["name"] != manifest.parent.name or not (manifest.parent / pkg["entry"]).is_file():
@@ -154,10 +157,15 @@ def build(compiler, std, sources):
         deps = data.get("dependencies", {})
         include = [arg for dep in deps.values() for arg in ("-I", (manifest.parent / dep["path"]).resolve())]
         sample = manifest.parent / pkg["test"]
+        if not sample.is_file() or sample == manifest.parent / pkg["entry"] or sample not in inventory:
+            raise ValueError(f"Invalid test entry in {manifest}")
         samples[sample] = include
         packages[pkg["name"]] = dict(**contract, version=pkg["version"], dependencies=sorted(deps),
                                      entry=(manifest.parent / pkg["entry"]).relative_to(sources).as_posix(),
                                      build=data.get("build", {}), test=sample.relative_to(sources).as_posix())
+        for name, dependency in deps.items():
+            if (manifest.parent / dependency["path"]).resolve() != libraries / name:
+                raise ValueError(f"{manifest}: dependency {name} must point at its SDK package")
         for path in sorted(manifest.parent.glob("*.derp")):
             if path == sample:
                 continue
@@ -165,6 +173,9 @@ def build(compiler, std, sources):
             files[path] = name
             modules[name] = declarations(compiler, std, path, "package", path.relative_to(sources).as_posix(), include, contract["profile"])
             modules[name]["package"] = pkg["name"]
+    missing = inventory - files.keys() - samples.keys()
+    if missing:
+        raise ValueError(f"Unindexed SDK modules: {sorted(missing)}")
     # Resolve actual checked uses. A static path from a test is evidence
     # of a concrete instantiation, not a claim about runtime branch coverage.
     uses = defaultdict(set)
@@ -348,13 +359,86 @@ def search(index, resource, mode, result, profile, allow, lock_level):
                        contract=index["packages"].get(package), **symbol)
 
 
+def matches_task(symbol, phrase):
+    # Include parameter names and the documented operation as well as the API name.
+    text = " ".join((symbol["module"], symbol["signature"], symbol["doc"]))
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text).casefold()
+    terms = re.findall(r"[^\W_]+", phrase.casefold())
+    return bool(terms) and all(term in text for term in terms)
+
+
+def draft_functions(source):
+    """Find free function names even while a declaration is incomplete."""
+    names = set()
+    depth = 0
+    pending = False
+    pos = 0
+    tokens = re.compile(r"/\*|" + HEADER_TOKEN.pattern)
+    while m := tokens.search(source, pos):
+        token = m[0]
+        pos = m.end()
+        if token == "/*":
+            level = 1
+            for marker in re.compile(r"/\*|\*/").finditer(source, pos):
+                level += 1 if marker[0] == "/*" else -1
+                if level == 0:
+                    pos = marker.end()
+                    break
+            else:
+                break
+            continue
+        if token.startswith("//"):
+            continue
+        if pending and token.isidentifier():
+            names.add(token)
+        depth += int(token == "{") - int(token == "}")
+        pending = depth == 0 and token == "fn"
+    return names
+
+
+def compare_installed(sources, installed):
+    """Compare the active versions without changing the user package store."""
+    libs = sources / "libs"
+    manifests = {p.parent.name: tomllib.loads(p.read_text()) for p in libs.glob("*/derp.toml")}
+    mismatch = False
+    for name, manifest in sorted(manifests.items()):
+        version = manifest["package"]["version"]
+        package = installed / name / version
+        differences = []
+        if not (package / "derp.toml").is_file():
+            differences.append("missing package")
+        else:
+            # Installation resolves sibling path dependencies to exact versions.
+            for dep, spec in manifest.get("dependencies", {}).items():
+                if isinstance(spec, dict) and "path" in spec:
+                    manifest["dependencies"][dep] = {"version": manifests[dep]["package"]["version"]}
+            if manifest != tomllib.loads((package / "derp.toml").read_text()):
+                differences.append("derp.toml")
+            local = libs / name
+            paths = {p.relative_to(base) for base in (local, package) for p in base.rglob("*.derp")
+                     if not {"target", ".git"}.intersection(p.relative_to(base).parts)}
+            for path in sorted(paths):
+                a, b = local / path, package / path
+                if not a.is_file() or not b.is_file() or a.read_bytes() != b.read_bytes():
+                    differences.append(path.as_posix())
+        mismatch |= bool(differences)
+        print(json.dumps(dict(package=name, version=version, differences=differences)))
+    return int(mismatch)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     home = Path(__file__).resolve().parents[1]
     parser.add_argument("--derp", type=Path, default=home / "bin/derp")
     parser.add_argument("--sources", type=Path, default=home)
     parser.add_argument("-o", type=Path, default=home / "target/sdk-index.json")
-    parser.add_argument("--query", type=Path, metavar="INDEX")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--query", type=Path, metavar="INDEX")
+    mode.add_argument("--compare-installed", type=Path, metavar="PACKAGES",
+                      help="compare source files and resolved manifests with an installed package directory")
+    task = parser.add_mutually_exclusive_group()
+    task.add_argument("--find", help="match words in module, operation, signature or documentation")
+    task.add_argument("--suggest", type=Path, metavar="FILE", help="find SDK functions named like free functions in a draft")
     parser.add_argument("--resource")
     parser.add_argument("--mode", choices=["in", "inout", "own"])
     parser.add_argument("--result")
@@ -362,14 +446,22 @@ def main():
     parser.add_argument("--allow", help="comma-separated effect budget, empty for no declared effects")
     parser.add_argument("--lock-level", type=int, help="maximum available ordered lock level, 0 to 65535")
     args = parser.parse_args()
+    if (args.find is not None or args.suggest) and not args.query:
+        parser.error("--find and --suggest require --query")
+    if args.compare_installed:
+        raise SystemExit(compare_installed(args.sources.resolve(strict=True), args.compare_installed))
     if args.lock_level is not None and not 0 <= args.lock_level <= 65535:
         parser.error("--lock-level must be in 0..65535")
     if args.query:
         if args.mode and not args.resource:
             parser.error("--mode requires --resource")
         allow = None if args.allow is None else {e.strip() for e in args.allow.split(",") if e.strip()}
+        draft = draft_functions(args.suggest.read_text()) if args.suggest else None
         for match in search(json.loads(args.query.read_text()), args.resource, args.mode, args.result, args.profile, allow, args.lock_level):
-            print(json.dumps(match, sort_keys=True))
+            if draft is not None and (match.get("owner") or match["name"] not in draft):
+                continue
+            if args.find is None or matches_task(match, args.find):
+                print(json.dumps(match, sort_keys=True))
         return
     compiler = args.derp.resolve(strict=True)
     std = (compiler.parents[1] / "std").resolve(strict=True)

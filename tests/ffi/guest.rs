@@ -99,7 +99,6 @@ pub extern "C" fn aluminos_aarch64_irq_dispatch() {
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    fn x86_outb(port: u16, value: u8);
     fn x86_qemu_poweroff() -> !;
 }
 
@@ -109,7 +108,7 @@ fn report(message: &[u8]) {
         #[cfg(target_arch = "aarch64")]
         unsafe { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte.into()) }
         #[cfg(target_arch = "x86_64")]
-        unsafe { x86_outb(0xe9, byte) }
+        unsafe { core::arch::asm!("out 0xe9, al", in("al") byte, options(nostack, preserves_flags)) }
     }
 }
 

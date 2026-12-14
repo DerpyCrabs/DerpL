@@ -66,7 +66,24 @@ function parseFrames(buf) {
 }
 
 const sampleUri = 'file:///tmp/vscode_sample.derp';
-const sampleText = 'pub fn compute_sum(a: u64, b: u64) -> u64 {\n    return a + b;\n}\npub fn caller() -> u64 {\n    return compute_sum(1u64, 2u64);\n}\n';
+const sampleText = 'pub fn compute_sum(a: u64, b: u64) -> u64 {\n    return a + b;\n}\npub fn caller() -> u64 {\n    return compute_sum(1u64, 2u64);\n}\n' + `struct Counter { v: u32 }
+impl Counter {
+    fn add(inout self, n: u32) { self.v += n; }
+    fn finish(own self) -> u32 { return self.v; }
+}
+fn consume() -> u32 {
+    var c = Counter { v: 0u32 };
+    c.add(1u32);
+    return (move c).finish();
+}
+`;
+function signatureAt(id, call) {
+    const lines = sampleText.split('\n');
+    const line = lines.findIndex(text => text.includes(call));
+    const character = lines[line].indexOf(call) + call.length;
+    return frame({ jsonrpc: '2.0', id, method: 'textDocument/signatureHelp',
+        params: { textDocument: { uri: sampleUri }, position: { line, character } } });
+}
 const input = Buffer.concat([
     frame({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { processId: process.pid, rootUri: null, capabilities: {} } }),
     frame({ jsonrpc: '2.0', method: 'initialized', params: {} }),
@@ -78,13 +95,15 @@ const input = Buffer.concat([
     frame({ jsonrpc: '2.0', id: 6, method: 'textDocument/completion', params: { textDocument: { uri: sampleUri }, position: { line: 4, character: 14 } } }),
     frame({ jsonrpc: '2.0', id: 7, method: 'textDocument/signatureHelp', params: { textDocument: { uri: sampleUri }, position: { line: 4, character: 26 } } }),
     frame({ jsonrpc: '2.0', id: 8, method: 'textDocument/formatting', params: { textDocument: { uri: sampleUri }, options: { tabSize: 4, insertSpaces: true } } }),
-    frame({ jsonrpc: '2.0', id: 9, method: 'shutdown', params: null }),
+    signatureAt(9, 'c.add('),
+    signatureAt(10, '(move c).finish('),
+    frame({ jsonrpc: '2.0', id: 11, method: 'shutdown', params: null }),
     frame({ jsonrpc: '2.0', method: 'exit', params: null }),
 ]);
 const res = cp.spawnSync(DERP, ['lsp'], { input });
 assert.equal(res.status, 0, `derp lsp exit 0 (stderr: ${res.stderr.toString()})`);
 const frames = parseFrames(res.stdout);
-assert.equal(frames.length, 10, `expected 10 frames, got ${frames.length}`);
+assert.equal(frames.length, 12, `expected 12 frames, got ${frames.length}`);
 assert.equal(frames[0].result.serverInfo.name, 'derp-lsp');
 assert.equal(frames[0].result.capabilities.documentSymbolProvider, true);
 assert.equal(frames[0].result.capabilities.referencesProvider, true);
@@ -98,5 +117,12 @@ assert.ok(Array.isArray(frames[5].result) && frames[5].result.length >= 2);
 assert.ok(Array.isArray(frames[6].result) && frames[6].result.some((c) => c.label === 'compute_sum'));
 assert.ok(frames[7].result && frames[7].result.signatures[0].label.includes('compute_sum'));
 assert.ok(Array.isArray(frames[8].result));
-assert.equal(frames[9].result, null);
+// The receiver mode belongs in the label, but self is never a call argument.
+assert.deepEqual(frames[9].result.signatures[0], {
+    label: 'fn add(inout self: Counter, n: u32) -> ()', parameters: [{ label: 'n: u32' }],
+});
+assert.deepEqual(frames[10].result.signatures[0], {
+    label: 'fn finish(own self: Counter) -> u32', parameters: [],
+});
+assert.equal(frames[11].result, null);
 console.log('[PASS] live derp lsp JSON-RPC roundtrip verified (initialize, diagnostics, hover, definition, documentSymbol, references, completion, signatureHelp, formatting, shutdown)');

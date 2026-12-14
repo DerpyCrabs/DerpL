@@ -1,9 +1,11 @@
 """Probe the published SDK index through the command an agent uses."""
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 home = Path(__file__).resolve().parents[1]
 index = Path(sys.argv[1])
@@ -23,6 +25,64 @@ def check_locations(value):
             check_locations(child)
 
 
+
+def executed_tests(logs):
+    jobs = {}
+    for line in (logs / "sdk.log").read_bytes().splitlines():
+        row = json.loads(line)
+        if row["kind"] == "job" and row["status"] == "pass" and row.get("tests"):
+            names = set(row["tests"])
+            if row["name"] in jobs or len(names) != len(row["tests"]) or "" in names:
+                raise ValueError(("invalid job or test names", row))
+            jobs[row["name"]] = names
+    tests = {}
+    for name in ("std_tests", "std_eco_tests"):
+        tests[f"tests/{name}.derp"] = jobs[f"std:{name} (asan)"]
+    for key, names in jobs.items():
+        if key.startswith("pass:"):
+            tests["tests/pass/" + key[5:]] = names
+        elif key.startswith("os:"):
+            tests["tests/os_examples/" + key[3:]] = names
+
+    def passed_suites(name):
+        lines = (logs / (name + ".log")).read_text().splitlines()
+        suites, names = [], set()
+        for line in lines:
+            if line.startswith("PASS "):
+                test = line.removeprefix("PASS ")
+                if not test or test in names:
+                    raise ValueError((name, "invalid or duplicate test", test))
+                names.add(test)
+            elif re.fullmatch(r"\d+ passed, \d+ failed", line):
+                if not names or line != f"{len(names)} passed, 0 failed":
+                    raise ValueError((name, "invalid test summary", names, line))
+                suites.append(names)
+                names = set()
+        if names or not suites:
+            raise ValueError((name, "missing test summary", names))
+        return suites
+
+    for package, contract in doc["packages"].items():
+        names, = passed_suites("installed-" + package)
+        if not names or names != jobs["lib:" + package]:
+            raise ValueError(f"{package}: installed tests differ from source")
+        tests[contract["test"]] = names
+    # The private server runs both the transaction fixture and the live
+    # package tests, each first under sanitizers and then under Miri.
+    transactions, interpreted, postgres, live = passed_suites("database")
+    if transactions != interpreted or postgres != live or live != jobs["lib:postgres"]:
+        raise ValueError("database: native, interpreted or SDK inventories differ")
+    tests["tests/database/transactions.derp"] = transactions
+    tests["examples/derp_media_server/media_tests.derp"], = passed_suites("media-example-tests")
+    return tests
+
+
+executed = executed_tests(Path(sys.argv[2])) if len(sys.argv) > 2 else None
+for module in doc["modules"].values():
+    for item in module["symbols"]:
+        roots = [(e["entry_file"], e["entry"]) for e in item["examples"] if e["test"]]
+        if not roots or (executed is not None and not any(name in executed.get(file, ()) for file, name in roots)):
+            raise ValueError((module["file"], item["line"], item["name"], "missing test root", roots))
 
 for module in doc["modules"].values():
     source = Path(module["file"])
@@ -52,7 +112,7 @@ assert any(e["operation"] == "binding" and e["matrix_check"] == "rune"
 for path, digest in doc["example_versions"].items():
     assert digest == "sha256:" + hashlib.sha256((home / path).read_bytes()).hexdigest()
 for group in doc["linkage"].values():
-    assert 0 < group["direct_test"] <= group["from_test"] <= group["linked"] <= group["total"]
+    assert 0 < group["direct_test"] <= group["from_test"] == group["linked"] == group["total"]
 
 
 def query(resource, result, profile="freestanding", allow="Alloc", mode="inout"):
@@ -109,3 +169,41 @@ assert locks(0, "OrderedMutex[u32, 0]") == {"with", "try_with"}
 assert not locks(5, "OrderedMutex[u32, RANK]")
 assert doc["specification"]["blocks"] > 0
 print("SDK resource, effect, ownership, result and profile queries passed")
+
+for phrase, expected in (("slice prefix", "slice_starts_with"), ("split once", "slice_split_once"),
+                         ("parse u64", "parse_u64")):
+    rows = subprocess.check_output([sys.executable, home / "tools/sdk_index.py", "--query", index,
+                                    "--profile", "no-alloc", "--find", phrase], timeout=15)
+    assert any(r["module"] == "std.core.text" and r["name"] == expected
+               for r in map(json.loads, rows.splitlines())), phrase
+
+with tempfile.TemporaryDirectory() as work:
+    draft = Path(work) / "draft.derp"
+    draft.write_text("""// fn parse_u64()
+/* /* nested */ fn slice_eq() */
+impl Item { fn slice_ends_with(self) {} }
+fn local() { let s = "fn slice_split_once("; }
+pub fn slice_starts_with(""")
+    rows = subprocess.check_output([sys.executable, home / "tools/sdk_index.py", "--query", index,
+                                    "--profile", "no-alloc", "--suggest", draft], timeout=15)
+    assert [(r["module"], r["name"]) for r in map(json.loads, rows.splitlines())] == [
+        ("std.core.text", "slice_starts_with")]
+
+    libs = Path(work) / "libs"
+    packages = Path(work) / "packages"
+    for name in ("app", "dep"):
+        local = libs / name
+        local.mkdir(parents=True)
+        manifest = f'[package]\nname = "{name}"\nversion = "1.0.0"\n'
+        (local / "derp.toml").write_text(manifest)
+    (libs / "app/main.derp").write_text("fn local() {}")
+    installed = packages / "app/1.0.0"
+    installed.mkdir(parents=True)
+    (installed / "derp.toml").write_text((libs / "dep/derp.toml").read_text())
+    (installed / "main.derp").write_text("fn stale() {}")
+    (installed / "orphan.derp").touch()
+    check = subprocess.run([sys.executable, home / "tools/sdk_index.py", "--sources", work,
+                            "--compare-installed", packages], capture_output=True, timeout=15)
+    assert check.returncode == 1, check
+    assert {r["package"]: r["differences"] for r in map(json.loads, check.stdout.splitlines())} == {
+        "app": ["derp.toml", "main.derp", "orphan.derp"], "dep": ["missing package"]}

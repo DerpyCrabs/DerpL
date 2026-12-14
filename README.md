@@ -2,7 +2,7 @@
 
 **DerpL** is a self-hosted, zero-GC systems programming language targeting ISO C23 for OS kernels, drivers, native desktop apps, and Linux servers.
 
-It is designed around **explicit local reasoning**: mutations (`inout`), ownership transfers (`move`), early exits (`try`), cleanup (`defer` / `errdefer`), and unsafe privilege boundaries (`trust(...)`) are always visible at the call site. There is no garbage collector, no implicit `Drop`, no exceptions or unwinding, no `'a` lifetime annotations, and no trait solver.
+DerpL makes ownership transfers (`move`), propagation (`try`), cleanup (`defer` and `errdefer`) and unsafe operations (`trust`) explicit. A mutable argument uses `inout`. For a method, the receiver mode is declared on `self`. A shared receiver can still update synchronized state through atomics or locks. The language uses static ownership checks and has no garbage collector, exceptions, stack unwinding, lifetime parameters or trait solver.
 
 ---
 
@@ -10,7 +10,7 @@ It is designed around **explicit local reasoning**: mutations (`inout`), ownersh
 
 ### Linear Ownership & Explicit Cleanup
 
-Resources declared as `linear struct` must be consumed exactly once on every control-flow path (or opt into deterministic scope-exit cleanup via `@auto_dispose`). `defer` runs on every block exit; `errdefer` runs only on error exits (`try` / `return Err(...)`) and is **statically disarmed** as soon as its guarded value is moved. Owned heap trait objects `Box[dyn Interface]` can be stored in structs and `LinearVec`.
+Resources declared as `linear struct` must be consumed exactly once on every control-flow path (or opt into deterministic scope-exit cleanup via `@auto_dispose`, including for owned arguments and moved captures). `defer` runs on every block exit. Active `errdefer` handlers run on `Err` and `None` exits, including forwarded calls and `try` propagation. Moving a guarded owner statically disarms its cleanup. Owned heap trait objects `Box[dyn Interface]` can be stored in structs and `LinearVec`.
 
 ```derp
 linear struct Buffer {
@@ -34,7 +34,7 @@ fn load_config(path: Slice[u8]) -> Result[Buffer, IoErr] can(Alloc, Block) {
 
 ### Second-Class Lexical Borrows (No `'a` Lifetimes)
 
-Borrowed views — `Slice[T]`, `MutSlice[T]`, `dyn Interface`, and `@scoped_guard` lock/transaction guards — are second-class values tied to lexical scopes. They cannot escape a function or be stored in structs or heap containers, eliminating lifetime parameters while preventing dangling references and aliased mutation statically.
+A function can return a borrowed slice when its origin is unambiguous. A record marked `@view` can group borrowed fields for the lifetime of the borrow. Exclusive views also require disjoint access. Ordinary stored records and heap containers cannot retain local borrows. Guards marked `@scoped_guard` stay in their scope. See [the view rules](SPEC.md#33-second-class-lexical-borrows--aliasing-rules).
 
 ### Static Capabilities & Contextual Effects
 
@@ -100,7 +100,7 @@ fn zero_page(out dst: Page) {
 
 ### Formal Verification (Z3) & MIRI
 
-Functions can attach `requires`, `ensures`, `invariant`, and `decreases` clauses verified automatically by Z3 via `bin/derp verify`, with `--verify-elide-checks` to strip proven-safe bounds and overflow checks. `bin/derp miri` interprets MIR directly to catch undefined behavior, aliasing violations, and leaks deterministically.
+Functions can attach `requires`, `ensures`, `invariant`, and `decreases` clauses verified automatically by Z3 via `bin/derp verify`, with `--verify-elide-checks` to strip proven-safe bounds and overflow checks. `bin/derp miri` interprets MIR directly to catch undefined behavior, aliasing violations, data races and leaks. [Hosted execution](SPEC.md#63-miri-execution) can perform real I/O and call native libraries. Only run trusted programs.
 
 ```derp
 pub fn gauss_sum(n: u32) -> u32
@@ -171,10 +171,14 @@ bin/derp fmt    --write path/to/dir
 ### Tooling & Machine-Readable Output
 
 - Every core command (`check`, `test`, `verify`, `miri`, `fix`) supports `--json` for editors and coding agents.
+- `derp miri --test` uses the manifest's test entry for a package directory or a `derp.toml` path. Add `--list --json` to enumerate tests. Both `test` and `miri --test` reject empty selections during execution.
+- `derp-test` requires a nonempty selection for execution. Negative fixtures declare each required diagnostic in a comma-separated `// expect-error: DL2001@2:0, DL2006@3:0` header. The runner checks distinct matches independent of emission order. Duplicate test names and incomplete reports fail the run.
 - `bin/derp inspect <file> --state --line L --column C` reports live bindings, pending linear obligations, and active loans even on files that do not yet compile.
 - `bin/derp fix` applies verified machine fixes (with cascading multi-pass convergence); `bin/derp lsp` starts the built-in language server (diagnostics, hover, definition, references, completion, signature help, document symbols, code actions, formatting).
 - Workspaces (`[workspace]` in `derp.toml`), incremental modular builds (`--modular`), and offline lockfiles (`--write-lock` / `--locked`) are built into `bin/derp`.
-- For full standalone SDK verification (all packages, QEMU freestanding guests, Rune, FFI, CLI/LSP contracts), run `python3 tests/matrix.py --sdk-only`.
+- The `bin/derp-test --miri` profile runs a quick selection and all interpreter failure fixtures. For full standalone SDK verification (all packages, QEMU freestanding guests, Rune, FFI, CLI/LSP contracts), run `python3 tests/matrix.py --sdk-only`. Run `python3 tests/matrix.py` to include pinned sibling projects and their integration checks.
+- The [execution check](tests/interpreted.py) compares declarations, native results and Miri executions for every positive SDK suite, including libraries, examples and OS tests. It also runs tests in the compiler, standalone examples, reference solutions and generated bindings. The binding clients check layouts and callbacks under Miri and sanitizers. Their native executables also link the actual C fixtures. Expected Miri diagnostics are counted separately. The matrix checks the Vulkan ABI table against the installed LP64 headers and registry. It starts a private PipeWire server and uses a private D-Bus session for RPC tests. For standalone PipeWire tests, provide a running server. [Generated contracts](tests/language_contracts.py) exercise equivalent programs with sanitizers, optimization and Miri, as well as negative diagnostics and allocation failure.
+- Each public SDK declaration needs a checked reference from an executed test root. This includes statically referenced callbacks. The SDK index does not measure branch coverage.
 
 ---
 

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -23,6 +24,141 @@ def check(*args, ok=True):
     diagnostics = [json.loads(line) for line in result.stdout.splitlines()]
     assert all(d["schema"] == 1 and d["code"].startswith("DL") for d in diagnostics)
     return diagnostics, result.stderr
+
+
+# Miri must load the test entry even when invoked via a package directory.
+package = root / "libs/compress"
+def listed_tests(entry):
+    output = subprocess.check_output([derp, "miri", "--test", "--list", "--json", entry], timeout=15)
+    return [json.loads(line)["name"] for line in output.splitlines()]
+
+
+expected_tests = listed_tests(package / "compress_tests.derp")
+assert expected_tests and listed_tests(package) == listed_tests(package / "derp.toml") == expected_tests
+
+
+# Listing may be empty, executing an empty selection must fail.
+for command in (["test"], ["miri", "--test"]):
+    argv = [derp, *command, "--json", "--filter", "no_such_case", root / "tests/pass/miri_slot_reuse.derp"]
+    result = subprocess.run(argv, capture_output=True, timeout=15)
+    assert result.returncode == 1 and b"no tests selected" in result.stderr, result
+    assert json.loads(result.stdout) == dict(schema=1, kind="summary", passed=0, failed=0)
+    assert not subprocess.check_output([*argv, "--list"], timeout=15).strip()
+
+
+# Static ordering failures must be rejected before the interpreter starts.
+bad_order = root / "tests/fail/soundness_atomic_invalid_order.derp"
+result = subprocess.run([derp, "miri", "--json", bad_order], capture_output=True, timeout=10)
+assert result.returncode == 1
+diagnostic, = map(json.loads, result.stdout.splitlines())
+assert diagnostic["code"] == "DL2002" and "atomic load requires Relaxed, Acquire or SeqCst" in diagnostic["message"]
+
+
+# An unsupported operation must identify the symbol or instruction and fail
+# the run. A compiler diagnostic or guest exit code cannot stand in for it.
+with tempfile.TemporaryDirectory() as work:
+    probe = Path(work) / "unsupported.derp"
+    for program, operation in (
+        ('@extern("C") fn unmodeled_call() -> i32; fn main() -> i32 can(Ffi) { return unmodeled_call(); }',
+         "extern unmodeled_call"),
+        ('@extern("C") static unmodeled_data: i32; fn main() -> i32 can(Ffi) { return unmodeled_data; }',
+         "extern static unmodeled_data"),
+        ('fn main() -> i32 can(Asm) { asm("unmodeled_opcode"); return 0i32; }', "assembly unmodeled_opcode"),
+    ):
+        probe.write_text(program + "\n")
+        result = subprocess.run([derp, "miri", "--json", probe], capture_output=True, timeout=10)
+        assert result.returncode == 1, result
+        failure, totals = map(json.loads, result.stdout.splitlines())
+        assert (failure["kind"], failure["name"], failure["status"]) == ("miri", "main", "fail")
+        assert failure["error"].splitlines()[0] == "miri: unsupported " + operation
+        assert totals == dict(schema=1, kind="summary", passed=0, failed=1)
+
+
+# Native signed arithmetic wraps. The corresponding interpreter trap is
+# checked independently in tests/miri_fail/signed_negation.derp.
+with tempfile.TemporaryDirectory() as work:
+    probe = Path(work) / "negation.derp"
+    probe.write_text("@test fn negation() { let m = i64.MIN; assert(-m == i64.MIN); }\n")
+    for mode in ("--release", "--sanitize"):
+        subprocess.run([derp, "test", mode, probe], check=True, timeout=30)
+
+
+# Each trap is a separate program so the parent process can compare the
+# native terminating signal with the interpreter diagnostic for the same MIR.
+with tempfile.TemporaryDirectory() as work:
+    source = (root / "tests/ffi/arithmetic_traps.derp").read_text()
+    probe = Path(work) / "arithmetic.derp"
+    binary = Path(work) / "arithmetic"
+    errors = ["division by zero"] + ["signed division overflow"] * 2 + ["shift count out of range"] * 3
+    for case, reason in enumerate(errors, 1):
+        probe.write_text(source + f"fn main() -> i32 {{ return trigger_trap_case({case}u32) as i32; }}\n")
+        result = subprocess.run([derp, "miri", probe], capture_output=True, timeout=10)
+        assert result.returncode == 1 and result.stderr.splitlines()[0] == f"MIRI-UB: {reason}".encode(), result
+        for mode in ("--release", "--sanitize"):
+            subprocess.run([derp, "build", mode, probe, "-o", binary], check=True, timeout=30)
+            result = subprocess.run([binary], capture_output=True, timeout=5)
+            assert result.returncode == -signal.SIGABRT and b"derplang trap:" in result.stderr, result
+            assert b"runtime error:" not in result.stderr and b"Sanitizer" not in result.stderr, result
+
+
+# Stop before signature checking or MIR can emit errors for incomplete instances.
+for case, line, chain in (("generic_instantiation_runaway", 10, [10, 15]),
+                          ("comptime_type_recursion_runaway", 139, [149, 142, 400])):
+    issue, = check(root / f"tests/fail/{case}.derp", ok=False)[0]
+    assert issue["code"] == "DL2008" and issue["line"] == line, issue
+    assert "limit exceeded" in issue["message"], issue
+    assert [r["line"] for r in issue["related"] if r["role"] == "instantiation"] == chain, issue
+
+
+# Every distinct source use survives even when multiple MIR reads project
+# back to one source match or two calls share a line.
+uninitialized, = check(root / "tests/fail/uninitialized_match.derp", ok=False)[0]
+assert (uninitialized["code"], uninitialized["line"], uninitialized["column"]) == ("DL3001", 4, 5)
+discarded, _ = check(root / "tests/fail/discard_tail.derp", ok=False)
+assert [(d["code"], d["line"], d["column"]) for d in discarded] == [
+    ("DL2011", 3, 13), ("DL2011", 4, 29), ("DL2011", 5, 24), ("DL2011", 6, 45), ("DL2011", 6, 59)]
+
+
+# Machine diagnostics must round-trip arbitrary Linux paths, even in replay argv.
+with tempfile.TemporaryDirectory() as work:
+    name = os.fsencode(work) + b"/bytes-\xff.derp"
+    with open(name, "wb") as stream:
+        stream.write(b"fn read() -> u32 {}\n")
+    (diag,), _ = check(name, ok=False)
+    assert diag["code"] == "DL2003"
+    assert bytes.fromhex(diag["file"]["hex"]) == name
+    assert "\ufffd" in diag["file"]["display"]
+    assert diag["recheck"][-1] == diag["file"]
+    replay = [bytes.fromhex(a["hex"]) if isinstance(a, dict) else a for a in diag["recheck"]]
+    result = subprocess.run(replay, capture_output=True, timeout=15)
+    assert result.returncode == 1 and json.loads(result.stdout) == diag
+    with open(name, "wb") as stream:
+        stream.write(b"fn main(x: u32) -> u32 { return x; }\n")
+    inspected = subprocess.check_output([derp, "inspect", name, "--line", "1", "--column", "5"])
+    assert json.loads(inspected)["file"] == diag["file"]
+
+# Use a private directory so the alias checks also exercise real hard links.
+with tempfile.TemporaryDirectory() as work:
+    folder = Path(work)
+    source = folder / "source"
+    source.write_bytes(b"sample")
+    (folder / "symbolic").symlink_to(source)
+    os.link(source, folder / "hard")
+    (folder / "longer").write_bytes(b"more than six bytes")
+    program = folder / "copy.derp"
+    program.write_text('''import std.linux.fs.{copy_file};
+import std.linux.posix.{EINVAL};
+@test
+fn copies() can(Alloc, Ffi, Block, Panic) {
+    assert(copy_file("source", "source") == Err(EINVAL));
+    assert(copy_file("source", "symbolic") == Err(EINVAL));
+    assert(copy_file("source", "hard") == Err(EINVAL));
+    assert(copy_file("source", "longer") == Ok(6u64));
+    assert(copy_file("source", "new") == Ok(6u64));
+}
+''')
+    subprocess.run([derp, "test", "--sanitize", program], check=True, cwd=folder, timeout=30)
+    assert all((folder / f).read_bytes() == b"sample" for f in ("source", "symbolic", "hard", "longer", "new"))
 
 
 def lsp_replies(main, source, *requests):
@@ -314,6 +450,13 @@ fn stack_probe(i: usize, n: u64) -> u64 can(Asm) {
             assert [(r["role"], r["line"]) for r in proof["related"]] == [("declaration", line)], proof
     discard = check(root / "tests/fail/result_discard.derp", ok=False)[0][0]
     assert discard["code"] == "DL2011" and discard["end_column"] - discard["column"] == 3, discard
+    tails = check(root / "tests/fail/discard_tail.derp", ok=False)[0]
+    assert [(d["code"], d["line"]) for d in tails] == [
+        ("DL2011", 3), ("DL2011", 4), ("DL2011", 5), ("DL2011", 6), ("DL2011", 6)], tails
+    assert all("try expr" not in d["suggestions"] and not d.get("edits") for d in tails)
+    missing = check(root / "tests/fail/missing_return.derp", ok=False)[0]
+    assert [(d["code"], d["line"]) for d in missing] == [
+        ("DL2003", 2), ("DL2003", 5), ("DL2003", 6)], missing
     info = subprocess.check_output([derp, "inspect", root / "tests/pass/lex_propagation.derp",
                                     "--line", "3", "--column", "5"])
     assert json.loads(info)["signature"] == "fn propagate(inout cleanup: u32) -> Result[u64, Fault]"
@@ -346,7 +489,9 @@ fn stack_probe(i: usize, n: u64) -> u64 can(Asm) {
     def register_get(path):
         item, = (r for r in public(path) if r.get("owner") == "StridedRegArray" and r["name"] == "get")
         use, = item["member_uses"]
-        assert use == dict(parameter="Reg", member="bind", static=True, arguments=1, line=48), item
+        row, = (i for i, line in enumerate(Path(item["file"]).read_text().splitlines(), 1)
+                if "return Reg.bind(part)" in line)
+        assert use == dict(parameter="Reg", member="bind", static=True, arguments=1, line=row), item
         return item
 
     decl = register_get(root / "std/kernel/mmio.derp")
@@ -925,12 +1070,12 @@ with tempfile.TemporaryDirectory() as work:
     # Inject a real allocation failure at the StrBuf write, outside the compiler.
     source.write_text("""import std.core.storage.{MemErr};
 import std.alloc.str.{StrBuf};
-import std.protocol.url.{percent_decode};
+import std.codec.url.{percent_decode, PercentMode, PercentError};
 pub fn main() -> i32 can(Alloc) {
     var out = StrBuf.new();
     defer (move out).dispose();
-    return match percent_decode("%41", inout out) {
-        Err(MemErr.OutOfMemory) => 0i32,
+    return match percent_decode("%41", PercentMode.Literal, inout out) {
+        Err(PercentError.Storage(MemErr.OutOfMemory)) => 0i32,
         _ => 1i32,
     };
 }
@@ -941,6 +1086,61 @@ pub fn main() -> i32 can(Alloc) {
     subprocess.run(["clang", "-Wl,--wrap=realloc", obj, "-x", "c", "-", "-lm", "-o", exe],
                    input=b"#include <stddef.h>\nvoid *__wrap_realloc(void *ptr, size_t n) { return NULL; }\n",
                    check=True, timeout=15)
+    subprocess.run([exe], check=True, timeout=5)
+
+    # A failed table append must stop before an invalid index can be used.
+    # Wrap abort to distinguish this path from a crash without writing a core.
+    source.write_text("""import frontend.ast.{require_storage};
+import std.alloc.vec.{Vec};
+pub fn main() -> i32 can(Alloc) {
+    var globals = Vec::[u64].new();
+    defer (move globals).dispose();
+    require_storage(globals.push(0u64));
+    return 0i32;
+}
+""")
+    subprocess.run([derp, "build", "--obj", source, "-I", root / "compiler", "-o", obj],
+                   check=True, timeout=30)
+    subprocess.run(["clang", "-Wl,--wrap=realloc,--wrap=abort", obj, "-x", "c", "-", "-lm", "-o", exe],
+                   input=b"""#include <stdlib.h>
+void *__wrap_realloc(void *ptr, size_t n) { return NULL; }
+void __wrap_abort(void) { _Exit(77); }
+""", check=True, timeout=15)
+    failure = subprocess.run([exe], capture_output=True, timeout=5)
+    assert failure.returncode == 77 and b"error[DL1005]" in failure.stderr, failure
+
+    # A partial traversal can fail independently of closing its directory.
+    source.write_text("""import std.linux.fs.{read_dir};
+pub fn main() -> i32 can(Alloc, Ffi, Block, Panic) {
+    var dir = match read_dir(".") { Ok(d) => move d, Err(_) => panic("open") };
+    var seen = 0usize;
+    let iter = dir.for_each(|_name| { seen = seen + 1usize; });
+    let closed = (move dir).close();
+    assert_eq(seen, 1usize);
+    assert(iter == Err(5i32));
+    assert(closed == Err(9i32));
+    return 0i32;
+}
+""")
+    subprocess.run([derp, "build", "--obj", source, "-o", obj], check=True, timeout=30)
+    subprocess.run(["clang", "-Wl,--wrap=readdir,--wrap=closedir", obj, "-x", "c", "-", "-lm", "-o", exe],
+                   input=b"""#include <dirent.h>
+#include <stddef.h>
+#include <errno.h>
+struct dirent *__wrap_readdir(DIR *dir) {
+    static struct dirent first = {.d_name = "entry"};
+    static int calls;
+    if (!calls++) return &first;
+    errno = EIO;
+    return NULL;
+}
+int __real_closedir(DIR *);
+int __wrap_closedir(DIR *dir) {
+    if (__real_closedir(dir)) return -1;
+    errno = EBADF;
+    return -1;
+}
+""", check=True, timeout=15)
     subprocess.run([exe], check=True, timeout=5)
 
 # A transaction borrows its connection through the final call, including Result extraction.

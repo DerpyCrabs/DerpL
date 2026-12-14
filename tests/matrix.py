@@ -1,5 +1,6 @@
 """Reproduce the release checks against pinned sibling projects and reference binaries."""
 import argparse
+from contextlib import contextmanager
 from graphlib import TopologicalSorter
 import hashlib
 import json
@@ -10,6 +11,34 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+
+@contextmanager
+def pipewire_session(env):
+    # No access to the user's mixer. Both native and interpreted tests must
+    # actually connect, receive registry events and negotiate stream formats.
+    with tempfile.TemporaryDirectory(prefix="derpl-pw-") as directory:
+        local = dict(env, PIPEWIRE_RUNTIME_DIR=directory)
+        local.pop("PIPEWIRE_REMOTE", None)
+        with sp.Popen(["pipewire"], env=local, stdout=sp.DEVNULL) as daemon:
+            try:
+                for _ in range(200):
+                    if daemon.poll() is not None:
+                        raise RuntimeError("private PipeWire daemon exited")
+                    if (Path(directory) / "pipewire-0").is_socket():
+                        break
+                    time.sleep(.025)
+                else:
+                    raise RuntimeError("private PipeWire socket did not appear")
+                yield local
+                if daemon.poll() is not None:
+                    raise RuntimeError("private PipeWire daemon stopped during tests")
+            finally:
+                daemon.terminate()
+                try:
+                    daemon.wait(timeout=5)
+                except sp.TimeoutExpired:
+                    daemon.kill()
+
 
 root = Path(__file__).resolve().parents[1]
 projects = root.parent
@@ -31,14 +60,19 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def tree(path):
+def source_dirs(path):
     if not path.is_dir():
         raise FileNotFoundError(path)
-    entries = {}
     for here, dirs, files in os.walk(path, onerror=raise_error):
         dirs[:] = [d for d in dirs if d not in (".git", "build", "target", "__pycache__", "node_modules")]
+        yield Path(here), files
+
+
+def tree(path):
+    entries = {}
+    for here, files in source_dirs(path):
         for name in files:
-            file = Path(here) / name
+            file = here / name
             if file.suffix in {".derp", ".toml", ".rs", ".sh", ".py", ".S", ".ld", ".mjs", ".c", ".h", ".xml"}:
                 entries[file.relative_to(path).as_posix()] = digest(file)
     if not entries:
@@ -115,12 +149,12 @@ def run():
                 env["PATH"] = str(qemu / "bin") + os.pathsep + env["PATH"]
                 env["QEMU_MODULE_DIR"] = str(qemu / "lib/qemu")
 
-            def check(name, *command):
+            def check(name, *command, environment=env):
                 log = out / (name + ".log")
                 print(f"[matrix] {name}", flush=True)
                 start = time.monotonic()
                 with log.open("wb") as stream:
-                    code = sp.run(command, env=env, stdout=stream, stderr=sp.STDOUT).returncode
+                    code = sp.run(command, env=environment, stdout=stream, stderr=sp.STDOUT).returncode
                 results[name] = dict(exit=code, seconds=round(time.monotonic() - start, 3), log=log.name)
                 write_json(dest, report)
                 if code:
@@ -129,6 +163,7 @@ def run():
 
             check("bootstrap", "bash", stage / "compiler/build.sh")
             report["compiler"] = digest(compiler)
+            check("vulkan-layout", py, stage / "tools/vulkan_layout.py", "--check")
             check("rune-assets", py, "libs/rune/pack_assets.py", "--check")
             golden = root / "tests/rune/golden/26974aa"
             assets = root / "libs/rune"
@@ -139,8 +174,12 @@ def run():
                          ("shaders/quad.vert", "shaders/quad.frag", "shader_data.derp")},
                 fonts=json.loads((golden / "manifest.json").read_bytes())["fonts"],
                 font_data=digest(assets / "font_data.derp"))
-            check("sdk", stage / "bin/derp-test", "--all", "--derp", compiler, "--std-dir", stage / "std")
-            check("http-miri", compiler, "miri", "--test", "tests/pass/http_stream.derp")
+            with pipewire_session(env) as private:
+                check("sdk", stage / "bin/derp-test", "--all", "--json", "--derp", compiler,
+                      "--std-dir", stage / "std", environment=private)
+                check("interpreted", py, "tests/interpreted.py", compiler, out / "sdk.log", environment=private)
+            report["execution"] = json.loads((out / "interpreted.log").read_bytes())
+            check("language-contracts", py, "tests/language_contracts.py", compiler)
             check("verified-theorems", compiler, "verify", "examples/verified_theorems.derp")
             for manifest in sorted((root / "examples").glob("*/derp.toml")):
                 check("example-" + manifest.parent.name, compiler, "check", manifest)
@@ -155,7 +194,6 @@ def run():
             if not any(row.startswith("[") and json.loads(row) == json.loads(sample.read_text())["drivers"] for row in observed):
                 raise ValueError("JSON CLI output differs from fixture")
             check("sdk-index", py, stage / "tools/sdk_index.py", "--derp", compiler, "--sources", root, "-o", out / "sdk-index.json")
-            check("sdk-query", py, "tests/sdk_query.py", out / "sdk-index.json")
             for suite in ("cli_contract", "check_incremental", "check_locked"):
                 check(suite, py, f"tests/{suite}.py", compiler)
             check("autonomy", py, stage / "tools/autonomy.py", "--derp", compiler, "--sources", root,
@@ -183,12 +221,39 @@ def run():
                 check("package-" + lib, compiler, "pkg", "install", root / "libs" / lib)
                 manifest = stage / "packages" / lib / package["version"] / "derp.toml"
                 check("lock-" + lib, compiler, "check", manifest, "--write-lock")
-                check("installed-" + lib, compiler, "test", manifest, "--locked", "--sanitize")
+                command = ("installed-" + lib, compiler, "test", manifest, "--locked", "--sanitize")
+                if lib == "pipewire":
+                    with pipewire_session(env) as private:
+                        check(*command, environment=private)
+                else:
+                    check(*command)
                 report["packages"][lib] = dict(version=package["version"],
                     level=package["level"], profile=package["profile"], lock=digest(manifest.with_name("derp.lock")))
+            check("package-sources", py, stage / "tools/sdk_index.py", "--sources", root,
+                  "--compare-installed", stage / "packages")
+            check("sdk-query", py, "tests/sdk_query.py", out / "sdk-index.json", out)
             if args.sdk_only:
                 check("rune", py, "tests/rune/check.py")
             else:
+                # A manifest entry and its test harness can load definitions
+                # in different orders. Check both even for host-only tools.
+                report["manifests"] = {}
+                for project in (os_port, eco, llm, fuzz):
+                    entries = sorted(folder / "derp.toml" for folder, files in source_dirs(project)
+                                     if "derp.toml" in files)
+                    if not entries:
+                        raise ValueError(f"No manifests under {project}")
+                    for manifest in entries:
+                        name = manifest.relative_to(projects).as_posix()
+                        flags = []
+                        if manifest == os_port / "kernel/sasos/derp.toml":
+                            flags = ["--target", "x86_64-unknown-none"]
+                        elif manifest == media / "derp.toml":
+                            flags = ["--locked", "-march=native"]
+                        elif manifest == llm / "derp.toml":
+                            flags = ["--locked"]
+                        check("consumer-" + name.replace("/", "-"), compiler, "check", manifest, *flags)
+                        report["manifests"][name] = flags
                 check("os", "bash", os_port / "scripts/verify_all.sh")
                 frames = {}
                 for row in (out / "os.log").read_text().splitlines():
@@ -201,13 +266,15 @@ def run():
                 report["proofs"] = json.loads((os_port / "build/proofs.json").read_text())["summary"]
                 report["images"] = json.loads((os_port / "build/image-check.json").read_text())
                 check("ecosystem", "bash", eco / "scripts/test.sh")
-                check("media-lock", compiler, "check", media / "derp.toml", "--locked", "-march=native")
                 check("desktop-build", "bash", eco / "scripts/build.sh")
                 check("session", stage / "apps/derpecosystem-session", "--self-test")
                 check("desktop-live", py, "tests/desktop/check.py", stage / "apps/derpecosystem-session")
                 check("media-http", py, media / "http_test.py", stage / "apps/derp-media-server", media_ref)
                 check("media-paths", py, media / "path_parity.py")
                 check("gateway", compiler, "build", llm / "derp.toml", "--locked", "--release", "-o", stage / "gateway")
+                for suite, module in (("views", "views"), ("buffers", "gateway"),
+                                      ("schema", "schema_test"), ("effects", "events_test")):
+                    check("gateway-" + suite, compiler, "test", llm / f"{module}.derp", "--sanitize")
                 check("gateway-parity", py, llm / "tests/parity.py", stage / "gateway", llm_ref)
                 check("gateway-events", "bash", llm / "tests/events.sh")
                 check("gateway-service", py, llm / "tests/service.py", stage / "gateway")

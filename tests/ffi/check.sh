@@ -42,6 +42,12 @@ rustc --edition 2024 -D warnings tests/ffi/callback_consumer.rs --extern "contra
     -C relocation-model=static -C link-arg="$out/trap.o" -C link-arg="$out/contracts-x86_64.o" -o "$out/callback"
 "$out/callback"
 
+# Exercise publication through the exported C ABI on real pthreads.
+"$derp" build tests/fixtures/codegen/threads/once.derp --obj --sanitize -o "$out/once.o"
+clang -std=c23 -D_POSIX_C_SOURCE=200809L -Wall -Werror -fsanitize=address,undefined -pthread \
+    tests/fixtures/codegen/threads/check.c "$out/once.o" -o "$out/once"
+ASAN_OPTIONS=detect_leaks=1 timeout 15 "$out/once"
+
 "$derp" build tests/ffi/thread_failure.derp --obj --sanitize -o "$out/thread_failure.o"
 clang -std=c23 -Wall -Werror -fsanitize=address,undefined -pthread tests/ffi/thread_failure.c "$out/thread_failure.o" \
     -Wl,--wrap=realloc,--wrap=pthread_mutex_init,--wrap=pthread_cond_init,--wrap=pthread_create -o "$out/thread_failure"

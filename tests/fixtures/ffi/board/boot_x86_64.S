@@ -126,53 +126,9 @@ _start64:
     jmp x86_qemu_poweroff
 
 /* =========================================================================
- * x86_64 Port I/O & QEMU Poweroff Helpers
+ * x86_64 QEMU Poweroff
  * ========================================================================= */
 .section .text, "ax"
-
-/* void x86_outb(u16 port, u8 val) */
-.global x86_outb
-.type x86_outb, @function
-x86_outb:
-    movl %edi, %edx
-    movl %esi, %eax
-    outb %al, %dx
-    ret
-
-/* u8 x86_inb(u16 port) */
-.global x86_inb
-.type x86_inb, @function
-x86_inb:
-    movl %edi, %edx
-    xorl %eax, %eax
-    inb  %dx, %al
-    ret
-
-/* void x86_outw(u16 port, u16 val) */
-.global x86_outw
-.type x86_outw, @function
-x86_outw:
-    movl %edi, %edx
-    movl %esi, %eax
-    outw %ax, %dx
-    ret
-
-/* void x86_outl(u16 port, u32 val) */
-.global x86_outl
-.type x86_outl, @function
-x86_outl:
-    movl %edi, %edx
-    movl %esi, %eax
-    outl %eax, %dx
-    ret
-
-/* u32 x86_inl(u16 port) */
-.global x86_inl
-.type x86_inl, @function
-x86_inl:
-    movl %edi, %edx
-    inl  %dx, %eax
-    ret
 
 /* void x86_qemu_poweroff(void) */
 .global x86_qemu_poweroff
