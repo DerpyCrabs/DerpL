@@ -478,6 +478,8 @@ Epoll registration, modification and deletion take borrowed descriptors. Keep th
 
 `std.core.net.SocketAddr` has an IPv4 or IPv6 address and a host-order port. IP octets use network order. IPv6 scope IDs use host order. `IpAddr.parse` accepts numeric literals without brackets or zone suffix. `std.linux.net` reuses `std.core.net.{IpAddr, SocketAddr}` directly across `TcpListener.bind`, `TcpStream.connect`, and `UdpSocket.bind`. TCP listener reuse is explicit. `Reuse.Port` requires SO_REUSEPORT to succeed. Hostname resolution through `bind_host` or `connect_host` may block. Embedded NUL is invalid.
 
+`UnixStream.set_nonblocking(enabled)` and `TcpStream.set_nonblocking(enabled)` borrow the stream to toggle `O_NONBLOCK`. Both require `Ffi` and report `NetErr.IoFailed` on failure. `UnixStream.into_fd()` and `TcpStream.into_fd()` consume the stream and return its original `OwnedFd` without closing or duplicating it. The descriptor retains its blocking mode.
+
 UDP is nonblocking. Each successful `send_to` submits one complete datagram. `recv_from` consumes one datagram and returns its peer, original length and copied length even for a zero-byte destination. Zero-length datagrams are data. A short buffer discards the suffix. Wait for readiness through a borrowed descriptor and the shared selector. `UnixStream` additionally supports `send_fd`/`recv_fd`/`try_recv_fd` (`SCM_RIGHTS`) and `peer_cred()` (`SO_PEERCRED`), `UnixDatagram` provides Unix-domain datagrams, and `TcpStream` supports `peer_addr()` and socket options.
 
 ### Time, events and processes
