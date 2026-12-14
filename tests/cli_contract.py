@@ -57,7 +57,7 @@ def schedule(entry, seed, error=None, test=False):
     assert row["kind"] == "miri" and row["status"] == ("fail" if error else "pass"), row
     if error:
         assert row["error"].splitlines()[0] == error, row
-        assert f"miri: --schedule-seed {seed}" in row["error"].splitlines(), row
+        assert row["error"].splitlines().count(f"miri: --schedule-seed {seed}") == 1, row
     else:
         assert row["error"] == "", row
     assert totals == dict(schema=1, kind="summary", passed=int(not error), failed=int(bool(error)))
@@ -68,6 +68,15 @@ lock_order = "tests/fixtures/threads/lock_order.derp"
 deadlock = "MIRI-UB: deadlock, no runnable threads"
 schedule(lock_order, 0)
 assert schedule(lock_order, 1, deadlock) == schedule(lock_order, 1, deadlock)
+schedule("tests/miri_fail/memory_leak.derp", 11, "MIRI-UB: memory leak")
+leak = subprocess.run([derp, "miri", "--schedule-seed", "12", root / "tests/miri_fail/foreign_resource_leak.derp"],
+                      capture_output=True, timeout=15)
+assert leak.returncode == 1 and leak.stderr.splitlines() == [
+    b"MIRI-UB: foreign resource leak", b"miri: --schedule-seed 12"], leak
+with tempfile.TemporaryDirectory() as directory:
+    entry = Path(directory) / "failure.derp"
+    entry.write_text("fn main() -> i32 { return 1; }\n")
+    schedule(entry, 13, "exit code 1")
 for seed in (0, 1, 2, 3, 2**64 - 1):
     schedule("tests/pass/miri_publication.derp", seed, test=True)
     schedule("tests/miri_fail/relaxed_publication.derp", seed,
