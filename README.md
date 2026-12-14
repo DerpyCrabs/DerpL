@@ -129,7 +129,7 @@ pub fn gauss_sum(n: u32) -> u32
 
 | Layer | Purpose | Allowed Dependencies |
 |---|---|---|
-| `std.core` | Portable primitives, fixed containers, sync (`Linear*` locks, `TicketLock`, `SeqLock`, `PerCpuSlot`, `WaitQueue`), crypto (`SHA-*`, `BLAKE3`, `ChaCha20-Poly1305`, `AES-256-GCM`, `X25519`, `Ed25519`, `Argon2id`), `tar`, `elf`, `test`, `telemetry` | none (`--freestanding --no-alloc`) |
+| `std.core` | Portable primitives, fixed containers, sync (`Linear*` locks, `TicketLock`, `SeqLock`, `PerCpuSlot`, `WaitQueue`), crypto (`SHA-*`, `BLAKE3`, `ChaCha20-Poly1305`, `AES-128-GCM`, `AES-256-GCM`, `X25519`, `Ed25519`, `Argon2id`), `tar`, `elf`, `test`, `telemetry` | none (`--freestanding --no-alloc`) |
 | `std.kernel` | MMIO, addresses, DMA, `paging` (x86_64/AArch64/Sv48), `arch`, `alloc` (Bitmap/Buddy/Slab/Bump/FreeList), `bus` (PCIe ECAM), `virtio`, `acpi`, `fdt` | `std.core` |
 | `std.alloc` | `Allocator` / `AllocProvider` effect, `AllocVec`, `Vec`, `LinearVec`, `HashMap`, `OrderedMap`, `StrBuf`, `Arc` / `Weak` | `std.core` |
 | `std.codec` | JSON, TOML, schemas/OpenAPI/TypeScript codegen, `base64`, localized messages | `std.core`, `std.alloc` |
@@ -138,7 +138,8 @@ pub fn gauss_sum(n: u32) -> u32
 
 ### Official Packages (`libs/`)
 
-- **Networking & Web:** `http_client`, `http_server` (TLS, WebSocket, worker-pool streaming, HTTP/WS proxy), `tls`, `websocket`
+- **Networking & Web:** `http_client`, `http_server` (TLS, WebSocket, worker-pool streaming, HTTP/WS proxy), `tls` (OpenSSL sockets and authenticated callback transports), `websocket`
+- **Cryptography** — `crypto` (OpenSSL 3.5+ EVP signature verification and ML-KEM-768)
 - **Data & Text:** `sqlite`, `postgres`, `compress` (gzip/zlib/zstd/Brotli), `archive`, `regex`, `unicode`
 - **Desktop, Graphics & Media (Linux):** `wayland` (+ `tools/wayland_bindgen.py` pure-DerpL XML protocol codegen), `drm`, `input`, `dbus` (client RPC & server dispatch), `pipewire`, `image`, and `rune`
 
