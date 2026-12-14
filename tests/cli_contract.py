@@ -46,6 +46,39 @@ for command in (["test"], ["miri", "--test"]):
     assert not subprocess.check_output([*argv, "--list"], timeout=15).strip()
 
 
+# The first schedule serializes the two critical sections. The second
+# lets each thread hold one mutex while waiting for the other.
+def schedule(entry, seed, error=None, test=False):
+    mode = ["--test"] if test else []
+    result = subprocess.run([derp, "miri", *mode, "--json", "--schedule-seed", str(seed), root / entry],
+                            capture_output=True, timeout=15)
+    assert result.returncode == int(error is not None), result
+    row, totals = map(json.loads, result.stdout.splitlines())
+    assert row["kind"] == "miri" and row["status"] == ("fail" if error else "pass"), row
+    if error:
+        assert row["error"].splitlines()[0] == error, row
+        assert f"miri: --schedule-seed {seed}" in row["error"].splitlines(), row
+    else:
+        assert row["error"] == "", row
+    assert totals == dict(schema=1, kind="summary", passed=int(not error), failed=int(bool(error)))
+    return result.stdout
+
+
+lock_order = "tests/fixtures/threads/lock_order.derp"
+deadlock = "MIRI-UB: deadlock, no runnable threads"
+schedule(lock_order, 0)
+assert schedule(lock_order, 1, deadlock) == schedule(lock_order, 1, deadlock)
+for seed in (0, 1, 2, 3, 2**64 - 1):
+    schedule("tests/pass/miri_publication.derp", seed, test=True)
+    schedule("tests/miri_fail/relaxed_publication.derp", seed,
+             "MIRI-UB: data race between thread 2 writing at line 11 and thread 1 reading at line 15")
+for args in (["check", "--schedule-seed", "1"], ["miri", "--test", "--list", "--schedule-seed", "1"],
+             ["miri", "--schedule-seed", "-1"], ["miri", "--schedule-seed", str(2**64)],
+             ["miri", "--schedule-seed", "1", "--schedule-seed", "2"]):
+    result = subprocess.run([derp, *args, root / lock_order], capture_output=True, timeout=10)
+    assert result.returncode == 2 and b"--schedule-seed" in result.stderr, result
+
+
 # Static ordering failures must be rejected before the interpreter starts.
 bad_order = root / "tests/fail/soundness_atomic_invalid_order.derp"
 result = subprocess.run([derp, "miri", "--json", bad_order], capture_output=True, timeout=10)

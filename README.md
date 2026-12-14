@@ -165,6 +165,7 @@ bin/derp run    path/to/file.derp -- …  # compile and run directly, forwarding
 bin/derp test   path/to/file.derp       # run @test functions (--sanitize for ASan/UBSan/LSan)
 bin/derp verify examples/verified_theorems.derp
 bin/derp miri   --test tests/pass/http_stream.derp
+bin/derp miri   --test --schedule-seed 42 tests/pass/miri_publication.derp
 bin/derp fmt    --write path/to/dir
 ```
 
