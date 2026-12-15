@@ -39,6 +39,8 @@ def check_group(root, spec, rows):
         for r in events:
             if r["kind"] == "condition" and r["status"] == "proved":
                 counts[r["label"]] += 1
+            elif (r["kind"], r["status"]) == ("entry", "satisfiable"):
+                continue  # Existence of a model is not a proved safety condition.
             elif (r["kind"], r["status"], r["enforcement"]) == ("precondition", "assumed", "runtime"):
                 runtime += 1
             elif (r["kind"], r["status"]) == ("call", "direct"):

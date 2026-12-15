@@ -40,7 +40,14 @@ Compiler tables must stop on failed growth before publishing an index. `require_
 
 `inspect --state` is error-tolerant: even when MIR dataflow reports borrow or linearity errors (`DL300x`/`DL310x`), the lowered state markers (live bindings, `must_consume` obligations, pending cleanups, active loans) are still emitted so agents can diagnose and fix errors in a single turn. Diagnostics carry machine-applicable `edits` verified against `source_version` SHA-256 digests (`derp fix`), and `--json` is supported uniformly across `check`, `verify`, `test`, `miri`, `build`, `dump-mir`, and `bin/derp-test`.
 
-[Verification](compiler/verify.derp), [interpretation](compiler/miri/engine.derp) and [C emission](compiler/codegen/c23.derp) are separate consumers. `derp verify --json` emits Z3 `counterexample` witnesses on every failed verification condition (contracts, bounds, arithmetic, loop progress).
+[Verification](compiler/verify.derp), [interpretation](compiler/miri/engine.derp) and [C emission](compiler/codegen/c23.derp) are separate consumers. `derp verify --json` emits Z3 counterexamples for satisfiable negated conditions. Infeasible `requires` entries (`infeasible`) and unknown results fail verification with no counterexample. An explicit `assume` is guarded in SMT so the verifier retries successful proofs without the assumption, distinguishes `conditional` results, and aborts `--verify-elide-checks` when any proof is conditional, infeasible, or fails. Raw-pointer writes keep runtime checks in that body, and static/const initializer escapes preserve private callee `requires` checks. Bounded quantifiers (`forall`/`exists` over `..` or `..=`) lower to executable loops in MIR/C23/MIRI and are translated directly into SMT-LIB2 quantifiers by the verifier; `old(expr)` inside `ensures(...)` snapshots pre-body state at function entry (and uses pre-call state at modular call sites).
+
+Verifier assurance runs across five layers:
+- `python3 tests/integer_semantics.py` exhaustively checks every `u8`/`i8` pair (65,536 pairs) and unary/cast input across MIRI, the MIRI integer evaluator, C23 (guarded, elided, and native overflow under UBSan), and universal SMT equivalence across all integer widths (`u8`..`isize`).
+- `python3 tests/verifier_differential.py` replays Z3 counterexamples directly in MIRI and sanitized C23 binaries and verifies both positive check elision and fail-closed elision rejection.
+- `python3 tests/verifier_mutation.py` mutates both verified programs and `compiler/verify.derp` itself to measure mutation kill rate across the verification test suite.
+- `uv run --no-project tests/solver_agreement.py` replays uncached SMT-LIB 2.6 queries across Z3 and cvc5 with internal model checking, proof checking, and Alethe proof certificate validation.
+- `uv run --no-project proofs/verifier_core_soundness.py` (mirrored in Lean 4 at [VerifierCore.lean](proofs/VerifierCore.lean)) machine-checks the core soundness theorems (branch merge, check-elision observational equivalence, inductive loop rule, alias havoc, and `assume`-guard soundness) in both Z3 and cvc5/Alethe.
 
 ## C23 Lowering Invariants
 

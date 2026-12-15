@@ -779,11 +779,24 @@ conditions."array index out of bounds" = {minimum}
     assert "needs 99" in gate(entry, "Queue__2", 99, False)[0]
 
     proof = folder / "proof.derp"
+    for clauses in ("requires(x == 0u8 && x == 1u8)", "requires(x == 0u8) requires(x == 1u8)"):
+        proof.write_text(f"fn impossible(x: u8) -> u8 {clauses} ensures(result != x) {{ return x; }}")
+        result = subprocess.run([derp, "verify", "--json", "--no-verify-cache", proof],
+                                capture_output=True, timeout=10)
+        rows = list(map(json.loads, result.stdout.splitlines()))
+        assert result.returncode == 1 and rows[-1]["kind"] == "entry", result
+        assert rows[-1]["status"] == "infeasible" and not any(r["status"] == "proved" for r in rows), rows
+    proof.write_text("fn possible(x: u8) -> u8 requires(x == 0u8) ensures(result != x) { return x; }")
+    result = subprocess.run([derp, "verify", "--json", proof], capture_output=True, timeout=10)
+    rows = list(map(json.loads, result.stdout.splitlines()))
+    assert result.returncode == 1 and [r["status"] for r in rows] == [
+        "assumed", "satisfiable", "counterexample"], result
+    assert rows[-1]["counterexample"] == "x = 0", rows
     proof.write_text("fn div(x: u64) -> u64 can(Assume) { assume(x != 0u64); return 1u64 / x; }\nfn empty() {}")
     records = [json.loads(line) for line in subprocess.check_output(
         [derp, "verify", "--json", proof], timeout=10).splitlines()]
     assert [(r["kind"], r["status"]) for r in records] == [
-        ("builtin", "assumed"), ("condition", "proved"), ("body", "unknown")]
+        ("builtin", "assumed"), ("condition", "conditional"), ("body", "unknown")]
     bad = subprocess.run([derp, "verify", "--json", root / "tests/verify_fail/div_by_zero.derp"],
                          capture_output=True, timeout=10)
     assert bad.returncode == 1 and json.loads(bad.stdout)["status"] == "counterexample"
@@ -792,6 +805,14 @@ conditions."array index out of bounds" = {minimum}
     assert errors[0]["related"][0]["file"].endswith("/std/kernel/hw.derp")
     assert errors[0]["related"][0]["line"] > 0
     assert [r["enforcement"] for r in records] == ["assumption", "runtime", "unknown"]
+    emitted = folder / "conditional.c"
+    subprocess.run([derp, "emit-c", "--verify-elide-checks", proof, "-o", emitted],
+                   check=True, capture_output=True, timeout=10)
+    assert "= dl_div_u64(" in emitted.read_text()
+    proof.write_text("fn independent(x: u64) -> u64 can(Assume) { assume(x != 0u64); return x / 2u64; }")
+    conditions = [json.loads(line) for line in subprocess.check_output(
+        [derp, "verify", "--json", proof], timeout=10).splitlines()]
+    assert conditions[-1]["status"] == "proved", conditions
     view = json.loads(subprocess.check_output([derp, "inspect", root / "tests/pass/read_view.derp",
                                               "--line", "3", "--column", "5"]))
     assert view["borrow_source"] == "s" and view["static_possible"]

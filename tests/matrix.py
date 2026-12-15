@@ -180,6 +180,10 @@ def run():
                 check("interpreted", py, "tests/interpreted.py", compiler, out / "sdk.log", environment=private)
             report["execution"] = json.loads((out / "interpreted.log").read_bytes())
             check("language-contracts", py, "tests/language_contracts.py", compiler)
+            check("integer-semantics", py, "tests/integer_semantics.py", compiler)
+            check("verifier-differential", py, "tests/verifier_differential.py", compiler)
+            check("solver-agreement", "uv", "run", "--no-project", "tests/solver_agreement.py", "--derp", compiler)
+            check("verifier-core-soundness", "uv", "run", "--no-project", "proofs/verifier_core_soundness.py")
             check("verified-theorems", compiler, "verify", "examples/verified_theorems.derp")
             for manifest in sorted((root / "examples").glob("*/derp.toml")):
                 check("example-" + manifest.parent.name, compiler, "check", manifest)
