@@ -61,8 +61,11 @@ pub mod scalar {
 }
 EOF
 rustc --edition 2024 -D warnings --crate-type rlib "$out/scalar_only_host.rs" -o "$out/libscalar_only_host.rlib"
+cat > "$out/const_defs.derp" <<'EOF'
+pub const BASE: usize = 16usize;
+EOF
 cat > "$out/exported_consts.derp" <<'EOF'
-const BASE: usize = 16usize;
+import const_defs.{ BASE };
 @export("C")
 pub const EC_GROUPS: usize = BASE;
 @export("C")
