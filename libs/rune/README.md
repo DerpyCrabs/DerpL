@@ -206,6 +206,10 @@ like Anomaly's UNORM blend target. Wayland surfaces offering only hardware
 sRGB formats keep linear blending and can produce brighter translucent edges.
 The tests cover UNORM, not that fallback or wide-gamut surfaces.
 
+Pixman reads straight sRGB image bytes directly. Untinted, pixel-aligned
+images at native size use clipped source rows with the supplied stride.
+Opacity ramps with constant RGB encode the color once per command.
+
 See [embedded_slider and embedded_text_selection](rune_tests.derp) for executable
 examples. Text uses FreeType, HarfBuzz, FriBidi, Fontconfig and embedded Inter.
 `UiStyle.italic` applies to styled text and control labels. Inter uses a synthetic
