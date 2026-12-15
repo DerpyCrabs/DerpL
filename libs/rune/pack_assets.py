@@ -17,7 +17,17 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def fonts(upstream):
+def fonts(upstream, bold=None):
+    # DerpUI's additional 700 face is outside the three Anomaly fixtures.
+    # woff2_decompress Inter-Bold.woff2, then pass --bold Inter-Bold.ttf.
+    if bold is None:
+        source = (ROOT / "font_data.derp").read_text()
+        body = source.split("pub fn inter_bold(", 1)[1].split("\n}", 1)[0]
+        bold_data = bytes.fromhex("".join(re.findall(r"\\x([0-9a-f]{2})", body)))
+    else:
+        bold_data = bold.read_bytes()
+    if digest(bold_data) != "5665b37d5509a068d8a82a53a8c424258883453c5d64a9edb0b1fbd2c3af230a":
+        raise ValueError("unexpected Inter-Bold.ttf")
     manifest = json.loads((GOLDEN / "manifest.json").read_bytes())
     # A clean checkout needs no upstream workspace. Decode the embedded
     # bytes and verify them against the independent capture before repacking.
@@ -40,8 +50,10 @@ def fonts(upstream):
         lines.append(("// " + line).rstrip())
     lines.append("import std.alloc.str.{StrBuf};")
     escapes = [f"\\x{i:02x}" for i in range(256)]
-    for face in ("Regular", "Medium", "SemiBold"):
-        data = read(f"Inter-{face}.ttf")
+    for face in ("Regular", "Medium", "SemiBold", "Bold"):
+        if face == "Bold":
+            lines.append("\n// Additional Inter Bold from DerpUI, same Inter authors and SIL OFL above.")
+        data = bold_data if face == "Bold" else read(f"Inter-{face}.ttf")
         name = "inter_" + face.lower()
         # Derp decodes \x3f before C emission. Split trigraphs so Clang
         # never sees two question marks followed by a trigraph suffix.
@@ -80,9 +92,10 @@ def shaders():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", type=Path, help="optional upstream checkout at the pinned revision")
+    parser.add_argument("--bold", type=Path, help="decompressed DerpUI Inter-Bold.ttf")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    for name, text in [("shader_data.derp", shaders()), ("font_data.derp", fonts(args.upstream))]:
+    for name, text in [("shader_data.derp", shaders()), ("font_data.derp", fonts(args.upstream, args.bold))]:
         path = ROOT / name
         data = text.encode()
         if args.check:

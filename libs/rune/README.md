@@ -3,7 +3,14 @@
 This is a native DerpL port of [Rune](https://github.com/anomalyco/rune), created by
 Anomaly. The original code is covered by the [Anomaly MIT license](LICENSE-Anomaly).
 Rune's embedded [Inter](https://rsms.me/inter/) font and its SIL Open Font
-License 1.1 are included in [font_data.derp](font_data.derp).
+License 1.1 are included in [font_data.derp](font_data.derp). In addition
+to the three faces pinned to Anomaly, the port embeds Inter Bold (700)
+from DerpUI. To import the 700 face again, run `woff2_decompress` on
+DerpUI's `assets/fonts/Inter-Bold.woff2` and pass the resulting TTF to
+`pack_assets.py --bold`. The usual `--check` uses the embedded font.
+
+Linux builds require Fontconfig 2.17 or newer. Each renderer applies font
+defaults through its own configuration so shutdown leaves other renderers intact.
 
 The port defines its own API and performance targets. We consulted the slider, tabs, select,
 motion, input, text layout, cursor and Wayland transfer implementations at
@@ -266,8 +273,56 @@ A horizontal `f.tabs` list needs a valid active index. Tab enters at that
 index and then leaves the group. Left and Right cycle within the list. Home
 and End move to the first and last tab. Update the active index in response to
 `Event.Press(tab_id(target, index))`. The list and selection are exposed through
-AT-SPI. A fixed width shares space equally between tabs. Ordinary scroll
-views reveal newly focused controls and preserve subsequent manual scrolling.
+AT-SPI. A fixed width shares space equally between tabs.
+
+For tabs with icons or individual widths use `f.tab_list_begin` with
+`f.tab_begin` children and close each with `f.end()`. Supply one selected
+tab and handle its peers' own target IDs on press. The list and the tabs
+take accessible names. `UiStyle.absolute` places a child relative to its
+parent content box without reserving flex space. An embedded surface can
+measure a `TextRequest` with `text_size` between presentations, using the
+same fonts as its next frame. Finish the current frame before measuring.
+Use `UiStyle.strikethrough` on a label to cross out each shaped line.
+An input with an explicit focus colour shows its border on pointer focus too.
+`Frame.pointer_mods()` returns the current button event's modifiers on
+`PointerDown` and `PointerUp`. During a pointer-generated `Press` it returns
+the release modifiers. Keyboard and accessibility actions return `None`.
+`Frame.focused_id()` returns the focus at dispatch entry. Read it on `Event.Poll`
+to style related controls after keyboard navigation. A call to `Frame.focus(target)`
+takes effect when the new tree is committed.
+
+Call `Frame.reveal(target)` once to scroll the nearest edges of a selection into view
+without moving keyboard focus. A subsequent manual scroll is preserved. Virtual
+lists still need the caller to materialize the selected row.
+
+Use `Surface.focused_id()` to anchor a keyboard context menu to the focused
+control via `Surface.bounds(id)`. It returns `None` if there is no focus.
+After a popup closes, call `Surface.set_focus_visible(true)` between frames
+to show the existing keyboard focus without moving it. Use false when the
+pointer takes over. `UiStyle.focus_width` defaults to two logical pixels.
+
+Use `Frame.named_input` for a single-line field with a persistent accessible
+name, a separate placeholder and an optional Unicode scalar limit on edits.
+The limit applies to the inserted part after filtering and retains the
+unselected suffix. Controlled values remain the caller's responsibility.
+Set `UiStyle.placeholder_rgba` for the hint. An explicit `focus_rgba` also
+shows the input border on pointer focus. Set `shadow_on_focus` to use the
+shadow only while focused. `strikethrough` draws a line through each shaped
+line of a label.
+
+`Frame.password_input` takes a target, accessible name, controlled text,
+disabled flag and style. The owner receives the text in `Event.Input` and
+should clear it after submission or dismissal. Rune shows bullets and
+omits the value from accessibility snapshots, clipboard copy, undo history
+and IME surrounding text. These measures do not guarantee memory erasure.
+
+Ordinary scroll views reveal newly focused controls and preserve subsequent manual scrolling.
+Set `UiStyle.scrollbar_rgba` on a vertical scroll view to draw a draggable
+thumb when the content overflows. Children are clipped inside the padding
+and outside the 11 logical pixel track. Allow for that track when sizing
+fixed-width children. Set `overlay_scrollbar: true` to let rows extend
+under a translucent thumb. In both modes the track handles pointer presses
+before the rows beneath it. Dragging across a row never activates it.
 The application controls virtual list offsets.
 
 ```derp
@@ -286,17 +341,49 @@ Enter accepts. Escape or an outside press restores focus. Tab and Shift+Tab
 close and continue traversal. Generic popovers also send Dismiss on Escape
 or an outside press, with the anchor ID or zero for an unanchored modal.
 
+Use `f.context_menu(anchor, style)` for a column of actions. Setting
+`UiStyle.absolute` places it at the given surface coordinates, clamped to
+the viewport. Otherwise it opens by the anchor. In either case the anchor
+identifies the dismissal target. Up and Down wrap among enabled buttons
+and Home and End reach the first and last item, also in submenus.
+
+Inside a popover, call `f.submenu(anchor, style)` after its anchor button
+and close the branch with `f.end()`. The submenu opens against the right
+edge of the button and flips left when space runs out. Tall menus scroll
+with the wheel or keyboard focus. Escape returns focus to the anchor and
+sends `Event.Dismiss(anchor.id())`. Remove that branch on dismissal.
+Moving to a sibling row dismisses the branch before delivering its hover
+or click. An outside click dismisses both levels without pressing a
+background control. See `nested_submenu` in [rune_tests.derp](rune_tests.derp).
+
 The list paints above later siblings, fits above or below the field and
 scrolls on keyboard navigation or wheel input. Items are materialized eagerly.
 AT-SPI actions address controls by ID, including clipped options. EditableText
 uses character positions and a UTF-8 byte count for insertion. A byte count
 that splits a character is rejected. Undo restores the previous selection.
 
+For a surface owned by another process, call `snapshot.write_bytes(inout buffer)`
+when its tree changes. This replaces the contents of a reusable `StrBuf` with
+the redacted text, semantic nodes and element traces. Publish only on success.
+`rune.a11y.read_snapshot(bytes)` returns an owned snapshot or `None` on an
+incompatible version, invalid tree or allocation failure. The receiver can
+release the input bytes immediately. The binary format uses 32-bit lengths and
+offsets and 64-bit node IDs. Bump the wire version when changing field order,
+field types or enum order.
+
 The window driver uses Wayland frame callbacks and a monotonic clock. Pure
 animation frames skip application polling, layout and accessibility publication.
 The embedded update still sends Poll. Call `f.reduced_motion(true)` to snap
 transitions to their targets on this surface. This setting persists until
-changed by the application. Slider and tab positions use a 0.25 s critically
+changed by the application. For dynamic lists, `Frame.select_ranges` accepts
+one UTF-8 byte slice and a slice of `ByteRange` entries. Its last parameter
+is `None` for standard options or `Some(SelectMenu{...})` for a distinct popup
+and wrapped rows. With `align_current`, the current row overlaps the field
+and the list stays inside the viewport as keyboard focus moves. The frame copies
+the labels. Keep their order stable while the picker is open. A slider's
+`thumb_size` (18 logical pixels by default) controls both the painted diameter
+and the pointer travel. `accent_rgba` overrides its filled track colour.
+Slider and tab positions use a 0.25 s critically
 damped spring. Dragging follows the pointer directly, including a second
 grab during a transition. A resize of the control snaps to its new geometry.
 Default tab text animates selection in Oklab and blends hover in linear light.
@@ -521,3 +608,11 @@ clang -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -g \
 env -u WAYLAND_DISPLAY -u DISPLAY DBUS_SESSION_BUS_ADDRESS=disabled: \
   target/rune-vk-lifetime
 ```
+
+Use `Frame.named_begin` for a labelled group without a tab stop.
+`Frame.disabled_button_begin` retains a button's accessible name and
+layout while excluding it from pointer and keyboard activation.
+Close each with `Frame.end`.
+
+Set `tabular_nums` on `UiStyle` or `TextStyle` for constant digit advances
+with fonts that provide the OpenType `tnum` feature.
