@@ -61,6 +61,50 @@ pub mod scalar {
 }
 EOF
 rustc --edition 2024 -D warnings --crate-type rlib "$out/scalar_only_host.rs" -o "$out/libscalar_only_host.rlib"
+cat > "$out/exported_consts.derp" <<'EOF'
+const BASE: usize = 16usize;
+@export("C")
+pub const EC_GROUPS: usize = BASE;
+@export("C")
+pub const EC_SLOTS: u32 = (BASE as u32) * 4u32;
+@export("C")
+pub const EC_MIN_I64: i64 = i64.MIN;
+@export("C")
+pub const EC_NEG_I32: i32 = -42i32;
+@export("C")
+pub const EC_MAX_U64: u64 = u64.MAX;
+@export("C")
+pub const EC_ENABLED: bool = true;
+@export("C")
+pub fn ec_check(n: usize) -> bool { return n <= EC_GROUPS; }
+EOF
+"$derp" emit-rust-ffi --module "$out/exported_consts.derp" -o "$out/exported_consts.rs"
+"$derp" build "$out/exported_consts.derp" --freestanding --target x86_64-unknown-none-elf --obj --release \
+    --emit-h "$out/exported_consts.h" -o "$out/exported_consts.o"
+clang -std=c23 --target=x86_64-unknown-none-elf -ffreestanding -Werror -fsyntax-only \
+    -include "$out/exported_consts.h" -x c - <<'EOF'
+_Static_assert(EC_GROUPS == 16, "groups");
+_Static_assert(EC_SLOTS == 64, "slots");
+_Static_assert(EC_MIN_I64 == (-9223372036854775807LL - 1), "min i64");
+_Static_assert(EC_NEG_I32 == -42, "neg i32");
+_Static_assert(EC_MAX_U64 == 18446744073709551615ULL, "max u64");
+_Static_assert(EC_ENABLED == true, "enabled");
+EOF
+cat > "$out/exported_consts_host.rs" <<EOF
+#![no_std]
+pub mod ec {
+    include!("$out/exported_consts.rs");
+}
+const _: () = {
+    assert!(ec::EC_GROUPS == 16);
+    assert!(ec::EC_SLOTS == 64);
+    assert!(ec::EC_MIN_I64 == i64::MIN);
+    assert!(ec::EC_NEG_I32 == -42);
+    assert!(ec::EC_MAX_U64 == u64::MAX);
+    assert!(ec::EC_ENABLED);
+};
+EOF
+rustc --edition 2024 -D warnings --crate-type rlib "$out/exported_consts_host.rs" -o "$out/libexported_consts_host.rlib"
 grep -Fq 'Default' "$out/contracts.rs"
 rustc --edition 2024 -D warnings tests/ffi/callback_consumer.rs --extern "contracts=$out/libcontracts.rlib" \
     -C relocation-model=static -C link-arg="$out/trap.o" -C link-arg="$out/contracts-x86_64.o" -o "$out/callback"
