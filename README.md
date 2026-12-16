@@ -43,6 +43,8 @@ Functions declare their requirements in `can(...)`, checked at compile time with
 - **Privilege capabilities** (`RawPtr`, `Ffi`, `Asm`, `Transmute`, `Assume`) can be locally scoped and audited with `trust(...)`.
 - **Architectural effects** (`Alloc`, `Block`, `Mmio`, `IrqUnsafe`, `IrqMasked`, `PinnedCpu`, `LockLevel <= N`) propagate to callers and can **never** be hidden inside `trust`.
 - **Contextual effects** (`effect` / `with`) inject interface implementations lexically (e.g., `Clock`, `Logger`, `Rng`, `Queue[T]`, custom tags) without global state or threading parameters through every call.
+- **Tracing and metrics** — [SpanScope](tests/pass/trace_scopes.derp) can keep spans open across operations and close them together on success, error or cancellation. [Exit observers](tests/pass/effect_tracking.derp) record results, duration and mixed causes without consuming the caller's payload.
+- **Logging** — `std.linux.log.LogScope[N]` carries per-fiber annotations and timers. Use a borrowed record for text, JSON, logfmt, colored terminal output and trace events. Bind `BatchLogger[N]` to the standard `Logger` effect for periodic writes and a joined final drain.
 
 ```derp
 import std.core.effect.{Clock, FixedClock};
@@ -129,21 +131,55 @@ pub fn gauss_sum(n: u32) -> u32
 
 | Layer | Purpose | Allowed Dependencies |
 |---|---|---|
-| `std.core` | Portable primitives, fixed containers, sync (`Linear*` locks, `TicketLock`, `SeqLock`, `PerCpuSlot`, `WaitQueue`), crypto (`SHA-*`, `BLAKE3`, `ChaCha20-Poly1305`, `AES-128-GCM`, `AES-256-GCM`, `X25519`, `Ed25519`, `Argon2id`), `tar`, `elf`, `test`, `telemetry` | none (`--freestanding --no-alloc`) |
+| `std.core` | Portable streams, batching, scoped caches, resilience, fixed containers, sync (`Linear*` locks, `TicketLock`, `SeqLock`, `PerCpuSlot`, `WaitQueue`), crypto (`SHA-*`, `BLAKE3`, `ChaCha20-Poly1305`, `AES-128-GCM`, `AES-256-GCM`, `X25519`, `Ed25519`, `Argon2id`), `tar`, `elf`, `test`, `telemetry` | none (`--freestanding --no-alloc`) |
 | `std.kernel` | MMIO, addresses, DMA, `paging` (x86_64/AArch64/Sv48), `arch`, `alloc` (Bitmap/Buddy/Slab/Bump/FreeList), `bus` (PCIe ECAM), `virtio`, `acpi`, `fdt` | `std.core` |
-| `std.alloc` | `Allocator` / `AllocProvider` effect, `AllocVec`, `Vec`, `LinearVec`, `HashMap`, `OrderedMap`, `StrBuf`, `Arc` / `Weak` | `std.core` |
-| `std.codec` | JSON, TOML, schemas/OpenAPI/TypeScript codegen, `base64`, localized messages | `std.core`, `std.alloc` |
+| `std.alloc` | `Allocator` / `AllocProvider` effect, `AllocVec`, `Vec`, `LinearVec`, `Deque`, `HashMap`, `OrderedMap`, `StrBuf`, `Arc` / `Weak` | `std.core` |
+| `std.codec` | JSON, streaming NDJSON, TOML, schemas/OpenAPI/[OpenRPC](libs/http_api/README.md#openrpc)/TypeScript codegen, `base64`, localized messages | `std.core`, `std.alloc` |
 | `std.protocol` | Transport-independent HTTP/1.1 framing, URL parsing, `mime`, `multipart`, `sse` | `std.core`, `std.alloc`, `std.codec` |
-| `std.linux` | Files (`statx`/`btime`/`stat_fd`/`metadata_at`), `inotify`, `epoll`/`io_uring`/reactor, TCP/UDP/Unix sockets, processes, threads, signals, timers, `config` (`LayeredConfig`), `telemetry` (`PromRegistry`) | `std.core`, `std.alloc` |
+| `std.linux` | Files (`statx`/`btime`/`stat_fd`/`metadata_at`), `inotify`, `epoll`/`io_uring`/reactor, TCP/UDP/Unix sockets, processes, threads, cooperative tasks, signals, timers, `config` (`LayeredConfig`), `telemetry` (`PromRegistry`) | `std.core`, `std.alloc` |
 
 ### Official Packages (`libs/`)
 
+- [AI services](libs/ai/README.md) cover OpenAI Responses and Chat Completions, Anthropic Messages, Google Gemini, multipart continuations, [tool approvals](libs/ai/README.md#approving-local-tools), typed tools, agent loops, structured generation, decisions with tool routing and batched embeddings with a per-source cache.
+- [SQL](libs/sql/README.md) provides composable statements, typed rows and transaction-aware batches. [Persistent queues](libs/persistence/README.md) and [durable workflows](libs/workflow/README.md) share the same database effect. A workflow can run [nested children](libs/workflow/README.md#child-workflows) and resume them after a restart.
+- [HTTP endpoints](libs/http_api/README.md) share path, query, header, [streaming body](libs/http_api/README.md#streaming-bodies) and status declarations between the client, server and OpenAPI. [Security middleware](libs/http_api/README.md#security-middleware) uses those declarations for outgoing and incoming calls. [RPC groups](libs/http_api/README.md#rpc-groups) share handlers between HTTP and TCP. [Duplex RPC](libs/http_api/README.md#duplex-rpc-over-tcp) supports per-stream acknowledgements and cancellation over TCP. [OpenTelemetry](libs/opentelemetry/README.md) exports traces, metrics and logs over HTTP.
 - **Networking & Web:** `http_client`, `http_server` (TLS, WebSocket, worker-pool streaming, HTTP/WS proxy), `tls` (OpenSSL sockets and authenticated callback transports), `websocket`
 - **Cryptography** — `crypto` (OpenSSL 3.5+ EVP signature verification and ML-KEM-768)
 - **Data & Text:** `sqlite`, `postgres`, `compress` (gzip/zlib/zstd/Brotli), `archive`, `regex`, `unicode`
 - **Desktop, Graphics & Media (Linux):** `wayland` (+ `tools/wayland_bindgen.py` pure-DerpL XML protocol codegen), `drm`, `input`, `dbus` (client RPC & server dispatch), `pipewire`, `image`, and `rune`
 
 `libs/rune` is a native DerpL Linux port of **[anomalyco/rune](https://github.com/anomalyco/rune)** (MIT-licensed UI framework by Anomaly), targeting upstream revision [`26974aa`](https://github.com/anomalyco/rune/tree/26974aa9e879ee46073ca0c2ca6a2798a5beb0b9) with embedded SIL OFL [Inter](https://rsms.me/inter/). See [libs/rune/README.md](libs/rune/README.md) for upstream credits and licensing.
+
+### Building a service
+
+The [Effect coverage map](EFFECT_PARITY.md) links the reference sources to implementations, comparisons and remaining gaps.
+
+Use a scoped handler for each dependency. A request can depend on `LanguageModel`, `Database` and `Metrics`. Bind real providers at the entry point, then substitute captured model responses and an in-memory SQL client in tests. Choose a worker per blocking operation or drive multiple `Provider.start_multi` transfers from one loop.
+
+| Need | Checked example |
+| --- | --- |
+| Share dependencies and release them on the last scope exit | [Layer graph](tests/pass/layer.derp), [SQL service](libs/sql/sql_tests.derp), [scheduled refresh](tests/pass/resource.derp) |
+| Merge streams or process records concurrently with backpressure | [Bounded worker window](tests/pass/stream_concurrent.derp) |
+| Transfer batches between workers, drain on close or interrupt a sender | [AsyncQueue](tests/pass/async_queue.derp), [linear owners](tests/pass/queue_ownership.derp) |
+| Propagate trace context and flush telemetry at shutdown | [OTLP exporter](libs/opentelemetry/README.md) |
+| Retry or switch sources and release each attempt’s resources | [Stream plans](tests/pass/stream_plan.derp), [failure and interruption](tests/pass/stream_exit.derp) |
+| Stop reading while a consumer is full | [Stream and sink](tests/pass/stream_sink.derp), [sink composition](tests/pass/stream_sink_composition.derp), [terminal cleanup](tests/pass/sink_exit.derp), [windows and grouping](tests/pass/stream_windows.derp), [NDJSON](tests/pass/ndjson_stream.derp) |
+| Wait on sockets, cancel siblings or limit workers | [TaskSet and parallel_map](tests/pass/task_set.derp), [Fiber and FiberSet](tests/pass/fiber.derp), [races and timeouts](tests/pass/fiber_race.derp), [timing and repetition](tests/pass/effect_execution.derp), [exit finalizers](tests/pass/effect_finalizers.derp) |
+| Share one completion, bound work by key or subscribe to events | [Deferred and Semaphore](tests/pass/coordination.derp), [PubSub with replay](tests/pass/pubsub.derp) |
+| Commit changes to several cells or wait for a transactional queue | [STM](tests/pass/stm.derp) |
+| Group requests, share operations and manage cached resources | [Resolver](tests/pass/request_resolver.derp), [Cache](tests/pass/scoped_cache.derp), [concurrent resource cache](tests/pass/cache_scope.derp) |
+| Resolve stored requests and refresh stale hits | [Persisted resolver](libs/persistence/persistence_tests.derp) |
+| Serve typed HTTP and streaming RPC | [Endpoints, middleware and RPC](libs/http_api/README.md), [response alternatives](libs/http_api/README.md#several-response-statuses) |
+| Retry, repeat or switch providers after a failure | [Schedules and execution plans](tests/pass/schedule.derp), [captured services](tests/pass/plan_context.derp), [AI policies](libs/ai/README.md#failure-and-transport-policy) |
+| Recover typed errors, inspect defects and track interruption during cleanup | [Cause and Exit](tests/pass/cause.derp), [projections and annotations](tests/effect/cause_projection.mjs) |
+| Limit traffic and isolate an unhealthy dependency | [TokenBucket and CircuitBreaker](tests/pass/resilience.derp) |
+| Stream text, run tools and validate model output | [AI package tests](libs/ai/ai_tests.derp), [documents and citations](tests/effect/ai_sources.mjs), [embedding batches](tests/effect/ai_embedding.mjs), [saved sessions](libs/ai/README.md#stateful-turns-and-persisted-sessions), [comparison harness](bench/ai_stream/run.ts) |
+| Inspect a tool call, hand it to a SQL worker and resume the chat | [Queued skill turn](tests/database/agent.derp) |
+| Read a query in bounded pages and stop early | [SQL cursors](tests/effect/sql_cursor.mjs) |
+| Recover a workflow and its linked cleanup | [WorkflowEngine](libs/workflow/README.md), [restart comparison](tests/effect/workflow_cleanup.mjs) |
+| Process durable jobs and recover leases | [Two PostgreSQL workers](tests/database/two_workers.derp), [SQLite benchmark](bench/persistent_queue/run.ts) |
+
+Run `bin/derp test libs/ai --sanitize` for local provider fixtures and `bash tests/database/check.sh` for a disposable PostgreSQL instance. The [service contracts](SPEC.md#service-composition) describe scheduling, ownership and replay.
 
 ---
 
