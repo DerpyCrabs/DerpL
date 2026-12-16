@@ -1,0 +1,1702 @@
+// Hosted stream runner. Cooperative reactor users can instead call Stream.run
+// and wait for the corresponding interest in a task's next step.
+import std.core.stream.{Stream, Pull, Demand, Progress, StreamError};
+import std.core.time.{Instant};
+import std.linux.reactor.{Cancellation, WaitError, Interest, wait_for};
+import std.linux.time.{monotonic};
+import std.linux.posix.{EINVAL};
+
+pub enum RunError[A, B] { Wait(WaitError), Stream(StreamError[A, B]) }
+
+/// Run until end or sink stop. A single monotonic deadline applies to every
+/// read, write and scheduling turn. A pending owner remains in stream after
+/// timeout or cancellation. Budget bounds callbacks between cancellation
+/// checks even when the source and sink never block.
+pub fn run_until[linear T, A, B, cap E](inout stream: Stream[T], budget: usize,
+    input: Interest, output: Interest, deadline: Option[Instant], stop: Cancellation,
+    pull: inout scoped fn() -> Result[Pull[T], A] can(E),
+    sink: inout scoped fn(own T) -> Result[Demand[T], B] can(E))
+    -> Result[Progress, RunError[A, B]] can(Ffi, Block, E) {
+    ensure(budget > 0usize, RunError::[A, B].Wait(WaitError.System(EINVAL)));
+    loop {
+        try active(deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+        let progress = try stream.run::[A, B](budget, pull, sink) else |e| return Err(RunError::[A, B].Stream(e));
+        let next = match progress {
+            Progress.End => return Ok(Progress.End),
+            Progress.Stopped => return Ok(Progress.Stopped),
+            Progress.Readable => input,
+            Progress.Writable => output,
+            Progress.Yield => continue,
+        };
+        try wait_for(next, stop, deadline) else |e| return Err(RunError::[A, B].Wait(e));
+    }
+}
+
+import std.core.stream.{Halt, Overflow, Take};
+import std.linux.thread.{ThreadPool, PoolView};
+import std.linux.reactor.{CancelToken, Selector, Selection};
+import std.linux.concurrency.{BoundedChannel, Unsent};
+import std.linux.posix.{Rejected, EOVERFLOW};
+import std.linux.mutex.{OnceLock};
+
+pub enum Order { Ordered, Unordered }
+pub enum StreamExit[linear U] { End, Stopped, Leftover(U) }
+impl[linear U] StreamExit[U] {
+    pub fn dispose(own self) can(U.dispose) {
+        if let StreamExit.Leftover(left) = move self { (move left).dispose(); }
+    }
+}
+
+/// Readiness is borrowed by the driving thread only. Omit an interest when
+/// the corresponding callback never returns Pending or Retry.
+@view
+pub struct Flow {
+    pub input: Option[Interest] = None,
+    pub output: Option[Interest] = None,
+    pub deadline: Option[Instant] = None,
+    pub stop: Cancellation,
+}
+
+struct Job[linear T: Send] { index: usize, state: T }
+impl[linear T: Send] Job[T] {
+    pub fn dispose(own self) can(T.dispose) {
+        let Job { state, index: _ } = move self;
+        (move state).dispose();
+    }
+}
+
+struct Packet[linear T: Send, linear U: Send] { index: usize, state: Option[T], value: Option[U] }
+
+impl[linear T: Send, linear U: Send] Packet[T, U] {
+    pub fn dispose(own self) can(T.dispose, U.dispose) {
+        let Packet { state, value, index: _ } = move self;
+        if let Some(owner) = move state { (move owner).dispose(); }
+        if let Some(owner) = move value { (move owner).dispose(); }
+    }
+}
+
+// One credit covers an input, work in progress, an out-of-order packet or
+// a rejected offer. Sequence numbers in the live window cannot alias mod N.
+linear struct Reorder[linear T: Send, linear U: Send, const N: usize] {
+    slots: [Option[Packet[T, U]]; N],
+}
+
+impl[linear T: Send, linear U: Send, const N: usize] Reorder[T, U, N] {
+    fn new() -> Reorder[T, U, N] { return Reorder { slots: [None; N] }; }
+    fn put(inout self, own packet: Packet[T, U]) can(Panic) {
+        let slot = inout self.slots[packet.index % N];
+        if let Some(old) = move slot { panic("duplicate stream completion"); }
+        slot = Some(move packet);
+    }
+    fn take(inout self, index: usize) -> Option[Packet[T, U]] {
+        let slot = inout self.slots[index % N];
+        let value = move slot;
+        slot = None;
+        return move value;
+    }
+    fn dispose(own self) can(T.dispose, U.dispose) {
+        let Reorder { slots } = move self;
+        for slot in move slots { if let Some(packet) = move slot { (move packet).dispose(); } }
+    }
+}
+
+// Both callbacks are sync scoped and live through ThreadPool.scoped's join.
+// The private constructors below choose the corresponding checked signature.
+@trusted_sync
+struct Operation { entry: *u8, merge: bool, order: Order, halt: Halt }
+
+enum Fault[A] { Failed(A), Wait(WaitError) }
+linear struct Mailbox[linear T: Send, linear U: Send, A: Send + Sync, const N: usize] {
+    replies: BoundedChannel[Packet[T, U], N],
+    abort: CancelToken,
+    failure: OnceLock[Fault[A]],
+    stopping: AtomicBool,
+}
+
+impl[linear T: Send, linear U: Send, A: Send + Sync, const N: usize] Mailbox[T, U, A, N] {
+    fn new() -> Result[Mailbox[T, U, A, N], i32] can(Block, Ffi) {
+        let abort = try CancelToken.new();
+        errdefer { let _ = (move abort).close(); }
+        let replies = try BoundedChannel::[Packet[T, U], N].new();
+        return Ok(Mailbox { replies: move replies, abort: move abort, failure: OnceLock::[Fault[A]].new(),
+            stopping: AtomicBool.new(false) });
+    }
+
+    fn shutdown(self) -> Result[(), i32] can(Ffi) {
+        self.stopping.store(true, Ordering.Release);
+        return self.abort.cancel();
+    }
+
+    fn fail(self, cause: Fault[A]) can(Ffi, Block) {
+        let _ = self.failure.set(cause);
+        let _ = self.shutdown();
+    }
+
+    fn execute(self, op: Operation, own job: Job[T]) can(Block, Alloc, Ffi, LockLevel <= 65535) {
+        let Job { index, state: input } = move job;
+        let stop = self.abort.watch();
+        let reply = if self.stopping.load(Ordering.Acquire) {
+            Packet::[T, U] { index: index, state: Some(move input), value: None }
+        } else if op.merge {
+            var inner = move input;
+            let callback = op.entry as *sync scoped fn(usize, inout T, Cancellation) -> Result[Option[U], A] can(Block, Alloc, Ffi, LockLevel <= 65535);
+            let next = match trust(RawPtr) { (*callback)(index, inout inner, stop) } {
+                Ok(value) => move value,
+                Err(e) => { self.fail(Fault::[A].Failed(e)); None }
+            };
+            Packet::[T, U] { index: index, state: Some(move inner), value: move next }
+        } else {
+            let callback = op.entry as *sync scoped fn(usize, own T, Cancellation) -> Result[U, A] can(Block, Alloc, Ffi, LockLevel <= 65535);
+            let value = try trust(RawPtr) { (*callback)(index, move input, stop) } else |e| {
+                self.fail(Fault::[A].Failed(e));
+                return;
+            };
+            Packet::[T, U] { index: index, state: None, value: Some(move value) }
+        };
+        // At most N admitted jobs can publish. No worker waits for the sink.
+        if let Err(failure) = self.replies.try_send(move reply) {
+            let Unsent { reason, item } = move failure;
+            self.fail(Fault::[A].Wait(reason));
+            (move item).dispose();
+        }
+    }
+
+    fn check[B](self, flow: Flow) -> Result[(), RunError[A, B]] can(Ffi) {
+        try active(flow.deadline, flow.stop) else |e| return Err(RunError::[A, B].Wait(e));
+        var result: Result[(), RunError[A, B]] = Ok(());
+        let _ = self.failure.with_ref(|error| {
+            result = match error {
+                Fault.Failed(e) => Err(RunError::[A, B].Stream(StreamError::[A, B].Source(e))),
+                Fault.Wait(e) => Err(RunError::[A, B].Wait(e)),
+            };
+        });
+        return result;
+    }
+
+    fn wait[B](self, flow: Flow, receiver: bool, pending: bool)
+        -> Result[bool, RunError[A, B]] can(Ffi, Block) {
+        let watch = self.abort.watch().source ?? return Err(RunError::[A, B].Wait(WaitError.System(EINVAL)));
+        let reply = Interest.read(self.replies.readable());
+        let unavailable = RunError::[A, B].Wait(WaitError.WouldBlock);
+        let other = if receiver { flow.output ?? return Err(unavailable) }
+                    else if pending { flow.input ?? return Err(unavailable) }
+                    else { reply };
+        let watches = [watch, other, reply];
+        let n = if !receiver && pending { 3usize } else { 2usize };
+        var selector = Selector::[4].new();
+        let selected = try selector.wait(watches[..n], flow.deadline, flow.stop)
+            else |e| return Err(RunError::[A, B].Wait(WaitError.System(e)));
+        return match selected {
+            Selection.Cancelled => Err(RunError::[A, B].Wait(WaitError.Cancelled)),
+            Selection.Timer => Err(RunError::[A, B].Wait(WaitError.Timeout)),
+            Selection.Source(i) => Ok(i == 1usize && pending),
+        };
+    }
+
+    fn offer[B, cap C](self, flow: Flow, own value: U,
+        sink: inout scoped fn(own U) -> Result[Demand[U], B] can(C))
+        -> Result[Option[StreamExit[U]], RunError[A, B]] can(Ffi, Block, C, U.dispose) {
+        var item = move value;
+        loop {
+            try self.check::[B](flow) else |e| { (move item).dispose(); return Err(e); };
+            let decision = try sink(move item) else |e| return Err(RunError::[A, B].Stream(StreamError::[A, B].Sink(e)));
+            match move decision {
+                Demand.More => return Ok(None),
+                Demand.Stop => return Ok(Some(StreamExit::[U].Stopped)),
+                Demand.Leftover(v) => return Ok(Some(StreamExit::[U].Leftover(move v))),
+                Demand.Retry(v) => {
+                    let _ = try self.wait::[B](flow, true, false) else |e| { (move v).dispose(); return Err(e); };
+                    item = move v;
+                }
+            }
+        }
+    }
+
+    fn submit[B](self, inout pool: PoolView[Job[T], N], index: usize, own state: T)
+        -> Result[(), RunError[A, B]] can(Block, Alloc, T.dispose) {
+        let job = Job::[T] { index: index, state: move state };
+        if let Err(rejected) = pool.submit(move job) {
+            let Rejected { code, item } = move rejected;
+            (move item).dispose();
+            return Err(RunError::[A, B].Wait(WaitError.System(code)));
+        }
+        return Ok(());
+    }
+
+    fn drive[B, cap C](self, inout pool: PoolView[Job[T], N], inout staged: Reorder[T, U, N],
+        op: Operation, workers: usize, flow: Flow,
+        pull: inout scoped fn() -> Result[Pull[T], A] can(C),
+        sink: inout scoped fn(own U) -> Result[Demand[U], B] can(C))
+        -> Result[StreamExit[U], RunError[A, B]] can(Ffi, Block, Alloc, Panic, C, T.dispose, U.dispose) {
+        var next = 0usize;
+        var expected = 0usize;
+        var used = 0usize;
+        var pending = false;
+        var ended = false;
+        var source_failure: Option[A] = None;
+        loop {
+            try self.check::[B](flow);
+            var yielded = false;
+            if !ended && !pending && used < workers {
+                // A failed map source is a terminal record after all admitted
+                // inputs. A failed inner-source producer aborts the merge.
+                let input = match pull() {
+                    Ok(v) => move v,
+                    Err(e) => {
+                        if op.merge { return Err(RunError::[A, B].Stream(StreamError::[A, B].Source(e))); }
+                        source_failure = Some(e);
+                        Pull::[T].End
+                    }
+                };
+                match move input {
+                    Pull.Pending => { pending = true; }
+                    Pull.End => { ended = true; }
+                    Pull.Yield => { yielded = true; }
+                    Pull.Item(state) => {
+                        if next == usize.MAX { (move state).dispose(); return Err(RunError::[A, B].Wait(WaitError.System(EOVERFLOW))); }
+                        try self.submit::[B](inout pool, next, move state);
+                        used += 1usize;
+                        next += 1usize;
+                        continue;
+                    }
+                }
+            }
+            if ended && used == 0usize {
+                if let Some(e) = source_failure { return Err(RunError::[A, B].Stream(StreamError::[A, B].Source(e))); }
+                return Ok(StreamExit::[U].End);
+            }
+            let packet = match staged.take(expected) {
+                Some(saved) => move saved,
+                None => match self.replies.try_recv() {
+                    Ok(reply) => move reply,
+                    Err(WaitError.WouldBlock) => {
+                        if !yielded && try self.wait::[B](flow, false, pending) { pending = false; }
+                        continue;
+                    }
+                    Err(e) => return Err(RunError::[A, B].Wait(e)),
+                }
+            };
+            if op.order == Order.Ordered && packet.index != expected {
+                staged.put(move packet);
+                continue;
+            }
+            let Packet { state, index, value } = move packet;
+            if let Some(v) = move value {
+                let outcome = self.offer::[B](flow, move v, sink);
+                match move outcome {
+                    Ok(None) => {}
+                    Ok(Some(exit)) => {
+                        if let Some(inner) = move state { (move inner).dispose(); }
+                        return Ok(move exit);
+                    }
+                    Err(e) => {
+                        if let Some(inner) = move state { (move inner).dispose(); }
+                        return Err(e);
+                    }
+                }
+                if let Some(inner) = move state {
+                    try self.submit::[B](inout pool, index, move inner);
+                    continue;
+                }
+            } else {
+                if let Some(inner) = move state { (move inner).dispose(); }
+                try self.check::[B](flow);
+                if op.halt == Halt.Either || (op.halt == Halt.Left && index == 0usize)
+                    || (op.halt == Halt.Right && index == 1usize) { return Ok(StreamExit::[U].End); }
+            }
+            used -= 1usize;
+            expected += 1usize;
+        }
+    }
+
+    fn run[B, cap C](own self, op: Operation, workers: usize, flow: Flow,
+        pull: inout scoped fn() -> Result[Pull[T], A] can(C),
+        sink: inout scoped fn(own U) -> Result[Demand[U], B] can(C))
+        -> Result[StreamExit[U], RunError[A, B]] can(Ffi, Block, Alloc, Panic, C, T.dispose, U.dispose) {
+        let mailbox = move self;
+        var result: Option[Result[StreamExit[U], RunError[A, B]]] = None;
+        let joined = ThreadPool::[Job[T], N].scoped(workers, workers, |own job| {
+            mailbox.execute(op, move job);
+        }, |inout pool| {
+            var staged = Reorder::[T, U, N].new();
+            defer (move staged).dispose();
+            let done = mailbox.drive::[B](inout pool, inout staged, op, workers, flow, pull, sink);
+            let slot = inout result;
+            if let Some(old) = move slot { panic("stream scope entered twice"); }
+            slot = Some(move done);
+            // Wake parked siblings before finalizing any reordered outputs.
+            return mailbox.shutdown();
+        });
+        let Mailbox { replies, abort, failure: _, stopping: _ } = move mailbox;
+        let stop_closed = (move abort).close();
+        let queue_closed = (move replies).finish();
+        let invalid = RunError::[A, B].Wait(WaitError.System(EINVAL));
+        let outcome = match move result {
+            Some(done) => try move done,
+            None => {
+                try joined else |e| return Err(RunError::[A, B].Wait(WaitError.System(e)));
+                return Err(invalid);
+            }
+        };
+        errdefer (move outcome).dispose();
+        try joined else |e| return Err(RunError::[A, B].Wait(WaitError.System(e)));
+        try stop_closed else |e| return Err(RunError::[A, B].Wait(WaitError.System(e.code)));
+        try queue_closed else |e| return Err(RunError::[A, B].Wait(WaitError.System(e.code)));
+        return Ok(move outcome);
+    }
+}
+
+/// A rolling window of at most workers items, including held and retried
+/// outputs. Only the driver calls pull and sink. Ordered delivery preserves
+/// source order. Unordered delivery follows publication order. Both pull
+/// and sink must be nonblocking. Propagate the cancellation view through
+/// worker waits. Source failure follows the admitted outputs. Worker failure
+/// immediately stops the pipeline. Both errors use the source's type A.
+/// A stopped sink can return exactly one leftover. Every other undelivered
+/// owner is disposed after cancellation and before the call returns.
+pub fn map_effect[linear T: Send, linear U: Send, A: Send + Sync, B, const N: usize, cap C](
+    workers: usize, order: Order, flow: Flow, pull: inout scoped fn() -> Result[Pull[T], A] can(C),
+    transform: sync scoped fn(usize, own T, Cancellation) -> Result[U, A] can(Block, Alloc, Ffi, LockLevel <= 65535),
+    sink: inout scoped fn(own U) -> Result[Demand[U], B] can(C))
+    -> Result[StreamExit[U], RunError[A, B]] can(Ffi, Block, Alloc, Panic, C, T.dispose, U.dispose) {
+    ensure(workers > 0usize && workers <= N, RunError::[A, B].Wait(WaitError.System(EINVAL)));
+    let op = Operation { merge: false, order: order, halt: Halt.Both, entry: trust(RawPtr) { raw_ptr(transform) as *u8 } };
+    let mailbox = try Mailbox::[T, U, A, N].new() else |e| return Err(RunError::[A, B].Wait(WaitError.System(e)));
+    return (move mailbox).run::[B](op, workers, flow, pull, sink);
+}
+
+/// Admit up to workers independent inner sources. Each gets one outstanding
+/// pull. None ends that source. Return an owner for each item and propagate
+/// cancellation into blocking reads. Left and Right target indices 0 and 1.
+pub fn merge_all[linear T: Send, linear U: Send, A: Send + Sync, B, const N: usize, cap C](
+    workers: usize, halt: Halt, flow: Flow, pull: inout scoped fn() -> Result[Pull[T], A] can(C),
+    next: sync scoped fn(usize, inout T, Cancellation) -> Result[Option[U], A] can(Block, Alloc, Ffi, LockLevel <= 65535),
+    sink: inout scoped fn(own U) -> Result[Demand[U], B] can(C))
+    -> Result[StreamExit[U], RunError[A, B]] can(Ffi, Block, Alloc, Panic, C, T.dispose, U.dispose) {
+    ensure(workers > 0usize && workers <= N, RunError::[A, B].Wait(WaitError.System(EINVAL)));
+    let op = Operation { merge: true, order: Order.Unordered, halt: halt, entry: trust(RawPtr) { raw_ptr(next) as *u8 } };
+    let mailbox = try Mailbox::[T, U, A, N].new() else |e| return Err(RunError::[A, B].Wait(WaitError.System(e)));
+    return (move mailbox).run::[B](op, workers, flow, pull, sink);
+}
+
+import std.core.cause.{Cause, Exit, Reason};
+import std.alloc.deque.{Deque};
+import std.alloc.vec.{Vec};
+import std.linux.queue.{AsyncQueue, Enqueue, Dequeue, ReadError};
+import std.linux.coordination.{PubSub, Subscription};
+
+fn active(deadline: Option[Instant], stop: Cancellation) -> Result[(), WaitError] can(Ffi) {
+    try stop.check();
+    if let Some(end) = deadline {
+        let now = try monotonic() else |e| return Err(WaitError.System(e));
+        ensure(now.before(end), WaitError.Timeout);
+    }
+    return Ok(());
+}
+
+// Exactly one in-flight owner. A partial write mutates the owner's cursor
+// or the writer, then returns false. Never pull the next input until ready.
+fn deliver[linear T, linear W, A, B, cap E](inout writer: W, deadline: Option[Instant], stop: Cancellation,
+    pull: inout scoped fn() -> Result[Pull[T], A] can(E),
+    write: inout scoped fn(inout W, inout T) -> Result[bool, B] can(E),
+    park: inout scoped fn(W, Progress, Option[Instant], Cancellation) -> Result[(), WaitError] can(E))
+    -> Result[(), RunError[A, B]] can(E, Ffi, T.dispose) {
+    var stream = Stream::[T].new();
+    defer (move stream).dispose();
+    loop {
+        try active(deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+        let p = try stream.run::[A, B](1usize, pull, |own value| {
+            var item = move value;
+            let accepted = try write(inout writer, inout item) else |e| { (move item).dispose(); return Err(e); };
+            if !accepted { return Ok(Demand::[T].Retry(move item)); }
+            (move item).dispose();
+            return Ok(Demand::[T].More);
+        }) else |e| return Err(RunError::[A, B].Stream(e));
+        if p == Progress.End { return Ok(()); }
+        if p == Progress.Yield { continue; }
+        try park(writer, p, deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+    }
+}
+
+/// A scoped writable destination. A false write means the caller retained
+/// a partial item. Park waits for the requested side and can also observe
+/// destination failure during an upstream wait. Close only on clean EOF.
+/// Abort receives the original failure, then release always runs once.
+pub fn run_writable[linear T, linear W, A, B, cap E](deadline: Option[Instant], stop: Cancellation, close_on_done: bool,
+    acquire: inout scoped fn() -> Result[W, B] can(E),
+    pull: inout scoped fn() -> Result[Pull[T], A] can(E),
+    write: inout scoped fn(inout W, inout T) -> Result[bool, B] can(E),
+    park: inout scoped fn(W, Progress, Option[Instant], Cancellation) -> Result[(), WaitError] can(E),
+    close: inout scoped fn(inout W) -> Result[(), B] can(E),
+    abort: inout scoped fn(inout W, RunError[A, B]) -> () can(E),
+    release: inout scoped fn(own W) -> () can(E))
+    -> Result[(), RunError[A, B]] can(E, Ffi, T.dispose) {
+    try active(deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+    var writer = try acquire() else |e| return Err(RunError::[A, B].Stream(StreamError::[A, B].Sink(e)));
+    defer release(move writer);
+    try deliver::[T, W, A, B](inout writer, deadline, stop, pull, write, park)
+        else |e| { abort(inout writer, e); return Err(e); };
+    if close_on_done {
+        try close(inout writer) else |e| {
+            let error = RunError::[A, B].Stream(StreamError::[A, B].Sink(e));
+            abort(inout writer, error);
+            return Err(error);
+        };
+    }
+    return Ok(());
+}
+
+/// Wait for a nonempty batch. Its size may be capped without waiting
+/// for the cap to fill. Stored values precede completion and typed failure.
+pub fn from_queue[linear T: Send, E: Send, D: Send, const C: usize](queue: Dequeue[T, E, D, C],
+    maximum: usize, deadline: Option[Instant], stop: Cancellation)
+    -> Result[Pull[Deque[T]], ReadError[E, D, C]] can(Alloc, Block, Ffi, T.dispose) {
+    ensure(maximum > 0usize, ReadError::[E, D, C].Wait(WaitError.System(EINVAL)));
+    var out = Deque::[T].new();
+    match queue.take_between(inout out, 1usize, maximum, deadline, stop) {
+        Ok(_) => return Ok(Pull::[Deque[T]].Item(move out)),
+        Err(ReadError.Done) => { (move out).dispose(); return Ok(Pull::[Deque[T]].End); }
+        Err(e) => { (move out).dispose(); return Err(e); }
+    }
+}
+
+/// Sink mode leaves a queue open after upstream failure. Forward mode
+/// transfers terminal failures into the queue after its accepted prefix.
+/// The conversion covers timeouts, interruption and local transport errors.
+pub enum QueueEnd[E, D] { OnSuccess, Forward(fn(WaitError) -> Reason[E, D]) }
+
+fn await_input(input: Option[Interest], deadline: Option[Instant], stop: Cancellation)
+    -> Result[(), WaitError] can(Ffi, Block) {
+    return wait_for(input ?? return Err(WaitError.WouldBlock), stop, deadline);
+}
+
+pub fn run_into_queue[linear T: Send, E: Send, D: Send, const C: usize, cap F](
+    queue: Enqueue[T, E, D, C], completion: QueueEnd[E, D], input: Option[Interest],
+    deadline: Option[Instant], stop: Cancellation,
+    pull: inout scoped fn() -> Result[Pull[Deque[T]], Cause[E, D, C]] can(F))
+    -> Result[(), RunError[Cause[E, D, C], WaitError]] can(Alloc, Block, Ffi, F, T.dispose) {
+    var state = ();
+    let result = deliver::[Deque[T], (), Cause[E, D, C], WaitError](inout state, deadline, stop, pull,
+        |inout unit, inout batch| {
+            match queue.offer_all(inout batch, deadline, stop) {
+                Ok(_) => return Ok(true),
+                // Dropping discards unaccepted owners. A closed queue
+                // rejects the batch but does not stop upstream evaluation.
+                Err(WaitError.WouldBlock) => return Ok(true),
+                Err(WaitError.Closed) => return Ok(true),
+                Err(e) => return Err(e),
+            }
+        }, |unit, progress, end, cancel| await_input(input, end, cancel));
+    match result {
+        Ok(_) => { let _ = queue.complete(Exit::[(), E, D, C].Success(())); }
+        Err(error) => {
+            let convert = match completion { QueueEnd.OnSuccess => return Err(error), QueueEnd.Forward(f) => f };
+            let cause = match error {
+                RunError.Stream(StreamError.Source(c)) => c,
+                RunError.Stream(StreamError.Sink(e)) => Cause::[E, D, C].one(convert(e)),
+                RunError.Wait(e) => Cause::[E, D, C].one(convert(e)),
+            };
+            let _ = queue.complete(Exit::[(), E, D, C].Failure(cause));
+        }
+    }
+    return Ok(());
+}
+
+/// Borrow a scoped subscription, normally from PubSub.with_subscription.
+/// Replay and live values share the same cursor and nonempty batch.
+pub fn from_subscription[T: Send, const N: usize, const S: usize](sub: Subscription[T, N, S],
+    deadline: Option[Instant], stop: Cancellation)
+    -> Result[Pull[Vec[T]], WaitError] can(Alloc, Block, Ffi) {
+    return match sub.take_all(deadline, stop) {
+        Ok(batch) => Ok(Pull::[Vec[T]].Item(move batch)),
+        Err(WaitError.Closed) => Ok(Pull::[Vec[T]].End),
+        Err(e) => Err(e),
+    };
+}
+
+/// Publish each chunk as one batch with the bus overflow policy. A sink
+/// leaves the bus open. Optional shutdown runs even on source failure.
+pub fn run_into_pubsub[T: Send, A, const N: usize, const S: usize, cap E](bus: PubSub[T, N, S],
+    shutdown_on_end: bool, input: Option[Interest], deadline: Option[Instant], stop: Cancellation,
+    pull: inout scoped fn() -> Result[Pull[Vec[T]], A] can(E))
+    -> Result[(), RunError[A, WaitError]] can(Alloc, Block, Ffi, E) {
+    defer { if shutdown_on_end { let _ = bus.shutdown(); } }
+    var state = ();
+    return deliver::[Vec[T], (), A, WaitError](inout state, deadline, stop, pull,
+        |inout unit, inout batch| {
+            if let Err(failure) = bus.publish_all(batch.as_slice(), deadline, stop) {
+                if failure.reason != WaitError.WouldBlock && failure.reason != WaitError.Closed { return Err(failure.reason); }
+            }
+            return Ok(true);
+        }, |unit, progress, end, cancel| await_input(input, end, cancel));
+}
+
+import std.linux.net.{TcpStream};
+import std.alloc.str.{StrBuf};
+
+/// TCP writable stream. The caller retains the socket and its read side.
+/// Each write attempt is nonblocking. On failure or optional EOF close,
+/// half-close the write side. A pending upstream wait observes disconnects.
+pub fn write_socket[A, cap E](socket: TcpStream, input: Option[Interest],
+    deadline: Option[Instant], stop: Cancellation, close_on_done: bool,
+    pull: inout scoped fn() -> Result[Pull[StrBuf], A] can(E))
+    -> Result[(), RunError[A, WaitError]] can(Alloc, Block, Ffi, E) {
+    return run_writable::[StrBuf, usize, A, WaitError](deadline, stop, close_on_done, || Ok(0usize), pull,
+        |inout offset, inout data| {
+            if offset < data.len() {
+                let sent = try socket.borrow().try_send(data.as_slice()[offset..]) else |e| return Err(WaitError.System(e));
+                let count = sent ?? return Ok(false);
+                ensure(count > 0usize, WaitError.Closed);
+                offset += count;
+                if offset < data.len() { return Ok(false); }
+            }
+            offset = 0usize;
+            return Ok(true);
+        }, |offset, progress, end, token| {
+            if progress == Progress.Writable { return wait_for(Interest.write(socket.borrow()), token, end); }
+            let source = input ?? return Err(WaitError.WouldBlock);
+            var selector = Selector::[3].new();
+            let ready = try selector.wait([Interest.disconnect(socket.borrow()), source], end, token)
+                else |e| return Err(WaitError.System(e));
+            return match ready {
+                Selection.Cancelled => Err(WaitError.Cancelled),
+                Selection.Timer => Err(WaitError.Timeout),
+                Selection.Source(i) => if i == 0usize { Err(WaitError.Closed) } else { Ok(()) },
+            };
+        }, |inout offset| { socket.shutdown_write(); return Ok(()); },
+        |inout offset, error| socket.shutdown_write(), |own offset| {});
+}
+
+/// Single-step pull for a topic with typed terminal signals. Subscription
+/// shutdown is EOF. Caller cancellation remains distinguishable from EOF.
+pub fn from_pubsub_take[T: Send, E: Send, D: Send, const C: usize, const N: usize, const S: usize](
+    sub: Subscription[Take[T, (), E, D, C], N, S], deadline: Option[Instant], stop: Cancellation)
+    -> Result[Pull[T], ReadError[E, D, C]] can(Ffi, Block) {
+    return match take_from_topic::[T, (), E, D, C, N, S](sub, deadline, stop) {
+        Frame.Item(value) => Ok(Pull::[T].Item(value)),
+        Frame.Pending => Ok(Pull::[T].Pending),
+        Frame.Yield => Ok(Pull::[T].Yield),
+        Frame.Done(_) => Ok(Pull::[T].End),
+        Frame.Failed(ReadError.Wait(WaitError.Closed)) => Ok(Pull::[T].End),
+        Frame.Failed(error) => Err(error),
+    };
+}
+
+import std.core.ring.{RingBuf};
+import std.linux.thread.{scoped};
+
+/// Run an upstream handler beside an independent downstream channel.
+/// The handler captures its upstream pull and must observe stop.watch()
+/// on every blocking operation. Returning from the consumer signals the
+/// token and joins the handler before handing its result to the caller.
+/// A completed handler does not interrupt the downstream channel.
+pub fn embed_input[linear R, cap G](stop: CancelToken,
+    producer: sync scoped fn() can(Block, Alloc, Ffi, LockLevel <= 65535),
+    consume: inout scoped fn() -> R can(G))
+    -> Result[R, WaitError] can(Block, Ffi, G, R.dispose, Panic) {
+    var output = RingBuf::[R, 1].new();
+    defer (move output).dispose();
+    try scoped(producer, || {
+        if let Err(value) = output.push(consume()) { panic("duplicate pump result"); }
+        return stop.cancel();
+    }) else |e| return Err(WaitError.System(e));
+    return Ok(output.pop() ?? panic("missing pump result"));
+}
+
+/// Fork a chunk producer into a scoped queue. The consumer may return a
+/// linear owner or stop early. A blocked offer is cancelled before joining.
+/// The producer's state is local to the worker. Block using the supplied
+/// token or return Yield. Pending without a descriptor becomes WouldBlock.
+pub fn with_queue[linear T: Send, E: Send, D: Send, const C: usize, State: Sync, linear R, cap G](
+    capacity: usize, overflow: Overflow, deadline: Option[Instant],
+    convert: fn(WaitError) -> Reason[E, D], initial: State,
+    pull: fn(inout State, Cancellation) -> Result[Pull[Deque[T]], Cause[E, D, C]] can(Block, Alloc, Ffi),
+    consume: inout scoped fn(Dequeue[T, E, D, C]) -> R can(G))
+    -> Result[R, WaitError] can(Alloc, Block, Ffi, G, T.dispose, R.dispose, Panic) {
+    let queue = try AsyncQueue::[T, E, D, C].new(capacity, overflow) else |e| return Err(WaitError.System(e));
+    defer (move queue).dispose();
+    let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move stop).close(); }
+    return embed_input::[R](stop, || {
+        var state = initial;
+        let _ = run_into_queue::[T, E, D, C](queue.as_enqueue(), QueueEnd::[E, D].Forward(convert), None, deadline, stop.watch(),
+            || pull(inout state, stop.watch()));
+    }, || consume(queue.as_dequeue()));
+}
+
+/// Reserve subscribers before forking, so every initial reader receives
+/// the first delivery even with zero replay. The consumer gets the first
+/// handle and claims the remaining ones with bus.subscribe. Later readers
+/// share the configured replay and sticky success or failure.
+/// Copyable values can themselves be fixed-size chunks.
+pub fn with_pubsub_take[T: Send, E: Send, D: Send, const C: usize, const N: usize, const S: usize,
+    State: Sync, linear R, cap G](overflow: Overflow, replay: usize, subscribers: usize, deadline: Option[Instant],
+    convert: fn(WaitError) -> Reason[E, D], initial: State,
+    pull: fn(inout State, Cancellation) -> Result[Pull[T], Cause[E, D, C]] can(Block, Alloc, Ffi),
+    consume: inout scoped fn(PubSub[Take[T, (), E, D, C], N, S], Subscription[Take[T, (), E, D, C], N, S]) -> R can(G))
+    -> Result[R, WaitError] can(Alloc, Block, Ffi, G, R.dispose, Panic) {
+    return with_channel_topic::[T, (), E, D, C, N, S, State, R](overflow, replay, subscribers,
+        None, deadline, convert, initial, |inout state, stop|
+            Frame::[T, (), Cause[E, D, C]].from_pull(pull(inout state, stop), ()), consume);
+}
+
+/// A bounded, scoped channel publisher with a typed sticky completion.
+/// Register the initial subscribers before the first read, even when
+/// replay is zero. Pending waits on a duplicated readiness descriptor.
+/// Leaving the consumer interrupts blocked publication and joins the worker.
+pub fn with_channel_topic[T: Send, Z: Send, E: Send, D: Send, const C: usize, const N: usize, const S: usize,
+    State: Sync, linear R, cap G](overflow: Overflow, replay: usize, subscribers: usize,
+    input: Option[Interest], deadline: Option[Instant], convert: fn(WaitError) -> Reason[E, D], initial: State,
+    read: sync scoped fn(inout State, Cancellation) -> Frame[T, Z, Cause[E, D, C]] can(Block, Alloc, Ffi),
+    consume: inout scoped fn(PubSub[Take[T, Z, E, D, C], N, S], Subscription[Take[T, Z, E, D, C], N, S]) -> R can(G))
+    -> Result[R, WaitError] can(Alloc, Block, Ffi, G, R.dispose, Panic) {
+    ensure(subscribers > 0usize, WaitError.System(EINVAL));
+    let bus = try PubSub::[Take[T, Z, E, D, C], N, S].with_subscribers(overflow, replay, subscribers)
+        else |e| return Err(WaitError.System(e));
+    defer (move bus).dispose();
+    let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move stop).close(); }
+    let source = try (Cancellation { source: input, signals: false }).duplicate() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move source).close(); }
+    let first = try bus.subscribe();
+    defer (move first).unsubscribe();
+    let reader = PumpCallback { entry: trust(RawPtr) { raw_ptr(read) as *u8 } };
+    return embed_input::[R](stop, || {
+        var state = initial;
+        let cancel = stop.watch();
+        let callback = reader.entry as *sync scoped fn(inout State, Cancellation)
+            -> Frame[T, Z, Cause[E, D, C]] can(Block, Alloc, Ffi);
+        let _ = run_into_topic::[T, Z, E, D, C, N, S](bus, source.watch().source, deadline, cancel,
+            || trust(RawPtr) { (*callback)(inout state, cancel) }, convert);
+    }, || consume(bus, first));
+}
+
+fn send_partition[linear T: Send, E: Send, D: Send, const C: usize](queue: AsyncQueue[T, E, D, C],
+    own item: T, deadline: Option[Instant], stop: Cancellation) -> Result[(), WaitError] can(Alloc, Block, Ffi, T.dispose) {
+    if let Err(failed) = queue.offer(move item, deadline, stop) {
+        let Unsent { reason, item: left } = move failed;
+        (move left).dispose();
+        if reason != WaitError.Closed { return Err(reason); }
+    }
+    return Ok(());
+}
+
+fn partition[linear T: Send, linear P: Send, linear Q: Send, E: Send, D: Send, const C: usize, State: Sync](
+    pass: AsyncQueue[P, E, D, C], fail: AsyncQueue[Q, E, D, C], deadline: Option[Instant], stop: Cancellation,
+    convert: fn(WaitError) -> Reason[E, D], initial: State,
+    read: fn(inout State, Cancellation) -> Result[Pull[T], Cause[E, D, C]] can(Block, Alloc, Ffi),
+    select: fn(own T, Cancellation) -> Result[Result[P, Q], Cause[E, D, C]] can(Block, Alloc, Ffi))
+    -> Result[(), Cause[E, D, C]] can(Alloc, Block, Ffi, P.dispose, Q.dispose) {
+    var state = initial;
+    loop {
+        try active(deadline, stop) else |e| return Err(Cause::[E, D, C].one(convert(e)));
+        match try read(inout state, stop) {
+            Pull.End => return Ok(()),
+            Pull.Pending => return Err(Cause::[E, D, C].one(convert(WaitError.WouldBlock))),
+            Pull.Yield => continue,
+            Pull.Item(item) => {
+                let sent = match try select(move item, stop) {
+                    Ok(value) => send_partition::[P, E, D, C](pass, move value, deadline, stop),
+                    Err(other) => send_partition::[Q, E, D, C](fail, move other, deadline, stop),
+                };
+                try sent else |e| return Err(Cause::[E, D, C].one(convert(e)));
+            }
+        }
+    }
+}
+
+/// A scoped producer maps each input into one of two typed queues exactly
+/// once. The queues share the terminal cause after their individual
+/// prefixes. Consumers must drain both queues or shut unused ones down.
+/// Returning from consume interrupts blocked offers before joining.
+pub fn with_partition[linear T: Send, linear P: Send, linear Q: Send, E: Send, D: Send, const C: usize,
+    State: Sync, linear R, cap G](capacity: usize, deadline: Option[Instant],
+    convert: fn(WaitError) -> Reason[E, D], initial: State,
+    read: fn(inout State, Cancellation) -> Result[Pull[T], Cause[E, D, C]] can(Block, Alloc, Ffi),
+    select: fn(own T, Cancellation) -> Result[Result[P, Q], Cause[E, D, C]] can(Block, Alloc, Ffi),
+    consume: inout scoped fn(AsyncQueue[P, E, D, C], AsyncQueue[Q, E, D, C]) -> R can(G))
+    -> Result[R, WaitError] can(Alloc, Block, Ffi, G, P.dispose, Q.dispose, R.dispose, Panic) {
+    let pass = try AsyncQueue::[P, E, D, C].new(capacity, Overflow.Backpressure) else |e| return Err(WaitError.System(e));
+    defer (move pass).dispose();
+    let fail = try AsyncQueue::[Q, E, D, C].new(capacity, Overflow.Backpressure) else |e| return Err(WaitError.System(e));
+    defer (move fail).dispose();
+    let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move stop).close(); }
+    return embed_input::[R](stop, || {
+        let status = partition::[T, P, Q, E, D, C, State](pass, fail, deadline, stop.watch(), convert, initial, read, select);
+        let exit = match status {
+            Ok(_) => Exit::[(), E, D, C].Success(()),
+            Err(cause) => Exit::[(), E, D, C].Failure(cause),
+        };
+        let _ = pass.complete(exit);
+        let _ = fail.complete(exit);
+    }, || consume(pass, fail));
+}
+
+import std.core.time.{Duration};
+import std.core.storage.{replace, Unstored};
+import std.alloc.arc.{Arc};
+import std.alloc.map.{HashMap};
+import std.alloc.vec.{LinearVec};
+import std.linux.posix.{ENOMEM};
+
+/// One generation of a key. Dropping this handle immediately releases
+/// blocked publishers. Closed groups drain to End. The outer stream
+/// reports upstream errors independently of the per-key streams.
+pub linear struct Group[K: Send, linear V: Send] {
+    pub key: K, queue: Arc[AsyncQueue[V, (), (), 1]],
+}
+
+impl[K: Send, linear V: Send] Group[K, V] {
+    pub fn take(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Option[V], WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        return self.queue.with::[Result[Option[V], WaitError]](|q| {
+            return match q.take(deadline, stop) {
+                Ok(value) => Ok(Some(move value)),
+                Err(ReadError.Done) => Ok(None),
+                Err(ReadError.Failed(_)) => Err(WaitError.Closed),
+                Err(ReadError.Wait(e)) => Err(e),
+            };
+        });
+    }
+    pub fn dispose(own self) can(Alloc, Block, Ffi, V.dispose) {
+        let Group { queue, key: _ } = move self;
+        let _ = queue.with::[bool](|q| q.shutdown());
+        (move queue).dispose();
+    }
+}
+
+linear struct GroupEntry[K: Send, linear V: Send] {
+    key: K, writer: Arc[AsyncQueue[V, (), (), 1]], expires: Option[Instant],
+}
+impl[K: Send, linear V: Send] GroupEntry[K, V] {
+    pub fn dispose(own self) can(Alloc, Block, Ffi, V.dispose) {
+        let GroupEntry { writer, key: _, expires: _ } = move self;
+        let _ = writer.with::[bool](|q| q.complete(Exit::[(), (), (), 1].Success(())));
+        (move writer).dispose();
+    }
+}
+
+linear struct Groups[K: Send, linear V: Send] {
+    slots: LinearVec[GroupEntry[K, V]], indices: HashMap[K, usize], capacity: usize,
+    idle: Option[Duration], earliest: Option[Instant],
+}
+
+impl[K: Send, linear V: Send] Groups[K, V] {
+    fn new(capacity: usize, idle: Option[Duration], hash: fn(K) -> u64, equal: fn(K, K) -> bool) -> Groups[K, V] {
+        return Groups { slots: LinearVec::[GroupEntry[K, V]].new(), indices: HashMap::[K, usize].new(hash, equal),
+            capacity: capacity, idle: idle, earliest: None };
+    }
+
+    fn remove(inout self, index: usize) -> Result[(), WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        let old: GroupEntry[K, V] = self.slots.swap_remove(index) ?? return Err(WaitError.System(EINVAL));
+        let _ = self.indices.remove(old.key);
+        (move old).dispose();
+        if let Some(key) = self.slots.with::[K](index, |entry| entry.key) {
+            let _ = try self.indices.insert(key, index) else |e| return Err(WaitError.System(ENOMEM));
+        }
+        return Ok(());
+    }
+
+    fn expire(inout self, now: Instant) -> Result[(), WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        let check = self.earliest ?? return Ok(());
+        if now.before(check) { return Ok(()); }
+        self.earliest = None;
+        var index = 0usize;
+        while index < self.slots.len() {
+            let deadline = self.slots.with::[Option[Instant]](index, |entry| entry.expires) ?? return Err(WaitError.System(EINVAL));
+            if let Some(end) = deadline {
+                if !now.before(end) { try self.remove(index); continue; }
+                if end.before(self.earliest ?? Instant.at_ns(u64.MAX)) { self.earliest = Some(end); }
+            }
+            index += 1usize;
+        }
+        return Ok(());
+    }
+
+    fn start[E: Send, D: Send, const C: usize](inout self, key: K,
+        output: AsyncQueue[Group[K, V], E, D, C], deadline: Option[Instant], stop: Cancellation)
+        -> Result[usize, WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        if let Some(index) = self.indices.get(key) { return Ok(index); }
+        let queue = try AsyncQueue::[V, (), (), 1].new(self.capacity, Overflow.Backpressure) else |e| return Err(WaitError.System(e));
+        let writer = try Arc::[AsyncQueue[V, (), (), 1]].new(move queue) else |e| {
+            let Unstored { item, reason: _ } = move e;
+            (move item).dispose();
+            return Err(WaitError.System(ENOMEM));
+        };
+        let reader = match writer.clone() { Some(v) => move v, None => { (move writer).dispose(); return Err(WaitError.System(EOVERFLOW)); } };
+        let pos = self.slots.len();
+        let entry = GroupEntry::[K, V] { key: key, writer: move writer, expires: None };
+        try self.slots.push_or_dispose(move entry) else |e| { (move reader).dispose(); return Err(WaitError.System(ENOMEM)); };
+        let _ = try self.indices.insert(key, pos) else |e| { (move reader).dispose(); return Err(WaitError.System(ENOMEM)); };
+        let handle = Group::[K, V] { key: key, queue: move reader };
+        if let Err(failure) = output.offer(move handle, deadline, stop) {
+            let Unsent { reason, item } = move failure;
+            (move item).dispose();
+            return Err(reason);
+        }
+        return Ok(pos);
+    }
+
+    fn send(inout self, index: usize, own item: V, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(), WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        var retained: Option[V] = Some(move item);
+        defer { if let Some(old) = move retained { (move old).dispose(); } }
+        let status = self.slots.with::[Result[(), WaitError]](index, |entry| {
+            return entry.writer.with::[Result[(), WaitError]](|q| {
+                let value = replace::[Option[V]](inout retained, None) ?? return Err(WaitError.System(EINVAL));
+                return send_partition::[V, (), (), 1](q, move value, deadline, stop);
+            });
+        }) ?? return Err(WaitError.System(EINVAL));
+        try status;
+        // Refresh after acceptance, excluding time blocked on the queue.
+        if let Some(ttl) = self.idle {
+            let now = try monotonic() else |e| return Err(WaitError.System(e));
+            let expires = now.after(ttl) ?? Instant.at_ns(u64.MAX);
+            let _ = self.slots.with_mut::[()](index, |inout entry| { entry.expires = Some(expires); });
+            if expires.before(self.earliest ?? Instant.at_ns(u64.MAX)) { self.earliest = Some(expires); }
+        }
+        return Ok(());
+    }
+
+    fn dispose(own self) can(Alloc, Block, Ffi, V.dispose) {
+        let Groups { slots, indices, capacity: _, idle: _, earliest: _ } = move self;
+        (move slots).dispose();
+        (move indices).dispose();
+    }
+}
+
+fn route_groups[K: Send, linear V: Send, E: Send, D: Send, const C: usize, State: Sync](
+    inout groups: Groups[K, V], output: AsyncQueue[Group[K, V], E, D, C],
+    deadline: Option[Instant], stop: Cancellation, convert: fn(WaitError) -> Reason[E, D], initial: State,
+    read: fn(inout State, Cancellation, Option[Instant]) -> Result[Pull[(K, V)], Cause[E, D, C]] can(Block, Alloc, Ffi))
+    -> Result[(), Cause[E, D, C]] can(Alloc, Block, Ffi, V.dispose) {
+    var state = initial;
+    loop {
+        try active(deadline, stop) else |e| return Err(Cause::[E, D, C].one(convert(e)));
+        var wake = deadline;
+        if let Some(_) = groups.earliest {
+            let now = try monotonic() else |e| return Err(Cause::[E, D, C].one(convert(WaitError.System(e))));
+            try groups.expire(now) else |e| return Err(Cause::[E, D, C].one(convert(e)));
+            if let Some(next) = groups.earliest {
+                if next.before(deadline ?? Instant.at_ns(u64.MAX)) { wake = Some(next); }
+            }
+        }
+        match try read(inout state, stop, wake) {
+            Pull.Pending => return Err(Cause::[E, D, C].one(convert(WaitError.WouldBlock))),
+            Pull.Yield => continue,
+            Pull.End => return Ok(()),
+            Pull.Item(pair) => {
+                let (key, value) = move pair;
+                if let Some(_) = groups.earliest {
+                    let now = try monotonic() else |e| {
+                        (move value).dispose();
+                        return Err(Cause::[E, D, C].one(convert(WaitError.System(e))));
+                    };
+                    try groups.expire(now) else |e| {
+                        (move value).dispose();
+                        return Err(Cause::[E, D, C].one(convert(e)));
+                    };
+                }
+                let index = try groups.start::[E, D, C](key, output, deadline, stop) else |e| {
+                    (move value).dispose();
+                    return Err(Cause::[E, D, C].one(convert(e)));
+                };
+                try groups.send(index, move value, deadline, stop) else |e| return Err(Cause::[E, D, C].one(convert(e)));
+            }
+        }
+    }
+}
+
+/// Emit a new handle on the first input for each key. The outer queue
+/// carries the terminal error after its published handles. The per-key
+/// queues close normally and drain their accepted items. Read may block
+/// until the supplied wake instant, returning Yield when idle time elapses.
+/// Scope cancellation interrupts a blocked offer before joining.
+pub fn with_groups[K: Send, linear V: Send, E: Send, D: Send, const C: usize, State: Sync, linear R, cap G](
+    capacity: usize, idle: Option[Duration], hash: fn(K) -> u64, equal: fn(K, K) -> bool,
+    deadline: Option[Instant], convert: fn(WaitError) -> Reason[E, D], initial: State,
+    read: fn(inout State, Cancellation, Option[Instant]) -> Result[Pull[(K, V)], Cause[E, D, C]] can(Block, Alloc, Ffi),
+    consume: inout scoped fn(AsyncQueue[Group[K, V], E, D, C]) -> R can(G))
+    -> Result[R, WaitError] can(Alloc, Block, Ffi, G, V.dispose, R.dispose, Panic) {
+    let output = try AsyncQueue::[Group[K, V], E, D, C].new(usize.MAX, Overflow.Backpressure) else |e| return Err(WaitError.System(e));
+    defer (move output).dispose();
+    let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move stop).close(); }
+    return embed_input::[R](stop, || {
+        var groups = Groups::[K, V].new(capacity, idle, hash, equal);
+        let status = route_groups::[K, V, E, D, C, State](inout groups, output, deadline, stop.watch(), convert, initial, read);
+        (move groups).dispose();
+        let _ = output.complete(match status {
+            Ok(_) => Exit::[(), E, D, C].Success(()),
+            Err(cause) => Exit::[(), E, D, C].Failure(cause),
+        });
+    }, || consume(output));
+}
+
+import std.alloc.arc.{Weak};
+
+// A checked sync scoped function is a lexical view. The consumer may
+// run concurrently, but with_pump joins the sole producer before its
+// callback parameter leaves scope. Each erased pointer is recovered at
+// its exact original signature in that invocation only.
+@trusted_sync
+struct PumpCallback { entry: *u8 }
+
+linear struct CallbackState[linear T: Send, E: Send, D: Send, const C: usize] {
+    queue: AsyncQueue[T, E, D, C], once: bool, admission: AtomicUsize,
+}
+impl[linear T: Send, E: Send, D: Send, const C: usize] CallbackState[T, E, D, C] {
+    pub fn dispose(own self) can(Alloc, T.dispose) {
+        let CallbackState { queue, once: _, admission: _ } = move self;
+        (move queue).dispose();
+    }
+}
+
+/// A callback only holds a weak reference to the scoped queue. Late
+/// callbacks never keep a closed queue, its mutex or buffered values
+/// alive. Clones are safe to send to independently scheduled producers.
+pub linear struct Emitter[linear T: Send, E: Send, D: Send, const C: usize] {
+    target: Weak[CallbackState[T, E, D, C]],
+}
+
+impl[linear T: Send, E: Send, D: Send, const C: usize] Emitter[T, E, D, C] {
+    pub fn clone(self) -> Emitter[T, E, D, C] {
+        return Emitter { target: self.target.clone() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Emitter { target } = move self;
+        (move target).dispose();
+    }
+
+    fn submit[cap F](self, count: usize, post: inout scoped fn(AsyncQueue[T, E, D, C]) -> Result[(), WaitError] can(F))
+        -> Result[(), WaitError] can(Alloc, Ffi, Block, T.dispose, F) {
+        if count == 0usize { return Ok(()); }
+        let target = self.target.upgrade() ?? return Err(WaitError.Closed);
+        defer (move target).dispose();
+        return target.with::[Result[(), WaitError]](|state| {
+            if state.once {
+                ensure(count == 1usize, WaitError.System(EINVAL));
+                if let Err(current) = state.admission.compare_exchange(0usize, 1usize, Ordering.AcqRel, Ordering.Acquire) {
+                    return Err(if current == 1usize { WaitError.WouldBlock } else { WaitError.Closed });
+                }
+            }
+            let result = post(state.queue);
+            if state.once {
+                if let Err(e) = result { state.admission.store(0usize, Ordering.Release); return Err(e); }
+                state.admission.store(2usize, Ordering.Release);
+                let _ = state.queue.complete(Exit::[(), E, D, C].Success(()));
+            }
+            return result;
+        });
+    }
+
+    /// Transfer the owner only on success. A suspended producer observes
+    /// stop and deadline. With wait=false a full bounded queue immediately
+    /// returns WouldBlock. An empty input is a no-op.
+    pub fn emit(self, inout item: Option[T], wait: bool, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(), WaitError] can(Alloc, Ffi, Block, T.dispose) {
+        if let None = item { return Ok(()); }
+        return self.submit(1usize, |queue| {
+            let slot = inout item;
+            let value = move slot ?? { slot = None; return Ok(()); };
+            let sent = if wait { queue.offer(move value, deadline, stop) } else { queue.try_offer(move value) };
+            if let Err(rejected) = move sent {
+                let Unsent { item: left, reason } = move rejected;
+                slot = Some(move left);
+                return Err(reason);
+            }
+            slot = None;
+            return Ok(());
+        });
+    }
+
+    /// Transfer a FIFO batch with one queue admission. A blocked batch
+    /// keeps its turn. All rejected or interrupted suffixes remain with
+    /// the caller. A one-shot listener rejects multi-event batches intact.
+    pub fn emit_all(self, inout items: Deque[T], wait: bool, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(), WaitError] can(Alloc, Ffi, Block, T.dispose) {
+        let n = items.len();
+        return self.submit(n, |queue| {
+            if wait { return queue.offer_all(inout items, deadline, stop); }
+            return queue.try_offer_all(inout items);
+        });
+    }
+
+    /// A terminal is sequenced after accepted items. It does not release
+    /// the registration, which remains valid until scope close.
+    pub fn complete(self, status: Exit[(), E, D, C]) -> bool can(Alloc, Block, Ffi, T.dispose) {
+        let target = self.target.upgrade() ?? return false;
+        defer (move target).dispose();
+        return target.with::[bool](|state| state.queue.complete(status));
+    }
+}
+
+/// Start a registration in a scoped worker. A registration failure closes
+/// the queue with its cause after any accepted values. A successful handle
+/// is released once on the consumer thread, after closing the queue and
+/// joining the registration. The cleanup exit is combined with consumption.
+/// Use once=true for an event listener that completes on first acceptance.
+pub fn with_callback[linear T: Send, E: Send, D: Send, const C: usize, const M: usize,
+    linear S: Send + Sync, linear R, cap G](
+    capacity: usize, overflow: Overflow, once: bool,
+    translate: fn(WaitError) -> Reason[E, D], defect: fn(E) -> D,
+    register: sync scoped fn(own Emitter[T, E, D, C], Cancellation) -> Result[S, Cause[E, D, C]] can(Alloc, Block, Ffi),
+    consume: inout scoped fn(Dequeue[T, E, D, C]) -> Exit[R, E, D, C] can(G),
+    release: inout scoped fn(own S, Exit[R, E, D, C]) -> Exit[(), E, D, M] can(G))
+    -> Exit[R, E, D, C + M] can(Alloc, Block, Ffi, Panic, T.dispose, S.dispose, R.dispose, G) {
+    let queue = try AsyncQueue::[T, E, D, C].new(capacity, overflow)
+        else |e| return Exit::[R, E, D, C + M].Failure(Cause::[E, D, C + M].one(translate(WaitError.System(e))));
+    let state = CallbackState::[T, E, D, C] { queue: move queue, once: once, admission: AtomicUsize.new(0usize) };
+    let target = try Arc::[CallbackState[T, E, D, C]].new(move state) else |rejected| {
+        let Unstored { item, reason: _ } = move rejected;
+        (move item).dispose();
+        return Exit::[R, E, D, C + M].Failure(Cause::[E, D, C + M].one(translate(WaitError.System(ENOMEM))));
+    };
+    defer (move target).dispose();
+    let stop = try CancelToken.new()
+        else |e| return Exit::[R, E, D, C + M].Failure(Cause::[E, D, C + M].one(translate(WaitError.System(e))));
+    defer { let _ = (move stop).close(); }
+    let handler = PumpCallback { entry: trust(RawPtr) { raw_ptr(register) as *u8 } };
+    let handle = OnceLock::[S].new();
+    let output = embed_input::[Exit[R, E, D, C]](stop, || {
+        let writer = Emitter::[T, E, D, C] { target: target.downgrade() };
+        let callback = handler.entry as *sync scoped fn(own Emitter[T, E, D, C], Cancellation)
+            -> Result[S, Cause[E, D, C]] can(Alloc, Block, Ffi);
+        match trust(RawPtr) { (*callback)(move writer, stop.watch()) } {
+            Ok(resource) => {
+                if let Err(duplicate) = handle.set(move resource) { (move duplicate).dispose(); }
+            }
+            Err(cause) => {
+                let _ = target.with::[bool](|v| v.queue.complete(Exit::[(), E, D, C].Failure(cause)));
+            }
+        }
+    }, || target.with::[Exit[R, E, D, C]](|v| {
+        let result = consume(v.queue.as_dequeue());
+        let _ = v.queue.shutdown();
+        return move result;
+    }));
+    let result = match move output {
+        Ok(value) => move value,
+        Err(e) => Exit::[R, E, D, C].Failure(Cause::[E, D, C].one(translate(e))),
+    };
+    let cleanup = match (move handle).into_inner() {
+        Some(resource) => release(move resource, result),
+        None => Exit::[(), E, D, M].Success(()),
+    };
+    return (move result).finalized::[M](cleanup, defect);
+}
+
+import std.core.channel.{Frame};
+import std.linux.channel.{run_into_queue as channel_into_queue, take_from_topic, run_into_topic};
+
+/// Buffer one owned item per slot, preserving whole source chunks when
+/// T itself is a chunk. Unlike with_queue this does not flatten batches.
+/// Pending waits on the supplied input descriptor. A blocked write and
+/// the input wait observe the same cancellation token.
+/// A successful channel completion closes the queue and releases its
+/// result. Use run_into_queue directly when the producer needs the result.
+pub fn with_buffer[linear T: Send, linear Z: Send, E: Send, D: Send, const C: usize, State: Sync, linear R, cap G](
+    capacity: usize, overflow: Overflow, input: Option[Interest], deadline: Option[Instant],
+    convert: fn(WaitError) -> Reason[E, D], initial: State,
+    read: sync scoped fn(inout State, Cancellation) -> Frame[T, Z, Cause[E, D, C]] can(Block, Alloc, Ffi),
+    consume: inout scoped fn(Dequeue[T, E, D, C]) -> R can(G))
+    -> Result[R, WaitError] can(Alloc, Block, Ffi, G, T.dispose, Z.dispose, R.dispose, Panic) {
+    let queue = try AsyncQueue::[T, E, D, C].new(capacity, overflow) else |e| return Err(WaitError.System(e));
+    defer (move queue).dispose();
+    let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move stop).close(); }
+    let source = try (Cancellation { source: input, signals: false }).duplicate() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move source).close(); }
+    let reader = PumpCallback { entry: trust(RawPtr) { raw_ptr(read) as *u8 } };
+    return embed_input::[R](stop, || {
+        var state = initial;
+        let interest = source.watch().source;
+        let token = stop.watch();
+        let callback = reader.entry as *sync scoped fn(inout State, Cancellation)
+            -> Frame[T, Z, Cause[E, D, C]] can(Block, Alloc, Ffi);
+        if let Ok(done) = channel_into_queue::[T, Z, E, D, C](queue.as_enqueue(), interest, deadline, token,
+            || trust(RawPtr) { (*callback)(inout state, token) }, convert) { (move done).dispose(); }
+    }, || consume(queue.as_dequeue()));
+}
+
+/// Scoped raw topic without a terminal envelope. The producer selects
+/// scalar or batched publication using run_into_pubsub. The host can
+/// reserve subscribers before starting and closes the bus on scope exit.
+/// Each blocking operation in produce must observe the supplied token.
+pub fn with_pubsub[T: Send, const N: usize, const S: usize, linear R, cap G](
+    overflow: Overflow, replay: usize, subscribers: usize, input: Option[Interest],
+    produce: sync scoped fn(PubSub[T, N, S], Option[Interest], Cancellation) can(Block, Alloc, Ffi),
+    consume: inout scoped fn(PubSub[T, N, S]) -> R can(G))
+    -> Result[R, WaitError] can(Alloc, Block, Ffi, G, R.dispose, Panic) {
+    let bus = try PubSub::[T, N, S].with_subscribers(overflow, replay, subscribers) else |e| return Err(WaitError.System(e));
+    defer { let _ = bus.shutdown(); (move bus).dispose(); }
+    let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move stop).close(); }
+    let source = try (Cancellation { source: input, signals: false }).duplicate() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move source).close(); }
+    let reader = PumpCallback { entry: trust(RawPtr) { raw_ptr(produce) as *u8 } };
+    return embed_input::[R](stop, || {
+        let callback = reader.entry as *sync scoped fn(PubSub[T, N, S], Option[Interest], Cancellation) can(Block, Alloc, Ffi);
+        trust(RawPtr) { (*callback)(bus, source.watch().source, stop.watch()); }
+    }, || consume(bus));
+}
+
+import std.linux.mutex.{Mutex};
+import std.linux.fd.{Event};
+
+// Each generation owns its replay history and sticky terminal. A retiring
+// generation cannot publish into the next generation's topic.
+linear struct Generation[V: Send, const N: usize, const S: usize] {
+    bus: PubSub[V, N, S], stop: CancelToken, finished: Event,
+}
+impl[V: Send, const N: usize, const S: usize] Generation[V, N, S] {
+    fn new(overflow: Overflow, replay: usize) -> Result[Arc[Generation[V, N, S]], WaitError] can(Alloc, Block, Ffi) {
+        let bus = try PubSub::[V, N, S].with_subscribers(overflow, replay, 1usize)
+            else |e| return Err(WaitError.System(e));
+        let stop = try CancelToken.new() else |e| { (move bus).dispose(); return Err(WaitError.System(e)); };
+        let finished = try Event.new() else |e| {
+            let _ = (move stop).close();
+            (move bus).dispose();
+            return Err(WaitError.System(e));
+        };
+        let generation = Generation::[V, N, S] { bus: move bus, stop: move stop, finished: move finished };
+        return Ok(try Arc::[Generation[V, N, S]].new(move generation) else |rejected| {
+            let Unstored { item, reason: _ } = move rejected;
+            (move item).dispose();
+            return Err(WaitError.System(ENOMEM));
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Generation { bus, stop, finished } = move self;
+        (move bus).dispose();
+        let _ = (move stop).close();
+        let _ = (move finished).close();
+    }
+}
+
+linear struct Active[V: Send, const N: usize, const S: usize] {
+    current: Option[Arc[Generation[V, N, S]]], refs: usize, expires: Option[Instant],
+}
+impl[V: Send, const N: usize, const S: usize] Active[V, N, S] {
+    fn retire(inout self) can(Alloc, Block, Ffi) {
+        self.expires = None;
+        if let Some(old) = replace::[Option[Arc[Generation[V, N, S]]]](inout self.current, None) {
+            old.with::[()](|gen| { let _ = gen.stop.cancel(); });
+            (move old).dispose();
+        }
+    }
+
+    fn expire(inout self) can(Alloc, Block, Ffi) {
+        if let Some(end) = self.expires {
+            let now = try monotonic() else |e| { self.retire(); return; };
+            if !now.before(end) { self.retire(); }
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Active { current, refs: _, expires: _ } = move self;
+        if let Some(old) = move current { (move old).dispose(); }
+    }
+}
+
+/// A scoped, reference-counted stream. Readers are installed only by
+/// with_subscription. The first reader starts an upstream generation.
+/// No user callback runs with the generation registry locked.
+pub linear struct Shared[V: Send, const N: usize, const S: usize] {
+    active: Mutex[Active[V, N, S]], overflow: Overflow, replay: usize, idle: Duration,
+    work: AsyncQueue[Arc[Generation[V, N, S]], (), (), 1], changed: AsyncQueue[(), (), (), 1],
+}
+impl[V: Send, const N: usize, const S: usize] Shared[V, N, S] {
+    fn new(overflow: Overflow, replay: usize, idle: Duration) -> Result[Shared[V, N, S], WaitError] can(Alloc, Block, Ffi) {
+        ensure(S > 0usize && (N != 0usize || overflow == Overflow.Backpressure), WaitError.System(EINVAL));
+        let work = try AsyncQueue::[Arc[Generation[V, N, S]], (), (), 1].new(1usize, Overflow.Backpressure)
+            else |e| return Err(WaitError.System(e));
+        errdefer (move work).dispose();
+        let changed = try AsyncQueue::[(), (), (), 1].new(1usize, Overflow.Sliding) else |e| return Err(WaitError.System(e));
+        errdefer (move changed).dispose();
+        let registry = Active::[V, N, S] { current: None, refs: 0usize, expires: None };
+        let active = try Mutex::[Active[V, N, S]].new(move registry) else |rejected| {
+            let Rejected { code, item } = move rejected;
+            (move item).dispose();
+            return Err(WaitError.System(code));
+        };
+        return Ok(Shared { active: move active, overflow: overflow, replay: replay, idle: idle,
+            work: move work, changed: move changed });
+    }
+
+    fn acquire(self) -> Result[Arc[Generation[V, N, S]], WaitError] can(Alloc, Block, Ffi) {
+        return self.active.with::[Result[Arc[Generation[V, N, S]], WaitError]](|inout state| {
+            state.expire();
+            if let Some(running) = state.current {
+                ensure(state.refs < S, WaitError.WouldBlock);
+                let held = running.clone() ?? return Err(WaitError.System(EOVERFLOW));
+                state.refs += 1usize;
+                state.expires = None;
+                return Ok(move held);
+            }
+            let generation = try Generation::[V, N, S].new(self.overflow, self.replay);
+            errdefer (move generation).dispose();
+            let held = generation.clone() ?? return Err(WaitError.System(EOVERFLOW));
+            errdefer (move held).dispose();
+            let work = generation.clone() ?? return Err(WaitError.System(EOVERFLOW));
+            try self.work.try_offer(move work) else |rejected| {
+                let Unsent { item, reason } = move rejected;
+                (move item).dispose();
+                return Err(reason);
+            };
+            if let Some(previous) = replace::[Option[Arc[Generation[V, N, S]]]](inout state.current, Some(move generation)) {
+                (move previous).dispose();
+            }
+            state.refs = 1usize;
+            return Ok(move held);
+        });
+    }
+
+    fn release(self, active: Arc[Generation[V, N, S]]) can(Alloc, Block, Ffi) {
+        let join = self.active.with::[bool](|inout state| {
+            state.refs -= 1usize;
+            if state.refs > 0usize { return false; }
+            if self.idle.as_ns() > 0u64 {
+                if let Ok(now) = monotonic() {
+                    state.expires = now.after(self.idle);
+                    if let Some(_) = state.expires {
+                        if let Ok(_) = self.changed.try_offer(()) { return false; }
+                    }
+                }
+            }
+            state.retire();
+            return true;
+        });
+        if join {
+            active.with::[()](|gen| { let _ = wait_for(Interest.read(gen.finished.borrow()), Cancellation.none(), None); });
+        }
+    }
+
+    /// The subscription cannot escape the callback. Closing one reader
+    /// leaves its siblings running. With zero idle TTL the last release
+    /// waits for upstream cleanup. A new generation is isolated from it.
+    pub fn with_subscription[linear R, cap F](self, consume: inout scoped fn(Subscription[V, N, S]) -> R can(F))
+        -> Result[R, WaitError] can(Alloc, Block, Ffi, F) {
+        let active = try self.acquire();
+        defer (move active).dispose();
+        defer self.release(active);
+        return active.with::[Result[R, WaitError]](|gen| gen.bus.with_subscription::[R](consume));
+    }
+
+    fn expire_idle(self) can(Alloc, Block, Ffi) {
+        loop {
+            let end = self.active.with::[Option[Instant]](|inout state| { state.expire(); return state.expires; });
+            match self.changed.take(end, Cancellation.none()) {
+                Ok(_) => {}
+                Err(ReadError.Wait(WaitError.Timeout)) => {}
+                Err(_) => {
+                    // After a timer setup error future releases fall back
+                    // to immediate retirement rather than retaining forever.
+                    let _ = self.changed.shutdown();
+                    self.active.with::[()](|inout state| { if state.refs == 0usize { state.retire(); } });
+                    return;
+                }
+            }
+        }
+    }
+
+    fn shutdown(self) can(Alloc, Block, Ffi) {
+        self.active.with::[()](|inout state| state.retire());
+        let _ = self.work.complete(Exit::[(), (), (), 1].Success(()));
+    }
+
+    fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Shared { active, work, changed, overflow: _, replay: _, idle: _ } = move self;
+        (move work).dispose();
+        (move changed).dispose();
+        (move active).dispose();
+    }
+}
+
+/// Share one upstream among concurrent consumers. Each invocation of
+/// produce owns one acquisition and must observe cancellation while
+/// blocked. Publish Take.Value and return the terminal result. A positive
+/// idle TTL keeps the producer and its replay alive between subscriptions.
+/// A producer and an optional expiry worker are joined before return.
+pub fn share[T: Send, E: Send, D: Send, const C: usize, const N: usize, const S: usize, linear R, cap F](
+    overflow: Overflow, replay: usize, idle: Duration,
+    produce: sync scoped fn(PubSub[Take[T, (), E, D, C], N, S], Cancellation) -> Result[(), Cause[E, D, C]] can(Alloc, Block, Ffi),
+    consume: inout scoped fn(Shared[Take[T, (), E, D, C], N, S]) -> R can(F))
+    -> Result[R, WaitError] can(Alloc, Block, Ffi, F, R.dispose, Panic) {
+    let source = try Shared::[Take[T, (), E, D, C], N, S].new(overflow, replay, idle);
+    defer (move source).dispose();
+    let callback = PumpCallback { entry: trust(RawPtr) { raw_ptr(produce) as *u8 } };
+    var out = RingBuf::[R, 1].new();
+    defer (move out).dispose();
+    let result = scoped(|| {
+        while let Ok(job) = source.work.take(None, Cancellation.none()) {
+            defer (move job).dispose();
+            job.with::[()](|gen| {
+                defer { let _ = gen.finished.signal(); }
+                let run = callback.entry as *sync scoped fn(PubSub[Take[T, (), E, D, C], N, S], Cancellation)
+                    -> Result[(), Cause[E, D, C]] can(Alloc, Block, Ffi);
+                let status = trust(RawPtr) { (*run)(gen.bus, gen.stop.watch()) };
+                let _ = gen.bus.end(match status {
+                    Ok(_) => Take::[T, (), E, D, C].Done(()),
+                    Err(cause) => Take::[T, (), E, D, C].Failed(cause),
+                });
+            });
+        }
+        // If a waiter could not allocate its signal, seal the job queue
+        // before draining a concurrently submitted job. Never strand a
+        // subscriber or the last release waiting on a missing publisher.
+        let _ = source.work.complete(Exit::[(), (), (), 1].Success(()));
+        while let Ok(job) = source.work.try_take() {
+            defer (move job).dispose();
+            job.with::[()](|gen| {
+                let _ = gen.bus.shutdown();
+                let _ = gen.finished.signal();
+            });
+        }
+    }, || {
+        defer source.shutdown();
+        if idle.as_ns() == 0u64 {
+            if let Err(value) = out.push(consume(source)) { panic("duplicate share result"); }
+            return Ok(());
+        }
+        return scoped(|| source.expire_idle(), || {
+            defer { let _ = source.changed.complete(Exit::[(), (), (), 1].Success(())); }
+            if let Err(value) = out.push(consume(source)) { panic("duplicate share result"); }
+            return Ok(());
+        });
+    });
+    try result else |e| return Err(WaitError.System(e));
+    return Ok(out.pop() ?? panic("missing share result"));
+}
+
+import std.core.sink_channel.{Wait as SinkWait};
+import std.linux.reactor.{wait_until};
+
+/// Park a SinkChannel on the requested side only. A never-ending sink
+/// has no descriptor and sleeps until a deadline or cancellation.
+pub fn wait_sink(wait: SinkWait, input: Option[Interest], output: Option[Interest],
+    deadline: Option[Instant], stop: Cancellation) -> Result[(), WaitError] can(Block, Ffi) {
+    try active(deadline, stop);
+    return match wait {
+        SinkWait.Readable => await_input(input, deadline, stop),
+        SinkWait.Writable => await_input(output, deadline, stop),
+        SinkWait.Yield => Ok(()),
+        SinkWait.Never => { try wait_until(deadline, stop); Err(WaitError.Timeout) }
+    };
+}
+
+impl[linear T: Send, E: Send, D: Send, const C: usize] Emitter[T, E, D, C] {
+    /// Connect a scoped writable transform to this callback stream.
+    /// Each write may emit zero or more owners. Returning false preserves
+    /// the partially consumed input and parks the writer before retrying.
+    /// Close flushes the trailer before successful completion. With
+    /// close_on_done=false another holder may continue to write or close.
+    /// Publish the original failure before calling abort, so cleanup
+    /// cannot replace it. Release always runs after successful acquisition.
+    pub fn transform[linear I, linear W, cap F](self, deadline: Option[Instant],
+        stop: Cancellation, close_on_done: bool, translate: fn(WaitError) -> Reason[E, D],
+        acquire: inout scoped fn() -> Result[W, Cause[E, D, C]] can(F),
+        pull: inout scoped fn() -> Result[Pull[I], Cause[E, D, C]] can(F),
+        write: inout scoped fn(inout W, inout I, Emitter[T, E, D, C]) -> Result[bool, Cause[E, D, C]] can(F),
+        park: inout scoped fn(W, Progress, Option[Instant], Cancellation) -> Result[(), WaitError] can(F),
+        close: inout scoped fn(inout W, Emitter[T, E, D, C]) -> Result[(), Cause[E, D, C]] can(F),
+        abort: inout scoped fn(inout W, Cause[E, D, C]) -> () can(F),
+        release: inout scoped fn(own W) -> () can(F))
+        -> Result[(), Cause[E, D, C]] can(F, Alloc, Block, Ffi, T.dispose, I.dispose) {
+        var published: Option[Cause[E, D, C]] = None;
+        let result = run_writable::[I, W, Cause[E, D, C], Cause[E, D, C]](
+            deadline, stop, close_on_done, acquire, pull,
+            |inout owner, inout value| write(inout owner, inout value, self),
+            park, |inout owner| close(inout owner, self),
+            |inout owner, failure| {
+                let cause = transform_failure::[E, D, C](failure, translate);
+                let _ = self.complete(Exit::[(), E, D, C].Failure(cause));
+                published = Some(cause);
+                abort(inout owner, cause);
+            }, release);
+        if let Some(cause) = published { return Err(cause); }
+        if let Err(failure) = result {
+            // Acquisition and initial cancellation occur before abort.
+            let cause = transform_failure::[E, D, C](failure, translate);
+            let _ = self.complete(Exit::[(), E, D, C].Failure(cause));
+            return Err(cause);
+        }
+        if close_on_done { let _ = self.complete(Exit::[(), E, D, C].Success(())); }
+        return Ok(());
+    }
+}
+
+fn transform_failure[E, D, const C: usize](failure: RunError[Cause[E, D, C], Cause[E, D, C]],
+    translate: fn(WaitError) -> Reason[E, D]) -> Cause[E, D, C] {
+    return match failure {
+        RunError.Wait(e) => Cause::[E, D, C].one(translate(e)),
+        RunError.Stream(StreamError.Source(c)) => c,
+        RunError.Stream(StreamError.Sink(c)) => c,
+    };
+}
+
+/// Fold evaluates its continuation only after an update. ReduceWhile
+/// also inspects the initial state and can finish without a first read.
+pub enum SinkStart { Fold, ReduceWhile }
+
+/// Reduce the prefix of an owned source and transfer the accumulator
+/// together with its remaining cursor. A scalar ChunkStream pull leaves
+/// the unread suffix in that cursor. A chunk reducer receives one whole
+/// nonempty batch. Pending and Yield never repeat the continuation
+/// check. Cancellation is observed even on an infinite source without I/O.
+/// Cancellation or failure closes both owners before returning.
+pub fn peel[linear S, linear T, linear R, A, B, cap F](own source: S, own initial: R, start: SinkStart,
+    input: Option[Interest], deadline: Option[Instant], stop: Cancellation,
+    more: inout scoped fn(R) -> bool can(F),
+    read: inout scoped fn(inout S) -> Result[Pull[T], A] can(F),
+    reduce: inout scoped fn(inout R, own T) -> Result[(), B] can(F))
+    -> Result[(R, S), RunError[A, B]] can(F, Ffi, Block, T.dispose, S.dispose, R.dispose) {
+    var cursor = move source;
+    errdefer (move cursor).dispose();
+    var state = move initial;
+    errdefer (move state).dispose();
+    try active(deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+    var first = start == SinkStart.Fold;
+    while first || more(state) {
+        first = false;
+        loop {
+            try active(deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+            let step = try read(inout cursor) else |e| return Err(RunError::[A, B].Stream(StreamError::[A, B].Source(e)));
+            match move step {
+                Pull.Yield => continue,
+                Pull.Pending => {
+                    try await_input(input, deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+                }
+                Pull.End => {
+                    try active(deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+                    return Ok((move state, move cursor));
+                }
+                Pull.Item(item) => {
+                    try active(deadline, stop) else |e| {
+                        (move item).dispose();
+                        return Err(RunError::[A, B].Wait(e));
+                    };
+                    try reduce(inout state, move item)
+                        else |e| return Err(RunError::[A, B].Stream(StreamError::[A, B].Sink(e)));
+                    try active(deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+                    break;
+                }
+            }
+        }
+    }
+    try active(deadline, stop) else |e| return Err(RunError::[A, B].Wait(e));
+    return Ok((move state, move cursor));
+}
+
+import std.linux.coordination.{Deferred};
+
+// Observe sink termination even when the foreground is parked on another
+// descriptor. Once the tap succeeds it is permanently detached.
+fn wait_tap[E: Send + Sync, D: Send + Sync, B, const C: usize](
+    done: Deferred[Exit[(), E, D, C]], flow: Flow, interest: Option[Interest])
+    -> Result[(), RunError[Cause[E, D, C], B]] can(Ffi, Block) {
+    let source = interest ?? return Err(RunError::[Cause[E, D, C], B].Wait(WaitError.WouldBlock));
+    let sources = [Interest.read(done.readable()), source];
+    var selector = Selector::[3].new();
+    if !done.is_done() {
+        let selection = try selector.wait(sources[..], flow.deadline, flow.stop)
+            else |e| return Err(RunError::[Cause[E, D, C], B].Wait(WaitError.System(e)));
+        match selection {
+            Selection.Cancelled => return Err(RunError::[Cause[E, D, C], B].Wait(WaitError.Cancelled)),
+            Selection.Timer => return Err(RunError::[Cause[E, D, C], B].Wait(WaitError.Timeout)),
+            Selection.Source(1) => return Ok(()),
+            Selection.Source(_) => {},
+        }
+    }
+    if let Some(Exit.Failure(cause)) = done.poll::[Exit[(), E, D, C]](|value| value) {
+        return Err(RunError::[Cause[E, D, C], B].Stream(StreamError::[Cause[E, D, C], B].Source(cause)));
+    }
+    try wait_for(source, flow.stop, flow.deadline) else |e| return Err(RunError::[Cause[E, D, C], B].Wait(e));
+    return Ok(());
+}
+
+fn run_tap[linear T, linear V: Send, E: Send + Sync, D: Send + Sync, B, const C: usize, cap F](
+    inout stream: Stream[T], queue: AsyncQueue[V, E, D, C], done: Deferred[Exit[(), E, D, C]], flow: Flow,
+    pull: inout scoped fn() -> Result[Pull[T], Cause[E, D, C]] can(F),
+    copy: inout scoped fn(T) -> Result[V, Cause[E, D, C]] can(F),
+    sink: inout scoped fn(own T) -> Result[Demand[T], B] can(F))
+    -> Result[Progress, RunError[Cause[E, D, C], B]] can(Alloc, Block, Ffi, T.dispose, V.dispose, F) {
+    loop {
+        try active(flow.deadline, flow.stop) else |e| return Err(RunError::[Cause[E, D, C], B].Wait(e));
+        if let Some(Exit.Failure(cause)) = done.poll::[Exit[(), E, D, C]](|value| value) {
+            return Err(RunError::[Cause[E, D, C], B].Stream(StreamError::[Cause[E, D, C], B].Source(cause)));
+        }
+        let progress = try stream.run::[RunError[Cause[E, D, C], B], B](1usize, || {
+            let frame = try pull() else |e| return Err(RunError::[Cause[E, D, C], B].Stream(StreamError::[Cause[E, D, C], B].Source(e)));
+            let item = match move frame {
+                Pull.Item(owner) => move owner,
+                Pull.Pending => return Ok(Pull::[T].Pending),
+                Pull.End => return Ok(Pull::[T].End),
+                Pull.Yield => return Ok(Pull::[T].Yield),
+            };
+            errdefer (move item).dispose();
+            if !done.is_done() {
+                let view = try copy(item) else |e| return Err(RunError::[Cause[E, D, C], B].Stream(StreamError::[Cause[E, D, C], B].Source(e)));
+                try queue.offer(move view, flow.deadline, flow.stop) else |unsent| {
+                    let Unsent { reason, item: left } = move unsent;
+                    (move left).dispose();
+                    if reason != WaitError.Closed { return Err(RunError::[Cause[E, D, C], B].Wait(reason)); }
+                    // Shutdown publishes the observer result first.
+                    if let Some(Exit.Failure(cause)) = done.poll::[Exit[(), E, D, C]](|value| value) {
+                        return Err(RunError::[Cause[E, D, C], B].Stream(StreamError::[Cause[E, D, C], B].Source(cause)));
+                    }
+                    return Ok(Pull::[T].Item(move item));
+                };
+            } else if let Some(Exit.Failure(cause)) = done.poll::[Exit[(), E, D, C]](|value| value) {
+                return Err(RunError::[Cause[E, D, C], B].Stream(StreamError::[Cause[E, D, C], B].Source(cause)));
+            }
+            return Ok(Pull::[T].Item(move item));
+        }, sink) else |error| {
+            return match error {
+                StreamError.Source(e) => Err(e),
+                StreamError.Sink(e) => Err(RunError::[Cause[E, D, C], B].Stream(StreamError::[Cause[E, D, C], B].Sink(e))),
+            };
+        };
+        match progress {
+            Progress.Yield => continue,
+            Progress.Stopped => return Ok(progress),
+            Progress.Readable => try wait_tap::[E, D, B, C](done, flow, flow.input),
+            Progress.Writable => try wait_tap::[E, D, B, C](done, flow, flow.output),
+            Progress.End => {
+                let _ = queue.complete(Exit::[(), E, D, C].Success(()));
+                let exit = try done.wait::[Exit[(), E, D, C]](flow.deadline, flow.stop, |value| value)
+                    else |e| return Err(RunError::[Cause[E, D, C], B].Wait(e));
+                if let Exit.Failure(cause) = exit {
+                    return Err(RunError::[Cause[E, D, C], B].Stream(StreamError::[Cause[E, D, C], B].Source(cause)));
+                }
+                return Ok(progress);
+            }
+        }
+    }
+}
+
+/// Run an independent sink with rendezvous backpressure. Each fresh pull
+/// hands the observer a separate owner before downstream receives T.
+/// Retry never repeats that handoff. The observer may finish early. EOF
+/// waits for its result, while other exits cancel and join it. Blocking
+/// observer operations must honor the supplied cancellation token.
+pub fn tap_sink[linear T, linear V: Send, E: Send + Sync, D: Send + Sync, B, const C: usize, cap F](
+    flow: Flow,
+    pull: inout scoped fn() -> Result[Pull[T], Cause[E, D, C]] can(F),
+    copy: inout scoped fn(T) -> Result[V, Cause[E, D, C]] can(F),
+    observe: sync scoped fn(Dequeue[V, E, D, C], Cancellation) -> Exit[(), E, D, C] can(Alloc, Block, Ffi, LockLevel <= 65535),
+    sink: inout scoped fn(own T) -> Result[Demand[T], B] can(F))
+    -> Result[StreamExit[T], RunError[Cause[E, D, C], B]] can(Alloc, Block, Ffi, Panic, T.dispose, V.dispose, F) {
+    try active(flow.deadline, flow.stop) else |e| return Err(RunError::[Cause[E, D, C], B].Wait(e));
+    let queue = try AsyncQueue::[V, E, D, C].new(0usize, Overflow.Backpressure)
+        else |e| return Err(RunError::[Cause[E, D, C], B].Wait(WaitError.System(e)));
+    defer (move queue).dispose();
+    let done = try Deferred::[Exit[(), E, D, C]].new()
+        else |e| return Err(RunError::[Cause[E, D, C], B].Wait(WaitError.System(e)));
+    defer { let _ = (move done).finish(); }
+    let stop = try CancelToken.new() else |e| return Err(RunError::[Cause[E, D, C], B].Wait(WaitError.System(e)));
+    defer { let _ = (move stop).close(); }
+    let observer = PumpCallback { entry: trust(RawPtr) { raw_ptr(observe) as *u8 } };
+    var stream = Stream::[T].new();
+    errdefer (move stream).dispose();
+    let result = try embed_input::[Result[Progress, RunError[Cause[E, D, C], B]]](stop, || {
+        let call = observer.entry as *sync scoped fn(Dequeue[V, E, D, C], Cancellation)
+            -> Exit[(), E, D, C] can(Alloc, Block, Ffi, LockLevel <= 65535);
+        let exit = trust(RawPtr) { (*call)(queue.as_dequeue(), stop.watch()) };
+        let _ = done.complete(exit);
+        let _ = queue.shutdown();
+    }, || {
+        return run_tap::[T, V, E, D, B, C](inout stream, queue, done, flow, pull, copy, sink);
+    }) else |e| return Err(RunError::[Cause[E, D, C], B].Wait(e));
+    let progress = try result;
+    if let Some(owner) = (move stream).finish() { return Ok(StreamExit::[T].Leftover(move owner)); }
+    return Ok(if progress == Progress.End { StreamExit::[T].End } else { StreamExit::[T].Stopped });
+}
+
+import std.alloc.stream.{ChunkStream};
+import std.core.channel.{Pick};
+
+/// A sink over dynamically sized chunks. Stop consumes the current owner,
+/// Leftover restores it before the unread suffix, and Retry waits and
+/// offers exactly that owner again. A successful call transfers both
+/// accumulator and cursor. Interruption or failure releases both.
+pub fn run_chunk_sink[linear S, linear T, linear R, A, B, cap F](
+    own source: ChunkStream[S, T, A], own initial: R, flow: Flow,
+    read: inout scoped fn(inout S) -> Frame[Deque[T], (), A] can(F),
+    offer: inout scoped fn(inout R, own T) -> Result[Demand[T], B] can(F))
+    -> Result[(R, ChunkStream[S, T, A]), RunError[A, B]] can(Alloc, Block, Ffi, Panic, S.dispose, T.dispose, R.dispose, F) {
+    var cursor = move source;
+    errdefer (move cursor).dispose();
+    var state = move initial;
+    errdefer (move state).dispose();
+    loop {
+        try active(flow.deadline, flow.stop) else |e| return Err(RunError::[A, B].Wait(e));
+        let progress = try cursor.run::[RunError[A, B]](1usize, read, |own item| {
+            try active(flow.deadline, flow.stop) else |e| {
+                (move item).dispose();
+                return Err(RunError::[A, B].Wait(e));
+            };
+            let demand = try offer(inout state, move item)
+                else |e| return Err(RunError::[A, B].Stream(StreamError::[A, B].Sink(e)));
+            return Ok(move demand);
+        }) else |error| {
+            match error {
+                StreamError.Source(e) => return Err(RunError::[A, B].Stream(StreamError::[A, B].Source(e))),
+                StreamError.Sink(e) => return Err(e),
+            }
+        };
+        if progress == Progress.Yield { continue; }
+        if progress == Progress.End || progress == Progress.Stopped {
+            try active(flow.deadline, flow.stop) else |e| return Err(RunError::[A, B].Wait(e));
+            break;
+        }
+        let watch = if progress == Progress.Readable { flow.input } else { flow.output };
+        try await_input(watch, flow.deadline, flow.stop) else |e| return Err(RunError::[A, B].Wait(e));
+    }
+    return Ok((move state, move cursor));
+}
+
+/// Project the first or last matching owner. None consumes a nonmatch.
+/// A projection can narrow an enum to the owned payload of one variant.
+/// The successful suffix remains a stream of the original input type.
+pub fn select_chunks[linear S, linear T, linear U, A, B, cap F](
+    own source: ChunkStream[S, T, A], pick: Pick, flow: Flow,
+    read: inout scoped fn(inout S) -> Frame[Deque[T], (), A] can(F),
+    project: inout scoped fn(own T) -> Result[Option[U], B] can(F))
+    -> Result[(Option[U], ChunkStream[S, T, A]), RunError[A, B]] can(Alloc, Block, Ffi, Panic, S.dispose, T.dispose, U.dispose, F) {
+    let (result, rest) = try run_chunk_sink::[S, T, RingBuf[U, 1], A, B](move source, RingBuf::[U, 1].new(), flow,
+        read, |inout selected, own item| {
+            let candidate = try project(move item);
+            if let Some(value) = move candidate {
+                if let Some(old) = selected.pop() { (move old).dispose(); }
+                if let Err(extra) = selected.push(move value) { panic("duplicate selected owner"); }
+                if pick == Pick.First { return Ok(Demand::[T].Stop); }
+            }
+            return Ok(Demand::[T].More);
+        });
+    var slot = move result;
+    defer (move slot).dispose();
+    return Ok((slot.pop(), move rest));
+}
+
+pub struct Totals { pub count: usize, pub sum: f64 }
+
+/// Count and sum a projected numeric stream in one pass. Each owner is
+/// borrowed for projection and released before the next item is read.
+pub fn total_chunks[linear S, linear T, A, B, cap F](
+    own source: ChunkStream[S, T, A], flow: Flow,
+    read: inout scoped fn(inout S) -> Frame[Deque[T], (), A] can(F),
+    value: inout scoped fn(T) -> Result[f64, B] can(F))
+    -> Result[Totals, RunError[A, B]] can(Alloc, Block, Ffi, Panic, S.dispose, T.dispose, F) {
+    let seed = Totals { count: 0usize, sum: 0.0 };
+    let (result, rest) = try run_chunk_sink::[S, T, Totals, A, B](move source, seed, flow, read, |inout acc, own item| {
+        defer (move item).dispose();
+        acc.sum += try value(item);
+        acc.count += 1usize;
+        return Ok(Demand::[T].More);
+    });
+    (move rest).dispose();
+    return Ok(result);
+}

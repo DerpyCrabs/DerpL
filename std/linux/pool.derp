@@ -1,0 +1,787 @@
+// A bounded keyed resource pool. Use () as the single key for a homogeneous
+// pool. Values live behind Arc so invalidating a busy item can immediately
+// free an active slot without disturbing its borrowers. No factory, user
+// effect or resource disposer runs under the pool mutex.
+import std.alloc.arc.{Arc};
+import std.alloc.vec.{Vec};
+import std.core.identity.{OwnerKey};
+import std.core.storage.{replace, Unstored};
+import std.core.time.{Instant};
+import std.linux.mutex.{RawMutex, Condvar};
+import std.linux.posix.{EINVAL, ENOMEM, EOVERFLOW};
+import std.linux.reactor.{Cancellation, CancelToken, WaitError};
+import std.linux.thread.{scoped};
+import std.linux.time.{monotonic};
+
+pub enum TTL { Usage(u64), Creation(u64) }
+pub struct Config {
+    pub min: usize = 0usize, pub max: usize, pub per_key: usize = usize.MAX,
+    pub concurrency: usize = 1usize, pub target_percent: usize = 100usize, pub ttl: Option[TTL] = None,
+}
+
+pub enum PoolError[E] { Acquire(E), Wait(WaitError) }
+pub struct Stats {
+    pub idle: usize, pub used: usize, pub acquiring: usize, pub pending: usize,
+    pub min: usize, pub max: usize, pub retired: usize, pub closed: bool,
+}
+pub struct ItemId { owner: OwnerKey, slot: usize, serial: u64 }
+
+/// A generation-safe snapshot. Links have meaning within the same snapshot.
+/// Invalidated generations cannot be parked, reclaimed or borrowed again.
+pub struct PoolItem[K] {
+    pub id: ItemId, pub key: K, pub users: usize, pub reserved: usize,
+    pub acquiring: bool, pub cancelled: bool, pub created: u64, pub idle_since: u64,
+    pub parked: bool, pub available: bool, pub previous: Option[usize], pub next: Option[usize],
+}
+pub struct PoolState[K, const N: usize] {
+    pub items: [Option[PoolItem[K]]; N], pub head: Option[usize], pub tail: Option[usize],
+    pub usage: usize, pub target: usize, pub waiters: usize, pub invalidated: usize,
+    pub finalizing: usize, pub shutting_down: bool, pub maintaining: bool,
+}
+
+impl[K,const N: usize] PoolState[K,N] {
+    /// An identity from a different pool or an older generation cannot
+    /// accidentally address a replacement that now occupies the slot.
+    pub fn item(self, id: ItemId) -> Option[PoolItem[K]] {
+        if id.slot >= N { return None; }
+        let current = try self.items[id.slot];
+        if current.id != id { return None; }
+        return Some(current);
+    }
+}
+
+/// on_acquire sees the resource before its first publication. reclaim is
+/// a pure admission predicate over a parked generation, like key equality.
+pub struct Strategy[K, linear T] {
+    pub on_acquire: fn(K, ItemId, T) can(Alloc, Block, Ffi),
+    pub reclaim: fn(PoolItem[K]) -> bool,
+}
+// scoped joins the maintenance worker before its callback expires.
+@trusted_sync
+struct BorrowedStrategy { entry: *u8 }
+struct Ticket[K] { key: K, serial: u64 }
+enum Action { Wait, Borrow(usize), Create(usize) }
+enum Mode { Wait, Try, Warm }
+enum Start[linear T: Send + Sync] { Borrow(ItemId, Arc[T]), Create(ItemId, Option[T]), Enough }
+
+linear struct State[K, linear T: Send + Sync, const N: usize] {
+    head: Option[usize], tail: Option[usize], usage: usize,
+    items: [Option[PoolItem[K]]; N], values: [Option[Arc[T]]; N],
+    waiters: Vec[Ticket[K]], serial: u64, retired: usize, cleaning: usize, closed: bool, maintaining: bool,
+}
+
+impl[K, linear T: Send + Sync, const N: usize] State[K, T, N] {
+    fn next(inout self) -> Result[u64, WaitError] {
+        ensure(self.serial < u64.MAX, WaitError.System(EOVERFLOW));
+        self.serial += 1u64;
+        return Ok(self.serial);
+    }
+
+    fn remove(inout self, serial: u64) {
+        let n = self.waiters.len();
+        for index in 0usize..n {
+            if let Some(t) = self.waiters.get(index) {
+                if t.serial == serial {
+                    for i in index + 1usize..n {
+                        if let Some(other) = self.waiters.get(i) { let _ = self.waiters.set(i - 1usize, other); }
+                    }
+                    self.waiters.truncate(n - 1usize);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn unlink(inout self, slot: usize) {
+        var item = self.items[slot] ?? return;
+        if !item.available { return; }
+        if let Some(i) = item.previous {
+            if let Some(entry) = self.items[i] {
+                var prev = entry;
+                prev.next = item.next;
+                self.items[i] = Some(prev);
+            }
+        } else { self.head = item.next; }
+        if let Some(i) = item.next {
+            if let Some(entry) = self.items[i] {
+                var next = entry;
+                next.previous = item.previous;
+                self.items[i] = Some(next);
+            }
+        } else { self.tail = item.previous; }
+        item.previous = None;
+        item.next = None;
+        item.available = false;
+        self.items[slot] = Some(item);
+    }
+
+    fn link(inout self, slot: usize, front: bool, limit: usize) {
+        var item = self.items[slot] ?? return;
+        if item.available || item.parked || item.reserved > 0usize || item.users >= limit || item.acquiring { return; }
+        item.available = true;
+        if front {
+            item.next = self.head;
+            if let Some(i) = self.head {
+                if let Some(entry) = self.items[i] {
+                    var next = entry;
+                    next.previous = Some(slot);
+                    self.items[i] = Some(next);
+                }
+            } else { self.tail = Some(slot); }
+            self.head = Some(slot);
+        } else {
+            item.previous = self.tail;
+            if let Some(i) = self.tail {
+                if let Some(entry) = self.items[i] {
+                    var prev = entry;
+                    prev.next = Some(slot);
+                    self.items[i] = Some(prev);
+                }
+            } else { self.head = Some(slot); }
+            self.tail = Some(slot);
+        }
+        self.items[slot] = Some(item);
+    }
+
+    fn stats(self, config: Config) -> Stats {
+        var idle = 0usize;
+        var used = self.retired;
+        var acquiring = 0usize;
+        var pending = self.waiters.len();
+        for i in 0usize..config.max {
+            if let Some(item) = self.items[i] {
+                if item.acquiring { acquiring += 1usize; pending += item.users; }
+                else if item.users != 0usize { used += 1usize; }
+                else { idle += 1usize; }
+            }
+        }
+        return Stats { idle: idle, used: used, acquiring: acquiring, pending: pending,
+            min: config.min, max: config.max, retired: self.retired, closed: self.closed };
+    }
+
+    fn usage_count(self, config: Config) -> usize {
+        var demand = saturating_add(self.usage,self.waiters.len());
+        for i in 0usize..config.max {
+            if let Some(item) = self.items[i] {
+                if item.acquiring { demand = saturating_add(demand,item.users); }
+                if item.reserved > 0usize { demand = saturating_add(demand,config.concurrency - 1usize); }
+            }
+        }
+        return demand;
+    }
+
+    fn target(self, config: Config) -> usize {
+        let demand = min(self.usage_count(config), config.max * config.concurrency);
+        let unit = config.concurrency * config.target_percent;
+        let size = if demand == 0usize { 0usize } else { 1usize + (100usize * demand - 1usize) / unit };
+        return min(config.max, max(config.min, size));
+    }
+
+    // Serve the first eligible waiter. An exhausted per-key allowance
+    // must not strand requests for a different key. Prefer a hot item, or
+    // recycle the oldest idle foreign key if the active slots are full.
+    fn choose(self, config: Config, equal: fn(K, K) -> bool, key: K, warm: bool,
+        strategy: Option[Strategy[K,T]]) -> Action {
+        if !warm {
+            var next = self.head;
+            while let Some(i) = next {
+                let item = self.items[i] ?? break;
+                if equal(key, item.key) { return Action.Borrow(i); }
+                next = item.next;
+            }
+        }
+        var free = N;
+        var eviction = N;
+        var oldest = u64.MAX;
+        var parked = N;
+        var same = 0usize;
+        var active = 0usize;
+        for i in 0usize..config.max {
+            if let Some(item) = self.items[i] {
+                active += 1usize;
+                if equal(key, item.key) {
+                    same += 1usize;
+                    if !warm && item.parked {
+                        if let Some(policy) = strategy {
+                            let reclaim = policy.reclaim;
+                            if reclaim(item) { return Action.Borrow(i); }
+                            parked = i;
+                        }
+                    }
+                } else if !item.acquiring && item.users == 0usize && item.idle_since <= oldest {
+                    eviction = i;
+                    oldest = item.idle_since;
+                }
+            } else if free == N { free = i; }
+        }
+        if warm {
+            if free < N && same < config.per_key && active < self.target(config) { return Action.Create(free); }
+            return Action.Wait;
+        }
+        if parked < N { return Action.Create(parked); }
+        if same >= config.per_key { return Action.Wait; }
+        if free < N { return Action.Create(free); }
+        if eviction < N { return Action.Create(eviction); }
+        return Action.Wait;
+    }
+
+    fn detach(inout self, slot: usize) -> Option[T] can(Alloc) {
+        let owner = try replace::[Option[Arc[T]]](inout self.values[slot], None);
+        self.unlink(slot);
+        self.items[slot] = None;
+        if let Some(value) = (move owner).into_last() {
+            self.cleaning += 1usize;
+            return Some(move value);
+        }
+        self.retired += 1usize;
+        return None;
+    }
+}
+
+@trusted_sync
+pub linear struct Pool[K: Send + Sync, linear T: Send + Sync, const N: usize] {
+    strategy: Option[Strategy[K,T]], owner: OwnerKey, config: Config, equal: fn(K, K) -> bool,
+    mutex: RawMutex, changed: Condvar, state: UnsafeCell[State[K, T, N]],
+}
+
+@scoped_guard
+@not_send
+@not_sync
+pub linear struct Lease[K: Send + Sync, linear T: Send + Sync, const N: usize] {
+    pool: *Pool[K, T, N], id: ItemId, value: Arc[T], reserved: bool,
+}
+
+fn time(deadline: Option[Instant], stop: Cancellation) -> Result[u64, WaitError] can(Ffi) {
+    try stop.check();
+    let now = try monotonic() else |e| return Err(WaitError.System(e));
+    if let Some(end) = deadline { ensure(now.before(end), WaitError.Timeout); }
+    return Ok(now.as_ns());
+}
+
+impl[K: Send + Sync, linear T: Send + Sync, const N: usize] Pool[K, T, N] {
+    /// Capacity N bounds active items across all keys. Min is a global
+    /// warm target. Use warm at startup and after maintenance to refill it.
+    pub fn new(config: Config, equal: fn(K, K) -> bool) -> Result[Pool[K, T, N], i32] can(Alloc) {
+        ensure(config.max > 0usize && config.max <= N && config.min <= config.max &&
+            config.concurrency > 0usize && config.per_key > 0usize &&
+            config.target_percent >= 10usize && config.target_percent <= 100usize, EINVAL);
+        ensure(config.concurrency <= usize.MAX / 100usize / config.max, EOVERFLOW);
+        let owner = OwnerKey.fresh() ?? return Err(EOVERFLOW);
+        let mutex = try RawMutex.new();
+        errdefer (move mutex).dispose();
+        let cond = try Condvar.new();
+        let state = State::[K, T, N] { head: None, tail: None, usage: 0usize, items: [None; N], values: [None; N], waiters: Vec::[Ticket[K]].new(),
+            serial: 0u64, retired: 0usize, cleaning: 0usize, closed: false, maintaining: false };
+        return Ok(Pool { strategy: None, owner: owner, config: config, equal: equal, mutex: move mutex, changed: move cond,
+            state: UnsafeCell::[State[K, T, N]].new(move state) });
+    }
+
+    /// Run one joined maintenance worker alongside the client scope.
+    /// On every return stop admission, interrupt maintenance and drain
+    /// active users before disposing the pool. The worker must honor stop.
+    pub fn with_strategy[cap C](config: Config, equal: fn(K,K) -> bool, strategy: Strategy[K,T],
+        run: sync scoped fn(Pool[K,T,N], Cancellation) can(Alloc, Block, Ffi, LockLevel <= 65535),
+        body: inout scoped fn(Pool[K,T,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc, Block, Ffi, Panic, T.dispose, C) {
+        var pending = try Pool::[K,T,N].new(config,equal);
+        pending.strategy = Some(strategy);
+        let pool = move pending;
+        defer (move pool).dispose();
+        let token = try CancelToken.new();
+        defer { let _ = (move token).close(); }
+        let callback = BorrowedStrategy { entry: trust(RawPtr) { raw_ptr(run) as *u8 } };
+        return scoped(|| {
+            trust(RawPtr) {
+                let worker = callback.entry as *sync scoped fn(Pool[K,T,N], Cancellation) can(Alloc, Block, Ffi, LockLevel <= 65535);
+                (*worker)(pool, token.watch());
+            }
+        }, || {
+            defer {
+                let _ = token.cancel();
+                pool.shutdown();
+            }
+            return body(pool);
+        });
+    }
+
+    /// The copy is coherent across all keys. No owner or pointer escapes.
+    pub fn state(self) -> PoolState[K,N] can(Block) {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        let p = self.state.get();
+        return trust(RawPtr) {
+            PoolState::[K,N] { items: (*p).items, head: (*p).head, tail: (*p).tail,
+                usage: (*p).usage_count(self.config), target: (*p).target(self.config),
+                waiters: (*p).waiters.len(), invalidated: (*p).retired, finalizing: (*p).cleaning,
+                shutting_down: (*p).closed, maintaining: (*p).maintaining }
+        };
+    }
+
+    /// Keep a healthy idle owner out of circulation until the next miss.
+    /// A rejected reclaim replaces it. Explicit invalidation always wins.
+    pub fn park(self, id: ItemId) -> bool can(Block) {
+        if !self.owner.same(id.owner) || id.slot >= N { return false; }
+        if let None = self.strategy { return false; }
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        let p = self.state.get();
+        trust(RawPtr) {
+            let item = (*p).items[id.slot] ?? return false;
+            if item.id != id || !item.available || item.users != 0usize || (*p).closed { return false; }
+            (*p).unlink(id.slot);
+            var held = (*p).items[id.slot] ?? return false;
+            held.parked = true;
+            (*p).items[id.slot] = Some(held);
+        }
+        self.changed.notify_all();
+        return true;
+    }
+
+    pub fn config(self) -> Config { return self.config; }
+
+    pub fn stats(self) -> Stats can(Block) {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return trust(RawPtr) { (*self.state.get()).stats(self.config) };
+    }
+
+    fn cleanup(self, own item: Option[T]) can(T.dispose, Block) {
+        if let Some(value) = move item {
+            (move value).dispose();
+            self.mutex.lock();
+            trust(RawPtr) { (*self.state.get()).cleaning -= 1usize; }
+            self.changed.notify_all();
+            self.mutex.unlock();
+        }
+    }
+
+    fn start(self, key: K, mode: Mode, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Start[T], WaitError] can(Alloc, Block, Ffi) {
+        var guard = try self.mutex.guard() else |e| return Err(WaitError.System(e));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        var ticket: Option[u64] = None;
+        defer {
+            if let Some(seq) = ticket {
+                trust(RawPtr) { (*p).remove(seq); }
+                self.changed.notify_all();
+            }
+        }
+        loop {
+            let _ = try time(deadline, stop);
+            trust(RawPtr) {
+                ensure(!(*p).closed, WaitError.Closed);
+                var turn = true;
+                for waiting in (*p).waiters.as_slice() {
+                    if Some(waiting.serial) == ticket { break; }
+                    if (*p).choose(self.config, self.equal, waiting.key, false, self.strategy) != Action.Wait { turn = false; break; }
+                }
+                let action = if turn { (*p).choose(self.config, self.equal, key, mode == Mode.Warm, self.strategy) } else { Action.Wait };
+                match action {
+                    Action.Borrow(i) => {
+                        var item = (*p).items[i] ?? return Err(WaitError.Closed);
+                        if let Some(owner) = (*p).values[i] {
+                            let shared = owner.clone() ?? return Err(WaitError.System(EOVERFLOW));
+                            item.users += 1usize;
+                            item.parked = false;
+                            (*p).usage += 1usize;
+                            (*p).items[i] = Some(item);
+                            if item.users == self.config.concurrency { (*p).unlink(i); }
+                            else { (*p).link(i, true, self.config.concurrency); }
+                            if (*p).maintaining { self.changed.notify_all(); }
+                            let id = item.id;
+                            return Ok(Start::[T].Borrow(id, move shared));
+                        }
+                        return Err(WaitError.Closed);
+                    }
+                    Action.Create(i) => {
+                        let serial = try (*p).next();
+                        let old = (*p).detach(i);
+                        (*p).items[i] = Some(PoolItem::[K] { key: key, id: ItemId { owner: self.owner, slot: i, serial: serial }, users: if mode == Mode.Warm { 0usize } else { 1usize },
+                            reserved: 0usize, acquiring: true, cancelled: false, created: 0u64, idle_since: 0u64, parked: false, available: false, previous: None, next: None });
+                        let id = ItemId { owner: self.owner, slot: i, serial: serial };
+                        return Ok(Start::[T].Create(id, move old));
+                    }
+                    Action.Wait => {
+                        if mode == Mode.Warm { return Ok(Start::[T].Enough); }
+                        ensure(mode != Mode.Try, WaitError.WouldBlock);
+                        if ticket == None {
+                            let seq = try (*p).next();
+                            try (*p).waiters.push(Ticket::[K] { key: key, serial: seq }) else |e| return Err(WaitError.System(ENOMEM));
+                            ticket = Some(seq);
+                        }
+                    }
+                }
+            }
+            try self.changed.wait_until(inout guard, deadline, stop);
+        }
+    }
+
+    // Keep an acquisition counted until even a rejected owner has been
+    // disposed. Shutdown therefore waits for all cleanup, including work
+    // that lost the race between a successful factory and publication.
+    fn abandon(self, id: ItemId) can(Block) {
+        self.mutex.lock();
+        trust(RawPtr) { (*self.state.get()).items[id.slot] = None; }
+        self.changed.notify_all();
+        self.mutex.unlock();
+    }
+
+    fn create[E, cap F](self, key: K, id: ItemId, borrow: bool, deadline: Option[Instant], stop: Cancellation,
+        acquire: inout scoped fn(K, Cancellation) -> Result[T, E] can(F))
+        -> Result[Option[Arc[T]], PoolError[E]] can(Alloc, Block, Ffi, T.dispose, F) {
+        errdefer self.abandon(id);
+        let _ = try time(deadline, stop) else |e| return Err(PoolError::[E].Wait(e));
+        let item = try acquire(key, stop) else |e| return Err(PoolError::[E].Acquire(e));
+        if let Some(policy) = self.strategy {
+            let publish = policy.on_acquire;
+            publish(key, id, item);
+        }
+        let owner = try Arc::[T].new(move item) else |e| {
+            let Unstored { item: value, reason: _ } = move e;
+            (move value).dispose();
+            return Err(PoolError::[E].Wait(WaitError.System(ENOMEM)));
+        };
+        errdefer (move owner).dispose();
+        self.mutex.lock();
+        errdefer self.mutex.unlock();
+        let now = try time(deadline, stop) else |e| return Err(PoolError::[E].Wait(e));
+        let p = self.state.get();
+        ensure(!trust(RawPtr) { (*p).closed }, PoolError::[E].Wait(WaitError.Closed));
+        let current = trust(RawPtr) { (*p).items[id.slot] } ?? return Err(PoolError::[E].Wait(WaitError.Closed));
+        ensure(!current.cancelled, PoolError::[E].Wait(WaitError.Cancelled));
+        let value = if borrow { Some(owner.clone() ?? return Err(PoolError::[E].Wait(WaitError.System(EOVERFLOW)))) }
+            else { None };
+        // Only the creator can publish into a reserved slot.
+        let empty = trust(RawPtr) { replace::[Option[Arc[T]]](inout (*p).values[id.slot], Some(move owner)) };
+        trust(RawPtr) {
+            (*p).items[id.slot] = Some(PoolItem::[K] { key: key, id: id, users: if borrow { 1usize } else { 0usize },
+                reserved: 0usize, acquiring: false, cancelled: false, created: now, idle_since: now, parked: false, available: false, previous: None, next: None });
+            if borrow { (*p).usage += 1usize; }
+            (*p).link(id.slot, false, self.config.concurrency);
+        }
+        self.changed.notify_all();
+        self.mutex.unlock();
+        if let Some(old) = move empty { (move old).dispose(); }
+        return Ok(move value);
+    }
+
+    /// Synchronously acquire up to the configured target using this key.
+    /// Successful items survive later factory failures and can be reused.
+    pub fn warm[E, cap F](self, key: K, deadline: Option[Instant], stop: Cancellation,
+        acquire: inout scoped fn(K, Cancellation) -> Result[T, E] can(F))
+        -> Result[usize, PoolError[E]] can(Alloc, Block, Ffi, T.dispose, F) {
+        var count = 0usize;
+        while count < self.config.max {
+            let step = try self.start(key, Mode.Warm, deadline, stop) else |e| return Err(PoolError::[E].Wait(e));
+            match move step {
+                Start.Enough => break,
+                Start.Borrow(id, shared) => { self.give_back(id, false, move shared); break; }
+                Start.Create(id, old) => {
+                    self.cleanup(move old);
+                    if let Some(value) = try self.create::[E](key, id, false, deadline, stop, acquire) {
+                        self.give_back(id, false, move value);
+                    }
+                    count += 1usize;
+                }
+            }
+        }
+        return Ok(count);
+    }
+
+    /// Keep a key warm and expire stale generations on a joined worker.
+    /// One worker owns background resizing. Failed factories return to
+    /// the strategy, which can choose its own retry/backoff policy.
+    pub fn maintain[E, cap F](self, key: K, stop: Cancellation,
+        acquire: inout scoped fn(K, Cancellation) -> Result[T, E] can(F))
+        -> Result[(), PoolError[E]] can(Alloc, Block, Ffi, T.dispose, F) {
+        let p = self.state.get();
+        self.mutex.lock();
+        if self.config.ttl == Some(TTL.Creation(0u64)) {
+            self.mutex.unlock();
+            return Err(PoolError::[E].Wait(WaitError.System(EINVAL)));
+        }
+        if trust(RawPtr) { (*p).maintaining } {
+            self.mutex.unlock();
+            return Err(PoolError::[E].Wait(WaitError.WouldBlock));
+        }
+        trust(RawPtr) { (*p).maintaining = true; }
+        self.mutex.unlock();
+        defer {
+            self.mutex.lock();
+            trust(RawPtr) { (*p).maintaining = false; }
+            self.changed.notify_all();
+            self.mutex.unlock();
+        }
+        loop {
+            let now = try time(None,stop) else |e| return Err(PoolError::[E].Wait(e));
+            if self.config.ttl != None { let _ = self.sweep(Instant.at_ns(now)); }
+            let _ = try self.warm::[E](key,None,stop,acquire);
+            var guard = try self.mutex.guard() else |e| return Err(PoolError::[E].Wait(WaitError.System(e)));
+            defer (move guard).unlock();
+            var wake: Option[Instant] = None;
+            trust(RawPtr) {
+                if (*p).closed { return Ok(()); }
+                let stats = (*p).stats(self.config);
+                let active = stats.used - stats.retired + stats.idle + stats.acquiring;
+                let target = (*p).target(self.config);
+                // Recheck the predicate under the lock to avoid missing
+                // an invalidation between the last warm call and wait.
+                if active < target && (*p).waiters.len() == 0usize &&
+                    (*p).choose(self.config,self.equal,key,true,self.strategy) != Action.Wait { continue; }
+                if let Some(ttl) = self.config.ttl {
+                    var first = u64.MAX;
+                    for i in 0usize..self.config.max {
+                        if let Some(item) = (*p).items[i] {
+                            if item.acquiring { continue; }
+                            match ttl {
+                                TTL.Creation(n) => { first = min(first,saturating_add(item.created,n)); }
+                                TTL.Usage(n) => {
+                                    if active > target && item.users == 0usize {
+                                        first = min(first,saturating_add(item.idle_since,n));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if first < u64.MAX { wake = Some(Instant.at_ns(first)); }
+                }
+            }
+            if let Err(e) = self.changed.wait_until(inout guard,wake,stop) {
+                if e != WaitError.Timeout { return Err(PoolError::[E].Wait(e)); }
+            }
+        }
+    }
+
+    /// Wait for a compatible item or acquire a new one. With wait=false,
+    /// unavailable capacity returns WouldBlock. Factories run outside the
+    /// lock, receive the caller's token and are checked again at publication.
+    pub fn with_lease[linear R, E, cap F](self, key: K, wait: bool, deadline: Option[Instant], stop: Cancellation,
+        acquire: inout scoped fn(K, Cancellation) -> Result[T, E] can(F),
+        body: inout scoped fn(inout Lease[K, T, N]) -> R can(F))
+        -> Result[R, PoolError[E]] can(Alloc, Block, Ffi, T.dispose, F) {
+        if self.config.ttl != None {
+            let now = try time(deadline, stop) else |e| return Err(PoolError::[E].Wait(e));
+            let _ = self.sweep(Instant.at_ns(now));
+        }
+        let mode = if wait { Mode.Wait } else { Mode.Try };
+        let start = try self.start(key, mode, deadline, stop) else |e| return Err(PoolError::[E].Wait(e));
+        let (id, value) = match move start {
+            Start.Borrow(id, value) => (id, move value),
+            Start.Create(id, old) => {
+                self.cleanup(move old);
+                let value = (try self.create::[E](key, id, true, deadline, stop, acquire))
+                    ?? return Err(PoolError::[E].Wait(WaitError.Closed));
+                (id, move value)
+            }
+            Start.Enough => return Err(PoolError::[E].Wait(WaitError.WouldBlock)),
+        };
+        var lease = Lease::[K, T, N] { pool: trust(RawPtr) { raw_ptr(self) }, id: id, value: move value, reserved: false };
+        defer (move lease).release();
+        return Ok(body(inout lease));
+    }
+
+    fn give_back(self, id: ItemId, reserved: bool, own value: Arc[T]) can(Alloc, Block, Ffi, T.dispose) {
+        self.mutex.lock();
+        let p = self.state.get();
+        trust(RawPtr) {
+            (*p).usage -= 1usize;
+            if let Some(entry) = (*p).items[id.slot] {
+                if entry.id.serial == id.serial {
+                    var item = entry;
+                    item.users -= 1usize;
+                    if reserved { item.reserved -= 1usize; }
+                    if item.users == 0usize {
+                        if let Ok(now) = monotonic() { item.idle_since = now.as_ns(); }
+                    }
+                    (*p).items[id.slot] = Some(item);
+                    (*p).link(id.slot, true, self.config.concurrency);
+                }
+            }
+        }
+        let last = (move value).into_last();
+        if let Some(_) = last {
+            trust(RawPtr) { (*p).retired -= 1usize; (*p).cleaning += 1usize; }
+        }
+        self.changed.notify_all();
+        self.mutex.unlock();
+        self.cleanup(move last);
+    }
+
+    /// Invalidation is by identity, not key. Admission can replace the
+    /// item immediately. Existing borrowers retain it until their last release.
+    pub fn invalidate(self, id: ItemId) -> bool can(Alloc, Block, T.dispose) {
+        if !self.owner.same(id.owner) || id.slot >= N { return false; }
+        self.mutex.lock();
+        let p = self.state.get();
+        let item = trust(RawPtr) { (*p).items[id.slot] };
+        if let Some(current) = item {
+            if current.id.serial == id.serial && !current.acquiring {
+                let last = trust(RawPtr) { (*p).detach(id.slot) };
+                self.changed.notify_all();
+                self.mutex.unlock();
+                self.cleanup(move last);
+                return true;
+            }
+        }
+        self.mutex.unlock();
+        return false;
+    }
+
+    /// Creation TTL rotates even busy items. Usage TTL removes only idle
+    /// excess above the utilization target. Use a monotonic timer to sweep
+    /// idle pools. Checkout also performs this maintenance on demand.
+    pub fn sweep(self, now: Instant) -> usize can(Alloc, Block, T.dispose) {
+        return self.retire(now, None);
+    }
+
+    /// Retire the entire key, including any pending creation. An in-flight
+    /// acquisition for this key cannot publish its old configuration. The
+    /// factory retains its slot until it returns, then its owner is closed.
+    pub fn invalidate_key(self, key: K) -> usize can(Alloc, Block, T.dispose) {
+        return self.retire(Instant.at_ns(0u64), Some(key));
+    }
+
+    fn retire(self, now: Instant, selected: Option[K]) -> usize can(Alloc, Block, T.dispose) {
+        var count = 0usize;
+        var retired: [Option[T]; N] = [None; N];
+        self.mutex.lock();
+        let p = self.state.get();
+        trust(RawPtr) {
+            let target = (*p).target(self.config);
+            let stats = (*p).stats(self.config);
+            var active = stats.used - stats.retired + stats.idle + stats.acquiring;
+            // Usage-based eviction removes the coldest eligible owner
+            // first. Equal timestamps use slot order as a stable tie break.
+            let usage = if selected == None && !(*p).closed {
+                match self.config.ttl { Some(TTL.Usage(n)) => Some(n), _ => None }
+            } else { None };
+            let ranked = if let Some(ttl) = usage {
+                var expired = 0usize;
+                if active > target && target > 0usize {
+                    for i in 0usize..self.config.max {
+                        if let Some(item) = (*p).items[i] {
+                            if !item.acquiring && item.users == 0usize &&
+                                now.as_ns() >= saturating_add(item.idle_since,ttl) { expired += 1usize; }
+                        }
+                    }
+                }
+                expired > active - min(active,target)
+            } else { false };
+            for slot in 0usize..self.config.max {
+                var i = slot;
+                if ranked {
+                    if active <= target { break; }
+                    i = N;
+                    var oldest = u64.MAX;
+                    for j in 0usize..self.config.max {
+                        if let Some(candidate) = (*p).items[j] {
+                            if !candidate.acquiring && candidate.users == 0usize && candidate.idle_since < oldest {
+                                oldest = candidate.idle_since;
+                                i = j;
+                            }
+                        }
+                    }
+                    if i == N { break; }
+                }
+                if let Some(item) = (*p).items[i] {
+                    if let Some(key) = selected {
+                        let equal = self.equal;
+                        if !equal(key, item.key) { continue; }
+                        if item.acquiring && !item.cancelled {
+                            var pending = item;
+                            pending.cancelled = true;
+                            (*p).items[i] = Some(pending);
+                            count += 1usize;
+                        }
+                    }
+                    if item.acquiring { continue; }
+                    let expire = selected != None || (*p).closed || match self.config.ttl {
+                        None => false,
+                        Some(lifetime) => match lifetime {
+                            TTL.Creation(ttl) => now.as_ns() >= saturating_add(item.created, ttl),
+                            TTL.Usage(ttl) => active > target && item.users == 0usize &&
+                                now.as_ns() >= saturating_add(item.idle_since, ttl),
+                        },
+                    };
+                    if expire {
+                        let space = inout retired[i];
+                        if let Some(old) = move space { space = Some(move old); continue; }
+                        space = (*p).detach(i);
+                        active -= 1usize;
+                        count += 1usize;
+                    }
+                }
+            }
+        }
+        if count > 0usize { self.changed.notify_all(); }
+        self.mutex.unlock();
+        for item in move retired { self.cleanup(move item); }
+        return count;
+    }
+
+    /// Stop admission and detach all resident items. Borrowers and
+    /// factories drain independently. It is safe to call this from a body.
+    pub fn shutdown(self) can(Alloc, Block, T.dispose) {
+        self.mutex.lock();
+        trust(RawPtr) { (*self.state.get()).closed = true; }
+        self.changed.notify_all();
+        self.mutex.unlock();
+        let _ = self.sweep(Instant.at_ns(0u64));
+    }
+
+    pub fn await_shutdown(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(), WaitError] can(Block, Ffi) {
+        var guard = try self.mutex.guard() else |e| return Err(WaitError.System(e));
+        defer (move guard).unlock();
+        let p = self.state.get();
+        loop {
+            let snapshot = trust(RawPtr) { (*p).stats(self.config) };
+            if snapshot.closed && snapshot.pending == 0usize && snapshot.idle == 0usize && snapshot.used == 0usize &&
+                snapshot.acquiring == 0usize && trust(RawPtr) { (*p).cleaning == 0usize } { return Ok(()); }
+            try self.changed.wait_until(inout guard, deadline, stop);
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc, T.dispose) {
+        let Pool { strategy: _, state, mutex, changed, owner: _, config: _, equal: _ } = move self;
+        let State { usage: _, head: _, tail: _, values, waiters, items: _, serial: _, retired: _, cleaning: _, closed: _, maintaining: _ } = (move state).into_inner();
+        (move waiters).dispose();
+        (move changed).dispose();
+        (move mutex).dispose();
+        for slot in move values { if let Some(value) = move slot { (move value).dispose(); } }
+    }
+}
+
+impl[K: Send + Sync, linear T: Send + Sync, const N: usize] Lease[K, T, N] {
+    pub fn id(self) -> ItemId { return self.id; }
+    pub fn with[linear R, cap F](self, body: inout scoped fn(T) -> R can(F)) -> R can(F) {
+        return self.value.with::[R](body);
+    }
+
+    /// Remove remaining capacity until this lease returns. This does not
+    /// revoke other outstanding leases. Multiple holders may reserve.
+    pub fn reserve(inout self) -> bool can(Block) {
+        if self.reserved { return true; }
+        let pool = self.pool;
+        trust(RawPtr) {
+            if (*pool).config.concurrency == 1usize { return false; }
+            (*pool).mutex.lock();
+            defer (*pool).mutex.unlock();
+            let p = (*pool).state.get();
+            var item = (*p).items[self.id.slot] ?? return false;
+            if item.id.serial != self.id.serial { return false; }
+            item.reserved += 1usize;
+            (*p).items[self.id.slot] = Some(item);
+            (*p).unlink(self.id.slot);
+            if (*p).maintaining { (*pool).changed.notify_all(); }
+            self.reserved = true;
+            return true;
+        }
+    }
+
+    fn release(own self) can(Alloc, Block, Ffi, T.dispose) {
+        let Lease { pool, id, reserved, value } = move self;
+        trust(RawPtr) { (*pool).give_back(id, reserved, move value); }
+    }
+}

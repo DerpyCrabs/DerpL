@@ -1,0 +1,1679 @@
+// Concurrent scoped LRU. The map owns a reference only while the entry is
+// resident. Readers pin their value across eviction. User code and final
+// releases run after unlocking, including when a loader reenters the cache.
+import std.alloc.arc.{Arc};
+import std.alloc.vec.{Vec, LinearVec};
+import std.core.cache.{Cache};
+import std.core.batch.{Batching, Resolver, Ticket};
+import std.core.fixed.{FixedVec};
+import std.linux.fd.{Event};
+import std.linux.thread.{scoped};
+import std.core.cause.{Cause, Exit};
+import std.core.request.{Entry};
+import std.core.effect.{Clock};
+import std.core.telemetry.{SpanId, SpanOptions, Tracer, ActiveSpan, Attributes, Value};
+import std.core.storage.{replace, Unstored};
+import std.core.stream.{Overflow};
+import std.core.time.{Instant};
+import std.linux.concurrency.{Unsent};
+import std.linux.coordination.{Deferred, CompletionError};
+import std.linux.mutex.{RawMutex};
+import std.linux.posix.{EINVAL, ENOMEM, EOVERFLOW};
+import std.linux.queue.{AsyncQueue, ReadError};
+import std.linux.reactor.{Interest, Selector, Selection, Cancellation, CancelToken, WaitError, timeout_ms};
+import std.linux.thread.{ThreadPool};
+import std.linux.time.{monotonic};
+
+/// Only domain failures are eligible for caching. Interruptions and
+/// infrastructure failures detach the load so a later lookup can retry.
+pub enum CacheError[E] { Failed(E), Wait(WaitError) }
+pub struct EntryInfo { pub expires_ns: Option[u64], pub waiting: usize, pub ready: bool, pub failed: bool }
+
+fn allocated[linear T: Send + Sync](own item: T) -> Result[Arc[T], WaitError] can(Alloc, T.dispose) {
+    return match Arc::[T].new(move item) {
+        Ok(a) => Ok(move a),
+        Err(e) => {
+            let Unstored { item: rejected, reason: _ } = move e;
+            (move rejected).dispose();
+            return Err(WaitError.System(ENOMEM));
+        }
+    };
+}
+
+fn now() -> Result[u64, WaitError] can(Ffi) {
+    return Ok((try monotonic() else |e| return Err(WaitError.System(e))).as_ns());
+}
+
+fn check(deadline: Option[Instant], stop: Cancellation) -> Result[(), WaitError] can(Ffi) {
+    try stop.check();
+    ensure((try timeout_ms(deadline) else |e| return Err(WaitError.System(e))) != 0i32, WaitError.Timeout);
+    return Ok(());
+}
+
+fn retire[linear T](inout slot: Option[T], own item: T) can(T.dispose) {
+    if let Some(old) = replace(inout slot, Some(move item)) { (move old).dispose(); }
+}
+
+fn discard[linear T](own value: Option[T]) can(T.dispose) {
+    if let Some(item) = move value { (move item).dispose(); }
+}
+
+linear struct Flight[linear V: Send + Sync, E: Send + Sync] {
+    done: Deferred[Result[Arc[V], CacheError[E]]], stop: CancelToken, waiters: AtomicUsize, dispatched: AtomicUsize, pinned: AtomicBool,
+}
+
+impl[linear V: Send + Sync, E: Send + Sync] Flight[V, E] {
+    fn new() -> Result[Arc[Flight[V, E]], WaitError] can(Alloc, Ffi, Block, V.dispose) {
+        let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+        let done = try Deferred::[Result[Arc[V], CacheError[E]]].new() else |e| {
+            let _ = (move stop).close();
+            return Err(WaitError.System(e));
+        };
+        return allocated::[Flight[V, E]](Flight::[V, E] { done: move done, stop: move stop, waiters: AtomicUsize.new(1usize), dispatched: AtomicUsize.new(0usize), pinned: AtomicBool.new(false) });
+    }
+
+    fn wait(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Arc[V], CacheError[E]] can(Alloc, Ffi, Block, V.dispose) {
+        return try self.done.wait::[Result[Arc[V],CacheError[E]]](deadline,stop,|outcome| {
+            match outcome {
+                Err(e) => return Err(e),
+                Ok(value) => {
+                    let owner = value.clone() ?? return Err(CacheError::[E].Wait(WaitError.System(EOVERFLOW)));
+                    return Ok(move owner);
+                }
+            }
+        }) else |e| return Err(CacheError::[E].Wait(e));
+    }
+
+    fn publish(self, own result: Result[Arc[V], CacheError[E]]) can(Ffi, Block, Alloc, V.dispose) {
+        if let Err(CompletionError.AlreadyCompleted(rejected)) = self.done.complete(move result) {
+            if let Ok(value) = move rejected { (move value).dispose(); }
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc, Ffi, Block, V.dispose) {
+        let Flight { done, stop, waiters: _, dispatched: _, pinned: _ } = move self;
+        let _ = (move stop).close();
+        let (value, _) = (move done).finish();
+        if let Some(Ok(owner)) = move value { (move owner).dispose(); }
+    }
+}
+
+enum Slot[linear V: Send + Sync, E: Send + Sync] {
+    Pending(Arc[Flight[V, E]]), Ready(Arc[V], Option[u64]), Failed(E, Option[u64]),
+}
+impl[linear V: Send + Sync, E: Send + Sync] Slot[V, E] {
+    pub fn dispose(own self) can(Alloc, Ffi, Block, V.dispose) {
+        match move self {
+            Slot.Pending(f) => (move f).dispose(),
+            Slot.Ready(owner, _) => (move owner).dispose(),
+            Slot.Failed(_, _) => {}
+        }
+    }
+
+    fn same(self, flight: Arc[Flight[V, E]]) -> bool {
+        return match self { Slot.Pending(f) => f.ptr_eq(flight), _ => false };
+    }
+
+    fn cancel(flight: Arc[Flight[V,E]]) can(Ffi) {
+        flight.with::[()](|f| { let _ = f.stop.cancel(); });
+    }
+
+    fn register(flight: Arc[Flight[V,E]]) -> bool {
+        return flight.with::[bool](|f| {
+            if f.waiters.load(Ordering.Acquire) == 0 { return false; }
+            f.dispatched.store(1usize,Ordering.Release);
+            return true;
+        });
+    }
+
+    fn completed(f: Arc[Flight[V,E]]) -> bool {
+        return f.with::[bool](|state| state.done.is_done());
+    }
+
+    // Called under the dispatch gate before admission or when a second
+    // observer joins a cached request. The job owns one synthetic observer
+    // until publication, even if every real caller leaves in the meantime.
+    fn pin(flight: Arc[Flight[V,E]]) {
+        flight.with::[()](|f| {
+            if !f.pinned.load(Ordering.Acquire) {
+                f.pinned.store(true,Ordering.Release);
+                let _ = f.waiters.fetch_add(1usize, Ordering.AcqRel);
+            }
+        });
+    }
+
+    fn with_interest[linear B,cap C](flight: Arc[Flight[V,E]],
+        call: inout scoped fn(Option[Interest]) -> B can(C)) -> B can(C) {
+        return flight.with::[B](|f| f.done.with_interest::[B](call));
+    }
+
+    fn wait(flight: Arc[Flight[V,E]], deadline: Option[Instant], stop: Cancellation)
+        -> Result[Arc[V],CacheError[E]] can(Alloc,Block,Ffi,V.dispose) {
+        return flight.with::[Result[Arc[V],CacheError[E]]](|f| f.wait(deadline,stop));
+    }
+
+    fn visit[linear B,cap C](owner: Arc[V], visit: inout scoped fn(V) -> B can(C)) -> B can(C) {
+        return owner.with::[B](visit);
+    }
+
+    fn pinned(flight: Arc[Flight[V,E]]) -> bool {
+        return flight.with::[bool](|f| f.pinned.load(Ordering.Acquire));
+    }
+
+    fn watchers(f: Arc[Flight[V, E]], join: bool) -> usize {
+        return f.with::[usize](|v| {
+            if join { return v.waiters.fetch_add(1usize, Ordering.AcqRel); }
+            return v.waiters.load(Ordering.Acquire);
+        });
+    }
+
+    fn describe(self) -> EntryInfo {
+        return match self {
+            Slot.Pending(f) => EntryInfo { ready: false, failed: false, expires_ns: None,
+                waiting: Slot::[V, E].watchers(f, false) },
+            Slot.Ready(_, until) => EntryInfo { ready: true, failed: false, expires_ns: until, waiting: 0usize },
+            Slot.Failed(_, until) => EntryInfo { ready: true, failed: true, expires_ns: until, waiting: 0usize }
+        };
+    }
+
+    fn join(self) -> Result[Slot[V, E], WaitError] {
+        return match self {
+            Slot.Ready(a, until) => Ok(Slot::[V, E].Ready(a.clone() ?? return Err(WaitError.System(EOVERFLOW)), until)),
+            Slot.Failed(e, until) => Ok(Slot::[V, E].Failed(e, until)),
+            Slot.Pending(f) => {
+                let held = f.clone() ?? return Err(WaitError.System(EOVERFLOW));
+                let _ = Slot::[V, E].watchers(f, true);
+                Ok(Slot::[V, E].Pending(move held))
+            }
+        };
+    }
+}
+
+linear struct Job[K, linear V: Send + Sync, E: Send + Sync] {
+    key: K, flight: Arc[Flight[V, E]], refreshing: bool,
+}
+impl[K, linear V: Send + Sync, E: Send + Sync] Job[K, V, E] {
+    pub fn dispose(own self) can(Alloc, Ffi, Block, V.dispose) {
+        let Job { key: _, flight, refreshing: _ } = move self;
+        (move flight).dispose();
+    }
+}
+
+// A marker in the same FIFO as the requests closes exactly the windows
+// that preceded it. Later arrivals cannot join the flushed batch.
+enum Admission[K,linear V: Send + Sync,E: Send + Sync] { Submit(Job[K,V,E]), Flush }
+impl[K,linear V: Send + Sync,E: Send + Sync] Admission[K,V,E] {
+    pub fn dispose(own self) can(Alloc,Ffi,Block,V.dispose) {
+        if let Admission.Submit(job) = move self { (move job).dispose(); }
+    }
+}
+
+// The parent joins all workers before this sync scoped callback expires.
+@trusted_sync
+struct BorrowedLookup { entry: *u8 }
+
+linear struct Row[K, linear V: Send + Sync] { key: K, value: Option[Arc[V]] }
+impl[K, linear V: Send + Sync] Row[K, V] {
+    pub fn dispose(own self) can(Alloc, V.dispose) {
+        let Row { key: _, value } = move self;
+        discard::[Arc[V]](move value);
+    }
+}
+
+fn visit_owner[K, linear V: Send + Sync, cap C](key: K, owner: Arc[V], visit: inout scoped fn(K, V) can(C)) can(C) {
+    owner.with::[()](|value| visit(key, value));
+}
+
+enum Access { Read, Protected, Refresh, Existing, Inspect, Success }
+
+enum LoaderMode { Cached, Requests, Independent, Retained, Reference }
+impl LoaderMode {
+    fn retained(self) -> bool { return self == LoaderMode.Retained || self == LoaderMode.Reference; }
+}
+struct DispatchState { outstanding: usize, active: usize, closed: bool, resolving: bool, dirty: bool }
+
+/// N is the resident capacity, including pending and failed entries. A miss
+/// occupies one bounded loader slot. Ready hits never allocate or open fds.
+/// Saturation returns WaitError.WouldBlock. Loaders should observe their
+/// token during blocking work. The scope cannot join a stuck loader.
+@trusted_sync
+pub linear struct SharedCache[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] {
+    gate: RawMutex, table: UnsafeCell[Cache[K, Slot[V, E], N]],
+    jobs: AsyncQueue[Admission[K, V, E], (), (), 1],
+    dispatch: UnsafeCell[DispatchState], abort: Option[Event], mode: LoaderMode, fifo: bool,
+    running: UnsafeCell[LinearVec[Arc[Flight[V,E]]]],
+    ttl: fn(K, Result[V, CacheError[E]]) -> Option[u64],
+    fill: K, hash: fn(K) -> u64, same: fn(K, K) -> bool,
+}
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] SharedCache[K, V, E, N] {
+    fn create(fill: K, hash: fn(K) -> u64, same: fn(K,K) -> bool,
+        ttl: fn(K, Result[V, CacheError[E]]) -> Option[u64], mode: LoaderMode, batched: bool, fifo: bool)
+        -> Result[SharedCache[K,V,E,N],i32] can(Alloc,Block,Ffi,V.dispose) {
+        let gate = try RawMutex.new();
+        let jobs = try AsyncQueue::[Admission[K, V, E], (), (), 1].new(max(N, 1usize), Overflow.Backpressure)
+            else |e| { (move gate).dispose(); return Err(e); };
+        let abort = if batched {
+            Some(try Event.new() else |e| { (move jobs).dispose(); (move gate).dispose(); return Err(e); })
+        } else { None };
+        let empty = Cache::[K, Slot[V, E], N].new(fill, hash, same);
+        return Ok(SharedCache::[K, V, E, N] {
+            gate: move gate, table: UnsafeCell::[Cache[K, Slot[V, E], N]].new(move empty), jobs: move jobs,
+            dispatch: UnsafeCell::[DispatchState].new(DispatchState { outstanding: 0, active: 0, closed: false, resolving: false, dirty: false }), abort: move abort, mode, fifo: fifo,
+            running: UnsafeCell::[LinearVec[Arc[Flight[V,E]]]].new(LinearVec::[Arc[Flight[V,E]]].new()),
+            ttl: ttl, fill: fill, hash: hash, same: same,
+        });
+    }
+
+    /// TTL is a duration in nanoseconds from completion. None means forever.
+    /// Closing the scope joins all loaders before finalizing resident values.
+    pub fn scoped[cap C](workers: usize, fill: K, hash: fn(K) -> u64, same: fn(K, K) -> bool,
+        ttl: fn(K, Result[V, CacheError[E]]) -> Option[u64],
+        lookup: sync scoped fn(K, Cancellation) -> Result[V, CacheError[E]] can(Alloc, Block, Ffi),
+        body: inout scoped fn(SharedCache[K, V, E, N]) -> Result[(), i32] can(C))
+        -> Result[(), i32] can(Alloc, Block, Ffi, Panic, V.dispose, C) {
+        return SharedCache::[K,V,E,N].scalar_scope(workers,fill,hash,same,ttl,LoaderMode.Cached,lookup,
+            |resolver| body(resolver.inner));
+    }
+
+    fn scalar_scope[cap C](workers: usize, fill: K, hash: fn(K) -> u64, same: fn(K,K) -> bool,
+        ttl: fn(K,Result[V,CacheError[E]]) -> Option[u64], mode: LoaderMode,
+        lookup: sync scoped fn(K,Cancellation) -> Result[V,CacheError[E]] can(Alloc,Block,Ffi),
+        body: inout scoped fn(RequestResolver[K,V,E,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,V.dispose,C) {
+        ensure(workers > 0usize && workers <= max(1usize, N), EINVAL);
+        let cache = try SharedCache::[K,V,E,N].create(fill,hash,same,ttl,mode,false,false);
+        let resolver = RequestResolver::[K,V,E,N] { inner: move cache };
+        defer (move resolver).dispose();
+        return resolver.inner.scalar_workers(workers,lookup,|| body(resolver));
+    }
+
+    fn scalar_workers[cap C](self, workers: usize,
+        lookup: sync scoped fn(K,Cancellation) -> Result[V,CacheError[E]] can(Alloc,Block,Ffi),
+        body: inout scoped fn() -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,V.dispose,C) {
+        // workers joins all borrowers before the lookup closure can expire.
+        let callback = BorrowedLookup { entry: trust(RawPtr) { raw_ptr(lookup) as *u8 } };
+        return self.workers(workers,callback,body);
+    }
+
+    fn workers[cap C](self, workers: usize, callback: BorrowedLookup,
+        body: inout scoped fn() -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,V.dispose,C) {
+        return ThreadPool::[usize, N + 1].scoped(workers, workers, |own id| {
+            loop {
+                match self.jobs.take(None, Cancellation.none()) {
+                    Ok(Admission.Submit(job)) => self.run(move job, callback),
+                    Ok(Admission.Flush) => {},
+                    Err(ReadError.Wait(_)) => {
+                        // A failed idle wait (e.g. descriptor exhaustion)
+                        // must not strand accepted jobs without a worker.
+                        // Close admission, then drain without waiting.
+                        let _ = self.jobs.complete(Exit::[(), (), (), 1].Success(()));
+                    }
+                    Err(_) => return,
+                }
+            }
+        }, |inout pool| {
+            defer { let _ = self.shutdown(); }
+            for i in 0usize..workers { try pool.submit(i) else |r| return Err(r.code); }
+            return body();
+        });
+    }
+
+    fn dispose(own self) can(Alloc, Block, Ffi, V.dispose) {
+        let SharedCache { gate, table, jobs, dispatch: _, abort, running, mode: _, fifo: _, ttl: _, fill: _, hash: _, same: _ } = move self;
+        if let Some(event) = move abort { let _ = (move event).close(); }
+        ((move running).into_inner()).dispose();
+        (move jobs).dispose();
+        ((move table).into_inner()).close(|own slot| (move slot).dispose());
+        (move gate).dispose();
+    }
+
+    pub fn capacity(self) -> usize { return N; }
+
+    /// The physical size includes expired entries until a lookup or
+    /// snapshot observes their expiry.
+    pub fn len(self) -> usize can(Block) {
+        self.gate.lock();
+        defer self.gate.unlock();
+        return trust(RawPtr) { (*self.table.get()).len() };
+    }
+
+    pub fn info(self, key: K) -> Result[Option[EntryInfo], WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        var old: Option[Slot[V, E]] = None;
+        defer discard::[Slot[V, E]](move old);
+        self.gate.lock();
+        defer self.gate.unlock();
+        let time = try now();
+        let p: *mut Cache[K, Slot[V, E], N] = self.table.get();
+        return Ok(trust(RawPtr) {
+            (*p).peek::[EntryInfo](key, time,
+                |own v| retire::[Slot[V, E]](inout old, move v), |s| s.describe())
+        });
+    }
+
+    // Only the last observer interrupts a pending load. Detach first,
+    // so callers arriving during cleanup never join a cancelled job.
+    fn leave(self, key: K, flight: Arc[Flight[V,E]], idle: Option[u64]) -> bool can(Alloc,Block,Ffi,V.dispose) {
+        var scheduled = false;
+        var old: Option[Slot[V, E]] = None;
+        defer discard::[Slot[V, E]](move old);
+        self.gate.lock();
+        defer self.gate.unlock();
+        flight.with::[()](|f| {
+            if f.waiters.fetch_sub(1usize, Ordering.AcqRel) != 1usize { return; }
+            if f.done.is_done() {
+                if !self.mode.retained() { return; }
+                let ttl = idle ?? return;
+                let table: *mut Cache[K, Slot[V,E], N] = self.table.get();
+                // Invalidation can already have installed another generation.
+                let current = trust(RawPtr) { (*table).peek::[bool](key,0u64,
+                    |own v| retire::[Slot[V,E]](inout old,move v),|s| s.same(flight)) } ?? false;
+                if !current { return; }
+                let time = match now() { Ok(t) => t, Err(_) => u64.MAX };
+                if ttl == 0u64 || time == u64.MAX {
+                    if let Some(entry) = trust(RawPtr) { (*table).invalidate(key) } {
+                        retire::[Slot[V,E]](inout old,move entry);
+                    }
+                } else {
+                    scheduled = trust(RawPtr) { (*table).reschedule(key,Some(saturating_add(time,ttl))) };
+                }
+            } else {
+                trust(RawPtr) { (*self.dispatch.get()).outstanding -= 1usize; }
+                if self.mode != LoaderMode.Independent {
+                    let _ = trust(RawPtr) { (*self.table.get()).invalidate_when(key, 0u64, |s| s.same(flight),
+                        |own v| retire::[Slot[V, E]](inout old, move v)) };
+                }
+                let _ = f.stop.cancel();
+                if let Some(event) = self.abort {
+                    let state = self.dispatch.get();
+                    trust(RawPtr) {
+                        if f.dispatched.load(Ordering.Acquire) != 0usize {
+                            (*state).active -= 1usize;
+                            if (*state).active == 0 { let _ = event.signal(); }
+                        } else {
+                            (*state).dirty = true;
+                            if !(*state).resolving { let _ = event.signal(); }
+                        }
+                    }
+                }
+            }
+        });
+        return scheduled;
+    }
+
+    fn await_value(self, key: K, own slot: Slot[V, E], deadline: Option[Instant], stop: Cancellation)
+        -> Result[Arc[V], CacheError[E]] can(Alloc, Block, Ffi, V.dispose) {
+        match move slot {
+            Slot.Ready(value, _) => return Ok(move value),
+            Slot.Failed(e, _) => return Err(CacheError::[E].Failed(e)),
+            Slot.Pending(flight) => {
+                defer (move flight).dispose();
+                defer { let _ = self.leave(key, flight,None); }
+                return Slot::[V,E].wait(flight, deadline, stop);
+            }
+        }
+    }
+
+    fn select(self, key: K, access: Access) -> Result[Option[Slot[V, E]], WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        var old: Option[Slot[V, E]] = None;
+        defer discard::[Slot[V, E]](move old);
+        self.gate.lock();
+        defer self.gate.unlock();
+        let time = try now();
+        let p: *mut Cache[K, Slot[V, E], N] = self.table.get();
+        ensure(!trust(RawPtr) { (*self.dispatch.get()).closed }, WaitError.Closed);
+        let refreshing = access == Access.Refresh;
+        var existing = false;
+        trust(RawPtr) {
+            if refreshing {
+                existing = (*p).has(key, time, |own v| retire::[Slot[V, E]](inout old, move v));
+            } else if self.mode != LoaderMode.Independent {
+                let found = if access == Access.Inspect || self.fifo {
+                    (*p).peek::[Result[Slot[V, E], WaitError]](key, time,
+                        |own v| retire::[Slot[V, E]](inout old, move v), |s| {
+                            if access == Access.Success && !s.describe().ready { return Err(WaitError.WouldBlock); }
+                            return s.join();
+                        })
+                } else {
+                    (*p).with::[Result[Slot[V, E], WaitError]](key, time,
+                        |own v| retire::[Slot[V, E]](inout old, move v), |s| {
+                            if access == Access.Success && !s.describe().ready { return Err(WaitError.WouldBlock); }
+                            return s.join();
+                        })
+                };
+                if let Some(result) = move found {
+                    let slot = try move result else |e| {
+                        if access == Access.Success && e == WaitError.WouldBlock { return Ok(None); }
+                        return Err(e);
+                    };
+                    if self.mode == LoaderMode.Requests {
+                        if let Slot.Pending(f) = slot { Slot::[V,E].pin(f); }
+                    }
+                    if self.mode.retained() { let _ = (*p).reschedule(key,None); }
+                    return Ok(Some(move slot));
+                }
+                if access != Access.Read && access != Access.Protected { return Ok(None); }
+                if self.mode.retained() && (*p).len() >= N {
+                    return Err(WaitError.WouldBlock);
+                }
+            }
+        }
+        let flight = try Flight::[V, E].new();
+        if access == Access.Protected { Slot::[V,E].pin(flight); }
+        errdefer (move flight).dispose();
+        let job = Job::[K, V, E] { key: key, refreshing: existing,
+            flight: flight.clone() ?? return Err(WaitError.System(EOVERFLOW)) };
+        try self.jobs.try_offer(Admission::[K,V,E].Submit(move job)) else |e| {
+            let Unsent { reason, item } = move e;
+            (move item).dispose();
+            return Err(reason);
+        };
+        trust(RawPtr) { (*self.dispatch.get()).outstanding += 1usize; }
+        if self.mode != LoaderMode.Independent && !existing && N != 0usize {
+            let resident = Slot::[V, E].Pending(flight.clone() ?? return Err(WaitError.System(EOVERFLOW)));
+            if let Some(evicted) = trust(RawPtr) { (*p).put(key, move resident, None) } {
+                retire::[Slot[V, E]](inout old, move evicted);
+            }
+        }
+        return Ok(Some(Slot::[V, E].Pending(move flight)));
+    }
+
+    fn run(self, own job: Job[K, V, E], callback: BorrowedLookup) can(Alloc, Block, Ffi, V.dispose) {
+        let Job { key, flight, refreshing } = move job;
+        defer (move flight).dispose();
+        // The active set also includes refreshes and evicted loads. Table
+        // membership alone cannot tell shutdown which tokens to interrupt.
+        let running = self.running.get();
+        self.gate.lock();
+        let startup = trust(RawPtr) {
+            if (*self.dispatch.get()).closed { Some(WaitError.Closed) }
+            else if let Some(owner) = flight.clone() {
+                if let Err(e) = (*running).push(move owner) {
+                    let Unstored { item, reason: _ } = move e;
+                    (move item).dispose();
+                    Some(WaitError.System(ENOMEM))
+                } else { None }
+            } else { Some(WaitError.System(EOVERFLOW)) }
+        };
+        self.gate.unlock();
+        if let Some(error) = startup {
+            self.commit(key,flight,refreshing,Err(CacheError::[E].Wait(error)),Some(0u64));
+            return;
+        }
+        self.load(key, flight, refreshing, callback);
+        self.gate.lock();
+        trust(RawPtr) {
+            for i in 0usize..(*running).len() {
+                if (*running).at[i].ptr_eq(flight) {
+                    discard::[Arc[Flight[V,E]]]((*running).remove(i));
+                    break;
+                }
+            }
+        }
+        self.gate.unlock();
+    }
+
+    fn load(self, key: K, flight: Arc[Flight[V, E]], refreshing: bool, callback: BorrowedLookup)
+        can(Alloc, Block, Ffi, V.dispose) {
+        let lookup = callback.entry as *sync scoped fn(K, Cancellation) -> Result[V, CacheError[E]] can(Alloc, Block, Ffi);
+        let loaded = flight.with::[Result[V, CacheError[E]]](|f| {
+            try f.stop.watch().check() else |e| return Err(CacheError::[E].Wait(e));
+            return trust(RawPtr) { (*lookup)(key, f.stop.watch()) };
+        });
+        self.publish(key,flight,refreshing,move loaded);
+    }
+
+    fn publish(self, key: K, flight: Arc[Flight[V,E]], refreshing: bool, own loaded: Result[V,CacheError[E]])
+        can(Alloc,Block,Ffi,V.dispose) {
+        let ttl = self.ttl;
+        let lifetime = match loaded { Err(CacheError.Wait(_)) => Some(0u64), _ => ttl(key, loaded) };
+        let result: Result[Arc[V], CacheError[E]] = match move loaded {
+            Ok(value) => match allocated::[V](move value) {
+                Ok(a) => Ok(move a), Err(e) => Err(CacheError::[E].Wait(e))
+            },
+            Err(e) => Err(e),
+        };
+        self.commit(key, flight, refreshing, move result, lifetime);
+    }
+
+    fn commit(self, key: K, flight: Arc[Flight[V, E]], refreshing: bool,
+        own result: Result[Arc[V], CacheError[E]], ttl: Option[u64]) can(Alloc, Block, Ffi, V.dispose) {
+        var old: Option[Slot[V, E]] = None;
+        defer discard::[Slot[V, E]](move old);
+        defer { if let Ok(v) = move result { (move v).dispose(); } }
+        self.gate.lock();
+        defer self.gate.unlock();
+        let p: *mut Cache[K, Slot[V, E], N] = self.table.get();
+        let alive = flight.with::[bool](|f| {
+            let live = f.waiters.load(Ordering.Acquire) != 0usize;
+            if live { trust(RawPtr) { (*self.dispatch.get()).outstanding -= 1usize; } }
+            if live && f.dispatched.load(Ordering.Acquire) != 0usize {
+                trust(RawPtr) { (*self.dispatch.get()).active -= 1usize; }
+            }
+            f.dispatched.store(0usize,Ordering.Release);
+            return live;
+        });
+        let closed = trust(RawPtr) { (*self.dispatch.get()).closed };
+        if closed {
+            flight.with::[()](|f| f.publish(Err(CacheError::[E].Wait(WaitError.Closed))));
+            return;
+        }
+        let current = self.mode != LoaderMode.Independent && (refreshing || (trust(RawPtr) {
+            (*p).peek::[bool](key, 0u64, |own v| retire::[Slot[V, E]](inout old, move v), |s| s.same(flight))
+        } ?? false));
+        // Retained entries keep the shared deferred after completion.
+        // Its waiters count includes users executing their scoped callback.
+        let retain = self.mode.retained() && match result {
+            Err(CacheError.Wait(_)) => false,
+            Err(CacheError.Failed(_)) => self.mode == LoaderMode.Retained,
+            Ok(_) => true,
+        };
+        if alive && current && !retain {
+            let time = match now() { Ok(v) => v, Err(_) => u64.MAX };
+            let expires = match ttl { Some(delta) => Some(saturating_add(time, delta)), None => None };
+            let interrupted = match result { Err(CacheError.Wait(_)) => true, _ => false };
+            if interrupted || ttl == Some(0u64) || time == u64.MAX {
+                if !interrupted || !refreshing { if let Some(v) = trust(RawPtr) { (*p).invalidate(key) } { retire::[Slot[V, E]](inout old, move v); } }
+            } else {
+                let replacement: Option[Slot[V, E]] = match result {
+                    Ok(value) => match value.clone() {
+                        Some(a) => Some(Slot::[V, E].Ready(move a, expires)), None => None
+                    },
+                    Err(CacheError.Failed(e)) => Some(Slot::[V, E].Failed(e, expires)),
+                    Err(CacheError.Wait(_)) => None,
+                };
+                if let Some(slot) = move replacement {
+                    if let Some(v) = trust(RawPtr) { (*p).put(key, move slot, expires) } { retire::[Slot[V, E]](inout old, move v); }
+                }
+            }
+        }
+        flight.with::[()](|f| {
+            let out: Result[Arc[V], CacheError[E]] = match result {
+                Ok(a) => match a.clone() {
+                    Some(owner) => Ok(move owner), None => Err(CacheError::[E].Wait(WaitError.System(EOVERFLOW)))
+                },
+                Err(e) => Err(e)
+            };
+            f.publish(move out);
+        });
+    }
+
+    fn read[linear R, cap C](self, key: K, access: Access, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(V) -> R can(C)) -> Result[Option[R], CacheError[E]] can(Alloc, Block, Ffi, V.dispose, C) {
+        try check(deadline, stop) else |e| return Err(CacheError::[E].Wait(e));
+        let found = try self.select(key, access) else |e| return Err(CacheError::[E].Wait(e));
+        let slot = (move found) ?? return Ok(None);
+        let value = try self.await_value(key, move slot, deadline, stop);
+        defer (move value).dispose();
+        return Ok(Some(value.with::[R](visit)));
+    }
+
+    /// The visit runs outside the map lock. Cancellation affects this
+    /// observer only, unless it was the last remaining observer.
+    pub fn get[linear R, cap C](self, key: K, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(V) -> R can(C)) -> Result[R, CacheError[E]] can(Alloc, Block, Ffi, V.dispose, C) {
+        let result = try self.read::[R](key, Access.Read, deadline, stop, visit);
+        return Ok((move result) ?? return Err(CacheError::[E].Wait(WaitError.System(EINVAL))));
+    }
+
+    /// A refresh keeps the previous entry readable through the lookup.
+    /// Domain failures replace it according to their own TTL. Interruptions
+    /// leave it intact. Refresh of a missing key installs a shared flight.
+    pub fn refresh[linear R, cap C](self, key: K, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(V) -> R can(C)) -> Result[R, CacheError[E]] can(Alloc, Block, Ffi, V.dispose, C) {
+        let result = try self.read::[R](key, Access.Refresh, deadline, stop, visit);
+        return Ok((move result) ?? return Err(CacheError::[E].Wait(WaitError.System(EINVAL))));
+    }
+
+    /// Join an existing load but never start one.
+    pub fn get_option[linear R, cap C](self, key: K, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(V) -> R can(C)) -> Result[Option[R], CacheError[E]] can(Alloc, Block, Ffi, V.dispose, C) {
+        return self.read::[R](key, Access.Existing, deadline, stop, visit);
+    }
+
+    /// Poll the successful value only, without waiting for a pending load.
+    pub fn get_success[linear R, cap C](self, key: K, visit: inout scoped fn(V) -> R can(C))
+        -> Result[Option[R], WaitError] can(Alloc, Block, Ffi, V.dispose, C) {
+        return match self.read::[R](key, Access.Success, None, Cancellation.none(), visit) {
+            Ok(v) => Ok(move v), Err(CacheError.Failed(_)) => Ok(None), Err(CacheError.Wait(e)) => Err(e)
+        };
+    }
+
+    /// A stored value has the same lifetime policy as a successful lookup.
+    /// The cache consumes the owner even when it cannot retain it.
+    pub fn set(self, key: K, own value: V) -> Result[(), WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        let input: Result[V, CacheError[E]] = Ok(move value);
+        let ttl = self.ttl;
+        let lifetime = ttl(key, input);
+        let item = try move input else |e| return Err(WaitError.System(EINVAL));
+        if N == 0usize || lifetime == Some(0u64) {
+            self.gate.lock();
+            let closed = trust(RawPtr) { (*self.dispatch.get()).closed };
+            self.gate.unlock();
+            if closed { (move item).dispose(); return Err(WaitError.Closed); }
+            let _ = self.invalidate(key);
+            (move item).dispose();
+            return Ok(());
+        }
+        let owner = try allocated::[V](move item);
+        let time = try now() else |e| { (move owner).dispose(); return Err(e); };
+        let expires = match lifetime { Some(delta) => Some(saturating_add(time, delta)), None => None };
+        self.gate.lock();
+        if trust(RawPtr) { (*self.dispatch.get()).closed } {
+            self.gate.unlock();
+            (move owner).dispose();
+            return Err(WaitError.Closed);
+        }
+        let old = trust(RawPtr) { (*self.table.get()).put(key, Slot::[V, E].Ready(move owner, expires), expires) };
+        self.gate.unlock();
+        discard::[Slot[V, E]](move old);
+        return Ok(());
+    }
+
+    /// The predicate may reenter the cache. Remove only the owner it saw.
+    pub fn invalidate_when[cap C](self, key: K, deadline: Option[Instant], stop: Cancellation,
+        predicate: inout scoped fn(V) -> bool can(C)) -> Result[bool, WaitError] can(Alloc, Block, Ffi, V.dispose, C) {
+        try check(deadline, stop);
+        let found = try self.select(key, Access.Inspect);
+        let slot = (move found) ?? return Ok(false);
+        let value = try self.await_value(key, move slot, deadline, stop) else |e| {
+            return match e { CacheError.Failed(_) => Ok(false), CacheError.Wait(w) => Err(w) };
+        };
+        defer (move value).dispose();
+        if !value.with::[bool](predicate) { return Ok(false); }
+        var old: Option[Slot[V, E]] = None;
+        defer discard::[Slot[V, E]](move old);
+        self.gate.lock();
+        defer self.gate.unlock();
+        return Ok(trust(RawPtr) {
+            (*self.table.get()).invalidate_when(key, 0u64, |s| {
+                return match s { Slot.Ready(current, _) => current.ptr_eq(value), _ => false };
+            }, |own v| retire::[Slot[V, E]](inout old, move v))
+        });
+    }
+
+    // Pin a coherent LRU snapshot under the lock. Both worklists reserve
+    // N slots before iteration, so no release can run inside the traversal.
+    fn snapshot(self, keys_only: bool) -> Result[LinearVec[Row[K, V]], WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        var rows = try LinearVec::[Row[K, V]].with_capacity(N) else |e| return Err(WaitError.System(ENOMEM));
+        errdefer (move rows).dispose();
+        var expired = try LinearVec::[Slot[V, E]].with_capacity(N) else |e| return Err(WaitError.System(ENOMEM));
+        defer (move expired).dispose();
+        var failed = false;
+        self.gate.lock();
+        defer self.gate.unlock();
+        let time = try now();
+        trust(RawPtr) {
+            (*self.table.get()).entries(time, |own v| {
+                let _ = expired.push_or_dispose(move v);
+            }, |k, s| {
+                if keys_only {
+                    let _ = rows.push_or_dispose(Row::[K, V] { key: k, value: None });
+                } else if let Slot.Ready(owner, _) = s {
+                    let held = owner.clone() ?? { failed = true; return; };
+                    let _ = rows.push_or_dispose(Row::[K, V] { key: k, value: Some(move held) });
+                }
+            });
+        }
+        ensure(!failed, WaitError.System(EOVERFLOW));
+        return Ok(move rows);
+    }
+
+    /// Includes pending and failed entries. Observation preserves recency.
+    pub fn keys(self) -> Result[Vec[K], WaitError] can(Alloc, Block, Ffi, V.dispose) {
+        let rows = try self.snapshot(true);
+        var keys = try Vec::[K].with_capacity(rows.len()) else |e| {
+            (move rows).dispose();
+            return Err(WaitError.System(ENOMEM));
+        };
+        defer (move rows).dispose();
+        for i in 0usize..rows.len() {
+            let _ = rows.with::[()](i, |row| { let _ = keys.push(row.key); });
+        }
+        return Ok(move keys);
+    }
+
+    /// Only successful values are visited, ordered from oldest to newest.
+    pub fn entries[cap C](self, visit: inout scoped fn(K, V) can(C)) -> Result[(), WaitError] can(Alloc, Block, Ffi, V.dispose, C) {
+        let rows = try self.snapshot(false);
+        defer (move rows).dispose();
+        for i in 0usize..rows.len() {
+            let _ = rows.with::[()](i, |row| {
+                if let Some(owner) = row.value { visit_owner::[K, V](row.key, owner, visit); }
+            });
+        }
+        return Ok(());
+    }
+
+    pub fn invalidate(self, key: K) -> bool can(Alloc, Block, Ffi, V.dispose) {
+        self.gate.lock();
+        let old = trust(RawPtr) { (*self.table.get()).invalidate(key) };
+        self.gate.unlock();
+        if let Some(slot) = move old { (move slot).dispose(); return true; }
+        return false;
+    }
+
+    /// Detach the entire batch before finalizers can run.
+    pub fn clear(self) can(Alloc, Block, Ffi, V.dispose) {
+        let empty = Cache::[K, Slot[V, E], N].new(self.fill, self.hash, self.same);
+        self.gate.lock();
+        let old = trust(RawPtr) { replace(inout *self.table.get(), move empty) };
+        self.gate.unlock();
+        (move old).close(|own slot| (move slot).dispose());
+    }
+}
+
+linear struct PendingLoad[K, linear V: Send + Sync, E: Send + Sync] {
+    ticket: Ticket,
+    job: Job[K,V,E],
+    completed: bool,
+}
+
+impl[K, linear V: Send + Sync, E: Send + Sync] PendingLoad[K,V,E] {
+    pub fn dispose(own self) can(Alloc,Ffi,Block,V.dispose) {
+        let PendingLoad { ticket: _, job, completed: _ } = move self;
+        (move job).dispose();
+    }
+}
+
+/// Independent requests use the same scoped dispatcher as a batched cache.
+/// Equal requests remain distinct, including while both are running. Use
+/// this mode for side effects such as inserts and command acknowledgements.
+pub linear struct RequestResolver[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] {
+    inner: SharedCache[K,V,E,N],
+}
+
+fn unused_hash[K](key: K) -> u64 { return 0u64; }
+fn never_equal[K](a: K, b: K) -> bool { return false; }
+fn no_storage[K,linear V,E](key: K,value: Result[V,CacheError[E]]) -> Option[u64] { return Some(0u64); }
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] RequestResolver[K,V,E,N] {
+    pub fn scoped[cap C](fill: K, policy: Batching[K],
+        resolve: sync scoped fn(inout RequestBatch[K,V,E,N],Cancellation) -> Result[(),CacheError[E]] can(Alloc,Block,Ffi,LockLevel <= 65535),
+        body: inout scoped fn(RequestResolver[K,V,E,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,V.dispose,C) {
+        ensure(!policy.single_flight && !policy.fifo, EINVAL);
+        return SharedCache::[K,V,E,N].dispatch_scope(fill,unused_hash::[K],
+            never_equal::[K],policy,no_storage::[K,V,E],
+            LoaderMode.Independent,resolve,body);
+    }
+
+    /// Execute each request independently with a bounded number of workers.
+    /// The callback receives the cancellation token for that request alone.
+    pub fn from_effect[cap C](workers: usize, fill: K,
+        load: sync scoped fn(K,Cancellation) -> Result[V,CacheError[E]] can(Alloc,Block,Ffi),
+        body: inout scoped fn(RequestResolver[K,V,E,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,V.dispose,C) {
+        return SharedCache::[K,V,E,N].scalar_scope(workers,fill,unused_hash::[K],never_equal::[K],
+            no_storage::[K,V,E],LoaderMode.Independent,load,body);
+    }
+
+    pub fn request[linear R,cap C](self, key: K, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(V) -> R can(C)) -> Result[R,CacheError[E]] can(Alloc,Ffi,Block,V.dispose,C) {
+        return self.inner.get::[R](key,deadline,stop,visit);
+    }
+
+    fn submit(self,key: K) -> Result[Arc[Flight[V,E]],WaitError] can(Alloc,Block,Ffi,V.dispose) {
+        let slot = (try self.inner.select(key,Access.Read)) ?? return Err(WaitError.System(EINVAL));
+        match move slot {
+            Slot.Pending(flight) => return Ok(move flight),
+            Slot.Ready(owner,_) => { (move owner).dispose(); return Err(WaitError.System(EINVAL)); }
+            Slot.Failed(_,_) => return Err(WaitError.System(EINVAL)),
+        }
+    }
+
+    fn first(self, other: RequestResolver[K,V,E,N], key: K,deadline: Option[Instant],stop: Cancellation)
+        -> Result[Arc[V],CacheError[E]] can(Alloc,Block,Ffi,V.dispose) {
+        try check(deadline,stop) else |e| return Err(CacheError::[E].Wait(e));
+        let left = try self.submit(key) else |e| {
+            let only = try other.submit(key) else |second| return Err(CacheError::[E].Wait(e));
+            return other.inner.await_value(key,Slot::[V,E].Pending(move only),deadline,stop);
+        };
+        defer (move left).dispose();
+        defer { let _ = self.inner.leave(key,left,None); }
+        let right = try other.submit(key) else |e| return Slot::[V,E].wait(left,deadline,stop);
+        defer (move right).dispose();
+        defer { let _ = other.inner.leave(key,right,None); }
+        let chosen = left.with::[Result[Selection,i32]](|a| {
+            return right.with::[Result[Selection,i32]](|b| {
+                var selector = Selector::[3].new();
+                let both = [Interest.read(a.done.readable()),Interest.read(b.done.readable())];
+                return selector.wait(both[..],deadline,stop);
+            });
+        });
+        return match chosen {
+            Ok(Selection.Source(0)) => Slot::[V,E].wait(left,deadline,stop),
+            Ok(Selection.Source(_)) => Slot::[V,E].wait(right,deadline,stop),
+            Ok(Selection.Cancelled) => Err(CacheError::[E].Wait(WaitError.Cancelled)),
+            Ok(Selection.Timer) => Err(CacheError::[E].Wait(WaitError.Timeout)),
+            Err(code) => Err(CacheError::[E].Wait(WaitError.System(code))),
+        };
+    }
+
+    /// Race idempotent lookups without allocating a thread for either arm.
+    /// The first published answer wins. Detach the other observer before
+    /// the visitor starts, keeping other callers in its batch alive.
+    pub fn race[linear R,cap C](self, other: RequestResolver[K,V,E,N], key: K,deadline: Option[Instant],
+        stop: Cancellation, visit: inout scoped fn(V) -> R can(C))
+        -> Result[R,CacheError[E]] can(Alloc,Block,Ffi,V.dispose,C) {
+        let winner = try self.first(other,key,deadline,stop);
+        defer (move winner).dispose();
+        return Ok(winner.with::[R](visit));
+    }
+
+    /// Satisfy known requests locally or reject invalid input before it
+    /// occupies a slot. The callback runs on the caller's thread.
+    pub fn request_checked[linear R,cap A,cap C](self, key: K, deadline: Option[Instant], stop: Cancellation,
+        precheck: inout scoped fn(K) -> Option[Result[V,CacheError[E]]] can(A),
+        visit: inout scoped fn(V) -> R can(C)) -> Result[R,CacheError[E]] can(Alloc,Ffi,Block,V.dispose,A,C) {
+        try check(deadline,stop) else |e| return Err(CacheError::[E].Wait(e));
+        self.inner.gate.lock();
+        let closed = trust(RawPtr) { (*self.inner.dispatch.get()).closed };
+        self.inner.gate.unlock();
+        ensure(!closed,CacheError::[E].Wait(WaitError.Closed));
+        if let Some(answer) = precheck(key) {
+            let item = try move answer;
+            defer (move item).dispose();
+            return Ok(visit(item));
+        }
+        return self.request::[R](key,deadline,stop,visit);
+    }
+
+    /// Includes queued jobs and dispatched entries without an answer.
+    pub fn outstanding(self) -> usize can(Block) {
+        self.inner.gate.lock();
+        defer self.inner.gate.unlock();
+        return trust(RawPtr) { (*self.inner.dispatch.get()).outstanding };
+    }
+
+    pub fn flush(self) -> Result[(),WaitError] can(Alloc,Block,Ffi,V.dispose) {
+        return self.inner.flush();
+    }
+
+    pub fn shutdown(self) -> bool can(Alloc,Ffi,Block,V.dispose) {
+        return self.inner.shutdown();
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi,Block,V.dispose) {
+        let RequestResolver { inner } = move self;
+        (move inner).dispose();
+    }
+}
+
+fn request_lifetime[K,linear A,E,D,const M: usize](key: K, result: Result[A,CacheError[Cause[E,D,M]]]) -> Option[u64] {
+    if let Err(CacheError.Failed(cause)) = result {
+        if cause.has_interrupts() { return Some(0u64); }
+    }
+    return None;
+}
+
+/// Retain typed exits in a bounded resolver. A duplicate in-flight entry
+/// protects the original load, even if both observers subsequently leave.
+/// Any interrupt in a cause prevents storage. Include every context value
+/// relevant to the result in hash and same, e.g. tenant and permissions.
+pub fn cached_requests[Q: Send + Sync,linear A: Send + Sync,E: Send + Sync,R: Send + Sync,
+    D: Send + Sync,const M: usize,const N: usize,cap C](fill: Entry[Q,A,E,R],
+    hash: fn(Entry[Q,A,E,R]) -> u64, same: fn(Entry[Q,A,E,R],Entry[Q,A,E,R]) -> bool,
+    policy: Batching[Entry[Q,A,E,R]],
+    resolve: sync scoped fn(inout RequestBatch[Entry[Q,A,E,R],A,Cause[E,D,M],N],Cancellation)
+        -> Result[(),CacheError[Cause[E,D,M]]] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    body: inout scoped fn(RequestResolver[Entry[Q,A,E,R],A,Cause[E,D,M],N]) -> Result[(),i32] can(C))
+    -> Result[(),i32] can(Alloc,Block,Ffi,Panic,A.dispose,C) {
+    return SharedCache::[Entry[Q,A,E,R],A,Cause[E,D,M],N].dispatch_scope(fill,hash,same,policy,
+        request_lifetime::[Entry[Q,A,E,R],A,E,D,M],LoaderMode.Requests,resolve,body);
+}
+
+/// One registration owned by with_pending_request. The body may attach
+/// the readiness interest to a reactor or leave early to detach the caller.
+/// A completed answer is delivered at most once.
+@scoped_guard
+@not_send
+@not_sync
+pub linear struct PendingRequest[linear A: Send + Sync,E: Send + Sync,D: Send + Sync,const M: usize] {
+    slot: Slot[A,Cause[E,D,M]], consumed: bool,
+}
+
+impl[linear A: Send + Sync,E: Send + Sync,D: Send + Sync,const M: usize] PendingRequest[A,E,D,M] {
+    /// None means no wait is needed. The borrowed interest is valid only
+    /// inside the callback, including when a cache entry is invalidated.
+    pub fn with_interest[linear B,cap C](self, call: inout scoped fn(Option[Interest]) -> B can(C)) -> B can(C) {
+        if let Slot.Pending(flight) = self.slot {
+            return Slot::[A,Cause[E,D,M]].with_interest::[B](flight,call);
+        }
+        return call(None);
+    }
+
+    /// None means still pending. A second delivery reports Closed.
+    pub fn poll[linear B,cap C](inout self, visit: inout scoped fn(A) -> B can(C))
+        -> Result[Option[Exit[B,E,D,M]],WaitError] can(Alloc,Block,Ffi,A.dispose,C) {
+        if let Slot.Pending(flight) = self.slot {
+            if !Slot::[A,Cause[E,D,M]].completed(flight) { return Ok(None); }
+        }
+        return Ok(Some(try self.receive::[B](None,Cancellation.none(),visit)));
+    }
+
+    /// An interrupted wait does not consume an answer. The registration
+    /// remains live until the body returns, so a caller can rearm a timer.
+    pub fn receive[linear B,cap C](inout self, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(A) -> B can(C))
+        -> Result[Exit[B,E,D,M],WaitError] can(Alloc,Block,Ffi,A.dispose,C) {
+        ensure(!self.consumed,WaitError.Closed);
+        try check(deadline,stop);
+        let result = match self.slot {
+            Slot.Ready(owner,_) => Exit::[B,E,D,M].Success(Slot::[A,Cause[E,D,M]].visit::[B](owner,visit)),
+            Slot.Failed(cause,_) => Exit::[B,E,D,M].Failure(cause),
+            Slot.Pending(flight) => {
+                let answer = Slot::[A,Cause[E,D,M]].wait(flight,deadline,stop);
+                match move answer {
+                    Ok(owner) => {
+                        defer (move owner).dispose();
+                        Exit::[B,E,D,M].Success(Slot::[A,Cause[E,D,M]].visit::[B](owner,visit))
+                    }
+                    Err(CacheError.Failed(cause)) => Exit::[B,E,D,M].Failure(cause),
+                    Err(CacheError.Wait(error)) => return Err(error),
+                }
+            }
+        };
+        self.consumed = true;
+        return Ok(move result);
+    }
+
+    fn release(own self) can(Alloc,Block,Ffi,A.dispose) {
+        let PendingRequest { slot, consumed: _ } = move self;
+        (move slot).dispose();
+    }
+}
+
+/// Admit without waiting. Returning before delivery removes only this
+/// observer. Protection preserves admitted work through caller departure.
+pub fn with_pending_request[Q: Send + Sync,linear A: Send + Sync,E: Send + Sync,R: Send + Sync,
+    D: Send + Sync,const M: usize,const N: usize,linear B,cap C](
+    resolver: RequestResolver[Entry[Q,A,E,R],A,Cause[E,D,M],N], entry: Entry[Q,A,E,R],
+    body: inout scoped fn(inout PendingRequest[A,E,D,M]) -> Result[B,WaitError] can(C))
+    -> Result[B,WaitError] can(Alloc,Block,Ffi,A.dispose,C) {
+    let access = if entry.uninterruptible { Access.Protected } else { Access.Read };
+    let slot = (try resolver.inner.select(entry,access)) ?? return Err(WaitError.System(EINVAL));
+    var handle = PendingRequest::[A,E,D,M] { slot: move slot, consumed: false };
+    defer (move handle).release();
+    defer {
+        if let Slot.Pending(flight) = handle.slot { let _ = resolver.inner.leave(entry,flight,None); }
+    }
+    return body(inout handle);
+}
+
+/// Submit a nominal request with its own caller context. A protected
+/// entry keeps its place through caller cancellation, including before
+/// the batch cutoff. Resolver shutdown still interrupts all workers.
+/// Transport interruption remains separate from a handler's full cause.
+pub fn execute_request[Q: Send + Sync,linear A: Send + Sync,E: Send + Sync,R: Send + Sync,
+    D: Send + Sync,const M: usize,const N: usize,linear B,cap C](
+    resolver: RequestResolver[Entry[Q,A,E,R],A,Cause[E,D,M],N], entry: Entry[Q,A,E,R],
+    deadline: Option[Instant], stop: Cancellation, visit: inout scoped fn(A) -> B can(C))
+    -> Result[Exit[B,E,D,M],WaitError] can(Alloc,Block,Ffi,A.dispose,C) {
+    try check(deadline,stop);
+    return with_pending_request::[Q,A,E,R,D,M,N,Exit[B,E,D,M]](resolver,entry,
+        |inout pending| pending.receive::[B](deadline,stop,visit));
+}
+
+/// Publish an owned success or a complete cause. Rejected duplicate
+/// successes are disposed by RequestBatch.complete.
+pub fn complete_request[Q: Send + Sync,linear A: Send + Sync,E: Send + Sync,R: Send + Sync,
+    D: Send + Sync,const M: usize,const N: usize](
+    inout batch: RequestBatch[Entry[Q,A,E,R],A,Cause[E,D,M],N], index: usize, own result: Exit[A,E,D,M])
+    -> bool can(Alloc,Block,Ffi,A.dispose) {
+    return match move result {
+        Exit.Success(value) => batch.complete(index,Ok(move value)),
+        Exit.Failure(cause) => batch.complete(index,Err(CacheError::[Cause[E,D,M]].Failed(cause))),
+    };
+}
+
+/// Skip a cancelled or already completed position before running the
+/// handler. Each call observes that position's original context.
+pub fn complete_effect[Q: Send + Sync,linear A: Send + Sync,E: Send + Sync,R: Send + Sync,
+    D: Send + Sync,const M: usize,const N: usize,cap C](
+    inout batch: RequestBatch[Entry[Q,A,E,R],A,Cause[E,D,M],N], index: usize,
+    handler: inout scoped fn(Q,R) -> Result[A,E] can(C))
+    -> bool can(Alloc,Block,Ffi,A.dispose,C) {
+    if !batch.pending(index) { return false; }
+    let entry = batch.keys()[index];
+    let answer = entry.evaluate::[D,M](handler);
+    return complete_request::[Q,A,E,R,D,M,N](inout batch,index,move answer);
+}
+
+/// A resolver may answer requests in any order. Each accepted result
+/// wakes its readers immediately, even while the remaining work continues.
+pub linear struct RequestBatch[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] {
+    cache: Arc[RequestResolver[K,V,E,N]],
+    keys: FixedVec[K,N],
+    entries: LinearVec[PendingLoad[K,V,E]],
+}
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] RequestBatch[K,V,E,N] {
+    pub fn keys(self) -> Slice[K] { return self.keys.as_slice(); }
+
+    /// Includes protection acquired dynamically by a duplicate cache hit.
+    pub fn protected(self, index: usize) -> bool {
+        if index >= self.keys.len() { return false; }
+        let at = self.keys.len() - index - 1usize;
+        return !self.entries.at[at].completed &&
+            Slot::[V,E].pinned(self.entries.at[at].job.flight);
+    }
+
+    /// Recheck before starting a side effect after a resource wait. A
+    /// caller can still leave after the operation has been dispatched.
+    pub fn pending(self, index: usize) -> bool {
+        if index >= self.keys.len() { return false; }
+        let at = self.keys.len() - index - 1usize;
+        return !self.entries.at[at].completed && Slot::[V,E].watchers(self.entries.at[at].job.flight,false) > 0usize;
+    }
+
+    pub fn complete(inout self, index: usize, own result: Result[V,CacheError[E]]) -> bool can(Alloc,Ffi,Block,V.dispose) {
+        if index < self.keys.len() {
+            let at = self.keys.len() - index - 1usize;
+            if !self.entries.at[at].completed {
+                self.entries.at[at].completed = true;
+                var answer: Option[Result[V,CacheError[E]]] = Some(move result);
+                self.cache.with::[()](|cache| {
+                    if let Some(value) = replace::[Option[Result[V,CacheError[E]]]](inout answer,None) {
+                        cache.inner.publish(self.entries.at[at].job.key,self.entries.at[at].job.flight,self.entries.at[at].job.refreshing,move value);
+                    }
+                });
+                if let Some(Ok(value)) = move answer { (move value).dispose(); }
+                return true;
+            }
+        }
+        if let Ok(value) = move result { (move value).dispose(); }
+        return false;
+    }
+
+    /// Complete remaining live entries in request order. This can follow a
+    /// partial batch lookup. Cancelled or already answered entries skip work.
+    pub fn resolve_each[cap C](inout self, load: inout scoped fn(K) -> Result[V,CacheError[E]] can(C))
+        -> usize can(Alloc,Ffi,Block,V.dispose,C) {
+        let n = self.keys.len();
+        var count = 0usize;
+        for i in 0usize..n {
+            if !self.pending(i) { continue; }
+            let answer = load(self.keys.as_slice()[i]);
+            if self.complete(i,move answer) { count += 1usize; }
+        }
+        return count;
+    }
+
+    /// Dispatch the still-live positions by tag, in first-seen order.
+    /// Each handler owns its result vector. A failure affects only that tag.
+    pub fn resolve_tagged[Tag,cap C](inout self, tag: fn(K) -> Tag,
+        load: inout scoped fn(Tag,Slice[K],inout LinearVec[V]) -> Result[(),CacheError[E]] can(C))
+        -> Result[(),CacheError[E]] can(Alloc,Ffi,Block,V.dispose,C) {
+        let n = self.keys.len();
+        if n == 0 { return Ok(()); }
+        var values = try LinearVec::[V].with_capacity(n) else |e| return Err(CacheError::[E].Wait(WaitError.System(ENOMEM)));
+        defer (move values).dispose();
+        var group = FixedVec::[K,N].new(self.keys.as_slice()[0]);
+        var slots = FixedVec::[usize,N].new(0);
+        for at in 0usize..n {
+            if !self.pending(at) { continue; }
+            let category = tag(self.keys.as_slice()[at]);
+            group.clear();
+            slots.clear();
+            for index in at..n {
+                let key = self.keys.as_slice()[index];
+                if self.pending(index) && tag(key) == category {
+                    let _ = group.push(key);
+                    let _ = slots.push(index);
+                }
+            }
+            if group.len() == 0 { continue; }
+            let outcome = load(category,group.as_slice(),inout values);
+            let failure = match outcome {
+                Err(e) => Some(e),
+                Ok(_) => if values.len() == group.len() { None } else { Some(CacheError::[E].Wait(WaitError.System(EINVAL))) },
+            };
+            while values.len() > slots.len() { discard::[V](values.pop()); }
+            while let Some(index) = slots.pop() {
+                if let Some(error) = failure {
+                    discard::[V](values.pop());
+                    let _ = self.complete(index,Err(error));
+                } else {
+                    let value = values.pop() ?? return Err(CacheError::[E].Wait(WaitError.System(EINVAL)));
+                    let _ = self.complete(index,Ok(move value));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    /// Acquire once per dispatched batch and transfer ownership to the
+    /// finalizer after either success or failure. A failed acquisition
+    /// skips both the loader and finalizer.
+    pub fn around[linear A,cap P,cap C,cap F](inout self,
+        acquire: inout scoped fn(Slice[K]) -> Result[A,CacheError[E]] can(P),
+        run: inout scoped fn(inout RequestBatch[K,V,E,N],A) -> Result[(),CacheError[E]] can(C),
+        release: inout scoped fn(Slice[K],own A) can(F))
+        -> Result[(),CacheError[E]] can(P,C,F) {
+        let resource = try acquire(self.keys());
+        let outcome = run(inout self,resource);
+        release(self.keys(),move resource);
+        return outcome;
+    }
+
+    /// The worker supplies its tracing services. Parent identities travel
+    /// in the immutable requests and are linked once per distinct span.
+    pub fn with_span[cap C](inout self, name: Slice[u8], options: SpanOptions, parent: fn(K) -> Option[SpanId],
+        run: inout scoped fn(inout RequestBatch[K,V,E,N]) -> Result[(),CacheError[E]] can(C))
+        -> Result[(),CacheError[E]] can(Tracer,Clock,ActiveSpan,C) {
+        return options.scoped_span::[(),CacheError[E]](name,|span| {
+            if (options.attributes ?? Attributes.new()).get("batchSize") == None {
+                let _ = span.attribute("batchSize",Value.Int(self.keys.len() as i64));
+            }
+            var seen = FixedVec::[SpanId,N].new(span);
+            for key in self.keys.as_slice() {
+                if let Some(link) = parent(key) {
+                    var duplicate = false;
+                    for prior in seen.as_slice() {
+                        if prior.trace_high == link.trace_high && prior.trace_id == link.trace_id && prior.span_id == link.span_id {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if !duplicate {
+                        let _ = seen.push(link);
+                        let _ = span.link(link,Attributes.new());
+                    }
+                }
+            }
+            return run(inout self);
+        });
+    }
+
+    fn dispose(own self) can(Alloc,Ffi,Block,V.dispose) {
+        let RequestBatch { cache,keys: _,entries } = move self;
+        (move cache).dispose();
+        (move entries).dispose();
+    }
+}
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] SharedCache[K,V,E,N] {
+    /// One joined dispatcher batches misses and refreshes. Resident readers
+    /// already share a pending flight, so each scheduled job needs one ticket.
+    pub fn batched[cap C](fill: K, hash: fn(K) -> u64, same: fn(K,K) -> bool, policy: Batching[K],
+        ttl: fn(K,Result[V,CacheError[E]]) -> Option[u64],
+        resolve: sync scoped fn(inout RequestBatch[K,V,E,N],Cancellation) -> Result[(),CacheError[E]] can(Alloc,Block,Ffi,LockLevel <= 65535),
+        body: inout scoped fn(SharedCache[K,V,E,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,V.dispose,C) {
+        return SharedCache::[K,V,E,N].dispatch_scope(fill,hash,same,policy,ttl,LoaderMode.Cached,resolve,
+            |resolver| body(resolver.inner));
+    }
+
+    fn dispatch_scope[cap C](fill: K, hash: fn(K) -> u64, same: fn(K,K) -> bool, policy: Batching[K],
+        ttl: fn(K,Result[V,CacheError[E]]) -> Option[u64], mode: LoaderMode,
+        resolve: sync scoped fn(inout RequestBatch[K,V,E,N],Cancellation) -> Result[(),CacheError[E]] can(Alloc,Block,Ffi,LockLevel <= 65535),
+        body: inout scoped fn(RequestResolver[K,V,E,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,V.dispose,C) {
+        ensure(N > 0 && policy.batch_size > 0, EINVAL);
+        var schedule = policy;
+        schedule.single_flight = false;
+        let planner = Resolver::[K,(),N,0].new(fill,hash,same,schedule) ?? return Err(EOVERFLOW);
+        errdefer (move planner).dispose();
+        let value = try SharedCache::[K,V,E,N].create(fill,hash,same,ttl,mode,true,policy.fifo);
+        let owner = try allocated::[RequestResolver[K,V,E,N]](RequestResolver::[K,V,E,N] { inner: move value })
+            else |e| return Err(ENOMEM);
+        defer (move owner).dispose();
+        let shared = owner.clone() ?? return Err(EOVERFLOW);
+        errdefer (move shared).dispose();
+        var queue = try LinearVec::[PendingLoad[K,V,E]].with_capacity(N) else |e| return Err(ENOMEM);
+        errdefer (move queue).dispose();
+        let entries = try LinearVec::[PendingLoad[K,V,E]].with_capacity(N) else |e| return Err(ENOMEM);
+        var batch = RequestBatch::[K,V,E,N] { cache: move shared, keys: FixedVec::[K,N].new(fill), entries: move entries };
+
+        let callback = BorrowedLookup { entry: trust(RawPtr) { raw_ptr(resolve) as *u8 } };
+        // The worker is the sole owner of its planner and scratch storage.
+        // Transfer these through a one-shot handoff, never a shared mutation.
+        let work = Dispatcher::[K,V,E,N] { planner: move planner, pending: move queue, batch: move batch };
+        let handoff = DispatchOwner::[K,V,E,N] { data: UnsafeCell::[Option[Dispatcher[K,V,E,N]]].new(Some(move work)) };
+        defer (move handoff).dispose();
+        return owner.with::[Result[(),i32]](|resolver| {
+            return scoped(|| {
+                let state = trust(RawPtr) { replace::[Option[Dispatcher[K,V,E,N]]](inout *handoff.data.get(), None) };
+                if let Some(worker) = move state { resolver.inner.drive(move worker,callback); }
+            }, || {
+                defer { let _ = resolver.shutdown(); }
+                return body(resolver);
+            });
+        });
+    }
+
+    /// Enqueue a cutoff for all groups admitted so far. The marker is
+    /// asynchronous and obeys the same backpressure as a pending request.
+    pub fn flush(self) -> Result[(),WaitError] can(Alloc,Block,Ffi,V.dispose) {
+        self.gate.lock();
+        defer self.gate.unlock();
+        ensure(!trust(RawPtr) { (*self.dispatch.get()).closed },WaitError.Closed);
+        if let None = self.abort { return Err(WaitError.System(EINVAL)); }
+        try self.jobs.try_offer(Admission::[K,V,E].Flush) else |e| {
+            let Unsent { reason,item } = move e;
+            (move item).dispose();
+            return Err(reason);
+        };
+        return Ok(());
+    }
+
+    /// Reject new reads and interrupt the active batch. The dispatcher
+    /// completes every accepted request before the enclosing scope returns.
+    pub fn shutdown(self) -> bool can(Alloc,Block,Ffi,V.dispose) {
+        self.gate.lock();
+        defer self.gate.unlock();
+        let p = self.dispatch.get();
+        trust(RawPtr) {
+            if (*p).closed { return false; }
+            (*p).closed = true;
+        }
+        if let Some(event) = self.abort { let _ = event.signal(); }
+        else {
+            trust(RawPtr) {
+                let running = self.running.get();
+                for i in 0usize..(*running).len() {
+                    Slot::[V,E].cancel((*running).at[i]);
+                }
+            }
+        }
+        let _ = self.jobs.complete(Exit::[(),(),(),1].Success(()));
+        return true;
+    }
+
+    fn rejected(self, own job: Job[K,V,E], error: WaitError) can(Alloc,Block,Ffi,V.dispose) {
+        defer (move job).dispose();
+        self.commit(job.key,job.flight,job.refreshing,Err(CacheError::[E].Wait(error)),Some(0u64));
+    }
+
+    // Cancelled requests cannot contribute to a later batch cutoff. The
+    // notification shares the batch event, so clean it before changing roles.
+    fn prune(self, inout worker: Dispatcher[K,V,E,N]) -> bool can(Alloc,Ffi,Block,V.dispose) {
+        self.gate.lock();
+        defer self.gate.unlock();
+        let state = self.dispatch.get();
+        let dirty = trust(RawPtr) {
+            let removed = (*state).dirty;
+            if removed || (*state).resolving { if let Some(event) = self.abort { let _ = event.clear(); } }
+            (*state).dirty = false;
+            (*state).resolving = false;
+            removed
+        };
+        if dirty {
+            var i = worker.pending.len();
+            while i > 0usize {
+                i -= 1usize;
+                if Slot::[V,E].watchers(worker.pending.at[i].job.flight,false) == 0usize {
+                    let _ = worker.planner.cancel(worker.pending.at[i].ticket);
+                    discard::[PendingLoad[K,V,E]](worker.pending.remove(i));
+                }
+            }
+        }
+        return trust(RawPtr) { !(*state).closed };
+    }
+
+    fn drive(self, own initial: Dispatcher[K,V,E,N], callback: BorrowedLookup) can(Alloc,Block,Ffi,V.dispose,LockLevel <= 65535) {
+        var worker = move initial;
+        defer (move worker).dispose();
+        var flush = false;
+        loop {
+            let open = self.prune(inout worker);
+            let timestamp = match now() {
+                Ok(t) => t,
+                Err(_) => { let _ = self.shutdown(); u64.MAX }
+            };
+            if let Some(items) = worker.planner.take(timestamp,flush,N) {
+                for item in items.as_slice() { let _ = worker.planner.complete(item,()); }
+                self.resolve(inout worker,callback);
+                continue;
+            }
+            flush = false;
+            let deadline = match worker.planner.deadline() {
+                None => None, Some(ns) => Some(Instant.at_ns(ns)),
+            };
+            let next = if open {
+                if let Some(event) = self.abort {
+                    let token = Cancellation { source: Some(Interest.read(event.borrow())), signals: false };
+                    self.jobs.take(deadline,token)
+                } else { self.jobs.take(deadline,Cancellation.none()) }
+            } else { self.jobs.take(deadline,Cancellation.none()) };
+            match move next {
+                Ok(Admission.Flush) => { flush = true; }
+                Ok(Admission.Submit(job)) => {
+                    if !self.prune(inout worker) { self.rejected(move job,WaitError.Closed); continue; }
+                    if Slot::[V,E].watchers(job.flight,false) == 0usize { (move job).dispose(); continue; }
+                    let arrived = try now() else |e| { self.rejected(move job,e); continue; };
+                    let ticket = try worker.planner.submit(job.key,arrived) else |e| {
+                        self.rejected(move job,WaitError.System(EOVERFLOW));
+                        continue;
+                    };
+                    let pending = PendingLoad::[K,V,E] { ticket,job: move job,completed: false };
+                    if let Err(failure) = worker.pending.push(move pending) {
+                        let _ = worker.planner.cancel(ticket);
+                        let Unstored { item, reason: _ } = move failure;
+                        let PendingLoad { ticket: _,job: dropped,completed: _ } = move item;
+                        self.rejected(move dropped,WaitError.System(ENOMEM));
+                    }
+                }
+                Err(ReadError.Wait(WaitError.Timeout)) => {},
+                Err(ReadError.Wait(WaitError.Cancelled)) => {},
+                Err(ReadError.Wait(_)) => { let _ = self.shutdown(); }
+                Err(_) => break,
+            }
+        }
+        loop {
+            let pending = worker.pending.pop() ?? break;
+            let PendingLoad { ticket: _,job,completed: _ } = move pending;
+            self.rejected(move job,WaitError.Closed);
+        }
+    }
+
+    fn resolve(self, inout worker: Dispatcher[K,V,E,N], callback: BorrowedLookup) can(Alloc,Block,Ffi,V.dispose,LockLevel <= 65535) {
+        // Arm cancellation under the same gate used by the last waiter.
+        self.gate.lock();
+        let state = self.dispatch.get();
+        let open = trust(RawPtr) { !(*state).closed };
+        if open { if let Some(event) = self.abort { let _ = event.clear(); } }
+        trust(RawPtr) {
+            (*state).active = 0usize;
+            (*state).resolving = true;
+        }
+        var i = worker.pending.len();
+        while i != 0 {
+            i -= 1usize;
+            let ticket = worker.pending.at[i].ticket;
+            if worker.planner.poll(ticket) != Ok(Some(())) { continue; }
+            let item = worker.pending.remove(i) ?? continue;
+            let alive = Slot::[V,E].register(item.job.flight);
+            if !alive { (move item).dispose(); continue; }
+            trust(RawPtr) { (*state).active += 1usize; }
+            let _ = worker.batch.entries.push_or_dispose(move item);
+        }
+        self.gate.unlock();
+        let n = worker.batch.entries.len();
+        if n == 0 { return; }
+        for j in 0usize..n {
+            let _ = worker.batch.keys.push(worker.batch.entries.at[n-1usize-j].job.key);
+        }
+        let loader = callback.entry as *sync scoped fn(inout RequestBatch[K,V,E,N],Cancellation) -> Result[(),CacheError[E]] can(Alloc,Block,Ffi,LockLevel <= 65535);
+        let outcome = if open {
+            if let Some(event) = self.abort {
+                let token = Cancellation { source: Some(Interest.read(event.borrow())), signals: false };
+                trust(RawPtr) { (*loader)(inout worker.batch,token) }
+            } else { Err(CacheError::[E].Wait(WaitError.Closed)) }
+        } else { Err(CacheError::[E].Wait(WaitError.Closed)) };
+        let missing = match outcome { Ok(_) => CacheError::[E].Wait(WaitError.System(EINVAL)), Err(e) => e };
+        worker.batch.keys.clear();
+        loop {
+            let item = worker.batch.entries.pop() ?? break;
+            let PendingLoad { ticket: _,job,completed } = move item;
+            defer (move job).dispose();
+            if !completed { self.publish(job.key,job.flight,job.refreshing,Err(missing)); }
+        }
+    }
+}
+
+linear struct Dispatcher[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] {
+    planner: Resolver[K,(),N,0],
+    pending: LinearVec[PendingLoad[K,V,E]],
+    batch: RequestBatch[K,V,E,N],
+}
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] Dispatcher[K,V,E,N] {
+    fn dispose(own self) can(Alloc,Ffi,Block,V.dispose) {
+        let Dispatcher { planner,pending,batch } = move self;
+        (move planner).dispose();
+        (move pending).dispose();
+        (move batch).dispose();
+    }
+}
+
+// One worker takes the value exactly once. Disposal runs after the join.
+@trusted_sync
+linear struct DispatchOwner[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] {
+    data: UnsafeCell[Option[Dispatcher[K,V,E,N]]],
+}
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] DispatchOwner[K,V,E,N] {
+    fn dispose(own self) can(Alloc,Ffi,Block,V.dispose) {
+        let DispatchOwner { data } = move self;
+        if let Some(worker) = (move data).into_inner() { (move worker).dispose(); }
+    }
+}
+
+/// Map caches typed errors. Reference only retains acquired values,
+/// and invalidation during a pending acquisition leaves it shared.
+pub enum Retention { Map, Reference }
+
+/// Shared acquisitions with a hard admission limit. Each callback holds
+/// a reference even across invalidation or a refresh of the same key.
+@trusted_sync
+pub linear struct RcMap[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] {
+    cache: SharedCache[K,V,E,N], idle: fn(K) -> Option[u64], wake: Event, closed: AtomicUsize,
+}
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize] RcMap[K,V,E,N] {
+    /// None keeps idle entries indefinitely. Zero drops them on last release.
+    pub fn scoped[cap C](policy: Retention,workers: usize, fill: K, hash: fn(K) -> u64, same: fn(K,K) -> bool,
+        idle: fn(K) -> Option[u64],
+        lookup: sync scoped fn(K,Cancellation) -> Result[V,CacheError[E]] can(Alloc,Block,Ffi),
+        body: inout scoped fn(RcMap[K,V,E,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,V.dispose,C) {
+        ensure(workers > 0usize && workers <= max(1usize,N), EINVAL);
+        let mode = if policy == Retention.Map { LoaderMode.Retained } else { LoaderMode.Reference };
+        let cache = try SharedCache::[K,V,E,N].create(fill,hash,same,no_storage::[K,V,E],
+            mode,false,true);
+        let wake = try Event.new() else |e| { (move cache).dispose(); return Err(e); };
+        let map = RcMap::[K,V,E,N] { cache: move cache, idle, wake: move wake, closed: AtomicUsize.new(0usize) };
+        defer (move map).dispose();
+        let callback = BorrowedLookup { entry: trust(RawPtr) { raw_ptr(lookup) as *u8 } };
+        return map.cache.workers(workers,callback,|| {
+            return scoped(|| map.expire(),|| {
+                defer {
+                    map.closed.store(1usize,Ordering.Release);
+                    let _ = map.wake.signal();
+                }
+                return body(map);
+            });
+        });
+    }
+
+    fn dispose(own self) can(Alloc,Block,Ffi,V.dispose) {
+        let RcMap { cache, idle: _, wake, closed: _ } = move self;
+        let _ = (move wake).close();
+        (move cache).dispose();
+    }
+
+    /// One deadline waiter for the entire table. Remove at most one owner
+    /// under the lock so its finalizer can reenter the map after unlocking.
+    fn expire(self) can(Alloc,Block,Ffi,V.dispose) {
+        // Slot zero is reserved for cancellation.
+        var selector = Selector::[2].new();
+        loop {
+            let _ = self.wake.clear();
+            if self.closed.load(Ordering.Acquire) != 0usize { return; }
+            var deadline: Option[Instant] = None;
+            self.cache.gate.lock();
+            let table: *mut Cache[K, Slot[V,E], N] = self.cache.table.get();
+            let next = trust(RawPtr) { (*table).next_expiry() };
+            if let Some((key,at)) = next {
+                let time = match now() { Ok(t) => t, Err(_) => u64.MAX };
+                if time >= at {
+                    let detached = trust(RawPtr) { (*table).invalidate(key) };
+                    self.cache.gate.unlock();
+                    discard::[Slot[V,E]](move detached);
+                    continue;
+                }
+                deadline = Some(Instant.at_ns(at));
+            }
+            self.cache.gate.unlock();
+            if let Err(_) = selector.wait([Interest.read(self.wake.borrow())],deadline,Cancellation.none()) {
+                let _ = self.cache.shutdown();
+                return;
+            }
+        }
+    }
+
+    pub fn capacity(self) -> usize { return N; }
+    pub fn idle_time(self, key: K) -> Option[u64] { let idle = self.idle; return idle(key); }
+
+    pub fn has(self,key: K) -> Result[bool,WaitError] can(Alloc,Block,Ffi,V.dispose) {
+        return Ok((try self.cache.info(key)) != None);
+    }
+
+    pub fn keys(self) -> Result[Vec[K],WaitError] can(Alloc,Block,Ffi,V.dispose) {
+        return self.cache.keys();
+    }
+
+    pub fn invalidate(self,key: K) -> bool can(Alloc,Block,Ffi,V.dispose) {
+        if self.cache.mode != LoaderMode.Reference { return self.cache.invalidate(key); }
+        var old: Option[Slot[V,E]] = None;
+        defer discard::[Slot[V,E]](move old);
+        self.cache.gate.lock();
+        defer self.cache.gate.unlock();
+        let table: *mut Cache[K,Slot[V,E],N] = self.cache.table.get();
+        return trust(RawPtr) { (*table).invalidate_when(key,0u64,|slot| {
+            if let Slot.Pending(f) = slot { return Slot::[V,E].completed(f); }
+            return false;
+        },|own entry| retire::[Slot[V,E]](inout old,move entry)) };
+    }
+
+    pub fn touch(self,key: K) -> Result[bool,WaitError] can(Alloc,Block,Ffi,V.dispose) {
+        let duration = self.idle_time(key) ?? return Ok(false);
+        if duration == 0u64 { return Ok(false); }
+        var old: Option[Slot[V,E]] = None;
+        defer discard::[Slot[V,E]](move old);
+        self.cache.gate.lock();
+        defer self.cache.gate.unlock();
+        let time = try now();
+        let table: *mut Cache[K, Slot[V,E], N] = self.cache.table.get();
+        let idle = trust(RawPtr) { (*table).peek::[bool](key,time,|own item| retire::[Slot[V,E]](inout old,move item),
+            |s| s.describe().waiting == 0usize) } ?? false;
+        if !idle { return Ok(false); }
+        let updated = trust(RawPtr) { (*table).reschedule(key,Some(saturating_add(time,duration))) };
+        try self.wake.signal() else |e| return Err(WaitError.System(e));
+        return Ok(updated);
+    }
+
+    fn use_entry[linear R,cap C](self,key: K,access: Access,deadline: Option[Instant],stop: Cancellation,
+        visit: inout scoped fn(V) -> R can(C)) -> Result[Option[R],CacheError[E]] can(Alloc,Block,Ffi,V.dispose,C) {
+        try check(deadline,stop) else |e| return Err(CacheError::[E].Wait(e));
+        let found = try self.cache.select(key,access) else |e| return Err(CacheError::[E].Wait(e));
+        let slot = (move found) ?? return Ok(None);
+        match move slot {
+            Slot.Pending(flight) => {
+                defer (move flight).dispose();
+                defer {
+                    if self.cache.leave(key,flight,self.idle_time(key)) { let _ = self.wake.signal(); }
+                }
+                let value = try Slot::[V,E].wait(flight,deadline,stop);
+                defer (move value).dispose();
+                return Ok(Some(value.with::[R](visit)));
+            }
+            other => {
+                (move other).dispose();
+                return Err(CacheError::[E].Wait(WaitError.System(EINVAL)));
+            }
+        }
+    }
+
+    pub fn get[linear R,cap C](self,key: K,deadline: Option[Instant],stop: Cancellation,
+        visit: inout scoped fn(V) -> R can(C)) -> Result[R,CacheError[E]] can(Alloc,Block,Ffi,V.dispose,C) {
+        let item = try self.use_entry::[R](key,Access.Read,deadline,stop,visit);
+        return Ok((move item) ?? return Err(CacheError::[E].Wait(WaitError.System(EINVAL))));
+    }
+
+    pub fn get_option[linear R,cap C](self,key: K,deadline: Option[Instant],stop: Cancellation,
+        visit: inout scoped fn(V) -> R can(C)) -> Result[Option[R],CacheError[E]] can(Alloc,Block,Ffi,V.dispose,C) {
+        return self.use_entry::[R](key,Access.Existing,deadline,stop,visit);
+    }
+
+    pub fn preload(self,keys: Slice[K],deadline: Option[Instant],stop: Cancellation)
+        -> Result[(),CacheError[E]] can(Alloc,Block,Ffi,V.dispose) {
+        for key in keys {
+            if self.idle_time(key) != Some(0u64) { try self.get::[()](key,deadline,stop,|v| {}); }
+        }
+        return Ok(());
+    }
+
+    pub fn refresh(self,key: K,deadline: Option[Instant],stop: Cancellation)
+        -> Result[(),CacheError[E]] can(Alloc,Block,Ffi,V.dispose) {
+        let _ = self.invalidate(key);
+        return self.get::[()](key,deadline,stop,|v| {});
+    }
+}
+
+/// Nanoseconds from completion. Interruption always bypasses retention.
+pub enum Lifetime[linear A,E,D,const N: usize] {
+    Forever, For(u64), ByExit(fn(Exit[A,E,D,N]) -> Option[u64])
+}
+
+fn one_effect[K](left: K,right: K) -> bool { return true; }
+
+fn effect_lifetime[linear A,E,D,const N: usize](policy: Lifetime[A,E,D,N],
+    result: Result[Exit[A,E,D,N],CacheError[()]]) -> Option[u64] {
+    if let Ok(exit) = result {
+        if exit.has_interrupts() { return Some(0u64); }
+        return match policy {
+            Lifetime.Forever => None,
+            Lifetime.For(duration) => Some(duration),
+            Lifetime.ByExit(select) => select(exit),
+        };
+    }
+    return Some(0u64);
+}
+
+/// Memoize one source with typed failures and defects. Two loaders permit
+/// an invalidated run to finish for existing callers while its replacement
+/// starts. New callers never join an abandoned generation.
+pub linear struct CachedEffect[linear A: Send + Sync,E: Send + Sync,D: Send + Sync,const N: usize] {
+    inner: SharedCache[Lifetime[A,E,D,N],Exit[A,E,D,N],(),2],
+}
+
+impl[linear A: Send + Sync,E: Send + Sync,D: Send + Sync,const N: usize] CachedEffect[A,E,D,N] {
+    pub fn scoped[cap C](policy: Lifetime[A,E,D,N],
+        run: sync scoped fn(Cancellation) -> Exit[A,E,D,N] can(Alloc,Block,Ffi),
+        body: inout scoped fn(CachedEffect[A,E,D,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Ffi,Block,Panic,C,A.dispose) {
+        let inner = try SharedCache::[Lifetime[A,E,D,N],Exit[A,E,D,N],(),2].create(policy,
+            unused_hash::[Lifetime[A,E,D,N]],one_effect::[Lifetime[A,E,D,N]],effect_lifetime::[A,E,D,N],
+            LoaderMode.Cached,false,false);
+        let cached = CachedEffect::[A,E,D,N] { inner: move inner };
+        defer (move cached).dispose();
+        // The source is checked as sync scoped. The joined worker region
+        // ends before this borrowed closure and the source can expire.
+        let source = BorrowedLookup { entry: trust(RawPtr) { raw_ptr(run) as *u8 } };
+        return cached.inner.scalar_workers(2usize,|key,stop| {
+            let invoke = source.entry as *sync scoped fn(Cancellation) -> Exit[A,E,D,N] can(Alloc,Block,Ffi);
+            return Ok(trust(RawPtr) { (*invoke)(stop) });
+        },|| body(cached));
+    }
+
+    fn dispose(own self) can(Alloc,Ffi,Block,A.dispose) {
+        let CachedEffect { inner } = move self;
+        (move inner).dispose();
+    }
+
+    /// The visitor pins the exit until return, including across invalidate.
+    pub fn get[linear T,cap C](self, end: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(Exit[A,E,D,N]) -> T can(C)) -> Result[T,WaitError] can(Alloc,Ffi,Block,C,A.dispose) {
+        let value = try self.inner.get::[T](self.inner.fill,end,stop,visit) else |e| {
+            return match e {
+                CacheError.Wait(reason) => Err(reason),
+                CacheError.Failed(_) => Err(WaitError.System(EINVAL)),
+            };
+        };
+        return Ok(move value);
+    }
+
+    pub fn invalidate(self) -> bool can(Alloc,Ffi,Block,A.dispose) {
+        return self.inner.invalidate(self.inner.fill);
+    }
+
+    pub fn info(self) -> Result[Option[EntryInfo],WaitError] can(Alloc,Ffi,Block,A.dispose) {
+        return self.inner.info(self.inner.fill);
+    }
+}

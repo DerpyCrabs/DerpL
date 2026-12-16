@@ -1,0 +1,697 @@
+// Concurrent channel flattening. Data and completion have separate
+// capacities so a full output queue cannot strand a retiring worker.
+import std.core.channel.{Frame};
+import std.core.cause.{Cause, Exit, Reason};
+import std.core.ring.{RingBuf};
+import std.core.storage.{replace};
+import std.core.stream.{Demand, StreamError};
+import std.core.stream_join.{Admission};
+import std.core.time.{Instant};
+import std.linux.concurrency.{BoundedChannel, Unsent};
+import std.linux.fd.{Event};
+import std.linux.posix.{EINVAL, EOVERFLOW, Rejected};
+import std.linux.reactor.{Cancellation, Interest, Selector, Selection, WaitError, wait_for};
+import std.linux.stream.{Flow, RunError, StreamExit};
+import std.linux.thread.{ThreadPool, PoolView};
+import std.linux.time.{monotonic};
+
+/// An early sink stop does not expose a premature outer return value.
+pub enum MergeExit[linear T, linear Z] { Done(Z), Stopped, Leftover(T) }
+impl[linear T,linear Z] MergeExit[T,Z] {
+    pub fn dispose(own self) can(T.dispose,Z.dispose) {
+        match move self {
+            MergeExit.Done(done) => (move done).dispose(),
+            MergeExit.Leftover(left) => (move left).dispose(),
+            MergeExit.Stopped => {},
+        }
+    }
+}
+
+struct Job[linear S: Send] { slot: usize, index: usize, state: S }
+impl[linear S: Send] Job[S] {
+    pub fn dispose(own self) can(S.dispose) {
+        let Job { state, slot: _, index: _ } = move self;
+        (move state).dispose();
+    }
+}
+
+struct Report[E,D,const C: usize] {
+    slot: usize, failure: Option[Cause[E,D,C + C]], wait: Option[WaitError],
+}
+
+// Merge drivers construct these from sync scoped callbacks. The worker
+// group joins before the borrowed functions and their captures expire.
+@trusted_sync
+struct Handlers { step: *u8, release: *u8, race: bool }
+
+linear struct Signals[const N: usize] { entries: [Option[Event]; N] }
+impl[const N: usize] Signals[N] {
+    fn new(workers: usize) -> Result[Signals[N],i32] can(Ffi,Block) {
+        var signals = Signals::[N] { entries: [None; N] };
+        errdefer (move signals).dispose();
+        for i in 0usize..workers {
+            let item = try Event.new();
+            if let Some(old) = replace::[Option[Event]](inout signals.entries[i],Some(move item)) {
+                let _ = (move old).close();
+            }
+        }
+        return Ok(move signals);
+    }
+    fn interrupt(self, slot: usize) -> Result[(),i32] can(Ffi) {
+        if let Some(event) = self.entries[slot] { return event.signal(); }
+        return Err(EINVAL);
+    }
+    fn reset(self, slot: usize) -> Result[(),i32] can(Ffi) {
+        if let Some(event) = self.entries[slot] { return event.clear(); }
+        return Err(EINVAL);
+    }
+    fn dispose(own self) can(Ffi,Block) {
+        let Signals { entries } = move self;
+        for entry in move entries { if let Some(event) = move entry { let _ = (move event).close(); } }
+    }
+}
+
+linear struct Mailbox[linear U: Send,E: Send,D: Send,const C: usize,const N: usize,const M: usize] {
+    output: BoundedChannel[U,M], finished: BoundedChannel[Report[E,D,C],N], signals: Signals[N], winner: AtomicUsize,
+}
+
+impl[linear U: Send,E: Send,D: Send,const C: usize,const N: usize,const M: usize] Mailbox[U,E,D,C,N,M] {
+    fn new(workers: usize) -> Result[Mailbox[U,E,D,C,N,M],i32] can(Alloc,Ffi,Block,U.dispose) {
+        let signals = try Signals::[N].new(workers);
+        errdefer (move signals).dispose();
+        let finished = try BoundedChannel::[Report[E,D,C],N].new();
+        errdefer { let _ = (move finished).finish(); }
+        let output = try BoundedChannel::[U,M].new();
+        return Ok(Mailbox { output: move output, finished: move finished, signals: move signals, winner: AtomicUsize.new(N) });
+    }
+
+    fn dispose(own self) can(Alloc,Ffi,Block,U.dispose) {
+        let Mailbox { signals, output, finished, winner: _ } = move self;
+        (move signals).dispose();
+        let _ = (move output).finish();
+        let _ = (move finished).finish();
+    }
+
+    fn stop(self, workers: usize) can(Ffi) {
+        let _ = self.output.close();
+        for i in 0usize..workers { let _ = self.signals.interrupt(i); }
+    }
+
+    fn publish(self, own item: U, stop: Cancellation) -> Result[(),WaitError] can(Ffi,Block,U.dispose) {
+        var owner = move item;
+        loop {
+            try stop.check() else |e| { (move owner).dispose(); return Err(e); };
+            match self.output.try_send(move owner) {
+                Ok(_) => return Ok(()),
+                Err(unsent) => {
+                    let Unsent { reason, item: left } = move unsent;
+                    if reason != WaitError.WouldBlock { (move left).dispose(); return Err(reason); }
+                    try wait_for(Interest.read(self.output.writable()),stop,None)
+                        else |e| { (move left).dispose(); return Err(e); };
+                    owner = move left;
+                }
+            }
+        }
+    }
+
+    fn produce[linear S: Send,I](self, op: Handlers, index: usize, inout state: S, stop: Cancellation)
+        -> Result[Exit[I,E,D,C],WaitError] can(Alloc,Block,Ffi,LockLevel <= 65535,U.dispose) {
+        let pull = op.step as *sync scoped fn(usize,inout S,Cancellation) -> Frame[U,I,Cause[E,D,C]]
+            can(Alloc,Block,Ffi,LockLevel <= 65535);
+        loop {
+            try stop.check();
+            let frame = trust(RawPtr) { (*pull)(index,inout state,stop) };
+            try stop.check() else |e| { (move frame).dispose(); return Err(e); };
+            match move frame {
+                Frame.Yield => continue,
+                Frame.Pending => return Err(WaitError.WouldBlock),
+                Frame.Item(item) => {
+                    // Election and interruption precede publication, so only
+                    // the winner can ever write to the bounded output.
+                    if op.race && self.winner.load(Ordering.Acquire) != index {
+                        if let Err(_) = self.winner.compare_exchange(N,index,Ordering.AcqRel,Ordering.Acquire) {
+                            (move item).dispose();
+                            return Err(WaitError.Cancelled);
+                        }
+                        for i in 0usize..N {
+                            if i != index {
+                                try self.signals.interrupt(i) else |e| {
+                                    (move item).dispose();
+                                    return Err(WaitError.System(e));
+                                };
+                            }
+                        }
+                    }
+                    try self.publish(move item,stop);
+                }
+                Frame.Done(value) => return Ok(Exit::[I,E,D,C].Success(value)),
+                Frame.Failed(cause) => return Ok(Exit::[I,E,D,C].Failure(cause)),
+            }
+        }
+    }
+
+    fn worker[linear S: Send,I](self, op: Handlers, own job: Job[S]) can(Alloc,Block,Ffi,LockLevel <= 65535) {
+        let Job { slot,index,state: input } = move job;
+        var state = move input;
+        let result = if let Some(event) = self.signals.entries[slot] {
+            let stop = Cancellation { source: Some(Interest.read(event.borrow())), signals: false };
+            self.produce::[S,I](op,index,inout state,stop)
+        } else { Err(WaitError.System(EINVAL)) };
+        var wait: Option[WaitError] = None;
+        let exit = match result {
+            Ok(value) => value,
+            Err(e) => {
+                wait = Some(e);
+                Exit::[I,E,D,C].Failure(Cause::[E,D,C].one(Reason::[E,D].Interrupt(None)))
+            }
+        };
+        let release = op.release as *sync scoped fn(usize,own S,Exit[I,E,D,C]) -> Exit[(),E,D,C]
+            can(Alloc,Block,Ffi,LockLevel <= 65535);
+        let after = trust(RawPtr) { (*release)(index,move state,exit) };
+        // Exit.asVoidAll preserves order and repeated reasons. The sum of
+        // capacities always fits both the pull and finalizer causes.
+        var combined = Cause::[E,D,C + C].empty();
+        if let Some(cause) = exit.cause() { let _ = combined.append::[C](cause); }
+        if let Some(cause) = after.cause() { let _ = combined.append::[C](cause); }
+        let failure = if !exit.is_success() || !after.is_success() { Some(combined) } else { None };
+        // At most one outstanding report per slot. The next worker in
+        // this slot cannot start until the driver consumes this report.
+        let report = Report::[E,D,C] { slot, failure, wait };
+        if let Err(_) = self.finished.try_send(report) { let _ = self.finished.close(); }
+    }
+}
+
+struct Active[const N: usize] {
+    indices: [Option[usize]; N], used: usize, next: usize, retiring: Option[usize],
+}
+impl[const N: usize] Active[N] {
+    fn oldest(self) -> usize {
+        var earliest = usize.MAX;
+        var slot = N;
+        for i in 0usize..N {
+            if let Some(index) = self.indices[i] {
+                if index < earliest { earliest = index; slot = i; }
+            }
+        }
+        return slot;
+    }
+    fn admit[linear S: Send](inout self, inout pool: PoolView[Job[S],N], own state: S, race: bool)
+        -> Result[(),WaitError] can(Alloc,Block,S.dispose) {
+        if self.next < usize.MAX {
+            for i in 0usize..N {
+                if self.indices[i] != None || (race && self.next != i) { continue; }
+                let job = Job::[S] { slot: i, index: self.next, state: move state };
+                try pool.submit(move job) else |e| {
+                    let Rejected { code,item } = move e;
+                    (move item).dispose();
+                    return Err(WaitError.System(code));
+                };
+                self.indices[i] = Some(self.next);
+                self.next += 1usize;
+                self.used += 1usize;
+                return Ok(());
+            }
+        }
+        (move state).dispose();
+        return Err(WaitError.System(EOVERFLOW));
+    }
+}
+
+fn check(flow: Flow) -> Result[(),WaitError] can(Ffi) {
+    try flow.stop.check();
+    if let Some(deadline) = flow.deadline {
+        let now = try monotonic() else |e| return Err(WaitError.System(e));
+        ensure(now.before(deadline),WaitError.Timeout);
+    }
+    return Ok(());
+}
+
+impl[linear U: Send,E: Send,D: Send,const C: usize,const N: usize,const M: usize] Mailbox[U,E,D,C,N,M] {
+    fn drive[linear S: Send,linear Z,B,const P: usize,cap F](self, inout pool: PoolView[Job[S],N],
+        workers: usize, admission: Admission, flow: Flow, elect: Option[fn(E) -> D],
+        pull: inout scoped fn() -> Frame[S,Z,Cause[E,D,C]] can(F),
+        offer: inout scoped fn(own U) -> Result[Demand[U],B] can(F))
+        -> Result[Result[MergeExit[U,Z],StreamError[Cause[E,D,P],B]],WaitError]
+        can(Alloc,Block,Ffi,Panic,S.dispose,U.dispose,Z.dispose,F) {
+        var active = Active::[N] { indices: [None; N], used: 0usize, next: 0usize, retiring: None };
+        var incoming = RingBuf::[S,1].new();
+        defer (move incoming).dispose();
+        var done = RingBuf::[Z,1].new();
+        defer (move done).dispose();
+        var held = RingBuf::[U,1].new();
+        defer (move held).dispose();
+        defer self.stop(workers);
+        var failure: Option[Cause[E,D,P]] = None;
+        var attempts: Option[Cause[E,D,P]] = None;
+        var reading = false;
+        var writing = false;
+        var selector = Selector::[5].new();
+        loop {
+            try check(flow);
+            var progress = false;
+            if failure == None {
+                match self.finished.try_recv() {
+                    Ok(report) => {
+                        active.used -= 1usize;
+                        active.indices[report.slot] = None;
+                        if active.retiring == Some(report.slot) {
+                            // Only now is the previous generation fully
+                            // finalized and its cancellation event reusable.
+                            try self.signals.reset(report.slot) else |e| return Err(WaitError.System(e));
+                            active.retiring = None;
+                        } else {
+                            let winner = self.winner.load(Ordering.Acquire);
+                            if elect == None || winner == report.slot {
+                                if let Some(e) = report.wait { return Err(e); }
+                                if let Some(cause) = report.failure {
+                                    var widened = Cause::[E,D,P].empty();
+                                    try widened.append::[C + C](cause) else |e| return Err(WaitError.System(EOVERFLOW));
+                                    failure = Some(widened);
+                                    self.stop(workers);
+                                }
+                            } else if winner == N {
+                                if let Some(e) = report.wait { return Err(e); }
+                                if let Some(cause) = report.failure {
+                                    var all = attempts ?? Cause::[E,D,P].empty();
+                                    try all.append::[C + C](cause) else |e| return Err(WaitError.System(EOVERFLOW));
+                                    attempts = Some(all);
+                                }
+                            }
+                        }
+                        progress = true;
+                    }
+                    Err(WaitError.WouldBlock) => {},
+                    Err(e) => return Err(e),
+                }
+            }
+
+            // Read no more than one child ahead. This also observes an
+            // outer terminal failure when every worker is suspended.
+            if failure == None && done.is_empty() && !reading && incoming.is_empty() {
+                let frame = pull();
+                match move frame {
+                    Frame.Pending => {
+                        ensure(flow.input != None,WaitError.WouldBlock);
+                        reading = true;
+                    }
+                    Frame.Yield => { progress = true; }
+                    Frame.Item(child) => {
+                        if let Err(unexpected) = incoming.push(move child) { panic("duplicate outer input"); }
+                        if active.used == workers && admission == Admission.Switch {
+                            let oldest = active.oldest();
+                            ensure(oldest < N,WaitError.System(EINVAL));
+                            active.retiring = Some(oldest);
+                            try self.signals.interrupt(oldest) else |e| return Err(WaitError.System(e));
+                        }
+                    }
+                    Frame.Done(value) => {
+                        if let Err(unexpected) = done.push(move value) { panic("duplicate completion"); }
+                    }
+                    Frame.Failed(cause) => {
+                        var widened = Cause::[E,D,P].empty();
+                        let _ = widened.append::[C](cause);
+                        failure = Some(widened);
+                        self.stop(workers);
+                    }
+                }
+            }
+            if failure == None && active.retiring == None && active.used < workers {
+                if let Some(child) = incoming.pop() {
+                    try active.admit::[S](inout pool,move child,elect != None);
+                    progress = true;
+                }
+            }
+            if !done.is_empty() && active.used == 0 {
+                if self.winner.load(Ordering.Acquire) == N {
+                    if let Some(all) = attempts {
+                        if let Some(defect) = elect { failure = Some(all.elect_defects(defect)); }
+                    }
+                }
+                try self.output.close() else |e| return Err(WaitError.System(e));
+            }
+
+            if !writing {
+                if held.is_empty() {
+                    match self.output.try_recv() {
+                        Ok(item) => { if let Err(unexpected) = held.push(move item) { panic("duplicate delivery"); } }
+                        Err(WaitError.WouldBlock) => {},
+                        Err(WaitError.Closed) => {
+                            if let Some(cause) = failure { return Ok(Err(StreamError::[Cause[E,D,P],B].Source(cause))); }
+                            let value = done.pop() ?? return Err(WaitError.System(EINVAL));
+                            return Ok(Ok(MergeExit::[U,Z].Done(move value)));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Some(item) = held.pop() {
+                    let decision = try offer(move item) else |e| return Ok(Err(StreamError::[Cause[E,D,P],B].Sink(e)));
+                    match move decision {
+                        Demand.More => { progress = true; }
+                        Demand.Stop => return Ok(Ok(MergeExit::[U,Z].Stopped)),
+                        Demand.Leftover(left) => return Ok(Ok(MergeExit::[U,Z].Leftover(move left))),
+                        Demand.Retry(left) => {
+                            if let Err(unexpected) = held.push(move left) { panic("duplicate retry"); }
+                            ensure(flow.output != None,WaitError.WouldBlock);
+                            writing = true;
+                        }
+                    }
+                }
+            }
+            // A yielding source can stay runnable forever. Still sample
+            // level-triggered readiness for an item waiting on the sink.
+            if progress && !writing && !reading { continue; }
+            let reports = Interest.read(self.finished.readable());
+            let items = Interest.read(self.output.readable());
+            let interests = [reports,items,flow.input ?? reports,flow.output ?? items];
+            let enabled = [failure == None && active.used > 0usize,!writing,reading && failure == None,writing];
+            var ready = [false; 4];
+            var snapshot = ready.as_mut_slice();
+            let timeout = if progress { Some(Instant.at_ns(0u64)) } else { flow.deadline };
+            let selected = try selector.wait_batch(interests[..],enabled[..],inout snapshot,timeout,flow.stop)
+                else |e| return Err(WaitError.System(e));
+            match selected {
+                Selection.Source(2) => { reading = false; }
+                Selection.Source(3) => { writing = false; }
+                Selection.Source(_) => {},
+                Selection.Cancelled => return Err(WaitError.Cancelled),
+                Selection.Timer => {
+                    if !progress { return Err(WaitError.Timeout); }
+                    if ready[2] { reading = false; }
+                    if ready[3] { writing = false; }
+                }
+            }
+        }
+    }
+}
+
+fn run_all[linear S: Send,linear U: Send,I,linear Z,E: Send,D: Send,B,
+    const C: usize,const N: usize,const M: usize,const P: usize,cap F](
+    workers: usize, admission: Admission, flow: Flow, elect: Option[fn(E) -> D],
+    pull: inout scoped fn() -> Frame[S,Z,Cause[E,D,C]] can(F),
+    next: sync scoped fn(usize,inout S,Cancellation) -> Frame[U,I,Cause[E,D,C]] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    release: sync scoped fn(usize,own S,Exit[I,E,D,C]) -> Exit[(),E,D,C] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    offer: inout scoped fn(own U) -> Result[Demand[U],B] can(F))
+    -> Result[MergeExit[U,Z],RunError[Cause[E,D,P],B]]
+    can(Alloc,Block,Ffi,Panic,S.dispose,U.dispose,Z.dispose,F) {
+    ensure(workers > 0usize && workers <= N && M > 0usize, RunError::[Cause[E,D,P],B].Wait(WaitError.System(EINVAL)));
+    try check(flow) else |e| return Err(RunError::[Cause[E,D,P],B].Wait(e));
+    let mailbox = try Mailbox::[U,E,D,C,N,M].new(workers)
+        else |e| return Err(RunError::[Cause[E,D,P],B].Wait(WaitError.System(e)));
+    defer (move mailbox).dispose();
+    let op = Handlers { race: elect != None, step: trust(RawPtr) { raw_ptr(next) as *u8 }, release: trust(RawPtr) { raw_ptr(release) as *u8 } };
+    var result: Option[Result[MergeExit[U,Z],RunError[Cause[E,D,P],B]]] = None;
+    try ThreadPool::[Job[S],N].scoped(workers,workers,|own job| {
+        mailbox.worker::[S,I](op,move job);
+    },|inout pool| {
+        let run = mailbox.drive::[S,Z,B,P](inout pool,workers,admission,flow,elect,pull,offer);
+        let outcome: Result[MergeExit[U,Z],RunError[Cause[E,D,P],B]] = match move run {
+            Ok(Ok(value)) => Ok(move value),
+            Ok(Err(error)) => Err(RunError::[Cause[E,D,P],B].Stream(error)),
+            Err(e) => Err(RunError::[Cause[E,D,P],B].Wait(e)),
+        };
+        let slot = inout result;
+        if let Some(unexpected) = move slot { panic("duplicate merge result"); }
+        slot = Some(move outcome);
+        return Ok(());
+    }) else |e| {
+        if let Some(Ok(value)) = move result { (move value).dispose(); }
+        return Err(RunError::[Cause[E,D,P],B].Wait(WaitError.System(e)));
+    };
+    return (move result) ?? panic("missing merge result");
+}
+
+/// Flatten channels on a bounded worker group. Worker pulls can block on
+/// their own descriptors with the supplied token, or return Yield. Pending
+/// requires a driver-side interest and is only supported by the outer pull.
+/// Each admitted state reaches release exactly once, including interrupted
+/// or switched states. Outer Done waits for children and queued output.
+/// The first failure closes publication and drains the accepted prefix.
+pub fn merge_all[linear S: Send,linear U: Send,I,linear Z,E: Send,D: Send,B,
+    const C: usize,const N: usize,const M: usize,cap F](
+    workers: usize, admission: Admission, flow: Flow,
+    pull: inout scoped fn() -> Frame[S,Z,Cause[E,D,C]] can(F),
+    next: sync scoped fn(usize,inout S,Cancellation) -> Frame[U,I,Cause[E,D,C]] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    release: sync scoped fn(usize,own S,Exit[I,E,D,C]) -> Exit[(),E,D,C] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    offer: inout scoped fn(own U) -> Result[Demand[U],B] can(F))
+    -> Result[MergeExit[U,Z],RunError[Cause[E,D,C + C],B]]
+    can(Alloc,Block,Ffi,Panic,S.dispose,U.dispose,Z.dispose,F) {
+    return run_all::[S,U,I,Z,E,D,B,C,N,M,C + C](workers,admission,flow,None,pull,next,release,offer);
+}
+
+/// Start one candidate per source. Only an emitted item wins. Interruption
+/// precedes publication of the first winning item. Failures before a winner
+/// are ignored on success, otherwise all reasons survive in completion order.
+/// A mixed all-failed race promotes typed errors using the defect conversion.
+pub fn race_all[linear S: Send,linear U: Send,I,E: Send,D: Send,B,
+    const C: usize,const N: usize,const M: usize,cap F](
+    own sources: [S; N], flow: Flow, defect: fn(E) -> D,
+    next: sync scoped fn(usize,inout S,Cancellation) -> Frame[U,I,Cause[E,D,C]] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    release: sync scoped fn(usize,own S,Exit[I,E,D,C]) -> Exit[(),E,D,C] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    offer: inout scoped fn(own U) -> Result[Demand[U],B] can(F))
+    -> Result[StreamExit[U],RunError[Cause[E,D,N * (C + C)],B]]
+    can(Alloc,Block,Ffi,Panic,S.dispose,U.dispose,F) {
+    var inputs = RingBuf::[S,N].new();
+    defer (move inputs).dispose();
+    for state in move sources {
+        if let Err(extra) = inputs.push(move state) { panic("duplicate race input"); }
+    }
+    let out = try run_all::[S,U,I,(),E,D,B,C,N,M,N * (C + C)](N,Admission.Wait,flow,Some(defect),|| {
+        if let Some(state) = inputs.pop() { return Frame::[S,(),Cause[E,D,C]].Item(move state); }
+        return Frame::[S,(),Cause[E,D,C]].Done(());
+    },next,release,offer);
+    return match move out {
+        MergeExit.Done(_) => Ok(StreamExit::[U].End),
+        MergeExit.Stopped => Ok(StreamExit::[U].Stopped),
+        MergeExit.Leftover(left) => Ok(StreamExit::[U].Leftover(move left)),
+    };
+}
+
+import std.core.stream.{Pull};
+import std.linux.stream.{Order, map_effect as run_worker_map};
+import std.linux.effect_runtime.{Program, RunOptions};
+
+/// Apply a rolling worker window to a typed channel. Hold the completion
+/// owner until the last admitted item is accepted. A source failure follows
+/// admitted outputs. A worker failure interrupts the other workers.
+pub fn map_effect[linear T: Send, linear U: Send, linear Z, A: Send + Sync, B, const N: usize, cap F](
+    workers: usize, order: Order, flow: Flow,
+    pull: inout scoped fn() -> Frame[T, Z, A] can(F),
+    transform: sync scoped fn(usize, own T, Cancellation) -> Result[U, A] can(Alloc, Block, Ffi, LockLevel <= 65535),
+    offer: inout scoped fn(own U) -> Result[Demand[U], B] can(F))
+    -> Result[MergeExit[U, Z], RunError[A, B]] can(Alloc, Block, Ffi, Panic, T.dispose, U.dispose, Z.dispose, F) {
+    var terminal = RingBuf::[Z, 1].new();
+    defer (move terminal).dispose();
+    let result = try run_worker_map::[T, U, A, B, N](workers, order, flow, || {
+        let frame = pull();
+        return match move frame {
+            Frame.Pending => Ok(Pull::[T].Pending),
+            Frame.Yield => Ok(Pull::[T].Yield),
+            Frame.Item(item) => Ok(Pull::[T].Item(move item)),
+            Frame.Failed(e) => Err(e),
+            Frame.Done(done) => {
+                if let Err(duplicate) = terminal.push(move done) { panic("duplicate mapped completion"); }
+                Ok(Pull::[T].End)
+            }
+        };
+    }, transform, offer);
+    return match move result {
+        StreamExit.End => Ok(MergeExit::[U, Z].Done(terminal.pop() ?? panic("missing mapped completion"))),
+        StreamExit.Stopped => Ok(MergeExit::[U, Z].Stopped),
+        StreamExit.Leftover(left) => Ok(MergeExit::[U, Z].Leftover(move left)),
+    };
+}
+
+/// Evaluate owned programs directly on the worker group without spawning
+/// a nested thread per input. Pass Runtime.child(false) to inherit parent
+/// identity, stack, scheduler and supervisors with interruptible workers.
+pub fn flatten_effect[linear S: Send, A: Send + Sync, linear Z, E: Send + Sync, B, const N: usize, cap F](
+    workers: usize, order: Order, flow: Flow, options: RunOptions,
+    pull: inout scoped fn() -> Frame[Program[S, A, E], Z, Cause[E, E, 3]] can(F),
+    offer: inout scoped fn(own A) -> Result[Demand[A], B] can(F))
+    -> Result[MergeExit[A, Z], RunError[Cause[E, E, 3], B]] can(Alloc, Block, Ffi, Panic, S.dispose, Z.dispose, F) {
+    return map_effect::[Program[S, A, E], A, Z, Cause[E, E, 3], B, N](workers, order, flow, pull,
+        |idx, own program, stop| {
+            let exit = (move program).run_here(options, stop);
+            return match exit {
+                Exit.Success(value) => Ok(value),
+                Exit.Failure(cause) => Err(cause),
+            };
+        }, offer);
+}
+
+import std.core.stream.{Halt,Overflow};
+import std.linux.queue.{AsyncQueue,ReadError};
+import std.linux.reactor.{CancelToken};
+
+// The queue elects a single terminal packet after the outstanding offers.
+// A completion payload stays independent from the finalizer error type.
+enum PairEnd[Z,E,D,const C: usize] { Done(Z), Failure(Cause[E,D,C + C]), Wait(WaitError) }
+linear struct Pair[linear U: Send,Z: Send,E: Send,D: Send,const C: usize] {
+    queue: AsyncQueue[U,PairEnd[Z,E,D,C],(),1],
+    stop: CancelToken,
+    completed: AtomicUsize,
+    halt: Halt,
+    defect: fn(E) -> D,
+}
+
+impl[linear U: Send,Z: Send,E: Send,D: Send,const C: usize] Pair[U,Z,E,D,C] {
+    fn new(halt: Halt, defect: fn(E) -> D) -> Result[Pair[U,Z,E,D,C],i32] can(Alloc,Ffi,Block) {
+        let stop = try CancelToken.new();
+        errdefer { let _ = (move stop).close(); }
+        let queue = try AsyncQueue::[U,PairEnd[Z,E,D,C],(),1].new(0,Overflow.Backpressure);
+        return Ok(Pair { queue: move queue, stop: move stop, halt, defect, completed: AtomicUsize.new(0) });
+    }
+
+    fn shutdown(self) can(Alloc,Ffi,Block,U.dispose) {
+        let _ = self.stop.cancel();
+        let _ = self.queue.shutdown();
+    }
+
+    fn dispose(own self) can(Alloc,Ffi,Block,U.dispose) {
+        let Pair { queue,stop,completed: _,halt: _,defect: _ } = move self;
+        (move queue).dispose();
+        let _ = (move stop).close();
+    }
+
+    fn produce[linear S: Send](self, index: usize, inout state: S, op: Handlers)
+        -> Result[Exit[Z,E,D,C],WaitError] can(Alloc,Block,Ffi,LockLevel <= 65535,U.dispose) {
+        let stop = self.stop.watch();
+        let next = op.step as *sync scoped fn(usize,inout S,Cancellation) -> Frame[U,Z,Cause[E,D,C]]
+            can(Alloc,Block,Ffi,LockLevel <= 65535);
+        loop {
+            try stop.check();
+            let frame = trust(RawPtr) { (*next)(index,inout state,stop) };
+            try stop.check() else |e| { (move frame).dispose(); return Err(e); };
+            match move frame {
+                Frame.Yield => continue,
+                Frame.Pending => return Err(WaitError.WouldBlock),
+                Frame.Done(value) => return Ok(Exit::[Z,E,D,C].Success(value)),
+                Frame.Failed(error) => return Ok(Exit::[Z,E,D,C].Failure(error)),
+                Frame.Item(item) => {
+                    try self.queue.offer(move item,None,stop) else |e| {
+                        let Unsent { reason,item: rejected } = move e;
+                        (move rejected).dispose();
+                        return Err(reason);
+                    };
+                }
+            }
+        }
+    }
+
+    fn worker[linear S: Send](self, op: Handlers,own job: Job[S]) can(Alloc,Block,Ffi,LockLevel <= 65535,U.dispose) {
+        let Job { index,state: input,slot: _ } = move job;
+        var state = move input;
+        let result = self.produce::[S](index,inout state,op);
+        let exit = match result {
+            Ok(outcome) => outcome,
+            Err(_) => Exit::[Z,E,D,C].Failure(Cause::[E,D,C].one(Reason::[E,D].Interrupt(None))),
+        };
+        let finalize = op.release as *sync scoped fn(usize,own S,Exit[Z,E,D,C]) -> Exit[(),E,D,C]
+            can(Alloc,Block,Ffi,LockLevel <= 65535);
+        let cleanup = trust(RawPtr) { (*finalize)(index,move state,exit) };
+        let packet = if let Err(wait) = result { PairEnd::[Z,E,D,C].Wait(wait) }
+            else {
+                match (move exit).finalized::[C](cleanup,self.defect) {
+                    Exit.Failure(cause) => PairEnd::[Z,E,D,C].Failure(cause),
+                    Exit.Success(z) => {
+                        let finish = match self.halt {
+                            Halt.Both => self.completed.fetch_add(1,Ordering.AcqRel) == 1,
+                            Halt.Either => true,
+                            Halt.Left => index == 0,
+                            Halt.Right => index == 1,
+                        };
+                        if !finish { return; }
+                        PairEnd::[Z,E,D,C].Done(z)
+                    }
+                }
+            };
+        let _ = self.queue.complete(Exit::[(),PairEnd[Z,E,D,C],(),1].fail(packet));
+    }
+
+    fn drain[B,cap F](self,flow: Flow,offer: inout scoped fn(own U) -> Result[Demand[U],B] can(F))
+        -> Result[MergeExit[U,Z],RunError[Cause[E,D,C + C],B]] can(Alloc,Block,Ffi,U.dispose,F) {
+        loop {
+            try check(flow) else |e| return Err(RunError::[Cause[E,D,C + C],B].Wait(e));
+            var held = match self.queue.take(flow.deadline,flow.stop) {
+                Ok(value) => move value,
+                Err(ReadError.Wait(e)) => return Err(RunError::[Cause[E,D,C + C],B].Wait(e)),
+                Err(ReadError.Done) => return Err(RunError::[Cause[E,D,C + C],B].Wait(WaitError.Closed)),
+                Err(ReadError.Failed(packet)) => {
+                    let end = packet.find_error() ?? return Err(RunError::[Cause[E,D,C + C],B].Wait(WaitError.Cancelled));
+                    return match end {
+                        PairEnd.Wait(e) => Err(RunError::[Cause[E,D,C + C],B].Wait(e)),
+                        PairEnd.Done(z) => Ok(MergeExit::[U,Z].Done(z)),
+                        PairEnd.Failure(cause) => Err(RunError::[Cause[E,D,C + C],B].Stream(
+                            StreamError::[Cause[E,D,C + C],B].Source(cause))),
+                    };
+                }
+            };
+            loop {
+                try check(flow) else |e| { (move held).dispose(); return Err(RunError::[Cause[E,D,C + C],B].Wait(e)); };
+                let demand = try offer(move held) else |e| return Err(RunError::[Cause[E,D,C + C],B].Stream(
+                    StreamError::[Cause[E,D,C + C],B].Sink(e)));
+                match move demand {
+                    Demand.More => break,
+                    Demand.Stop => return Ok(MergeExit::[U,Z].Stopped),
+                    Demand.Leftover(left) => return Ok(MergeExit::[U,Z].Leftover(move left)),
+                    Demand.Retry(left) => {
+                        let ready = flow.output ?? {
+                            (move left).dispose();
+                            return Err(RunError::[Cause[E,D,C + C],B].Wait(WaitError.WouldBlock));
+                        };
+                        try wait_for(ready,flow.stop,flow.deadline) else |e| {
+                            (move left).dispose();
+                            return Err(RunError::[Cause[E,D,C + C],B].Wait(e));
+                        };
+                        held = move left;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Merge two channels with a zero-capacity handoff. Source index zero is
+/// left. Both selects the last successful completion. A failed side always
+/// terminates the pair after its release. On early exit, cancellation wakes
+/// both a blocked producer and an outstanding offer before joining workers.
+pub fn merge_pair[linear S: Send,linear U: Send,Z: Send,E: Send,D: Send,B,const C: usize,cap F](
+    own sources: [S;2],halt: Halt,flow: Flow,defect: fn(E) -> D,
+    next: sync scoped fn(usize,inout S,Cancellation) -> Frame[U,Z,Cause[E,D,C]] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    release: sync scoped fn(usize,own S,Exit[Z,E,D,C]) -> Exit[(),E,D,C] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    offer: inout scoped fn(own U) -> Result[Demand[U],B] can(F))
+    -> Result[MergeExit[U,Z],RunError[Cause[E,D,C + C],B]] can(Alloc,Block,Ffi,Panic,S.dispose,U.dispose,F) {
+    var inputs = RingBuf::[S,2].new();
+    defer (move inputs).dispose();
+    for state in move sources {
+        if let Err(extra) = inputs.push(move state) { panic("duplicate input"); }
+    }
+    try check(flow) else |e| return Err(RunError::[Cause[E,D,C + C],B].Wait(e));
+    let pair = try Pair::[U,Z,E,D,C].new(halt,defect)
+        else |e| return Err(RunError::[Cause[E,D,C + C],B].Wait(WaitError.System(e)));
+    defer (move pair).dispose();
+    let op = Handlers { race: false,step: trust(RawPtr) { raw_ptr(next) as *u8 },
+        release: trust(RawPtr) { raw_ptr(release) as *u8 } };
+    var result: Option[Result[MergeExit[U,Z],RunError[Cause[E,D,C + C],B]]] = None;
+    try ThreadPool::[Job[S],2].scoped(2,2,|own job| pair.worker::[S](op,move job),|inout pool| {
+        defer pair.shutdown();
+        for index in 0usize..2usize {
+            let state = inputs.pop() ?? return Err(EINVAL);
+            let job = Job::[S] { slot: index,index,state: move state };
+            try pool.submit(move job) else |e| {
+                let Rejected { code,item } = move e;
+                (move item).dispose();
+                return Err(code);
+            };
+        }
+        let run = pair.drain::[B](flow,offer);
+        let slot = inout result;
+        if let Some(unexpected) = move slot { panic("duplicate result"); }
+        slot = Some(move run);
+        return Ok(());
+    }) else |e| {
+        if let Some(Ok(value)) = move result { (move value).dispose(); }
+        return Err(RunError::[Cause[E,D,C + C],B].Wait(WaitError.System(e)));
+    };
+    return (move result) ?? panic("missing pair result");
+}

@@ -1,0 +1,274 @@
+// A cooperative dispatcher. A host either drives turns through the
+// readiness descriptor or drains the dispatcher synchronously.
+import std.core.time.{Instant};
+import std.core.storage.{Unstored};
+import std.alloc.vec.{Vec, LinearVec};
+import std.alloc.slot_map.{SlotMap, TypedHandle};
+import std.linux.fd.{Event};
+import std.linux.mutex.{RawMutex};
+import std.linux.reactor.{Cancellation, Interest, WaitError, wait_for};
+import std.linux.posix.{Rejected, EOVERFLOW, ENOMEM};
+import std.linux.time.{monotonic};
+
+pub enum Execution { Sync, Async }
+
+pub struct MixedScheduler {
+    pub execution: Execution,
+    pub max_ops_before_yield: usize = 2048usize,
+    pub prevent_yield: bool = false,
+}
+
+impl MixedScheduler {
+    pub fn standard() -> MixedScheduler {
+        return MixedScheduler { execution: Execution.Async, ..default };
+    }
+
+    pub fn should_yield(self, operations: usize) -> bool {
+        return operations >= self.max_ops_before_yield;
+    }
+
+    pub fn make_dispatcher[linear T: Send](self) -> Result[Dispatcher[T], i32] can(Alloc, Block, Ffi) {
+        let guard = try RawMutex.new();
+        errdefer (move guard).dispose();
+        let event = try Event.new();
+        let state = State::[T] { tasks: LinearVec::[Job[T]].new(), locations: SlotMap::[usize].new(),
+            batch: Vec::[Order].new(), sequence: 0u64, busy: false };
+        return Ok(Dispatcher::[T] { policy: self, lock: move guard, state: UnsafeCell::[State[T]].new(move state),
+            notice: move event });
+    }
+}
+
+/// A stale or foreign key cannot affect a later task in a recycled slot.
+pub struct TaskKey { handle: TypedHandle[usize] }
+struct Order { priority: i32, sequence: u64, key: TaskKey }
+linear struct Job[linear T] { order: Order, value: T }
+impl[linear T] Job[T] {
+    pub fn dispose(own self) can(T.dispose) {
+        let Job { order: _, value } = move self;
+        (move value).dispose();
+    }
+}
+
+linear struct State[linear T] {
+    tasks: LinearVec[Job[T]], locations: SlotMap[usize], batch: Vec[Order],
+    sequence: u64, busy: bool,
+}
+
+impl[linear T] State[T] {
+    fn enqueue(inout self, priority: i32, own value: T)
+        -> Result[TaskKey, Rejected[T]] can(Alloc) {
+        if self.sequence == u64.MAX { return Err(Rejected::[T] { code: EOVERFLOW, item: move value }); }
+        let handle = try self.locations.insert(self.tasks.len()) else |err|
+            return Err(Rejected::[T] { code: ENOMEM, item: move value });
+        let key = TaskKey { handle: handle };
+        let order = Order { priority: priority, sequence: self.sequence, key: key };
+        try self.tasks.push(Job::[T] { order: order, value: move value }) else |rejected| {
+            let _ = self.locations.remove(handle);
+            let Unstored { item, reason: _ } = move rejected;
+            let Job { order: _, value: returned } = move item;
+            return Err(Rejected::[T] { code: ENOMEM, item: move returned });
+        };
+        self.sequence += 1u64;
+        return Ok(key);
+    }
+
+    fn remove(inout self, key: TaskKey) -> Option[T] {
+        let index = try self.locations.remove(key.handle);
+        let job = try self.tasks.swap_remove(index);
+        if let Some(moved) = self.tasks.with::[TypedHandle[usize]](index, |job| job.order.key.handle) {
+            let _ = self.locations.set(moved, index);
+        }
+        if self.tasks.is_empty() {
+            self.sequence = 0u64;
+            self.batch.clear();
+        }
+        let Job { order: _, value } = move job;
+        return Some(move value);
+    }
+
+    // Only keys are sorted. Reentrant submissions cannot join this turn.
+    // Popping the largest entry first reverses the sorting predicate.
+    fn begin(inout self) -> Result[(), WaitError] can(Alloc) {
+        if !self.batch.is_empty() { return Ok(()); }
+        try self.batch.reserve(self.tasks.len()) else |e| return Err(WaitError.System(ENOMEM));
+        for i in 0usize..self.tasks.len() {
+            let entry = self.tasks.with::[Order](i, |job| job.order) ?? continue;
+            try self.batch.push(entry) else |e| {
+                self.batch.clear();
+                return Err(WaitError.System(ENOMEM));
+            };
+        }
+        self.batch.sort_by(|a, b| {
+            if a.priority != b.priority { return a.priority > b.priority; }
+            return a.sequence > b.sequence;
+        });
+        return Ok(());
+    }
+
+    fn take_next(inout self) -> Option[T] {
+        while let Some(entry) = self.batch.pop() {
+            if let Some(task) = self.remove(entry.key) { return Some(move task); }
+        }
+        return None;
+    }
+}
+
+/// The sleeping mutex protects all access to State. Only Send owners can
+/// cross the lock. A single driver removes each job under the lock, then
+/// invokes it outside the lock. A callback can submit or cancel work.
+@trusted_sync
+pub linear struct Dispatcher[linear T: Send] {
+    policy: MixedScheduler, lock: RawMutex, state: UnsafeCell[State[T]], notice: Event,
+}
+
+impl[linear T: Send] Dispatcher[T] {
+    pub fn execution(self) -> Execution { return self.policy.execution; }
+
+    pub fn len(self) -> usize can(Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return trust(RawPtr) { (*self.state.get()).tasks.len() };
+    }
+
+    pub fn interest(self) -> Interest { return Interest.read(self.notice.borrow()); }
+
+    /// Check the driver before parking. An empty queue does not authorize
+    /// a running callback to wait for its own turn to finish.
+    pub fn runnable(self) -> Result[bool, WaitError] can(Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let p = self.state.get();
+        return trust(RawPtr) {
+            ensure(!(*p).busy, WaitError.WouldBlock);
+            Ok(!(*p).tasks.is_empty())
+        };
+    }
+
+    /// The empty-to-nonempty transition posts exactly one reactor wakeup.
+    /// The original task is returned on every rejected submission.
+    pub fn schedule_task(self, priority: i32, own task: T) -> Result[TaskKey, Rejected[T]] can(Alloc, Block, Ffi) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let p = self.state.get();
+        let empty = trust(RawPtr) { (*p).tasks.is_empty() };
+        if empty {
+            try self.notice.signal() else |e| return Err(Rejected::[T] { code: e, item: move task });
+        }
+        let key = try trust(RawPtr) { (*p).enqueue(priority, move task) } else |rejected| {
+            if empty { let _ = self.notice.clear(); }
+            return Err(move rejected);
+        };
+        return Ok(key);
+    }
+
+    /// Winning cancellation transfers the accepted owner back to the
+    /// caller. No callback for that key can begin after this succeeds.
+    pub fn cancel(self, key: TaskKey) -> Option[T] can(Block, Ffi) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let p = self.state.get();
+        let item = try trust(RawPtr) { (*p).remove(key) };
+        if trust(RawPtr) { (*p).tasks.is_empty() } { let _ = self.notice.clear(); }
+        return Some(move item);
+    }
+
+    fn take_next(self) -> Option[T] can(Block, Ffi) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let p = self.state.get();
+        let item = try trust(RawPtr) { (*p).take_next() };
+        if trust(RawPtr) { (*p).tasks.is_empty() } { let _ = self.notice.clear(); }
+        return Some(move item);
+    }
+
+    fn enter(self) -> Result[(), WaitError] can(Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let p = self.state.get();
+        trust(RawPtr) {
+            ensure(!(*p).busy, WaitError.WouldBlock);
+            (*p).busy = true;
+        }
+        return Ok(());
+    }
+
+    fn leave(self) can(Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        trust(RawPtr) { (*self.state.get()).busy = false; }
+    }
+
+    fn begin(self) -> Result[(), WaitError] can(Alloc, Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return trust(RawPtr) { (*self.state.get()).begin() };
+    }
+
+    fn drain[cap C, cap F](self, repeat: bool, deadline: Option[Instant],
+        check: inout scoped fn() -> Result[(), WaitError] can(F),
+        call: inout scoped fn(own T) -> () can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C, F) {
+        try check();
+        try self.enter();
+        defer self.leave();
+        var count = 0usize;
+        loop {
+            try self.begin();
+            loop {
+                try check();
+                if let Some(end) = deadline {
+                    let now = try monotonic() else |e| return Err(WaitError.System(e));
+                    ensure(now.before(end), WaitError.Timeout);
+                }
+                let task = self.take_next() ?? break;
+                call(move task);
+                count += 1usize;
+            }
+            if !repeat || self.len() == 0usize { return Ok(count); }
+        }
+    }
+
+    /// One dispatch turn, including only tasks pending at its start.
+    /// Interrupted turns resume the snapshot before taking newer work.
+    pub fn turn[cap C](self, deadline: Option[Instant], stop: Cancellation,
+        call: inout scoped fn(own T) -> () can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C) {
+        return self.drain(false, deadline, || stop.check(), call);
+    }
+
+    /// Check a custom cancellation policy before claiming each task.
+    pub fn turn_checked[cap C, cap F](self, deadline: Option[Instant],
+        check: inout scoped fn() -> Result[(), WaitError] can(F),
+        call: inout scoped fn(own T) -> () can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C, F) {
+        return self.drain(false, deadline, check, call);
+    }
+
+    /// Synchronous draining includes work submitted by callbacks.
+    pub fn flush[cap C](self, deadline: Option[Instant], stop: Cancellation,
+        call: inout scoped fn(own T) -> () can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C) {
+        return self.drain(true, deadline, || stop.check(), call);
+    }
+
+    /// An async host parks without spinning. A synchronous host reports
+    /// WouldBlock if it cannot start a turn immediately.
+    pub fn wait_turn[cap C](self, deadline: Option[Instant], stop: Cancellation,
+        call: inout scoped fn(own T) -> () can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C) {
+        loop {
+            try stop.check();
+            if !(try self.runnable()) {
+                ensure(self.execution() == Execution.Async, WaitError.WouldBlock);
+                try wait_for(self.interest(), stop, deadline);
+            }
+            let started = try self.turn(deadline, stop, call);
+            if started != 0usize { return Ok(started); }
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi, T.dispose) {
+        let Dispatcher { state, lock, notice, policy: _ } = move self;
+        let State { tasks, batch, locations, busy: _, sequence: _ } = (move state).into_inner();
+        (move lock).dispose();
+        let _ = (move notice).close();
+        (move batch).dispose();
+        (move locations).dispose();
+        (move tasks).dispose();
+    }
+}

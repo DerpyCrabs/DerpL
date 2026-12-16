@@ -1,0 +1,193 @@
+// Demand-driven asynchronous iteration. The requesting thread performs
+// the read, so an idle iterator holds no worker or background producer.
+import std.core.cause.{Cause, Exit};
+import std.core.channel.{End, Frame};
+import std.core.ring.{RingBuf};
+import std.core.storage.{replace};
+import std.core.stream_scope.{Bracket};
+import std.core.time.{Instant};
+import std.linux.coordination.{Admission, Semaphore};
+import std.linux.mutex.{Mutex, OnceLock};
+import std.linux.queue.{ReadError};
+import std.linux.posix.{Rejected};
+import std.linux.reactor.{CancelToken, Cancellation, Interest, Selection, Selector, WaitError, timeout_ms};
+
+/// Use Return for async iterators. A readable source may cancel and
+/// unlock its reader or only unlock so another consumer can resume.
+pub enum Release { Return, Cancel, Unlock }
+
+linear struct Cursor[linear S, linear T, Z, E, D, const C: usize, const M: usize, const N: usize] {
+    source: Option[Bracket[S, Z, E, D, C, M]], rest: RingBuf[T, N],
+    result: Option[Exit[End[Z], E, D, C + M]],
+}
+
+/// At most one read is active. W bounds queued readers, N bounds the
+/// unread suffix. A timeout or caller cancellation leaves that suffix
+/// and any pending read available to the next caller. Return/throw is
+/// iterator-wide, wakes a waiting read and discards the suffix.
+pub linear struct Reader[linear S: Send, linear T: Send, Z: Send, E: Send + Sync, D: Send + Sync,
+    const C: usize, const M: usize, const N: usize, const W: usize] {
+    cursor: Mutex[Cursor[S, T, Z, E, D, C, M, N]],
+    gate: Semaphore[W], stop: CancelToken,
+    closing: OnceLock[Option[Cause[E, D, C]]], policy: Release,
+}
+
+impl[linear S: Send, linear T: Send, Z: Send, E: Send + Sync, D: Send + Sync,
+    const C: usize, const M: usize, const N: usize, const W: usize] Reader[S, T, Z, E, D, C, M, N, W] {
+    /// Acquisition is lazy. Finishing an unused reader calls neither
+    /// acquisition nor release. No implicit disposal hides close errors.
+    pub fn new(policy: Release) -> Result[Reader[S, T, Z, E, D, C, M, N, W], i32] can(Alloc, Ffi, Block, Panic, T.dispose) {
+        static_assert(N > 0, "A reader chunk requires a nonzero capacity");
+        let gate = try Semaphore::[W].new(1usize, Admission.FirstFit);
+        errdefer (move gate).dispose();
+        let stop = try CancelToken.new();
+        errdefer { let _ = (move stop).close(); }
+        let state = Cursor::[S, T, Z, E, D, C, M, N] { source: None, rest: RingBuf::[T, N].new(), result: None };
+        let cursor = try Mutex::[Cursor[S, T, Z, E, D, C, M, N]].new(move state) else |rejected| {
+            let Rejected { code, item } = move rejected;
+            let Cursor { source, rest, result: _ } = move item;
+            if let Some(owner) = move source { panic("uninitialized reader acquired a resource"); }
+            (move rest).dispose();
+            return Err(code);
+        };
+        return Ok(Reader { cursor: move cursor, gate: move gate, stop: move stop,
+            closing: OnceLock::[Option[Cause[E, D, C]]].new(), policy: policy });
+    }
+
+    /// The first close request wins. None requests normal return and
+    /// Some supplies a cause to the finalizer. Does not wait for a read
+    /// callback to return, including a callback requesting its own close.
+    pub fn interrupt(self, cause: Option[Cause[E, D, C]]) -> Result[bool, i32] can(Block, Ffi) {
+        if let Err(_) = self.closing.set(cause) { return Ok(false); }
+        try self.stop.cancel();
+        return Ok(true);
+    }
+
+    pub fn waiting(self) -> usize can(Block) { return self.gate.stats().waiting; }
+
+    /// The same source operations should be used for every request. A
+    /// callback may capture its service environment. It must not block
+    /// independently of the supplied token. Prefer Pending for fd waits.
+    /// Without an interest, Pending returns WouldBlock. Yield and empty
+    /// chunks consume one scheduling turn and re-check cancellation.
+    pub fn next[cap F](self, input: Option[Interest], deadline: Option[Instant], stop: Cancellation,
+        acquire: inout scoped fn() -> Result[S, Cause[E, D, C]] can(F),
+        read: inout scoped fn(inout S, Cancellation) -> Frame[RingBuf[T, N], Z, Cause[E, D, C]] can(F),
+        release: inout scoped fn(own S, Release, Exit[End[Z], E, D, C]) -> Exit[(), E, D, M] can(F),
+        defect: fn(E) -> D)
+        -> Result[T, ReadError[E, D, C + M]] can(Block, Alloc, Ffi, F, T.dispose) {
+        let response = try self.gate.with_permits::[Result[T, ReadError[E, D, C + M]]](0u64, 1usize, deadline, stop, || {
+            return self.cursor.with::[Result[T, ReadError[E, D, C + M]]](|inout cursor| {
+                if let Some(_) = cursor.result { return Err(ReadError::[E, D, C + M].Done); }
+                if self.closing.is_initialized() {
+                    let closed = self.close_cursor(inout cursor, release, defect);
+                    if let Exit.Failure(c) = closed { return Err(ReadError::[E, D, C + M].Failed(c)); }
+                    return Err(ReadError::[E, D, C + M].Done);
+                }
+                if let Some(item) = cursor.rest.pop() { return Ok(move item); }
+                let result = {
+                    let slot = inout cursor.source;
+                    var source = move slot ?? Bracket::[S, Z, E, D, C, M].open(acquire());
+                    let item = self.request(inout source, inout cursor.rest, input, deadline, stop, read, release, defect);
+                    slot = Some(move source);
+                    move item
+                };
+                match move result {
+                    Ok(item) => return Ok(move item),
+                    Err(ReadError.Wait(e)) => return Err(ReadError::[E, D, C + M].Wait(e)),
+                    Err(_) => {
+                        let closed = self.close_cursor(inout cursor, release, defect);
+                        if let Exit.Failure(c) = closed { return Err(ReadError::[E, D, C + M].Failed(c)); }
+                        return Err(ReadError::[E, D, C + M].Done);
+                    }
+                }
+            });
+        }) else |e| return Err(ReadError::[E, D, C + M].Wait(e));
+        return move response;
+    }
+
+    fn request[cap F](self, inout source: Bracket[S, Z, E, D, C, M], inout rest: RingBuf[T, N],
+        input: Option[Interest], deadline: Option[Instant], stop: Cancellation,
+        read: inout scoped fn(inout S, Cancellation) -> Frame[RingBuf[T, N], Z, Cause[E, D, C]] can(F),
+        release: inout scoped fn(own S, Release, Exit[End[Z], E, D, C]) -> Exit[(), E, D, M] can(F),
+        defect: fn(E) -> D)
+        -> Result[T, ReadError[E, D, C + M]] can(Block, Ffi, F, T.dispose) {
+        loop {
+            if self.closing.is_initialized() { return Err(ReadError::[E, D, C + M].Done); }
+            try stop.check() else |e| return Err(ReadError::[E, D, C + M].Wait(e));
+            if let Some(end) = deadline {
+                let ms = try timeout_ms(Some(end)) else |e| return Err(ReadError::[E, D, C + M].Wait(WaitError.System(e)));
+                if ms == 0i32 { return Err(ReadError::[E, D, C + M].Wait(WaitError.Timeout)); }
+            }
+            let frame = source.pull::[RingBuf[T, N]](|inout state| {
+                let step: Frame[RingBuf[T, N], Z, Cause[E, D, C]] = read(inout state, self.stop.watch());
+                if self.closing.is_initialized() {
+                    (move step).dispose();
+                    return Frame::[RingBuf[T, N], Z, Cause[E, D, C]].Yield;
+                }
+                return move step;
+            }, |own state, exit| release(move state, self.policy, exit), defect);
+            match move frame {
+                Frame.Yield => continue,
+                Frame.Pending => {
+                    let ready = input ?? return Err(ReadError::[E, D, C + M].Wait(WaitError.WouldBlock));
+                    let interrupt = self.stop.watch().source ?? return Err(ReadError::[E, D, C + M].Done);
+                    var selector = Selector::[3].new();
+                    let sources = [interrupt, ready];
+                    let choice = try selector.wait(sources[..], deadline, stop)
+                        else |e| return Err(ReadError::[E, D, C + M].Wait(WaitError.System(e)));
+                    if choice == Selection.Timer { return Err(ReadError::[E, D, C + M].Wait(WaitError.Timeout)); }
+                    if choice == Selection.Cancelled { return Err(ReadError::[E, D, C + M].Wait(WaitError.Cancelled)); }
+                }
+                Frame.Item(batch) => {
+                    (replace(inout rest, move batch)).dispose();
+                    if self.closing.is_initialized() { return Err(ReadError::[E, D, C + M].Done); }
+                    if let Some(item) = rest.pop() { return Ok(move item); }
+                }
+                Frame.Done(_) => return Err(ReadError::[E, D, C + M].Done),
+                Frame.Failed(e) => return Err(ReadError::[E, D, C + M].Failed(e)),
+            }
+        }
+    }
+
+    fn close_cursor[cap F](self, inout cursor: Cursor[S, T, Z, E, D, C, M, N],
+        release: inout scoped fn(own S, Release, Exit[End[Z], E, D, C]) -> Exit[(), E, D, M] can(F),
+        defect: fn(E) -> D) -> Exit[End[Z], E, D, C + M] can(F, T.dispose) {
+        if let Some(status) = cursor.result { return status; }
+        cursor.rest.clear();
+        var reason: Option[Cause[E, D, C]] = None;
+        let _ = self.closing.with_ref(|value| { reason = value; });
+        let source = replace::[Option[Bracket[S, Z, E, D, C, M]]](inout cursor.source, None);
+        let result = Reader::[S, T, Z, E, D, C, M, N, W].finalize(move source, self.policy, reason, release, defect);
+        cursor.result = Some(result);
+        return result;
+    }
+
+    fn finalize[cap F](own source: Option[Bracket[S, Z, E, D, C, M]], policy: Release, reason: Option[Cause[E, D, C]],
+        release: inout scoped fn(own S, Release, Exit[End[Z], E, D, C]) -> Exit[(), E, D, M] can(F),
+        defect: fn(E) -> D) -> Exit[End[Z], E, D, C + M] can(F) {
+        if let Some(left) = move source {
+            return (move left).close(reason, |own state, e| release(move state, policy, e), defect);
+        }
+        if let Some(c) = reason {
+            let failure: Cause[E, D, C] = c;
+            return Exit::[End[Z], E, D, C + M].Failure(failure.combine::[M](Cause::[E, D, M].empty()));
+        }
+        return Exit::[End[Z], E, D, C + M].Success(End::[Z].Stopped);
+    }
+
+    /// Join the pull lifetime. A terminal failure is delivered once to
+    /// next and also remains visible here, including cleanup failures.
+    pub fn finish[cap F](own self,
+        release: inout scoped fn(own S, Release, Exit[End[Z], E, D, C]) -> Exit[(), E, D, M] can(F),
+        defect: fn(E) -> D) -> Exit[End[Z], E, D, C + M] can(Block, Ffi, Alloc, F, T.dispose) {
+        let Reader { cursor, gate, stop, closing, policy } = move self;
+        (move gate).dispose();
+        let _ = (move stop).close();
+        let reason = (move closing).into_inner() ?? None;
+        let Cursor { source, rest, result } = (move cursor).into_inner();
+        (move rest).dispose();
+        let finalizer = Reader::[S, T, Z, E, D, C, M, N, W].finalize(move source, policy, reason, release, defect);
+        return result ?? finalizer;
+    }
+}

@@ -1,0 +1,834 @@
+// A waiting operation lends its stack slot to the queue until it reacquires
+// the mutex. Only the lock holder may inspect the slot or unlink it. A wakeup
+// publishes the result *after* transferring ownership, even if cancellation
+// arrives before the awakened thread runs.
+import std.alloc.deque.{Deque, copy_prefix};
+import std.core.cause.{Cause, Reason, Exit};
+import std.core.storage.{replace};
+import std.core.stream.{Overflow, Pull, Demand};
+import std.core.time.{Instant};
+import std.linux.concurrency.{Unsent};
+import std.linux.fd.{Event};
+import std.linux.mutex.{RawMutex};
+import std.linux.posix.{ENOMEM, EINVAL, Rejected};
+import std.linux.reactor.{Cancellation, Interest, WaitError, wait_for, timeout_ms};
+
+pub enum ReadError[E,D,const N: usize] { Done, Failed(Cause[E,D,N]), Wait(WaitError) }
+pub enum QueueStatus { Open, Closing, Done }
+pub struct QueueStats {
+    pub status: QueueStatus, pub flush_pending: bool, pub schedule_running: bool,
+    pub capacity: usize, pub overflow: Overflow,
+    pub size: usize, pub full: bool, pub writers: usize, pub readers: usize, pub awaiters: usize,
+}
+
+enum SendMode { Wait, Probe, Coalesce }
+enum Action { Offer, Batch, Take, Range, Clear, Peek, Await }
+
+struct Request[linear T] {
+    action: Action, minimum: usize, maximum: usize,
+    one: Option[T], many: Deque[T], discarded: Deque[T],
+    inspect: Option[fn(T) -> T],
+    prev: *mut Request[T], next: *mut Request[T], linked: bool,
+    signal: *Event, result: Result[(),WaitError],
+}
+
+impl[linear T] Request[T] {
+    fn new(action: Action, own one: Option[T], own many: Deque[T]) -> Request[T] {
+        return Request {
+            action: action, minimum: 1usize, maximum: 1usize,
+            one: move one, many: move many, discarded: Deque::[T].new(),
+            prev: null_mut::[Request[T]](), next: null_mut::[Request[T]](), linked: false,
+            inspect: None, signal: null_ptr::[Event](), result: Ok(()),
+        };
+    }
+
+    fn fill(inout self, take: inout scoped fn() -> Option[T]) -> Result[(),WaitError] {
+        let slot = inout self.one;
+        match move slot {
+            None => { slot = take(); return Ok(()); },
+            Some(old) => { slot = Some(move old); return Err(WaitError.System(EINVAL)); }
+        }
+    }
+
+    fn remaining(self) -> usize {
+        if self.action == Action.Batch { return self.many.len(); }
+        return match self.one { Some(_) => 1usize, None => 0usize };
+    }
+
+    fn send(inout self, inout target: Deque[T], n: usize) -> Result[(),WaitError] can(Alloc) {
+        if n == 0usize { return Ok(()); }
+        if self.action == Action.Batch {
+            let _ = try self.many.transfer(inout target, n) else |e| return Err(WaitError.System(ENOMEM));
+        } else {
+            try target.push_from(inout self.one) else |e| return Err(WaitError.System(ENOMEM));
+        }
+        return Ok(());
+    }
+
+    fn dispose(own self) can(Alloc,T.dispose) {
+        let Request { one, many, discarded, action: _, minimum: _, maximum: _, inspect: _, prev: _, next: _, linked: _, signal: _, result: _ } = move self;
+        if let Some(item) = move one { (move item).dispose(); }
+        (move many).dispose();
+        (move discarded).dispose();
+    }
+}
+
+struct State[linear T,E,D,const N: usize] {
+    capacity: usize, overflow: Overflow, items: Deque[T],
+    ending: Option[Exit[(),E,D,N]], done: bool, flush_pending: bool,
+    scheduled: bool, defer_terminal: bool,
+    writers: WaitList[T], readers: WaitList[T], awaiters: WaitList[T],
+}
+
+// These links are only followed under AsyncQueue.lock. Waiting threads
+// retain the stack storage and remove their node before leaving run().
+@trusted_send
+struct WaitList[linear T] {
+    head: *mut Request[T], tail: *mut Request[T], count: usize,
+}
+
+impl[linear T] WaitList[T] {
+    fn new() -> WaitList[T] {
+        return WaitList { head: null_mut::[Request[T]](), tail: null_mut::[Request[T]](), count: 0usize };
+    }
+
+    fn push(inout self, p: *mut Request[T]) {
+        trust(RawPtr) {
+            (*p).prev = self.tail;
+            (*p).linked = true;
+            if self.count == 0usize { self.head = p; }
+            else { (*self.tail).next = p; }
+        }
+        self.tail = p;
+        self.count += 1usize;
+    }
+
+    fn unlink(inout self, p: *mut Request[T]) -> bool {
+        trust(RawPtr) {
+            if !(*p).linked { return false; }
+            (*p).linked = false;
+            if p == self.head { self.head = (*p).next; }
+            else { (*(*p).prev).next = (*p).next; }
+            if p == self.tail { self.tail = (*p).prev; }
+            else { (*(*p).next).prev = (*p).prev; }
+        }
+        self.count -= 1usize;
+        return true;
+    }
+
+    fn wake(inout self, p: *mut Request[T], result: Result[(),WaitError]) can(Ffi) {
+        let _ = self.unlink(p);
+        trust(RawPtr) {
+            (*p).result = result;
+            // Exclusive eventfd. Event handles EINTR and a saturated counter.
+            let _ = (*(*p).signal).signal();
+        }
+    }
+
+    fn close(inout self) can(Ffi) {
+        while self.count > 0usize {
+            let first = self.head;
+            self.wake(first, Err(WaitError.Closed));
+        }
+    }
+}
+
+impl[linear T,E,D,const N: usize] State[T,E,D,N] {
+    fn open(self) -> bool { return match self.ending { None => true, Some(_) => false }; }
+
+    fn end_error(self) -> ReadError[E,D,N] {
+        if let Some(exit) = self.ending {
+            if let Some(cause) = exit.cause() { return ReadError::[E,D,N].Failed(cause); }
+        }
+        return ReadError::[E,D,N].Done;
+    }
+
+    // Only the overflow policy can evict an owner. Move evictions into the
+    // producer's slot so finalizers can safely re-enter after unlock.
+    fn admit(inout self, inout r: Request[T]) -> Result[(),WaitError] can(Alloc) {
+        if !self.open() { return Err(WaitError.Closed); }
+        let limit = if self.capacity == 0usize { self.readers.count } else { self.capacity };
+        let room = limit - min(limit, self.items.len());
+        let n = r.remaining();
+        if self.overflow == Overflow.Sliding && n > room {
+            let keep = min(n, limit);
+            let evict = self.items.len() - min(self.items.len(), limit - keep);
+            try r.discarded.reserve(evict + (n - keep)) else |e| return Err(WaitError.System(ENOMEM));
+            try self.items.reserve(room) else |e| return Err(WaitError.System(ENOMEM));
+            let _ = try self.items.transfer(inout r.discarded, evict) else |e| return Err(WaitError.System(ENOMEM));
+            if n > keep {
+                if r.action == Action.Offer {
+                    try r.discarded.push_from(inout r.one) else |e| return Err(WaitError.System(ENOMEM));
+                } else {
+                    let _ = try r.many.transfer(inout r.discarded, n - keep) else |e| return Err(WaitError.System(ENOMEM));
+                }
+            }
+            return r.send(inout self.items, keep);
+        }
+        try r.send(inout self.items, room);
+        if r.remaining() != 0usize { return Err(WaitError.WouldBlock); }
+        return Ok(());
+    }
+
+    // Refill before a new sender can take the released capacity. Closing
+    // rejects new admissions but retains every already registered prefix.
+    fn refill(inout self) can(Alloc,Ffi) {
+        while self.writers.count != 0usize && self.items.len() < self.capacity {
+            let p = self.writers.head;
+            let room = self.capacity - self.items.len();
+            let sent = trust(RawPtr) { (*p).send(inout self.items, room) };
+            if let Err(e) = sent { self.writers.wake(p, Err(e)); continue; }
+            if trust(RawPtr) { (*p).remaining() != 0usize } { break; }
+            self.writers.wake(p, Ok(()));
+        }
+    }
+
+    fn receive(inout self, inout r: Request[T]) -> Result[(),WaitError] can(Alloc,Ffi) {
+        if self.done { return Err(WaitError.Closed); }
+        if r.action == Action.Await { return Err(WaitError.WouldBlock); }
+        if r.action == Action.Peek {
+            let inspect = r.inspect ?? return Err(WaitError.System(EINVAL));
+            if self.items.len() == 0usize { return Err(WaitError.WouldBlock); }
+            return r.fill(|| self.items.with_front::[T](|v| inspect(v)));
+        }
+        if r.minimum == 0usize || r.maximum == 0usize { return Ok(()); }
+        let threshold = if self.open() { min(r.minimum, max(1usize, self.capacity)) } else { 1usize };
+        if self.items.len() >= threshold {
+            if r.action == Action.Take { try r.fill(|| self.items.pop()); }
+            else {
+                let _ = try self.items.transfer(inout r.many, r.maximum) else |e| return Err(WaitError.System(ENOMEM));
+            }
+            self.refill();
+            return Ok(());
+        }
+        // A pending rendezvous is invisible to size and peek.
+        if self.capacity == 0usize && self.writers.count > 0usize {
+            let p = self.writers.head;
+            trust(RawPtr) {
+                if r.action == Action.Take {
+                    try r.fill(|| trust(RawPtr) {
+                        if (*p).action == Action.Offer { replace(inout (*p).one, None) }
+                        else { (*p).many.pop() }
+                    });
+                } else { try (*p).send(inout r.many, 1usize); }
+            }
+            if trust(RawPtr) { (*p).remaining() == 0usize } { self.writers.wake(p, Ok(())); }
+            return Ok(());
+        }
+        if r.action == Action.Clear { return Ok(()); }
+        return Err(WaitError.WouldBlock);
+    }
+
+    fn pump(inout self) can(Alloc,Ffi) {
+        if self.defer_terminal { return; }
+        self.flush_pending = false;
+        var p = self.readers.head;
+        while !ptr_is_null(p) && (self.items.len() > 0usize || self.writers.count > 0usize) {
+            let next = trust(RawPtr) { (*p).next };
+            let result = trust(RawPtr) { self.receive(inout *p) };
+            if let Err(WaitError.WouldBlock) = result { p = next; continue; }
+            self.readers.wake(p, result);
+            p = next;
+        }
+        if !self.open() && self.items.len() == 0usize && self.writers.count == 0usize {
+            self.done = true;
+            self.readers.close();
+            self.awaiters.close();
+        }
+    }
+}
+
+@trusted_sync
+@trusted_send
+pub linear struct AsyncQueue[linear T: Send,E: Send,D: Send,const N: usize] {
+    lock: RawMutex, state: UnsafeCell[State[T,E,D,N]],
+}
+
+impl[linear T: Send,E: Send,D: Send,const N: usize] AsyncQueue[T,E,D,N] {
+    /// Capacity zero is rendezvous. usize.MAX imposes no application limit.
+    pub fn new(capacity: usize, overflow: Overflow) -> Result[AsyncQueue[T,E,D,N],i32] can(Alloc) {
+        let lock = try RawMutex.new();
+        let data = State::[T,E,D,N] {
+            capacity: capacity, overflow: overflow, items: Deque::[T].new(), ending: None, done: false, flush_pending: false,
+            scheduled: false, defer_terminal: false,
+            writers: WaitList::[T].new(), readers: WaitList::[T].new(), awaiters: WaitList::[T].new(),
+        };
+        return Ok(AsyncQueue { lock: move lock, state: UnsafeCell::[State[T,E,D,N]].new(move data) });
+    }
+
+    pub fn stats(self) -> QueueStats can(Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let s = self.state.get();
+        return trust(RawPtr) { QueueStats {
+            capacity: (*s).capacity, overflow: (*s).overflow, flush_pending: (*s).flush_pending, schedule_running: (*s).scheduled && !(*s).defer_terminal,
+            status: if (*s).done { QueueStatus.Done } else if (*s).open() { QueueStatus.Open } else { QueueStatus.Closing },
+            size: (*s).items.len(), full: (*s).items.len() == (*s).capacity,
+            writers: (*s).writers.count, readers: (*s).readers.count, awaiters: (*s).awaiters.count,
+        } };
+    }
+
+    /// Borrow the producer side. Neither endpoint owns or duplicates the queue.
+    pub fn as_enqueue(self) -> Enqueue[T,E,D,N] {
+        return Enqueue::[T,E,D,N] { source: trust(RawPtr) { slice_from_raw(raw_ptr(self), 1usize) } };
+    }
+
+    pub fn as_dequeue(self) -> Dequeue[T,E,D,N] {
+        return Dequeue::[T,E,D,N] { source: trust(RawPtr) { slice_from_raw(raw_ptr(self), 1usize) } };
+    }
+
+    fn coalesce(self, inout r: Request[T], dispatch: bool) -> Result[(),WaitError] can(Alloc,Ffi,Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let s = self.state.get();
+        trust(RawPtr) {
+            let result = (*s).admit(inout r);
+            // A single accepted rendezvous releases readers inline. A failed
+            // offer must not flush an earlier batch waiting for its turn.
+            if dispatch && r.action == Action.Offer && result != Ok(()) { return result; }
+            if (*s).capacity == 0usize && (!dispatch || r.action == Action.Offer) { (*s).pump(); }
+            else if (*s).readers.count != 0usize && (*s).items.len() != 0usize { (*s).flush_pending = true; }
+            return result;
+        }
+    }
+
+    fn flush(self) can(Alloc,Ffi,Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let s = self.state.get();
+        trust(RawPtr) { if (*s).flush_pending { (*s).pump(); } }
+    }
+
+    fn run(self, inout r: Request[T], wait: bool, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),WaitError] can(Alloc,Ffi,Block) {
+        try stop.check();
+        if let Some(end) = deadline {
+            let remaining = try timeout_ms(Some(end)) else |e| return Err(WaitError.System(e));
+            ensure(remaining != 0i32, WaitError.Timeout);
+        }
+        let write = r.action == Action.Offer || r.action == Action.Batch;
+        self.lock.lock();
+        defer self.lock.unlock();
+        let s = self.state.get();
+        trust(RawPtr) {
+            let attempt = if write { (*s).admit(inout r) } else { (*s).receive(inout r) };
+            if let Err(WaitError.WouldBlock) = attempt {
+                if !wait || (write && (*s).overflow != Overflow.Backpressure) {
+                    (*s).pump();
+                    return attempt;
+                }
+            } else {
+                (*s).pump();
+                return attempt;
+            }
+            // No descriptor or registration allocation on the ready path.
+            let event = match Event.new() {
+                Ok(value) => move value,
+                Err(code) => { (*s).pump(); return Err(WaitError.System(code)); }
+            };
+            r.signal = raw_ptr(event);
+            let ptr = raw_mut(inout r);
+            let list = if write { raw_mut(inout (*s).writers) }
+                else if r.action == Action.Await { raw_mut(inout (*s).awaiters) }
+                else { raw_mut(inout (*s).readers) };
+            (*list).push(ptr);
+            (*s).pump();
+            self.lock.unlock();
+            let ready = wait_for(Interest.read(event.borrow()), stop, deadline);
+            self.lock.lock();
+            if (*list).unlink(ptr) {
+                (*s).pump();
+                r.result = ready;
+            }
+            let _ = (move event).close();
+            return r.result;
+        }
+    }
+
+    fn read(self, inout r: Request[T], wait: bool, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),ReadError[E,D,N]] can(Alloc,Ffi,Block) {
+        match self.run(inout r, wait, deadline, stop) {
+            Ok(_) => return Ok(()),
+            Err(WaitError.Closed) => {
+                self.lock.lock();
+                defer self.lock.unlock();
+                return Err(trust(RawPtr) { (*self.state.get()).end_error() });
+            }
+            Err(e) => return Err(ReadError::[E,D,N].Wait(e)),
+        }
+    }
+
+    pub fn complete(self, exit: Exit[(),E,D,N]) -> bool can(Alloc,Ffi,Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let s = self.state.get();
+        trust(RawPtr) {
+            if !(*s).open() { return false; }
+            (*s).ending = Some(exit);
+            (*s).pump();
+        }
+        return true;
+    }
+
+    /// Run a producer outside the mutex and publish its terminal cause,
+    /// including a cancellation observed by the producer itself.
+    pub fn into[linear A,cap C](self, producer: inout scoped fn() -> Exit[A,E,D,N] can(C))
+        -> bool can(Alloc,Ffi,Block,C,A.dispose) {
+        let exit = producer();
+        return self.complete((move exit).as_void());
+    }
+
+    pub fn shutdown(self) -> bool can(Alloc,Ffi,Block,T.dispose) {
+        self.lock.lock();
+        let s = self.state.get();
+        let removed = trust(RawPtr) {
+            if (*s).done { self.lock.unlock(); return false; }
+            if (*s).open() {
+                (*s).ending = Some(Exit::[(),E,D,N].Failure(Cause::[E,D,N].one(Reason::[E,D].Interrupt(None))));
+            }
+            (*s).writers.close();
+            let old = replace(inout (*s).items, Deque::[T].new());
+            (*s).pump();
+            move old
+        };
+        self.lock.unlock();
+        (move removed).dispose();
+        return true;
+    }
+
+    pub fn dispose(own self) can(Alloc,T.dispose) {
+        let AsyncQueue { state, lock } = move self;
+        let State { items, writers: _, readers: _, awaiters: _, capacity: _, overflow: _, ending: _, done: _, flush_pending: _, scheduled: _, defer_terminal: _ } = (move state).into_inner();
+        (move lock).dispose();
+        (move items).dispose();
+    }
+
+    fn send_request(self, inout r: Request[T], mode: SendMode, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),WaitError] can(Alloc,Ffi,Block) {
+        if mode == SendMode.Coalesce { return self.coalesce(inout r, false); }
+        return self.run(inout r, mode == SendMode.Wait, deadline, stop);
+    }
+
+    fn send_one(self, own item: T, mode: SendMode, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),Unsent[T]] can(Alloc,Ffi,Block,T.dispose) {
+        var r = Request::[T].new(Action.Offer, Some(move item), Deque::[T].new());
+        defer (move r).dispose();
+        let result = self.send_request(inout r, mode, deadline, stop);
+        return r.finish_offer(result);
+    }
+
+    pub fn offer(self, own item: T, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),Unsent[T]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.send_one(move item, SendMode.Wait, deadline, stop);
+    }
+
+    pub fn try_offer(self, own item: T) -> Result[(),Unsent[T]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.send_one(move item, SendMode.Probe, None, Cancellation.none());
+    }
+
+    fn send_batch(self, inout items: Deque[T], mode: SendMode, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),WaitError] can(Alloc,Ffi,Block,T.dispose) {
+        var r = Request::[T].new(Action.Batch, None, replace(inout items, Deque::[T].new()));
+        let result = self.send_request(inout r, mode, deadline, stop);
+        r.restore_suffix(inout items);
+        (move r).dispose();
+        return result;
+    }
+
+    /// The caller retains precisely the unaccepted suffix, including when
+    /// interruption wins after a partial transfer.
+    pub fn offer_all(self, inout items: Deque[T], deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),WaitError] can(Alloc,Ffi,Block,T.dispose) {
+        return self.send_batch(inout items, SendMode.Wait, deadline, stop);
+    }
+
+    pub fn try_offer_all(self, inout items: Deque[T]) -> Result[(),WaitError] can(Alloc,Ffi,Block,T.dispose) {
+        return self.send_batch(inout items, SendMode.Probe, None, Cancellation.none());
+    }
+
+    fn read_one(self, inspect: Option[fn(T) -> T], wait: bool, deadline: Option[Instant], stop: Cancellation)
+        -> Result[T,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        let action = match inspect { Some(_) => Action.Peek, None => Action.Take };
+        var r = Request::[T].new(action, None, Deque::[T].new());
+        defer (move r).dispose();
+        r.inspect = inspect;
+        try self.read(inout r, wait, deadline, stop);
+        let value = replace(inout r.one, None) ?? return Err(ReadError::[E,D,N].Wait(WaitError.System(EINVAL)));
+        return Ok(move value);
+    }
+
+    pub fn take(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[T,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.read_one(None, true, deadline, stop);
+    }
+
+    /// A nonblocking Stream source preserves the queue's typed failures.
+    pub fn pull(self) -> Result[Pull[T],ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return match self.try_take() {
+            Ok(item) => Ok(Pull::[T].Item(move item)),
+            Err(ReadError.Done) => Ok(Pull::[T].End),
+            Err(ReadError.Wait(WaitError.WouldBlock)) => Ok(Pull::[T].Pending),
+            Err(e) => Err(e),
+        };
+    }
+
+    /// Retain the current owner across stream backpressure.
+    pub fn sink(self, own item: T) -> Result[Demand[T],WaitError] can(Alloc,Ffi,Block,T.dispose) {
+        if let Err(failure) = self.try_offer(move item) {
+            let Unsent { reason, item: left } = move failure;
+            if reason == WaitError.WouldBlock { return Ok(Demand::[T].Retry(move left)); }
+            if reason == WaitError.Closed { return Ok(Demand::[T].Leftover(move left)); }
+            (move left).dispose();
+            return Err(reason);
+        }
+        return Ok(Demand::[T].More);
+    }
+
+    pub fn try_take(self) -> Result[T,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.read_one(None, false, None, Cancellation.none());
+    }
+
+    fn drain(self, inout output: Deque[T], action: Action, minimum: usize, maximum: usize, deadline: Option[Instant], stop: Cancellation)
+        -> Result[usize,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        let before = output.len();
+        var r = Request::[T].new(action, None, replace(inout output, Deque::[T].new()));
+        r.minimum = minimum;
+        r.maximum = maximum;
+        let result = self.read(inout r, action != Action.Clear, deadline, stop);
+        let empty = replace(inout output, replace(inout r.many, Deque::[T].new()));
+        (move empty).dispose();
+        (move r).dispose();
+        try result;
+        return Ok(output.len() - before);
+    }
+
+    /// Append to caller-owned storage. Equal limits implement takeN, and
+    /// (1, usize.MAX) waits for at least one value then takes all available.
+    pub fn take_between(self, inout output: Deque[T], minimum: usize, maximum: usize, deadline: Option[Instant], stop: Cancellation)
+        -> Result[usize,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.drain(inout output, Action.Range, minimum, maximum, deadline, stop);
+    }
+
+    pub fn clear(self, inout output: Deque[T]) -> Result[usize,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return match self.drain(inout output, Action.Clear, 1usize, usize.MAX, None, Cancellation.none()) {
+            Err(ReadError.Done) => Ok(0usize), other => other,
+        };
+    }
+
+    /// Keep the collected prefix on failure or cancellation.
+    pub fn collect(self, inout output: Deque[T], deadline: Option[Instant], stop: Cancellation)
+        -> Result[usize,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        let before = output.len();
+        loop {
+            match self.take_between(inout output, 1usize, usize.MAX, deadline, stop) {
+                Ok(_) => {}, Err(ReadError.Done) => return Ok(output.len() - before), Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn await_done(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        var r = Request::[T].new(Action.Await, None, Deque::[T].new());
+        defer (move r).dispose();
+        return match self.read(inout r, true, deadline, stop) {
+            Err(ReadError.Done) => Ok(()), other => other,
+        };
+    }
+}
+
+fn copy_item[T](item: T) -> T { return item; }
+
+/// Observe the first buffered value without removing it. Only copyable
+/// payloads can be observed independently of the queue's ownership.
+pub fn peek[T: Send,E: Send,D: Send,const N: usize](queue: Dequeue[T,E,D,N], deadline: Option[Instant], stop: Cancellation)
+    -> Result[T,ReadError[E,D,N]] can(Alloc,Ffi,Block) {
+    return queue.source[0usize].read_one(Some(copy_item::[T]), true, deadline, stop);
+}
+
+/// Borrowed queue capabilities are lexical views. Only the owner can
+/// discard pending messages. A producer can publish a terminal exit.
+@view
+pub struct Enqueue[linear T: Send,E: Send,D: Send,const N: usize] {
+    source: Slice[AsyncQueue[T,E,D,N]],
+}
+
+@view
+pub struct Dequeue[linear T: Send,E: Send,D: Send,const N: usize] {
+    source: Slice[AsyncQueue[T,E,D,N]],
+}
+
+/// A scoped batch has no blocking offer. Its writer is borrowed until
+/// the callback returns, including an error return. No queue mutex spans
+/// user code. The writer may flush between successive bursts.
+@not_send
+@not_sync
+pub linear struct OfferBatch[linear T: Send,E: Send,D: Send,const N: usize] {
+    source: *AsyncQueue[T,E,D,N],
+}
+
+impl[linear T: Send,E: Send,D: Send,const N: usize] OfferBatch[T,E,D,N] {
+    pub fn try_offer(self, own item: T) -> Result[(),Unsent[T]] can(Alloc,Ffi,Block,T.dispose) {
+        return trust(RawPtr) { (*self.source).send_one(move item, SendMode.Coalesce, None, Cancellation.none()) };
+    }
+    pub fn try_offer_all(self, inout items: Deque[T]) -> Result[(),WaitError] can(Alloc,Ffi,Block,T.dispose) {
+        return trust(RawPtr) { (*self.source).send_batch(inout items, SendMode.Coalesce, None, Cancellation.none()) };
+    }
+    pub fn flush(self) can(Alloc,Ffi,Block) {
+        trust(RawPtr) { (*self.source).flush(); }
+    }
+}
+
+impl[linear T: Send,E: Send,D: Send,const N: usize] Enqueue[T,E,D,N] {
+    pub fn stats(self) -> QueueStats can(Block) { return self.source[0usize].stats(); }
+    pub fn offer(self, own item: T, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),Unsent[T]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].offer(move item, deadline, stop);
+    }
+    pub fn try_offer(self, own item: T) -> Result[(),Unsent[T]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].try_offer(move item);
+    }
+    pub fn offer_all(self, inout items: Deque[T], deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),WaitError] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].offer_all(inout items, deadline, stop);
+    }
+    pub fn try_offer_all(self, inout items: Deque[T]) -> Result[(),WaitError] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].try_offer_all(inout items);
+    }
+    pub fn sink(self, own item: T) -> Result[Demand[T],WaitError] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].sink(move item);
+    }
+    pub fn complete(self, exit: Exit[(),E,D,N]) -> bool can(Alloc,Ffi,Block) {
+        return self.source[0usize].complete(exit);
+    }
+    pub fn into[linear A,cap C](self, producer: inout scoped fn() -> Exit[A,E,D,N] can(C))
+        -> bool can(Alloc,Ffi,Block,C,A.dispose) {
+        return self.source[0usize].into::[A](producer);
+    }
+
+    /// Delay taker wakeups until flush or return. A concurrent ordinary
+    /// queue operation can release readers sooner. Items remain visible.
+    pub fn with_batch[linear R, cap F](self, body: inout scoped fn(OfferBatch[T,E,D,N]) -> R can(F))
+        -> R can(Alloc,Ffi,Block,F) {
+        let writer = OfferBatch::[T,E,D,N] { source: trust(RawPtr) { raw_ptr(self.source[0usize]) } };
+        let result = body(writer);
+        writer.flush();
+        let OfferBatch { source: _ } = move writer;
+        return move result;
+    }
+}
+
+impl[linear T: Send,E: Send,D: Send,const N: usize] Dequeue[T,E,D,N] {
+    pub fn stats(self) -> QueueStats can(Block) { return self.source[0usize].stats(); }
+    pub fn take(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[T,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].take(deadline, stop);
+    }
+    pub fn try_take(self) -> Result[T,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].try_take();
+    }
+    pub fn pull(self) -> Result[Pull[T],ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].pull();
+    }
+    pub fn take_between(self, inout output: Deque[T], minimum: usize, maximum: usize, deadline: Option[Instant], stop: Cancellation)
+        -> Result[usize,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].take_between(inout output, minimum, maximum, deadline, stop);
+    }
+    pub fn clear(self, inout output: Deque[T]) -> Result[usize,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].clear(inout output);
+    }
+    pub fn collect(self, inout output: Deque[T], deadline: Option[Instant], stop: Cancellation)
+        -> Result[usize,ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].collect(inout output, deadline, stop);
+    }
+    pub fn await_done(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),ReadError[E,D,N]] can(Alloc,Ffi,Block,T.dispose) {
+        return self.source[0usize].await_done(deadline, stop);
+    }
+}
+
+import std.alloc.arc.{Arc};
+import std.linux.scheduler.{Dispatcher};
+import std.core.cause.{PullFailure, filter_done};
+
+/// Convert a typed pull result to a queue terminal. A Done marker beside
+/// a defect or real error cannot conceal it. A pure interrupt remains fatal.
+pub fn complete_pull[linear T: Send, E: Send, Z, D: Send, const N: usize](target: Enqueue[T, E, D, N],
+    cause: Cause[PullFailure[E, Z], D, N]) -> bool can(Alloc, Block, Ffi) {
+    return target.complete(match filter_done::[E, Z, D, N](cause) {
+        Ok(_) => Exit::[(), E, D, N].Success(()),
+        Err(rest) => Exit::[(), E, D, N].Failure(rest),
+    });
+}
+
+/// A scheduled reader pass pins its queue until delivery. Discarding a
+/// dispatcher or cancelling a job must not strand waiters.
+pub linear struct QueueRelease[linear T: Send, E: Send, D: Send, const N: usize] {
+    target: Arc[AsyncQueue[T, E, D, N]],
+}
+
+impl[linear T: Send, E: Send, D: Send, const N: usize] QueueRelease[T, E, D, N] {
+    pub fn dispose(own self) can(Alloc, Block, Ffi, T.dispose) {
+        let QueueRelease { target } = move self;
+        target.with::[()](|q| q.release_scheduled());
+        (move target).dispose();
+    }
+}
+
+impl[linear T: Send, E: Send, D: Send, const N: usize] AsyncQueue[T, E, D, N] {
+    fn request_release(self) -> bool can(Block) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let p = self.state.get();
+        return trust(RawPtr) {
+            if (*p).scheduled || (!(*p).flush_pending && !(*p).defer_terminal) { return false; }
+            (*p).scheduled = true;
+            true
+        };
+    }
+
+    fn release_scheduled(self) can(Alloc, Block, Ffi) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let p = self.state.get();
+        trust(RawPtr) {
+            (*p).scheduled = false;
+            if (*p).defer_terminal || (*p).flush_pending {
+                (*p).defer_terminal = false;
+                (*p).pump();
+            }
+        }
+    }
+
+    fn finish_scheduled(self, exit: Exit[(), E, D, N]) -> bool can(Alloc, Block, Ffi) {
+        self.lock.lock();
+        defer self.lock.unlock();
+        let p = self.state.get();
+        trust(RawPtr) {
+            if !(*p).open() { return false; }
+            (*p).ending = Some(exit);
+            if (*p).items.len() == 0usize && (*p).writers.count == 0usize { (*p).pump(); }
+            else if (*p).readers.count != 0usize { (*p).flush_pending = true; }
+        }
+        return true;
+    }
+
+    // Deliver the last admitted item before an awaiter can cancel the
+    // receiving task. New readers already see the final status.
+    fn pop_scheduled(self) -> Result[T, ReadError[E, D, N]] can(Alloc, Block, Ffi, T.dispose) {
+        var request = Request::[T].new(Action.Take, None, Deque::[T].new());
+        defer (move request).dispose();
+        self.lock.lock();
+        defer self.lock.unlock();
+        let p = self.state.get();
+        trust(RawPtr) {
+            try (*p).receive(inout request) else |error| {
+                if error == WaitError.Closed { return Err((*p).end_error()); }
+                return Err(ReadError::[E, D, N].Wait(error));
+            };
+            if !(*p).open() && (*p).items.len() == 0usize && (*p).writers.count == 0usize {
+                (*p).done = true;
+                (*p).defer_terminal = (*p).readers.count > 0usize || (*p).awaiters.count > 0usize;
+            } else if (*p).readers.count > 0usize && (*p).items.len() > 0usize { (*p).flush_pending = true; }
+        }
+        let item = replace(inout request.one, None) ?? return Err(ReadError::[E, D, N].Wait(WaitError.System(EINVAL)));
+        return Ok(move item);
+    }
+}
+
+/// A host may drive many queues with one dispatcher. The borrowed view can
+/// submit work without retaining the dispatcher inside any queued release.
+@view
+pub struct ScheduledQueue[linear T: Send, E: Send, D: Send, const N: usize] {
+    target: Slice[Arc[AsyncQueue[T, E, D, N]]],
+    driver: Slice[Dispatcher[QueueRelease[T, E, D, N]]],
+}
+
+impl[linear T: Send, E: Send, D: Send, const N: usize] ScheduledQueue[T, E, D, N] {
+    pub fn with_dispatcher[linear R, cap F](target: Arc[AsyncQueue[T, E, D, N]],
+        driver: Dispatcher[QueueRelease[T, E, D, N]], body: inout scoped fn(ScheduledQueue[T, E, D, N]) -> R can(F))
+        -> R can(F) {
+        let view = trust(RawPtr) { ScheduledQueue::[T, E, D, N] {
+            target: slice_from_raw(raw_ptr(target), 1usize),
+            driver: slice_from_raw(raw_ptr(driver), 1usize),
+        } };
+        return body(view);
+    }
+
+    pub fn stats(self) -> QueueStats can(Block) {
+        return self.target[0usize].with::[QueueStats](|queue| queue.stats());
+    }
+
+    // Admission has already committed. On allocation failure or handle
+    // exhaustion deliver inline instead of returning a consumed owner.
+    fn post(self) can(Alloc, Block, Ffi, T.dispose) {
+        if !self.target[0usize].with::[bool](|q| q.request_release()) { return; }
+        let hold = self.target[0usize].clone() ?? {
+            self.target[0usize].with::[()](|q| q.release_scheduled());
+            return;
+        };
+        let job = QueueRelease::[T, E, D, N] { target: move hold };
+        if let Err(rejected) = self.driver[0usize].schedule_task(0i32, move job) {
+            let Rejected { code: _, item } = move rejected;
+            (move item).dispose();
+        }
+    }
+
+    pub fn try_offer(self, own item: T) -> Result[(), Unsent[T]] can(Alloc, Block, Ffi, T.dispose) {
+        var request = Request::[T].new(Action.Offer, Some(move item), Deque::[T].new());
+        defer (move request).dispose();
+        let result = self.target[0usize].with::[Result[(), WaitError]](|q| q.coalesce(inout request, true));
+        self.post();
+        return request.finish_offer(result);
+    }
+
+    pub fn try_offer_all(self, inout items: Deque[T]) -> Result[(), WaitError] can(Alloc, Block, Ffi, T.dispose) {
+        var request = Request::[T].new(Action.Batch, None, replace(inout items, Deque::[T].new()));
+        let result = self.target[0usize].with::[Result[(), WaitError]](|q| q.coalesce(inout request, true));
+        request.restore_suffix(inout items);
+        self.post();
+        (move request).dispose();
+        return result;
+    }
+
+    pub fn try_take(self) -> Result[T, ReadError[E, D, N]] can(Alloc, Block, Ffi, T.dispose) {
+        let result = self.target[0usize].with::[Result[T, ReadError[E, D, N]]](|queue| queue.pop_scheduled());
+        self.post();
+        return move result;
+    }
+
+    pub fn complete(self, exit: Exit[(), E, D, N]) -> bool can(Alloc, Block, Ffi, T.dispose) {
+        let changed = self.target[0usize].with::[bool](|queue| queue.finish_scheduled(exit));
+        self.post();
+        return changed;
+    }
+
+    /// Synchronously release eligible readers. An already posted task
+    /// stays scheduled, and can absorb another burst before its turn.
+    pub fn flush(self) can(Alloc, Block, Ffi) {
+        self.target[0usize].with::[()](|queue| queue.flush());
+    }
+}
+
+/// Copy up to out.len buffered values in FIFO order without admitting writers.
+pub fn messages[T: Send, E: Send, D: Send, const N: usize](queue: Dequeue[T, E, D, N],
+    out: MutSlice[T]) -> usize can(Block) {
+    queue.source[0usize].lock.lock();
+    defer queue.source[0usize].lock.unlock();
+    return trust(RawPtr) { copy_prefix::[T]((*queue.source[0usize].state.get()).items, out) };
+}
+
+impl[linear T] Request[T] {
+    fn finish_offer(inout self, result: Result[(), WaitError]) -> Result[(), Unsent[T]] {
+        if let Err(error) = result {
+            if let Some(left) = replace(inout self.one, None) {
+                return Err(Unsent::[T] { reason: error, item: move left });
+            }
+        }
+        return Ok(());
+    }
+
+    fn restore_suffix(inout self, inout items: Deque[T]) can(Alloc, T.dispose) {
+        let empty = replace(inout items, replace(inout self.many, Deque::[T].new()));
+        (move empty).dispose();
+    }
+}

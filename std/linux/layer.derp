@@ -1,0 +1,486 @@
+// Service launch owns the graph until acquisition fails or shutdown
+// interrupts its indefinite reactor wait. Finalizers observe the same exit.
+import std.core.layer.{MemoMap, ScopeId, BuildError};
+import std.linux.reactor.{Cancellation, WaitError, wait_until};
+
+pub fn launch[K, linear V, E, const N: usize, const C: usize, cap F, cap G](
+    own graph: MemoMap[K,V,E,N,C], stop: Cancellation, wait_error: fn(WaitError) -> E,
+    build: inout scoped fn(inout MemoMap[K,V,E,N,C], ScopeId) -> Result[(),BuildError[E]] can(F),
+    release: inout scoped fn(own V,Result[(),BuildError[E]]) can(G))
+    -> Result[(),BuildError[E]] can(F,G,Ffi,Block) {
+    var map = move graph;
+    let root = map.root();
+    let result: Result[(),BuildError[E]] = match map.from_build(root,None,build,release) {
+        Err(e) => Err(e),
+        Ok(_) => match wait_until(None,stop) {
+            Err(WaitError.Cancelled) => Err(BuildError::[E].Interrupted),
+            Err(e) => Err(BuildError::[E].Failed(wait_error(e))),
+            Ok(_) => Err(BuildError::[E].Interrupted),
+        },
+    };
+    (move map).close(result,release);
+    return result;
+}
+
+import std.core.layer.{LayerError, ServiceId, Expose};
+import std.core.context.{Context};
+import std.core.storage.{replace, Unstored};
+import std.alloc.arc.{Arc};
+import std.linux.cache.{CacheError};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{Rejected, ENOMEM, EOVERFLOW};
+
+linear struct Graph[K,linear V: Send + Sync,E,const N: usize,const C: usize] {
+    map: MemoMap[K,Arc[V],E,N,C],
+}
+impl[K,linear V: Send + Sync,E,const N: usize,const C: usize] Graph[K,V,E,N,C] {
+    pub fn dispose(own self) can(Alloc,V.dispose) {
+        let Graph { map } = move self;
+        (move map).close(Ok(()),|own owner,done| (move owner).dispose());
+    }
+}
+
+// One graph mutation can detach at most N owners. Retire in graph order
+// after unlocking so user disposal may in turn access other resources.
+linear struct Retired[linear V: Send + Sync,const N: usize] {
+    values: [Option[Arc[V]];N], count: usize,
+}
+
+impl[linear V: Send + Sync,const N: usize] Retired[V,N] {
+    fn new() -> Retired[V,N] { return Retired { values: [None;N], count: 0usize }; }
+    fn push(inout self,own item: Arc[V]) can(Alloc,V.dispose) {
+        if let Some(old) = replace::[Option[Arc[V]]](inout self.values[self.count],Some(move item)) {
+            (move old).dispose();
+        }
+        self.count += 1usize;
+    }
+    fn detach[K: Send + Sync,E: Send + Sync,const C: usize](
+        graph: Arc[Mutex[Graph[K,V,E,N,C]]], scope: ScopeId) -> (Retired[V,N],bool) can(Alloc,Block,V.dispose) {
+        return graph.with::[(Retired[V,N],bool)](|lock| {
+            return lock.with::[(Retired[V,N],bool)](|inout state| {
+                var retired = Retired::[V,N].new();
+                let next = try state.map.retire_leaf(scope,|own item| retired.push(move item))
+                    else |e| return (move retired,false);
+                return (move retired,next);
+            });
+        });
+    }
+    fn drain(own self) can(Alloc,V.dispose) {
+        let Retired { values, count: _ } = move self;
+        for slot in move values { if let Some(v) = move slot { (move v).dispose(); } }
+    }
+}
+
+/// A creation-time memo table shared across keyed RcMap acquisitions.
+/// A fresh predicate gives a refresh its own namespace even if the old
+/// layer is still borrowed. Independent stores have disjoint lifetimes.
+pub linear struct LayerStore[K: Send + Sync,linear V: Send + Sync,E: Send + Sync,const N: usize,const C: usize] {
+    graph: Arc[Mutex[Graph[K,V,E,N,C]]],
+}
+
+pub linear struct LayerLease[K: Send + Sync,linear V: Send + Sync,E: Send + Sync,const N: usize,const C: usize] {
+    graph: Arc[Mutex[Graph[K,V,E,N,C]]],
+    scope: ScopeId,
+    services: Context[K,ServiceId,N],
+}
+
+impl[K: Send + Sync,linear V: Send + Sync,E: Send + Sync,const N: usize,const C: usize] LayerStore[K,V,E,N,C] {
+    pub fn new(equal: fn(K,K) -> bool) -> Result[LayerStore[K,V,E,N,C],i32] can(Alloc,V.dispose) {
+        let map = MemoMap::[K,Arc[V],E,N,C].new(equal) ?? return Err(EOVERFLOW);
+        let lock = try Mutex::[Graph[K,V,E,N,C]].new(Graph::[K,V,E,N,C] { map: move map }) else |e| {
+            let Rejected { item,code } = move e;
+            (move item).dispose();
+            return Err(code);
+        };
+        let graph = try Arc::[Mutex[Graph[K,V,E,N,C]]].new(move lock) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(ENOMEM);
+        };
+        return Ok(LayerStore { graph: move graph });
+    }
+
+    /// Build atomically with respect to other builders. The acquisition
+    /// callback may read dependencies through its borrowed map. Never
+    /// reenter this store during acquisition.
+    pub fn load[cap F](self,keys: Slice[K],fresh: Option[fn(K) -> bool],expose: Expose,
+        dependency: scoped fn(K,usize) -> Option[K],
+        acquire: inout scoped fn(K,MemoMap[K,Arc[V],E,N,C],ScopeId) -> Result[V,BuildError[E]] can(F))
+        -> Result[LayerLease[K,V,E,N,C],CacheError[BuildError[E]]] can(Alloc,Block,V.dispose,F) {
+        let graph = self.graph.clone() ?? return Err(CacheError::[BuildError[E]].Wait(WaitError.System(EOVERFLOW)));
+        errdefer (move graph).dispose();
+        var rollback: Option[ScopeId] = None;
+        errdefer {
+            if let Some(scope) = rollback {
+                loop {
+                    let (batch,more) = Retired::[V,N].detach::[K,E,C](graph,scope);
+                    (move batch).drain();
+                    if !more { break; }
+                }
+            }
+        }
+        var rejected: Option[V] = None;
+        defer { if let Some(item) = move rejected { (move item).dispose(); } }
+        let built = graph.with::[Result[(ScopeId,Context[K,ServiceId,N]),BuildError[E]]](|lock| {
+            return lock.with::[Result[(ScopeId,Context[K,ServiceId,N]),BuildError[E]]](|inout state| {
+                let root = state.map.root();
+                let child = try state.map.fork(root,fresh) else |e| return Err(BuildError::[E].Invalid(e));
+                rollback = Some(child);
+                let context = try state.map.stage_leaf(child,keys,expose,dependency,|key,observed,id| {
+                    let value = try acquire(key,observed,id);
+                    let owner = try Arc::[V].new(move value) else |e| {
+                        let Unstored { item,reason: _ } = move e;
+                        if let Some(other) = replace::[Option[V]](inout rejected,Some(move item)) {
+                            (move other).dispose();
+                        }
+                        return Err(BuildError::[E].Invalid(LayerError.Exhausted));
+                    };
+                    return Ok(move owner);
+                },|own old,exit| (move old).dispose());
+                return Ok((child,context));
+            });
+        });
+        let (scope,services) = try built else |e| {
+            if let BuildError.Interrupted = e { return Err(CacheError::[BuildError[E]].Wait(WaitError.Cancelled)); }
+            return Err(CacheError::[BuildError[E]].Failed(e));
+        };
+        return Ok(LayerLease::[K,V,E,N,C] { graph: move graph, scope, services });
+    }
+
+    pub fn dispose(own self) can(Alloc,V.dispose) {
+        let LayerStore { graph } = move self;
+        (move graph).dispose();
+    }
+}
+
+impl[K: Send + Sync,linear V: Send + Sync,E: Send + Sync,const N: usize,const C: usize] LayerLease[K,V,E,N,C] {
+    pub fn context(self) -> Context[K,ServiceId,N] { return self.services; }
+
+    /// Only pin the service under the graph lock. User work runs unlocked.
+    pub fn read[linear R,cap F](self,id: ServiceId,visit: inout scoped fn(V) -> R can(F))
+        -> Result[R,LayerError] can(Alloc,Block,V.dispose,F) {
+        let pinned = self.graph.with::[Option[Option[Arc[V]]]](|lock| {
+            return lock.with::[Option[Option[Arc[V]]]](|inout state| {
+                return state.map.read::[Option[Arc[V]]](id,|owner| owner.clone());
+            });
+        });
+        let found = (move pinned) ?? return Err(LayerError.Stale);
+        let value = (move found) ?? return Err(LayerError.Exhausted);
+        defer (move value).dispose();
+        return Ok(value.with::[R](visit));
+    }
+
+    // One observer can release independent roots concurrently with
+    // another. Keep a direct edge to each dependency until its dependent
+    // finishes releasing outside the graph lock.
+    fn retire(self) -> (Retired[V,N],bool) can(Alloc,Block,V.dispose) {
+        return Retired::[V,N].detach::[K,E,C](self.graph,self.scope);
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,V.dispose) {
+        loop {
+            let (batch,more) = self.retire();
+            (move batch).drain();
+            if !more { break; }
+        }
+        (move self).retired();
+    }
+
+    fn retired(own self) can(Alloc,V.dispose) {
+        let LayerLease { graph,scope: _,services: _ } = move self;
+        (move graph).dispose();
+    }
+}
+
+import std.core.fixed.{FixedVec};
+import std.core.cause.{Cause,Exit,Reason};
+import std.linux.scope.{ScopeTree,Strategy,Denied};
+import std.core.time.{Instant};
+import std.linux.coordination.{Deferred, CompletionError};
+import std.linux.task.{parallel_map, TaskError};
+import std.linux.posix.{EINVAL};
+
+linear struct Construction[linear V: Send + Sync, E: Send + Sync] {
+    depth: usize,
+    done: Deferred[Result[V, CacheError[BuildError[E]]]],
+}
+
+impl[linear V: Send + Sync, E: Send + Sync] Construction[V, E] {
+    fn take(own self) -> Option[V] can(Block,Ffi) {
+        let Construction { depth: _,done } = move self;
+        let (value,status) = (move done).finish();
+        if let Some(Ok(item)) = move value { return Some(move item); }
+        return None;
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi, V.dispose) {
+        if let Some(item) = (move self).take() { (move item).dispose(); }
+    }
+
+    fn publish(self, own result: Result[V, CacheError[BuildError[E]]]) can(Alloc, Block, Ffi, V.dispose) {
+        if let Err(failure) = self.done.complete(move result) {
+            if let CompletionError.AlreadyCompleted(Ok(value)) = move failure { (move value).dispose(); }
+        }
+    }
+}
+
+struct Plan[K] {
+    key: K, depth: usize, scope: ScopeId,
+}
+
+/// One shared graph for concurrent layer builds. Under the graph lock
+/// only dependency enumeration and reservation take place. Acquisitions
+/// and waits for another observer run outside the lock.
+pub linear struct ConcurrentLayers[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize, const C: usize] {
+    store: LayerStore[K, Construction[V, E], E, N, C],
+}
+
+pub linear struct BuiltLayers[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize, const C: usize] {
+    lease: LayerLease[K, Construction[V, E], E, N, C],
+    services: Context[K, ServiceId, N],
+}
+
+fn invalid[E](e: LayerError) -> CacheError[BuildError[E]] {
+    return CacheError::[BuildError[E]].Failed(BuildError::[E].Invalid(e));
+}
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize, const C: usize] BuiltLayers[K, V, E, N, C] {
+    pub fn context(self) -> Context[K, ServiceId, N] { return self.services; }
+
+    /// The callback sees only initialized values. It executes without
+    /// either the build lock or a mutable service borrow.
+    pub fn read[linear R, cap F](self, id: ServiceId, visit: inout scoped fn(V) -> R can(F))
+        -> Result[R, LayerError] can(Alloc, Block, Ffi, V.dispose, R.dispose, F) {
+        let value = try self.lease.read::[Option[R]](id, |entry| {
+            var out: Option[R] = None;
+            let _ = entry.done.poll::[()](|result| {
+                if let Ok(value) = result {
+                    if let Some(old) = replace::[Option[R]](inout out, Some(visit(value))) { (move old).dispose(); }
+                }
+            });
+            return move out;
+        });
+        return Ok((move value) ?? return Err(LayerError.Stale));
+    }
+
+    // Fetch direct dependencies on demand. The complete plan holds
+    // one scope per new layer, never a full N-entry context per layer.
+    fn inputs(self, scope: ScopeId) -> Result[Context[K, ServiceId, N], LayerError] can(Block) {
+        return self.lease.graph.with::[Result[Context[K, ServiceId, N], LayerError]](|lock| {
+            return lock.with::[Result[Context[K, ServiceId, N], LayerError]](|inout state| {
+                return state.map.context(scope, Expose.Roots);
+            });
+        });
+    }
+
+    fn await_all(self, needed: Context[K, ServiceId, N], deadline: Option[Instant], stop: Cancellation)
+        -> Result[(), CacheError[BuildError[E]]] can(Alloc, Block, Ffi, V.dispose) {
+        for i in 0usize..needed.len() {
+            let pair = needed.entry(i) ?? return Err(invalid::[E](LayerError.Stale));
+            let complete = try self.lease.read::[Result[(), CacheError[BuildError[E]]]](pair.1, |entry| {
+                return try entry.done.wait::[Result[(), CacheError[BuildError[E]]]](deadline, stop, |result| {
+                    if let Err(error) = result { return Err(error); }
+                    return Ok(());
+                }) else |err| return Err(CacheError::[BuildError[E]].Wait(err));
+            }) else |e| return Err(invalid::[E](e));
+            try complete;
+        }
+        return Ok(());
+    }
+
+    fn abort(self, steps: Slice[Option[Plan[K]]], error: CacheError[BuildError[E]])
+        can(Alloc, Block, Ffi, V.dispose) {
+        // Settle even jobs that never started, so a second build sharing
+        // one of these reservations cannot remain asleep after rollback.
+        for slot in steps {
+            if let Some(step) = slot {
+                if let Some(id) = self.lease.context().get(step.key) {
+                    let _ = self.lease.read::[()](id, |entry| {
+                        if !entry.done.is_done() { entry.publish(Err(error)); }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Close all unshared layers with the original exit, joining sibling
+    /// releases before detaching the dependencies they were using. Each
+    /// service is handed to the final observer's release function once.
+    pub fn release[A: Send + Sync,D: Send + Sync,const M: usize](own self, workers: usize,
+        exit: Exit[A,E,D,M], release: fn(own V,Exit[A,E,D,M]) -> Result[(),Reason[E,D]] can(Alloc,Block,Ffi))
+        -> Exit[(),E,D,N] can(Alloc,Block,Ffi,Panic,V.dispose) {
+        let BuiltLayers { lease: current,services: _ } = move self;
+        let lease: LayerLease[K,Construction[V,E],E,N,C] = move current;
+        var errors = Cause::[E,D,N].empty();
+        loop {
+            let (pending,more) = lease.retire();
+            var batch: Retired[Construction[V,E],N] = move pending;
+            let parallel = if batch.count > 1usize && workers > 1usize {
+                ScopeTree::[V,A,E,D,N,M].new(Strategy.Parallel,min(workers,64usize))
+            } else { None };
+            for i in 0usize..batch.count {
+                // Register in reverse order for a LIFO scope. Without a
+                // worker scope, release in the table's existing LIFO order.
+                let at = if let Some(_) = parallel { batch.count - 1usize - i } else { i };
+                let ref = replace::[Option[Arc[Construction[V,E]]]](inout batch.values[at],None) ?? continue;
+                let entry = (move ref).into_last() ?? continue;
+                let value = (move entry).take() ?? continue;
+                let result = if let Some(tree) = parallel {
+                    try tree.add(tree.root().view(),move value,release) else |rejected| {
+                        let Denied { resource,issue: _ } = move rejected;
+                        Exit::[(),E,D,1].from_reason(release(move resource,exit))
+                    }
+                } else { Exit::[(),E,D,1].from_reason(release(move value,exit)) };
+                if let Some(cause) = result.cause() { let _ = errors.append::[1](cause); }
+            }
+            (move batch).drain();
+            if let Some(tree) = move parallel {
+                let done = (move tree).finish(exit);
+                if let Some(cause) = done.cause() { let _ = errors.append::[N](cause); }
+            }
+            if !more { break; }
+        }
+        (move lease).retired();
+        if errors.len() == 0usize { return Exit::[(),E,D,N].Success(()); }
+        return Exit::[(),E,D,N].Failure(errors);
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi, V.dispose) {
+        let BuiltLayers { lease, services: _ } = move self;
+        (move lease).dispose();
+    }
+}
+
+/// Pin an existing construction synchronously and wait later. Dropping
+/// this observer never cancels the builder or another observer.
+pub linear struct LayerObservation[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize, const C: usize] {
+    built: BuiltLayers[K, V, E, N, C],
+}
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize, const C: usize] LayerObservation[K, V, E, N, C] {
+    pub fn wait(own self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[BuiltLayers[K, V, E, N, C], CacheError[BuildError[E]]] can(Alloc, Block, Ffi, V.dispose) {
+        let LayerObservation { built } = move self;
+        errdefer (move built).dispose();
+        try built.await_all(built.context(), deadline, stop);
+        return Ok(move built);
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi, V.dispose) {
+        let LayerObservation { built } = move self;
+        (move built).dispose();
+    }
+}
+
+// The entry is created from a checked sync scoped function, recovered at
+// that signature only, and never retained beyond parallel_map's join.
+@trusted_sync
+struct Factory { entry: *u8 }
+
+impl[K: Send + Sync, linear V: Send + Sync, E: Send + Sync, const N: usize, const C: usize] ConcurrentLayers[K, V, E, N, C] {
+    pub fn new(equal: fn(K, K) -> bool) -> Result[ConcurrentLayers[K, V, E, N, C], i32]
+        can(Alloc, Block, Ffi, V.dispose) {
+        let store = try LayerStore::[K, Construction[V, E], E, N, C].new(equal);
+        return Ok(ConcurrentLayers { store: move store });
+    }
+
+    /// Join an in-flight or completed key. This lookup never starts a
+    /// factory. Its lease is registered before returning to the caller.
+    pub fn observe(self, key: K, expose: Expose)
+        -> Result[Option[LayerObservation[K, V, E, N, C]], CacheError[BuildError[E]]] can(Alloc, Block, Ffi, V.dispose) {
+        let lease = try self.store.load([key], None, expose, |k, i| None,
+            |k, map, scope| Err(BuildError::[E].Invalid(LayerError.Stale))) else |e| {
+            if let CacheError.Failed(BuildError.Invalid(LayerError.Stale)) = e { return Ok(None); }
+            return Err(e);
+        };
+        let services = lease.context();
+        let built = BuiltLayers::[K, V, E, N, C] { lease: move lease, services };
+        return Ok(Some(LayerObservation::[K, V, E, N, C] { built: move built }));
+    }
+
+    /// Memoize each key once, then run independent acquisitions at the
+    /// same dependency depth concurrently. A failed stage interrupts its
+    /// siblings, joins workers, wakes observers and rolls back its lease.
+    pub fn merge(self, keys: Slice[K], fresh: Option[fn(K) -> bool], expose: Expose, workers: usize,
+        deadline: Option[Instant], stop: Cancellation, dependency: scoped fn(K, usize) -> Option[K],
+        acquire: sync scoped fn(K, BuiltLayers[K, V, E, N, C], Context[K, ServiceId, N], Cancellation)
+            -> Result[V, BuildError[E]] can(Alloc, Block, Ffi))
+        -> Result[BuiltLayers[K, V, E, N, C], CacheError[BuildError[E]]] can(Alloc, Block, Ffi, Panic, V.dispose) {
+        ensure(workers > 0usize && workers <= 64usize, CacheError::[BuildError[E]].Wait(WaitError.System(EINVAL)));
+        try stop.check() else |e| return Err(CacheError::[BuildError[E]].Wait(e));
+        var pending: [Option[Plan[K]]; N] = [None; N];
+        var count = 0usize;
+        var depth = 0usize;
+        var system: Option[i32] = None;
+        let lease = try self.store.load(keys, fresh, Expose.Dependencies, dependency, |key, map, scope| {
+            let needs = try map.context(scope, Expose.Roots) else |e| return Err(BuildError::[E].Invalid(e));
+            var level = 0usize;
+            for i in 0usize..needs.len() {
+                let item = needs.entry(i) ?? return Err(BuildError::[E].Invalid(LayerError.Stale));
+                let prior = map.read::[usize](item.1, |owner| owner.with::[usize](|entry| entry.depth))
+                    ?? return Err(BuildError::[E].Invalid(LayerError.Stale));
+                level = max(level, prior + 1usize);
+            }
+            let done = try Deferred::[Result[V, CacheError[BuildError[E]]]].new()
+                else |e| {
+                    system = Some(e);
+                    return Err(BuildError::[E].Invalid(LayerError.Exhausted));
+                };
+            pending[count] = Some(Plan::[K] { key, depth: level, scope });
+            count += 1usize;
+            depth = max(depth, level + 1usize);
+            return Ok(Construction::[V, E] { depth: level, done: move done });
+        }) else |error| {
+            if let Some(code) = system { return Err(CacheError::[BuildError[E]].Wait(WaitError.System(code))); }
+            return Err(error);
+        };
+        let all = lease.context();
+        let services = if expose == Expose.Roots { all.select(keys, Selection.Pick) } else { all };
+        let built = BuiltLayers::[K, V, E, N, C] { lease: move lease, services };
+        errdefer (move built).dispose();
+        let plan = pending;
+        let factory = Factory { entry: trust(RawPtr) { raw_ptr(acquire) as *u8 } };
+        for level in 0usize..depth {
+            var indices = FixedVec::[usize, N].new(0usize);
+            for i in 0usize..count {
+                if let Some(step) = plan[i] {
+                    if step.depth == level { let _ = indices.push(i); }
+                }
+            }
+            if indices.len() == 0usize { continue; }
+            let results = try parallel_map::[usize, (), CacheError[BuildError[E]]](indices.as_slice(), workers, deadline, stop, |index, token| {
+                let step = plan[index] ?? return Err(invalid::[E](LayerError.Stale));
+                let needs = try built.inputs(step.scope) else |e| return Err(invalid::[E](e));
+                try built.await_all(needs, deadline, token);
+                let id = all.get(step.key) ?? return Err(invalid::[E](LayerError.Stale));
+                return try built.lease.read::[Result[(), CacheError[BuildError[E]]]](id, |entry| {
+                    let call = factory.entry as *sync scoped fn(K, BuiltLayers[K, V, E, N, C],
+                        Context[K, ServiceId, N], Cancellation) -> Result[V, BuildError[E]] can(Alloc, Block, Ffi);
+                    let value = try trust(RawPtr) { (*call)(step.key, built, needs, token) } else |e| {
+                        if let BuildError.Interrupted = e { return Err(CacheError::[BuildError[E]].Wait(WaitError.Cancelled)); }
+                        return Err(CacheError::[BuildError[E]].Failed(e));
+                    };
+                    entry.publish(Ok(move value));
+                    return Ok(());
+                }) else |e| return Err(invalid::[E](e));
+            }) else |e| {
+                let reason = match e {
+                    TaskError.Wait(w) => CacheError::[BuildError[E]].Wait(w),
+                    TaskError.Failed(failure) => failure,
+                };
+                built.abort(plan[..count], reason);
+                return Err(reason);
+            };
+            (move results).dispose();
+        }
+        try built.await_all(services, deadline, stop);
+        return Ok(move built);
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi, V.dispose) {
+        let ConcurrentLayers { store } = move self;
+        (move store).dispose();
+    }
+}
+
+import std.core.context.{Selection};

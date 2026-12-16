@@ -1,0 +1,1146 @@
+// Cooperative tasks borrow a fixed table of interests throughout one run.
+// A step must never block the driver. Readiness is a hint, so re-arm Wait
+// after a nonblocking read/write reports WouldBlock.
+import std.core.time.{Instant};
+import std.linux.posix.{EINVAL, ENOMEM};
+import std.linux.reactor.{CancelToken, Cancellation, Interest, Selection, Selector, WaitError};
+import std.linux.time.{monotonic};
+import std.linux.fd.{Event};
+import std.linux.reactor.{wait_for};
+import std.linux.thread.{scoped, ThreadPool};
+import std.linux.mutex.{Mutex, OnceLock};
+import std.alloc.vec.{LinearVec};
+
+pub enum Wake { Start, Resume, Ready, Timer }
+pub enum Step { Done, Yield, Sleep(Instant), Wait(usize, Option[Instant]) }
+pub enum TaskStatus { Completed, Failed, Cancelled }
+pub enum TaskError[E] { Wait(WaitError), Failed(E) }
+
+struct Pending[linear T] { state: T, step: Step }
+
+fn earlier(a: Option[Instant], b: Option[Instant]) -> Option[Instant] {
+    if let Some(t) = a {
+        if let Some(u) = b { if u.before(t) { return b; } }
+        return a;
+    }
+    return b;
+}
+
+fn wake(step: Step, now: Instant, ready: Slice[bool]) -> Option[Wake] {
+    return match step {
+        Step.Done => Some(Wake.Start),
+        Step.Yield => Some(Wake.Resume),
+        Step.Sleep(t) => if now.before(t) { None } else { Some(Wake.Timer) },
+        Step.Wait(index, timer) => {
+            if let Some(t) = timer { if !now.before(t) { return Some(Wake.Timer); } }
+            if ready[index] { Some(Wake.Ready) } else { None }
+        }
+    };
+}
+
+/// Fixed storage for N tasks and up to N borrowed interests. No threads or
+/// per-task allocation. The driver visits each runnable task once per round.
+@not_send
+pub linear struct TaskSet[linear T, const N: usize] {
+    tasks: [Option[Pending[T]]; N],
+    count: usize,
+}
+
+impl[linear T, const N: usize] TaskSet[T, N] {
+    pub fn new() -> TaskSet[T, N] {
+        return TaskSet { tasks: [None; N], count: 0usize };
+    }
+    pub fn len(self) -> usize { return self.count; }
+
+    pub fn add(inout self, own state: T) -> Result[(), T] {
+        // Done never survives dispatch, so it marks a newly submitted task.
+        if self.count == N { return Err(move state); }
+        let slot = inout self.tasks[self.count];
+        match move slot {
+            Some(left) => { slot = Some(move left); return Err(move state); }
+            None => { slot = Some(Pending::[T] { state: move state, step: Step.Done }); }
+        }
+        self.count += 1usize;
+        return Ok(());
+    }
+
+    /// Cancels unstarted tasks or releases every sibling after an early exit.
+    pub fn cancel[cap F](own self, finish: inout scoped fn(own T, TaskStatus) can(F)) can(F) {
+        let TaskSet { tasks, count: _ } = move self;
+        for slot in move tasks {
+            if let Some(task) = move slot {
+                let Pending { state, step: _ } = move task;
+                finish(move state, TaskStatus.Cancelled);
+            }
+        }
+    }
+
+    /// The first task error aborts the set. Every accepted owner reaches
+    /// finish exactly once, including on cancellation, timeout or poll error.
+    pub fn run[E, cap C, cap F](own self, sources: Slice[Interest], deadline: Option[Instant], stop: Cancellation,
+        advance: inout scoped fn(inout T, Wake) -> Result[Step, E] can(C),
+        finish: inout scoped fn(own T, TaskStatus) can(F))
+        -> Result[(), TaskError[E]] can(Ffi, Block, C, F) {
+        var set = move self;
+        defer (move set).cancel(finish);
+        let invalid = TaskError::[E].Wait(WaitError.System(EINVAL));
+        ensure(sources.len() <= N, invalid);
+        var selector = Selector::[N + 1].new();
+        var enabled = [false; N];
+        var ready = [false; N];
+        var until = Some(Instant.at_ns(0u64));
+        var active = set.count;
+        while active != 0usize {
+            {
+                var out = ready.as_mut_slice()[..sources.len()];
+                let selected = try selector.wait_batch(sources, enabled[..sources.len()], inout out, until, stop)
+                    else |code| return Err(TaskError::[E].Wait(WaitError.System(code)));
+                ensure(selected != Selection.Cancelled, TaskError::[E].Wait(WaitError.Cancelled));
+            }
+            until = deadline;
+            for k in 0usize..sources.len() { enabled[k] = false; }
+            for k in 0usize..set.count {
+                if let None = set.tasks[k] { continue; }
+                if k != 0usize { try stop.check() else |e| return Err(TaskError::[E].Wait(e)); }
+                let now = try monotonic() else |code| return Err(TaskError::[E].Wait(WaitError.System(code)));
+                if let Some(end) = deadline {
+                    ensure(now.before(end), TaskError::[E].Wait(WaitError.Timeout));
+                }
+                let slot = inout set.tasks[k];
+                let prior = move slot;
+                var task = match move prior { Some(p) => move p, None => { slot = None; continue; } };
+                if let Some(reason) = wake(task.step, now, ready[..]) {
+                    match advance(inout task.state, reason) {
+                        Ok(next) => { task.step = next; }
+                        Err(error) => {
+                            let Pending { state, step: _ } = move task;
+                            slot = None;
+                            finish(move state, TaskStatus.Failed);
+                            return Err(TaskError::[E].Failed(error));
+                        }
+                    }
+                }
+                match task.step {
+                    Step.Done => {
+                        let Pending { state, step: _ } = move task;
+                        slot = None;
+                        active -= 1usize;
+                        finish(move state, TaskStatus.Completed);
+                        continue;
+                    }
+                    Step.Yield => { until = Some(Instant.at_ns(0u64)); }
+                    Step.Sleep(t) => { until = earlier(until, Some(t)); }
+                    Step.Wait(index, timer) => {
+                        if index >= sources.len() {
+                            let Pending { state, step: _ } = move task;
+                            slot = None;
+                            finish(move state, TaskStatus.Failed);
+                            return Err(invalid);
+                        }
+                        enabled[index] = true;
+                        until = earlier(until, timer);
+                    }
+                }
+                slot = Some(move task);
+            }
+        }
+        return Ok(());
+    }
+}
+
+// Only the worker claiming an index can initialize its slot. No reader
+// touches a slot until every worker has joined. No lock per output element.
+@trusted_sync
+struct Output[linear A: Send] { value: UnsafeCell[Option[A]] }
+impl[linear A: Send] Output[A] {
+    fn new() -> Output[A] {
+        return Output { value: UnsafeCell::[Option[A]].new(None) };
+    }
+    fn put(self, own item: A) {
+        trust(RawPtr) { *self.value.get() = Some(move item); }
+    }
+    fn take(own self) -> Option[A] {
+        let Output { value } = move self;
+        return (move value).into_inner();
+    }
+    pub fn dispose(own self) can(A.dispose) {
+        if let Some(item) = (move self).take() { (move item).dispose(); }
+    }
+}
+
+// sync scoped callbacks and slices cannot be captured as views by a second
+// worker closure. These private pointers only live inside the join-bounded
+// invocation below. Worker signatures still require checked Sync captures.
+@trusted_sync
+struct BorrowedWork { entry: *u8 }
+@trusted_sync
+struct BorrowedInput[linear T: Sync] { first: *T }
+
+/// Fork one operation while the other runs on the caller. A failure signals
+/// the sibling via its cancellation view. Both operations join before return.
+pub fn concurrent[linear A: Send, linear B, E: Send + Sync, cap C](
+    left: sync scoped fn(Cancellation) -> Result[A, E] can(Block, Alloc, Ffi, LockLevel <= 65535),
+    right: inout scoped fn(Cancellation) -> Result[B, E] can(C))
+    -> Result[(A, B), TaskError[E]] can(Block, Ffi, Panic, C, A.dispose, B.dispose) {
+    let stop = try CancelToken.new() else |e| return Err(TaskError::[E].Wait(WaitError.System(e)));
+    let a = Output::[A].new();
+    let b = Output::[B].new();
+    let failure = OnceLock::[E].new();
+    let work = BorrowedWork { entry: trust(RawPtr) { raw_ptr(left) as *u8 } };
+    let joined = scoped(|| {
+        let callback = work.entry as *sync scoped fn(Cancellation) -> Result[A, E] can(Block, Alloc, Ffi, LockLevel <= 65535);
+        match trust(RawPtr) { (*callback)(stop.watch()) } {
+            Ok(x) => a.put(move x),
+            Err(e) => { let _ = failure.set(e); let _ = stop.cancel(); }
+        }
+    }, || {
+        match right(stop.watch()) {
+            Ok(y) => b.put(move y),
+            Err(e) => { let _ = failure.set(e); let _ = stop.cancel(); }
+        }
+        Ok(())
+    });
+    let closed = (move stop).close();
+    errdefer (move a).dispose();
+    errdefer (move b).dispose();
+    try joined else |e| return Err(TaskError::[E].Wait(WaitError.System(e)));
+    if let Some(e) = (move failure).into_inner() { return Err(TaskError::[E].Failed(e)); }
+    try closed else |e| return Err(TaskError::[E].Wait(WaitError.System(e.code)));
+    let x = (move a).take() ?? panic("missing left result");
+    let y = (move b).take() ?? panic("missing right result");
+    return Ok((move x, move y));
+}
+
+/// Use min(limit, items.len()) workers, up to 64. A zero limit is invalid.
+/// The caller watches parent cancellation and the absolute deadline while
+/// workers run. Either condition, or the first failure, wakes every active
+/// callback through its cancellation view. Claims stop and workers join before
+/// cleanup. Successful results retain input order.
+pub fn parallel_map[linear T: Sync, linear U: Send, E: Send + Sync](items: Slice[T], limit: usize,
+    deadline: Option[Instant], parent: Cancellation,
+    transform: sync scoped fn(T, Cancellation) -> Result[U, E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+    -> Result[LinearVec[U], TaskError[E]] can(Alloc, Block, Ffi, Panic, U.dispose) {
+    let count = items.len();
+    let workers = min(count, limit);
+    let invalid = TaskError::[E].Wait(WaitError.System(EINVAL));
+    let oom = TaskError::[E].Wait(WaitError.System(ENOMEM));
+    ensure(limit > 0usize && workers <= 64usize, invalid);
+    try parent.check() else |e| return Err(TaskError::[E].Wait(e));
+    if let Some(end) = deadline {
+        let now = try monotonic() else |e| return Err(TaskError::[E].Wait(WaitError.System(e)));
+        ensure(now.before(end), TaskError::[E].Wait(WaitError.Timeout));
+    }
+    if count == 0usize { return Ok(LinearVec::[U].new()); }
+    var outputs = try LinearVec::[Output[U]].with_capacity(count) else |e| return Err(oom);
+    defer (move outputs).dispose();
+    for i in 0usize..count { try outputs.push_or_dispose(Output::[U].new()) else |e| return Err(oom); }
+    let failure = OnceLock::[TaskError[E]].new();
+    let done = if parent.source != None || parent.signals || deadline != None {
+        Some(try Event.new() else |e| return Err(TaskError::[E].Wait(WaitError.System(e))))
+    } else { None };
+    defer { if let Some(event) = move done { let _ = (move event).close(); } }
+    let remaining = AtomicUsize.new(workers);
+    let stop = try CancelToken.new() else |e| return Err(TaskError::[E].Wait(WaitError.System(e)));
+    let next = AtomicUsize.new(0usize);
+    let work = BorrowedWork { entry: trust(RawPtr) { raw_ptr(transform) as *u8 } };
+    let data = BorrowedInput::[T] { first: trust(RawPtr) { raw_ptr(items[0]) } };
+    let joined = ThreadPool::[usize, 64].scoped(workers, workers, |own worker| {
+        defer {
+            if let Some(event) = done {
+                if remaining.fetch_sub(1usize, Ordering.AcqRel) == 1usize { let _ = event.signal(); }
+            }
+        }
+        while !failure.is_initialized() {
+            let i = next.fetch_add(1usize, Ordering.Relaxed);
+            if i >= count { break; }
+            let callback = work.entry as *sync scoped fn(T, Cancellation) -> Result[U, E] can(Block, Alloc, Ffi, LockLevel <= 65535);
+            let slot = outputs.with::[*Output[U]](count - 1usize - i, |target| trust(RawPtr) { raw_ptr(target) });
+            if let Some(p) = slot {
+                match trust(RawPtr) { (*callback)(*ptr_add(data.first, i), stop.watch()) } {
+                    Ok(value) => trust(RawPtr) { (*p).put(move value); }
+                    Err(e) => { let _ = failure.set(TaskError::[E].Failed(e)); let _ = stop.cancel(); }
+                }
+            }
+        }
+    }, |inout pool| {
+        for i in 0usize..workers {
+            try pool.submit(i) else |rejected| {
+                let _ = failure.set(TaskError::[E].Wait(WaitError.System(rejected.code)));
+                let _ = stop.cancel();
+                return Err(rejected.code);
+            };
+        }
+        if let Some(event) = done {
+            if let Err(e) = wait_for(Interest.read(event.borrow()), parent, deadline) {
+                let _ = failure.set(TaskError::[E].Wait(e));
+                let _ = stop.cancel();
+            }
+        }
+        Ok(())
+    });
+    let closed = (move stop).close();
+    try joined else |e| return Err(TaskError::[E].Wait(WaitError.System(e)));
+    if let Some(e) = (move failure).into_inner() { return Err(e); }
+    try closed else |e| return Err(TaskError::[E].Wait(WaitError.System(e.code)));
+    var results = try LinearVec::[U].with_capacity(count) else |e| return Err(oom);
+    errdefer (move results).dispose();
+    while let Some(output) = outputs.pop() {
+        let value = (move output).take() ?? return Err(invalid);
+        try results.push_or_dispose(move value) else |e| return Err(oom);
+    }
+    return Ok(move results);
+}
+
+import std.alloc.arc.{Arc};
+import std.alloc.vec.{Vec};
+import std.linux.coordination.{Deferred};
+import std.linux.thread.{PoolView};
+import std.linux.posix.{EAGAIN, EOVERFLOW, Rejected};
+import std.core.storage.{Unstored};
+
+import std.core.cause.{Cause, Exit, Reason, as_void_all, AnnotatedCause, StackTrace, StackKey, annotate_stacks};
+import std.core.identity.{OwnerKey};
+import std.core.fixed.{FixedVec};
+
+/// A cancelled observer has no effect on a child. A failed child publishes
+/// its whole cause, including the finalizer and the requesting fiber id.
+pub enum JoinError[E] { Wait(WaitError), Failed(Cause[E, E, 3]) }
+
+fn fiber_defect[E](error: E) -> E { return error; }
+
+pub enum RaceMode { FirstExit, FirstSuccess }
+pub struct Winner { pub index: usize, pub fiber_id: u64, pub parent_id: Option[u64] }
+
+linear struct FiberNotice {
+    event: Event, sequence: AtomicUsize, dispatched: AtomicUsize, order: LinearVec[AtomicUsize],
+}
+impl FiberNotice {
+    fn new(capacity: usize) -> Result[FiberNotice, i32] can(Alloc, Block, Ffi) {
+        var order = try LinearVec::[AtomicUsize].with_capacity(capacity) else |e| return Err(ENOMEM);
+        errdefer (move order).dispose();
+        for i in 0usize..capacity {
+            try order.push_or_dispose(AtomicUsize.new(0usize)) else |e| return Err(ENOMEM);
+        }
+        let event = try Event.new();
+        return Ok(FiberNotice { event: move event, sequence: AtomicUsize.new(0usize), dispatched: AtomicUsize.new(0usize), order: move order });
+    }
+
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let FiberNotice { event, sequence: _, dispatched: _, order } = move self;
+        (move order).dispose();
+        let _ = (move event).close();
+    }
+}
+
+// A request and its source stack are published together. A None entry
+// seals the prefix when publication wins the race against an interruptor.
+struct InterruptRequest { by: Option[u64], stack: StackTrace }
+struct Interrupts { requests: [OnceLock[Option[InterruptRequest]]; 3] }
+
+impl Interrupts {
+    fn new() -> Interrupts {
+        return Interrupts { requests: [OnceLock::[Option[InterruptRequest]].new(),
+            OnceLock::[Option[InterruptRequest]].new(), OnceLock::[Option[InterruptRequest]].new()] };
+    }
+
+    fn at(self, index: usize) -> Option[InterruptRequest] {
+        var item: Option[InterruptRequest] = None;
+        let _ = self.requests[index].with_ref(|value| { item = value; });
+        return item;
+    }
+
+    // Only the first successful writer signals the cancellation token.
+    // OnceLock.set waits for a concurrent claim, so there are no gaps.
+    fn request(self, by: Option[u64], stack: StackTrace) -> bool can(Block) {
+        for i in 0usize..3usize {
+            if let Ok(_) = self.requests[i].set(Some(InterruptRequest { by, stack })) { return i == 0usize; }
+            let earlier = self.at(i) ?? return false;
+            if earlier.by == by { return false; }
+        }
+        return false;
+    }
+
+    fn seal(self) can(Block) {
+        for i in 0usize..3usize {
+            if let Ok(_) = self.requests[i].set(None) { return; }
+            if self.at(i) == None { return; }
+        }
+    }
+
+    fn reasons[E,D](self) -> Cause[E,D,3] {
+        var result = Cause::[E,D,3].empty();
+        for i in 0usize..3usize {
+            let item = self.at(i) ?? break;
+            let _ = result.append::[1](Cause::[E,D,1].one(Reason::[E,D].Interrupt(item.by)));
+        }
+        return result;
+    }
+
+    // Preserve all work and cleanup failures. Additional interruptors
+    // use any remaining reason slots. A standalone action can mask
+    // cancellation and return a success without an interruption.
+    fn attach[A,E](self, exit: Exit[A,E,E,3]) -> Exit[A,E,E,3] {
+        var cause = exit.cause() ?? return exit;
+        if !cause.has_interrupts() { return exit; }
+        for i in 0usize..3usize {
+            if cause.len() == 3usize { break; }
+            let request = self.at(i) ?? break;
+            let reason = Reason::[E,E].Interrupt(request.by);
+            var present = false;
+            for old in cause.reasons() { if old == reason { present = true; break; } }
+            if !present { let _ = cause.append::[1](Cause::[E,E,1].one(reason)); }
+        }
+        return Exit::[A,E,E,3].Failure(cause);
+    }
+}
+
+/// A live worker's borrowed cancellation source and interruption identity.
+/// A single-reason checkpoint sees the first request, including anonymous
+/// interruption. The journal includes up to three distinct senders.
+@view
+pub struct FiberContext {
+    pub id: u64,
+    pub stop: Cancellation,
+    requested: Slice[Interrupts],
+}
+
+impl FiberContext {
+    pub fn interruptor_stack(self) -> Option[(Option[u64], StackTrace)] {
+        let request = try self.requested[0usize].at(0usize);
+        return Some((request.by,request.stack));
+    }
+
+    pub fn interruption[E, D](self) -> Option[Reason[E, D]] {
+        let request = try self.requested[0usize].at(0usize);
+        return Some(Reason::[E,D].Interrupt(request.by));
+    }
+
+    pub fn interruptions[E,D](self) -> Cause[E,D,3] {
+        return self.requested[0usize].reasons::[E,D]();
+    }
+
+    fn status[E](self) -> Exit[(), E, E, 1] {
+        let reason = self.interruption::[E, E]() ?? return Exit::[(), E, E, 1].Success(());
+        return Exit::[(), E, E, 1].from_reason(Err(reason));
+    }
+}
+
+/// Identity returned by add_observer. It cannot remove a registration
+/// on another fiber, even when both use the same callback and tag.
+pub struct Observation { key: OwnerKey }
+
+/// A shared first-failure channel for dynamic groups. Internal cancels
+/// use a private identity distinct from external or anonymous interrupts.
+pub linear struct FiberWatch[E: Send + Sync] {
+    key: OwnerKey, closing: AtomicBool,
+    done: Deferred[Exit[(), E, E, 3]],
+}
+
+impl[E: Send + Sync] FiberWatch[E] {
+    pub fn new() -> Result[FiberWatch[E], i32] can(Ffi) {
+        let key = OwnerKey.fresh() ?? return Err(EOVERFLOW);
+        let done = try Deferred::[Exit[(), E, E, 3]].new();
+        return Ok(FiberWatch::[E] { key: key, closing: AtomicBool.new(false), done: move done });
+    }
+    pub fn id(self) -> u64 { return self.key.serial(); }
+
+    fn observe[A](self, exit: Exit[A, E, E, 3], propagate: bool) can(Block, Ffi) {
+        if self.closing.load(Ordering.Acquire) || self.done.is_done() { return; }
+        let cause = exit.cause() ?? return;
+        if propagate {
+            for id in cause.interruptors().as_slice() { if id == self.id() { return; } }
+        } else if cause.interrupts_only() { return; }
+        let _ = self.done.complete(Exit::[(), E, E, 3].Failure(cause));
+    }
+
+    pub fn join(self, deadline: Option[Instant], stop: Cancellation) -> Result[(), JoinError[E]] can(Ffi, Block) {
+        let exit = try self.done.wait::[Exit[(), E, E, 3]](deadline, stop, |exit| exit)
+            else |e| return Err(JoinError::[E].Wait(e));
+        if let Some(c) = exit.cause() { return Err(JoinError::[E].Failed(c)); }
+        return Ok(());
+    }
+
+    pub fn begin_close(self) { self.closing.store(true, Ordering.Release); }
+    pub fn finish_close(self) can(Ffi, Block) {
+        let _ = self.done.complete(Exit::[(), E, E, 3].Success(()));
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let FiberWatch { key: _, closing: _, done } = move self;
+        let _ = (move done).finish();
+    }
+}
+
+struct Callback[A, E] { tag: u64, notify: fn(u64, Exit[A, E, E, 3]) -> () }
+linear struct Listener[A, E: Send + Sync] {
+    key: OwnerKey, callback: Option[Callback[A, E]], watch: Option[Arc[FiberWatch[E]]], propagate: bool,
+}
+impl[A, E: Send + Sync] Listener[A, E] {
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Listener { key: _, callback: _, watch, propagate: _ } = move self;
+        if let Some(shared) = move watch { (move shared).dispose(); }
+    }
+}
+
+linear struct FiberState[A: Send + Sync, E: Send + Sync] {
+    id: OwnerKey,
+    claimed: AtomicU32,
+    slot: usize,
+    requested: Interrupts,
+    origin: StackTrace,
+    changed: Option[Arc[FiberNotice]],
+    stop: CancelToken,
+    done: Deferred[Exit[A, E, E, 3]],
+    // Keep the lock payload outside the OnceLock. Reading the published
+    // handle may then overlap a writer's exclusive borrow of entries.
+    listeners: OnceLock[Arc[Mutex[LinearVec[Listener[A, E]]]]],
+    listener_order: AtomicU32,
+}
+
+impl[A: Send + Sync, E: Send + Sync] FiberState[A, E] {
+    // A worker and an interruptor race to consume the queued job. Winning
+    // interruption publishes immediately, even when every worker is parked.
+    fn claim(self) -> bool {
+        return match self.claimed.compare_exchange(0u32, 1u32, Ordering.AcqRel, Ordering.Acquire) {
+            Ok(_) => true, Err(_) => false
+        };
+    }
+
+    fn publish(self, result: Exit[A, E, E, 3]) can(Block, Ffi) {
+        self.requested.seal();
+        let exit = self.requested.attach::[A,E](result);
+        // Each child publishes once. An observer can join a race after
+        // several publications and still recover their completion order.
+        if let Some(notice) = self.changed {
+            notice.with::[()](|batch| {
+                let position = batch.sequence.fetch_add(1usize, Ordering.AcqRel);
+                let _ = batch.order.with::[()](position, |slot| slot.store(self.slot + 1usize, Ordering.Release));
+                let _ = self.done.complete(exit);
+                let _ = batch.event.signal();
+            });
+        } else { let _ = self.done.complete(exit); }
+        // The first registration and completion publish on different
+        // OnceLocks. Elect a winner so the two acquire loads cannot both
+        // miss the other publication on weakly ordered processors.
+        if let Ok(_) = self.listener_order.compare_exchange(0u32, 2u32, Ordering.AcqRel, Ordering.Acquire) { return; }
+        // Registration and removal check done under the same lock.
+        // Publication freezes the list. Never call user code with a lock
+        // held, and never allocate a registry for unobserved fibers.
+        let _ = self.listeners.with_ref(|shared| {
+            shared.with::[()](|registry| {
+                var next = 0usize;
+                loop {
+                    let item = registry.with::[Option[Option[Callback[A, E]]]](|inout entries| {
+                        return entries.with::[Option[Callback[A, E]]](next, |entry| {
+                            if let Some(watch) = entry.watch { watch.with::[()](|w| w.observe::[A](exit, entry.propagate)); }
+                            return entry.callback;
+                        });
+                    }) ?? break;
+                    if let Some(callback) = item {
+                        let notify = callback.notify;
+                        notify(callback.tag, exit);
+                    }
+                    next += 1usize;
+                }
+            });
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let FiberState { stop, done, listeners, listener_order: _, claimed: _, slot: _, changed, id: _, origin: _, requested: _ } = move self;
+        if let Some(registry) = (move listeners).into_inner() { (move registry).dispose(); }
+        if let Some(notice) = move changed { (move notice).dispose(); }
+        let _ = (move stop).close();
+        let _ = (move done).finish();
+    }
+}
+
+/// A repeatable typed exit. Dropping a handle never detaches a child from
+/// a FiberSet. Standalone workers started with start own their state.
+pub linear struct Fiber[A: Send + Sync, E: Send + Sync] { state: Arc[FiberState[A, E]] }
+impl[A: Send + Sync, E: Send + Sync] Fiber[A, E] {
+    fn new(own changed: Option[Arc[FiberNotice]], slot: usize, origin: StackTrace) -> Result[Fiber[A, E], i32] can(Alloc, Block, Ffi) {
+        let id = OwnerKey.fresh() ?? {
+            if let Some(notice) = move changed { (move notice).dispose(); }
+            return Err(EOVERFLOW);
+        };
+        let stop = try CancelToken.new() else |e| {
+            if let Some(notice) = move changed { (move notice).dispose(); }
+            return Err(e);
+        };
+        let done = try Deferred::[Exit[A, E, E, 3]].new() else |e| {
+            let _ = (move stop).close();
+            if let Some(notice) = move changed { (move notice).dispose(); }
+            return Err(e);
+        };
+        // Standalone jobs own their input before publication and cannot
+        // be cancelled as unstarted pool entries.
+        let claimed = if let Some(_) = changed { 0u32 } else { 1u32 };
+        let state = FiberState::[A, E] { id: id, requested: Interrupts.new(), origin: origin,
+            listeners: OnceLock::[Arc[Mutex[LinearVec[Listener[A, E]]]]].new(), listener_order: AtomicU32.new(0u32),
+            claimed: AtomicU32.new(claimed),
+            slot: slot, changed: move changed, stop: move stop, done: move done };
+        return match Arc::[FiberState[A, E]].new(move state) {
+            Ok(p) => Ok(Fiber::[A, E] { state: move p }),
+            Err(e) => { let Unstored { item, reason: _ } = move e; (move item).dispose(); Err(ENOMEM) }
+        };
+    }
+
+    pub fn id(self) -> u64 { return self.state.with::[u64](|s| s.id.serial()); }
+
+    fn execute[T: Send](self, item: T, work: BorrowedWork, cleanup: BorrowedWork) can(Alloc, Block, Ffi) {
+        let callback = work.entry as *sync scoped fn(T, FiberContext) -> Result[A, Reason[E, E]] can(Block, Alloc, Ffi);
+        let finalize = cleanup.entry as *sync scoped fn(T, Exit[A, E, E, 2]) -> Result[(), Reason[E, E]] can(Block, Alloc, Ffi);
+        let _ = self.state.with::[()](|s: FiberState[A, E]| {
+            let claimed = s.claim();
+            if let Some(notice) = s.changed {
+                notice.with::[()](|batch| {
+                    let _ = batch.dispatched.fetch_add(1usize, Ordering.Release);
+                    // An interrupted queued job already published its exit.
+                    // Signal again when it has freed its worker queue slot.
+                    if !claimed { let _ = batch.event.signal(); }
+                });
+            }
+            if !claimed { return; }
+            // The Arc borrow outlives the callback. Its @view parameter
+            // cannot store the shared request slot outside this invocation.
+            let context = FiberContext { id: s.id.serial(), stop: s.stop.watch(),
+                requested: trust(RawPtr) { slice_from_raw(raw_ptr(s.requested), 1usize) } };
+            let value = trust(RawPtr) { (*callback)(item, context) };
+            let initial = Exit::[A, E, E, 1].from_reason(value);
+            let work_exit = initial;
+            let observed = (move work_exit).finalized::[1](context.status::[E](), fiber_defect::[E]);
+            // Cleanup is uninterruptible. Re-read the request on completion
+            // so interruption during a finalizer is also visible to joiners.
+            let cleanup_result = trust(RawPtr) { (*finalize)(item, observed) };
+            let release = Exit::[(), E, E, 1].from_reason(cleanup_result);
+            s.requested.seal();
+            let completed: Exit[A, E, E, 2] = (move initial).finalized::[1](context.status::[E](), fiber_defect::[E]);
+            s.publish((move completed).finalized::[1](release, fiber_defect::[E]));
+        });
+    }
+
+    /// Duplicate the observation handle, never the running job.
+    pub fn share(self) -> Result[Fiber[A, E], i32] {
+        let copy = self.state.clone() ?? return Err(EOVERFLOW);
+        return Ok(Fiber::[A, E] { state: move copy });
+    }
+
+    pub fn poll(self) -> Option[Exit[A, E, E, 3]] {
+        return self.state.with::[Option[Exit[A, E, E, 3]]](|s| s.done.poll::[Exit[A, E, E, 3]](|value| value));
+    }
+
+    fn register[cap C](self, build: inout scoped fn() -> Result[Listener[A, E], i32] can(C))
+        -> Result[Option[Exit[A, E, E, 3]], i32] can(Alloc, Block, Ffi, C) {
+        if let Some(exit) = self.poll() { return Ok(Some(exit)); }
+        return self.state.with::[Result[Option[Exit[A, E, E, 3]], i32]](|s| {
+            var result: Result[Option[Exit[A, E, E, 3]], i32] = Err(EINVAL);
+            try s.listeners.get_or_try_init(|| {
+                let listeners = try Mutex::[LinearVec[Listener[A, E]]].new(LinearVec::[Listener[A, E]].new()) else |err| {
+                    let Rejected { code, item } = move err;
+                    (move item).dispose();
+                    return Err(code);
+                };
+                let shared = try Arc::[Mutex[LinearVec[Listener[A, E]]]].new(move listeners) else |err| {
+                    let Unstored { item, reason: _ } = move err;
+                    (move item).dispose();
+                    return Err(ENOMEM);
+                };
+                return Ok(move shared);
+            }, |shared| {
+                shared.with::[()](|registry| {
+                    result = registry.with::[Result[Option[Exit[A, E, E, 3]], i32]](|inout entries| {
+                        let _ = s.listener_order.compare_exchange(0u32, 1u32, Ordering.AcqRel, Ordering.Acquire);
+                        if let Some(done) = s.done.poll::[Exit[A, E, E, 3]](|exit| exit) { return Ok(Some(done)); }
+                        let entry = try build();
+                        try entries.push_or_dispose(move entry) else |e| return Err(ENOMEM);
+                        return Ok(None);
+                    });
+                });
+            });
+            return result;
+        });
+    }
+
+    /// Register the same failure channel on each member. The member
+    /// keeps the channel alive independently of external handles.
+    pub fn track(self, watch: Arc[FiberWatch[E]], propagate: bool) -> Result[(), i32] can(Alloc, Ffi, Block) {
+        let key = OwnerKey.fresh() ?? return Err(EOVERFLOW);
+        let installed = try self.register(|| {
+            let copy = watch.clone() ?? return Err(EOVERFLOW);
+            return Ok(Listener::[A, E] { key: key, callback: None, watch: Some(move copy), propagate: propagate });
+        });
+        if let Some(exit) = installed { watch.with::[()](|w| w.observe::[A](exit, propagate)); }
+        return Ok(());
+    }
+
+    /// Observe the terminal exit exactly once. Returns None after invoking
+    /// the callback synchronously for an already completed fiber. A live
+    /// registration can be withdrawn until publication. Observer callbacks
+    /// may run concurrently with joiners and must not block.
+    pub fn add_observer(self, tag: u64, notify: fn(u64, Exit[A, E, E, 3]) -> ())
+        -> Result[Option[Observation], i32] can(Alloc, Block, Ffi) {
+        let key = OwnerKey.fresh() ?? return Err(EOVERFLOW);
+        let installed = try self.register(|| {
+            let callback = Callback::[A, E] { tag: tag, notify: notify };
+            return Ok(Listener::[A, E] { key: key, callback: Some(callback), watch: None, propagate: false });
+        });
+        if let Some(exit) = installed { notify(tag, exit); return Ok(None); }
+        return Ok(Some(Observation { key: key }));
+    }
+
+    pub fn remove_observer(self, observation: Observation) -> bool can(Block, Alloc, Ffi) {
+        return self.state.with::[bool](|s| {
+            var removed = false;
+            let _ = s.listeners.with_ref(|shared| {
+                shared.with::[()](|registry| {
+                    removed = registry.with::[bool](|inout entries| {
+                        if s.done.is_done() { return false; }
+                        for i in 0usize..entries.len() {
+                            if entries.with::[bool](i, |entry| entry.key.same(observation.key)) == Some(true) {
+                                if let Some(entry) = entries.remove(i) { (move entry).dispose(); }
+                                return true;
+                            }
+                        }
+                        return false;
+                    });
+                });
+            });
+            return removed;
+        });
+    }
+
+    /// Unlike await_exit, a timeout or external cancellation here owns
+    /// the interruption and joins cleanup before returning to the caller.
+    pub fn timeout(self, deadline: Instant, stop: Cancellation, by: Option[u64])
+        -> Result[Exit[A,E,E,3], WaitError] can(Ffi, Block) {
+        try stop.check() else |error| { try self.interrupt(by); return Err(error); };
+        if let Some(value) = self.poll() { return Ok(value); }
+        let result = try self.await_exit(Some(deadline), stop) else |error| {
+            try self.interrupt(by);
+            return Err(error);
+        };
+        return Ok(result);
+    }
+
+    pub fn timeout_option(self, deadline: Instant, stop: Cancellation, by: Option[u64])
+        -> Result[Option[Exit[A,E,E,3]], WaitError] can(Ffi, Block) {
+        let result = try self.timeout(deadline, stop, by) else |error| {
+            if error == WaitError.Timeout { return Ok(None); }
+            return Err(error);
+        };
+        return Ok(Some(result));
+    }
+
+    pub fn timeout_or_else[cap C](self, deadline: Instant, stop: Cancellation, by: Option[u64],
+        fallback: inout scoped fn() -> Exit[A,E,E,3] can(C)) -> Result[Exit[A,E,E,3], WaitError] can(Ffi, Block, C) {
+        let result = try self.timeout_option(deadline, stop, by);
+        if let Some(value) = result { return Ok(value); }
+        return Ok(fallback());
+    }
+
+    /// Lend the completion fd to a reactor for the duration of a callback.
+    /// This level-triggered interest stays ready once poll returns an exit.
+    pub fn with_interest[linear R, cap C](self, use: inout scoped fn(Interest) -> R can(C)) -> R can(C) {
+        return self.state.with::[R](|s| use(Interest.read(s.done.readable())));
+    }
+
+    /// Cancelling a wait leaves this child and other observers unaffected.
+    pub fn await_exit(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Exit[A, E, E, 3], WaitError] can(Ffi, Block) {
+        return self.state.with::[Result[Exit[A, E, E, 3], WaitError]](|s| {
+            return s.done.wait::[Exit[A, E, E, 3]](deadline, stop, |value| value);
+        });
+    }
+
+    pub fn join(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[A, JoinError[E]] can(Ffi, Block) {
+        let exit = try self.await_exit(deadline, stop) else |e| return Err(JoinError::[E].Wait(e));
+        return match exit { Exit.Success(v) => Ok(v), Exit.Failure(c) => Err(JoinError::[E].Failed(c)) };
+    }
+
+    /// Renderable origin and interruptor stacks are materialized only for
+    /// failed exits requested through this projection. A wait error is
+    /// distinct from an observed failure of the worker.
+    pub fn await_traced(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Result[A, AnnotatedCause[E, E, StackKey, StackTrace, 3, 2]], WaitError] can(Ffi, Block) {
+        let exit = try self.await_exit(deadline, stop);
+        let cause = match exit {
+            Exit.Success(value) => return Ok(Ok(value)),
+            Exit.Failure(c) => c,
+        };
+        return self.state.with::[Result[Result[A, AnnotatedCause[E, E, StackKey, StackTrace, 3, 2]], WaitError]](|s| {
+            var traced = try cause.traced(s.origin, None) else |e| return Err(WaitError.System(EOVERFLOW));
+            for i in 0usize..3usize {
+                let sender = s.requested.at(i) ?? break;
+                traced = try annotate_stacks::[E,E,3](traced,StackTrace.empty(),Some((sender.by,sender.stack)))
+                    else |e| return Err(WaitError.System(EOVERFLOW));
+            }
+            return Ok(Err(traced));
+        });
+    }
+
+    /// Distinct requests before the publication boundary, independent
+    /// of available space after combining work and finalizer failures.
+    pub fn interruptions(self) -> Cause[E,E,3] {
+        return self.state.with::[Cause[E,E,3]](|state| state.requested.reasons::[E,E]());
+    }
+
+    /// Request interruption without waiting for the handler's finalizers.
+    pub fn interrupt_fork(self, by: Option[u64]) -> Result[(), i32] can(Ffi, Block) {
+        return self.interrupt_from(by, StackTrace.empty());
+    }
+
+    pub fn interrupt_from(self, by: Option[u64], stack: StackTrace) -> Result[(), i32] can(Ffi, Block) {
+        return self.state.with::[Result[(), i32]](|s| {
+            // A second sender contributes attribution without a second wakeup.
+            if s.done.is_done() { return Ok(()); }
+            if !s.requested.request(by, stack) { return Ok(()); }
+            try s.stop.cancel();
+            if s.claim() {
+                let cause = Cause::[E, E, 3].one(Reason::[E, E].Interrupt(by));
+                s.publish(Exit::[A, E, E, 3].Failure(cause));
+            }
+            return Ok(());
+        });
+    }
+
+    /// Successful return means all child finalizers have run. The exit
+    /// remains observable by subsequent joiners.
+    pub fn interrupt(self, by: Option[u64]) -> Result[(), WaitError] can(Ffi, Block) {
+        try self.interrupt_fork(by) else |e| return Err(WaitError.System(e));
+        let _ = try self.await_exit(None, Cancellation.none());
+        return Ok(());
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Fiber { state } = move self;
+        (move state).dispose();
+    }
+}
+
+linear struct FiberJob[T: Send, A: Send + Sync, E: Send + Sync] { item: T, handle: Fiber[A, E] }
+
+impl[T: Send, A: Send + Sync, E: Send + Sync] FiberJob[T, A, E] {
+    fn run(own self, work: BorrowedWork, cleanup: BorrowedWork) can(Alloc, Block, Ffi) {
+        let FiberJob { item, handle } = move self;
+        defer (move handle).dispose();
+        handle.execute::[T](item, work, cleanup);
+    }
+}
+
+/// A bounded scope for blocking operations. N bounds outstanding handles in
+/// one batch. Jobs beyond the worker count queue in FIFO order. Use TaskSet
+/// instead when the child can yield its fd or timer to a single driver.
+@view
+@not_send
+@not_sync
+pub struct FiberSet[T: Send, A: Send + Sync, E: Send + Sync, const N: usize] {
+    pool: PoolView[FiberJob[T, A, E], N],
+    active: MutSlice[LinearVec[Fiber[A, E]]],
+    changed: Slice[Arc[FiberNotice]],
+}
+
+impl[T: Send, A: Send + Sync, E: Send + Sync, const N: usize] FiberSet[T, A, E, N] {
+    /// Scope exit interrupts all unfinished jobs before joining the pool.
+    /// A callback must propagate its cancellation view to blocking waits.
+    /// Both handler and finalizer can explicitly fail, die or interrupt.
+    /// Finalize runs once for every started child before publishing its exit.
+    /// A queued job interrupted before the worker claims it runs neither
+    /// callback. Joiners can observe up to three reasons per child.
+    pub fn scoped[cap C](workers: usize,
+        handler: sync scoped fn(T, FiberContext) -> Result[A, Reason[E, E]] can(Block, Alloc, Ffi),
+        finalize: sync scoped fn(T, Exit[A, E, E, 2]) -> Result[(), Reason[E, E]] can(Block, Alloc, Ffi),
+        body: inout scoped fn(inout FiberSet[T, A, E, N]) -> Result[(), i32] can(C))
+        -> Result[(), i32] can(Alloc, Ffi, Block, Panic, C) {
+        ensure(workers > 0usize && workers <= N, EINVAL);
+        let notice = try FiberNotice.new(N);
+        let changed = try Arc::[FiberNotice].new(move notice) else |rejected| {
+            let Unstored { item, reason: _ } = move rejected;
+            (move item).dispose();
+            return Err(ENOMEM);
+        };
+        defer (move changed).dispose();
+        var active = try LinearVec::[Fiber[A, E]].with_capacity(N) else |e| return Err(ENOMEM);
+        defer (move active).dispose();
+        let work = BorrowedWork { entry: trust(RawPtr) { raw_ptr(handler) as *u8 } };
+        let cleanup = BorrowedWork { entry: trust(RawPtr) { raw_ptr(finalize) as *u8 } };
+        return ThreadPool::[FiberJob[T, A, E], N].scoped(workers, workers, |own job| {
+            (move job).run(work, cleanup);
+        }, |inout pool| {
+            var set = FiberSet::[T, A, E, N] {
+                pool: pool.reborrow(),
+                active: trust(RawPtr) { mut_slice_from_raw(raw_mut(inout active), 1usize) },
+                changed: trust(RawPtr) { slice_from_raw(raw_ptr(changed), 1usize) },
+            };
+            let outcome = body(inout set);
+            try set.interrupt_all(None);
+            return outcome;
+        });
+    }
+
+    /// Reject a full batch with EAGAIN. Awaiting all exits or successfully
+    /// joining the batch releases its slots, even if observers keep handles.
+    pub fn fork(inout self, item: T) -> Result[Fiber[A, E], i32] can(Alloc, Ffi, Block) {
+        ensure(self.active[0usize].len() < N, EAGAIN);
+        let notice = self.changed[0usize].clone() ?? return Err(EOVERFLOW);
+        let handle = try Fiber::[A, E].new(Some(move notice), self.active[0usize].len(), StackTrace.empty());
+        errdefer (move handle).dispose();
+        let child = try handle.share();
+        let observer = try handle.share() else |e| { (move child).dispose(); return Err(e); };
+        try self.active[0usize].push_or_dispose(move observer) else |e| { (move child).dispose(); return Err(ENOMEM); };
+        let job = FiberJob::[T, A, E] { item: item, handle: move child };
+        if let Err(rejected) = self.pool.submit(move job) {
+            let Rejected { code, item: rejected_job } = move rejected;
+            let FiberJob { item: _, handle: returned } = move rejected_job;
+            (move returned).dispose();
+            if let Some(h) = self.active[0usize].pop() { (move h).dispose(); }
+            return Err(code);
+        }
+        return Ok(move handle);
+    }
+
+    fn observe(self, index: usize) -> Option[Exit[A, E, E, 3]] {
+        return self.active[0usize].with::[Option[Exit[A, E, E, 3]]](index, |f| f.poll()) ?? None;
+    }
+
+    // Clear before scanning so a concurrent publication is either observed
+    // by the scan or leaves the event readable. One waiter owns this batch.
+    fn wait_batch(self, fail_fast: bool, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(), JoinError[E]] can(Ffi, Block) {
+        loop {
+            try stop.check() else |e| return Err(JoinError::[E].Wait(e));
+            if let Some(end) = deadline {
+                let now = try monotonic() else |e| return Err(JoinError::[E].Wait(WaitError.System(e)));
+                ensure(now.before(end), JoinError::[E].Wait(WaitError.Timeout));
+            }
+            try self.changed[0usize].with::[Result[(), i32]](|n| n.event.clear())
+                else |e| return Err(JoinError::[E].Wait(WaitError.System(e)));
+            var done = true;
+            for i in 0usize..self.active[0usize].len() {
+                match self.observe(i) {
+                    None => { done = false; if !fail_fast { break; } }
+                    Some(Exit.Failure(c)) => if fail_fast { return Err(JoinError::[E].Failed(c)); },
+                    _ => {}
+                }
+            }
+            if done { return Ok(()); }
+            try self.changed[0usize].with::[Result[(), WaitError]](|n| {
+                return wait_for(Interest.read(n.event.borrow()), stop, deadline);
+            }) else |e| return Err(JoinError::[E].Wait(e));
+        }
+    }
+
+    /// Return the first observed failure without waiting for earlier slots.
+    /// On success release the batch and return values in submission order.
+    /// An error keeps every handle available for await_all or interruption.
+    pub fn join_all(inout self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Vec[A], JoinError[E]] can(Alloc, Ffi, Block) {
+        try self.wait_batch(true, deadline, stop);
+        let oom = JoinError::[E].Wait(WaitError.System(ENOMEM));
+        let n = self.active[0usize].len();
+        var values = try Vec::[A].with_capacity(n) else |e| return Err(oom);
+        errdefer (move values).dispose();
+        for i in 0usize..n {
+            let item = self.observe(i) ?? return Err(JoinError::[E].Wait(WaitError.System(EINVAL)));
+            let value = match item { Exit.Success(v) => v, Exit.Failure(c) => return Err(JoinError::[E].Failed(c)) };
+            try values.push(value) else |e| return Err(oom);
+        }
+        try self.reset_batch() else |e| return Err(JoinError::[E].Wait(e));
+        return Ok(move values);
+    }
+
+    /// Observe failures and interruptions as values. A cancelled wait can
+    /// be retried. Successfully draining the batch frees its N slots.
+    pub fn await_all(inout self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Vec[Exit[A, E, E, 3]], WaitError] can(Alloc, Ffi, Block) {
+        if let Err(e) = self.wait_batch(false, deadline, stop) {
+            return Err(match e { JoinError.Wait(w) => w, _ => WaitError.System(EINVAL) });
+        }
+        let n = self.active[0usize].len();
+        var values = try Vec::[Exit[A, E, E, 3]].with_capacity(n) else |e| return Err(WaitError.System(ENOMEM));
+        errdefer (move values).dispose();
+        for i in 0usize..n {
+            let item = self.observe(i) ?? return Err(WaitError.System(EINVAL));
+            try values.push(item) else |e| return Err(WaitError.System(ENOMEM));
+        }
+        try self.reset_batch();
+        return Ok(move values);
+    }
+
+    /// Drain all exits and aggregate their reasons in submission order.
+    /// Unlike join_all, one failed child does not end this wait early.
+    pub fn exit_all(inout self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Exit[(), E, E, N * 3], WaitError] can(Alloc, Block, Ffi) {
+        let exits = try self.await_all(deadline, stop);
+        defer (move exits).dispose();
+        return match as_void_all::[A, E, E, 3, N * 3](exits.as_slice()) {
+            Ok(exit) => Ok(exit), Err(_) => Err(WaitError.System(EOVERFLOW))
+        };
+    }
+
+    fn reset_batch(inout self) -> Result[(), WaitError] can(Alloc, Block, Ffi) {
+        // All exits are published. A queued job may still occupy a pool
+        // slot even though interrupt_fork already completed it. Drain those
+        // slots before promising a full batch's worth of capacity again.
+        let submitted = self.active[0usize].len();
+        try self.changed[0usize].with::[Result[(), WaitError]](|notice| {
+            while notice.dispatched.load(Ordering.Acquire) < submitted {
+                try notice.event.clear() else |e| return Err(WaitError.System(e));
+                if notice.dispatched.load(Ordering.Acquire) == submitted { break; }
+                try wait_for(Interest.read(notice.event.borrow()), Cancellation.none(), None);
+            }
+            return Ok(());
+        });
+        self.active[0usize].clear();
+        self.changed[0usize].with::[()](|notice| {
+            let count = notice.sequence.load(Ordering.Acquire);
+            for i in 0usize..count { let _ = notice.order.with::[()](i, |slot| slot.store(0usize, Ordering.Release)); }
+            notice.sequence.store(0usize, Ordering.Release);
+            notice.dispatched.store(0usize, Ordering.Release);
+        });
+        return Ok(());
+    }
+
+    fn signal_all(self, by: Option[u64]) -> Result[(), i32] can(Ffi, Block) {
+        var first = 0i32;
+        var i = self.active[0usize].len();
+        while i > 0usize {
+            i -= 1usize;
+            let _ = self.active[0usize].with::[()](i, |f| {
+                if f.poll() == None {
+                    if let Err(e) = f.interrupt_fork(by) { if first == 0i32 { first = e; } }
+                }
+            });
+        }
+        if first != 0i32 { return Err(first); }
+        return Ok(());
+    }
+
+    /// Wait for the next completion in the batch. Never skip a publisher
+    /// between reserving an ordinal and completing its Deferred.
+    fn completion(self, position: usize, deadline: Option[Instant], stop: Cancellation)
+        -> Result[usize, WaitError] can(Ffi, Block) {
+        loop {
+            try stop.check();
+            if let Some(end) = deadline {
+                let now = try monotonic() else |e| return Err(WaitError.System(e));
+                ensure(now.before(end), WaitError.Timeout);
+            }
+            try self.changed[0usize].with::[Result[(), i32]](|notice| notice.event.clear())
+                else |e| return Err(WaitError.System(e));
+            if position <= self.active[0usize].len() {
+                let slot = self.changed[0usize].with::[usize](|notice|
+                    notice.order.with::[usize](position - 1usize, |entry| entry.load(Ordering.Acquire)) ?? 0usize);
+                if slot > 0usize && self.observe(slot - 1usize) != None { return Ok(slot - 1usize); }
+            }
+            try self.changed[0usize].with::[Result[(), WaitError]](|notice|
+                wait_for(Interest.read(notice.event.borrow()), stop, deadline));
+        }
+    }
+
+    fn select_race[cap C](self, mode: RaceMode, by: Option[u64], deadline: Option[Instant], stop: Cancellation,
+        on_winner: inout scoped fn(Winner) -> () can(C))
+        -> Result[Exit[A,E,E,N * 3], WaitError] can(Block, Ffi, C) {
+        let count = self.active[0usize].len();
+        var reasons = FixedVec::[Reason[E,E],N * 3].new(Reason::[E,E].Interrupt(None));
+        // An empty race remains pending until cancellation or deadline.
+        var position = 1usize;
+        loop {
+            let i = try self.completion(position, deadline, stop);
+            let exit = self.observe(i) ?? return Err(WaitError.System(EINVAL));
+            if mode == RaceMode.FirstExit || exit.is_success() {
+                let id = self.active[0usize].with::[u64](i, |fiber| fiber.id()) ?? return Err(WaitError.System(EINVAL));
+                try self.signal_all(by) else |code| return Err(WaitError.System(code));
+                on_winner(Winner { index: i, fiber_id: id, parent_id: by });
+                if let Exit.Success(value) = exit { return Ok(Exit::[A,E,E,N * 3].Success(value)); }
+            }
+            let cause = exit.cause() ?? return Err(WaitError.System(EINVAL));
+            for reason in cause.reasons() {
+                try reasons.push(reason) else |e| return Err(WaitError.System(EOVERFLOW));
+            }
+            if mode == RaceMode.FirstExit || position == count { break; }
+            position += 1usize;
+        }
+        let failure = try Cause::[E,E,N * 3].from_reasons(reasons.as_slice()) else |e| return Err(WaitError.System(EOVERFLOW));
+        if mode == RaceMode.FirstSuccess {
+            return Ok(Exit::[A,E,E,N * 3].Failure(failure.elect_defects(fiber_defect::[E])));
+        }
+        return Ok(Exit::[A,E,E,N * 3].Failure(failure));
+    }
+
+    /// Race the current batch. Signal losers before the winner callback,
+    /// join finalizers before reuse, and retain exits on individual handles.
+    pub fn race[cap C](inout self, mode: RaceMode, by: Option[u64], deadline: Option[Instant], stop: Cancellation,
+        on_winner: inout scoped fn(Winner) -> () can(C))
+        -> Result[Exit[A,E,E,N * 3], WaitError] can(Alloc, Block, Ffi, C) {
+        let outcome = self.select_race(mode, by, deadline, stop, on_winner);
+        try self.interrupt_all(by) else |code| return Err(WaitError.System(code));
+        try self.reset_batch();
+        return outcome;
+    }
+
+    /// Signal the whole batch before waiting for finalizers. Terminal
+    /// exits remain available from individual handles and await_all.
+    pub fn interrupt_all(self, by: Option[u64]) -> Result[(), i32] can(Ffi, Block) {
+        try self.signal_all(by);
+        if let Err(e) = self.wait_batch(false, None, Cancellation.none()) {
+            return Err(match e { JoinError.Wait(WaitError.System(code)) => code, _ => EINVAL });
+        }
+        return Ok(());
+    }
+}
+
+import std.linux.thread.{spawn};
+
+linear struct OwnedJob[linear S: Send, A: Send + Sync, E: Send + Sync] {
+    state: S, handle: Fiber[A, E],
+    run: fn(own S, FiberContext) -> Exit[A, E, E, 3] can(Alloc, Ffi, Block),
+}
+
+fn run_owned[linear S: Send, A: Send + Sync, E: Send + Sync](own job: OwnedJob[S, A, E])
+    can(Alloc, Ffi, Block, LockLevel <= 65535) {
+    let OwnedJob { state, handle: worker, run } = move job;
+    let handle: Fiber[A, E] = move worker;
+    defer (move handle).dispose();
+    // The executing thread owns a strong reference until it has published
+    // the final exit. A view of the request slot cannot escape the action.
+    let slot = handle.state.with::[*FiberState[A, E]](|s| trust(RawPtr) { raw_ptr(s) });
+    let context = trust(RawPtr) { FiberContext {
+        id: (*slot).id.serial(), stop: (*slot).stop.watch(),
+        requested: slice_from_raw(raw_ptr((*slot).requested), 1usize),
+    } };
+    let outcome = run(move state, context);
+    trust(RawPtr) { (*slot).publish(outcome); }
+}
+
+impl[A: Send + Sync, E: Send + Sync] Fiber[A, E] {
+    /// Start an independent OS worker carrying its entire environment by
+    /// ownership. Use FiberSet for bounded batches or TaskSet for fd work.
+    /// The action performs its interruption policy and finalization before
+    /// returning the exit. A rejected launch returns the original owner.
+    pub fn start[linear S: Send](own state: S,
+        run: fn(own S, FiberContext) -> Exit[A, E, E, 3] can(Alloc, Ffi, Block))
+        -> Result[Fiber[A, E], Rejected[S]] can(Alloc, Ffi, Block) {
+        return Fiber::[A, E].start_at::[S](move state, StackTrace.empty(), run);
+    }
+
+    /// The launch stack stays available even after the worker exits.
+    pub fn start_at[linear S: Send](own state: S, origin: StackTrace,
+        run: fn(own S, FiberContext) -> Exit[A, E, E, 3] can(Alloc, Ffi, Block))
+        -> Result[Fiber[A, E], Rejected[S]] can(Alloc, Ffi, Block) {
+        let handle = try Fiber::[A, E].new(None, 0usize, origin)
+            else |e| return Err(Rejected::[S] { code: e, item: move state });
+        errdefer (move handle).dispose();
+        let child = try handle.share() else |e| return Err(Rejected::[S] { code: e, item: move state });
+        let job = OwnedJob::[S, A, E] { state: move state, handle: move child, run: run };
+        let thread = try spawn::[OwnedJob[S, A, E]](move job, run_owned::[S, A, E]) else |rejected| {
+            let Rejected { code, item } = move rejected;
+            let OwnedJob { state: returned, handle: spare, run: _ } = move item;
+            (move spare).dispose();
+            return Err(Rejected::[S] { code: code, item: move returned });
+        };
+        let _ = (move thread).detach();
+        return Ok(move handle);
+    }
+}
