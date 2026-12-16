@@ -67,12 +67,26 @@ def executed_tests(logs):
         if not names or names != jobs["lib:" + package]:
             raise ValueError(f"{package}: installed tests differ from source")
         tests[contract["test"]] = names
-    # The private server runs both the transaction fixture and the live
-    # package tests, each first under sanitizers and then under Miri.
-    transactions, interpreted, postgres, live = passed_suites("database")
-    if transactions != interpreted or postgres != live or live != jobs["lib:postgres"]:
-        raise ValueError("database: native, interpreted or SDK inventories differ")
+    # Follow the native and interpreted suites in tests/database/check.sh.
+    suites = iter(passed_suites("database"))
+    transactions = next(suites)
+    if transactions != next(suites):
+        raise ValueError("database: native and interpreted transactions differ")
     tests["tests/database/transactions.derp"] = transactions
+    for package in ("postgres", "sql", "persistence", "workflow"):
+        native, interpreted = next(suites), next(suites)
+        if native != interpreted or native != jobs["lib:" + package]:
+            raise ValueError(f"{package}: native, interpreted or SDK inventories differ")
+        if package == "postgres":
+            tests["tests/database/async.derp"] = next(suites)
+    tests["tests/database/two_workers.derp"] = next(suites)
+    if tests["tests/database/two_workers.derp"] != next(suites):
+        raise ValueError("database: native and interpreted concurrent worker tests differ")
+    tests["tests/database/agent.derp"] = next(suites)
+    if tests["tests/database/agent.derp"] != next(suites):
+        raise ValueError("database: native and interpreted agent tests differ")
+    if list(suites):
+        raise ValueError("database: unaccounted suites")
     tests["examples/derp_media_server/media_tests.derp"], = passed_suites("media-example-tests")
     return tests
 
@@ -101,7 +115,14 @@ for name in ("Clock", "Logger", "Rng", "Queue", "RingQueue"):
 for db in ("sqlite", "postgres"):
     assert any(e["file"].endswith("_tests.derp") for e in uses(db, "transaction"))
 scopes = [i for i in doc["modules"]["std.linux.thread"]["symbols"] if i["name"] == "scoped"]
-assert len(scopes) == 2 and all(any(e["file"].endswith("w2c_workers.derp") for e in i["examples"]) for i in scopes)
+# The five displayed examples change as new direct users are added. Check
+# that each declaration resolves to its own call form in an executed test.
+assert len(scopes) == 2
+for scope in scopes:
+    method = "initial:" in scope["signature"]
+    assert any(e["test"] and e["direct"] and e["operation"] == "call"
+               and ("ThreadPool::" in (home / e["file"]).read_text().splitlines()[e["line"] - 1]) == method
+               for e in scope["examples"])
 
 assert any(e["operation"] == "derive" and "@derive" in (home / e["file"]).read_text().splitlines()[e["line"] - 1]
            for e in uses("std.codec.json", "Json"))

@@ -107,6 +107,8 @@ def matrix_check(entry):
     """The release command that owns the entry, including non-@test integrations."""
     if entry.startswith("libs/"):
         return "installed-" + entry.split("/")[1]
+    if entry.startswith("tests/database/"):
+        return "database"
     if entry.startswith("tests/ffi/"):
         return "ffi"
     if entry.startswith(("tests/pass/", "tests/os_examples/", "tests/std")) or entry == "tools/test_runner.derp":
@@ -114,7 +116,6 @@ def matrix_check(entry):
     return {
         "compiler/main.derp": "bootstrap",
         "tests/tls/client.derp": "tls",
-        "tests/database/transactions.derp": "database",
         "tests/fixtures/rune/client.derp": "rune",
         "examples/derp_media_server/media_tests.derp": "media-example-tests",
         "examples/derp_media_server/server_main.derp": "media-example",
@@ -127,7 +128,15 @@ def build(compiler, std, sources):
     samples = {p: [] for folder in ("tests", "tests/pass", "tests/os_examples", "tests/ffi")
                for p in (sources / folder).glob("*.derp")}
     samples[sources / "tests/fixtures/rune/client.derp"] = ["-I", sources / "libs/rune"]
-    samples[sources / "tests/database/transactions.derp"] = ["-I", sources / "libs/postgres"]
+    for test, deps in {
+        "agent": ("ai", "http_client", "websocket", "tls", "compress", "sql", "persistence", "workflow", "postgres", "sqlite"),
+        "transactions": ("postgres",),
+        "async": ("postgres", "sqlite", "sql"),
+        "two_workers": ("postgres", "sqlite", "sql", "persistence"),
+    }.items():
+        samples[sources / f"tests/database/{test}.derp"] = [
+            arg for dep in deps for arg in ("-I", sources / "libs" / dep)
+        ]
     samples[sources / "tests/tls/client.derp"] = ["-I", sources / "libs/tls"]
     for entry in ("compiler/main.derp", "tools/test_runner.derp", "examples/derp_media_server/media_tests.derp",
                   "examples/derp_media_server/server_main.derp", "examples/derp_json_cli/main.derp"):
