@@ -1,0 +1,470 @@
+import std.core.retry.{Schedule};
+// Workflow handlers run on independent workers. Discard commits before
+// returning its execution ID. Disconnecting an observer never cancels a run.
+import std.alloc.str.{StrBuf};
+import std.core.storage.{MemErr};
+import std.alloc.vec.{LinearVec};
+import std.core.telemetry.{Attributes,Value};
+import std.core.text.{SmallStr,slice_eq,slice_eq_ascii_ci,slice_starts_with,slice_contains,is_valid_utf8};
+import std.core.time.{Instant};
+import std.codec.json.{json_dispose_value,json_stringify};
+import std.codec.json_dom.{JsonDoc,JsonWriter};
+import std.codec.schema.{json_schema_value,OpenApiBuilder,OpenRpcBuilder,ApiOperation,ApiGroup,RpcOperation,RpcAnnotations};
+import std.codec.schema.{SchemaErr,ValidationErrors};
+import std.linux.reactor.{Cancellation,WaitError};
+import std.linux.time.{wall_clock};
+import http_api.{Envelope,Rpc,RpcOutput};
+import http_server.{RequestView,ResponseWriter,ServerError};
+import sql.{Database,SqlError};
+import workflow.{Workflow,EngineError,RunStatus};
+
+pub enum Operation { Execute, Discard, Resume }
+@derive(std.codec.schema.Schema)
+pub linear struct ResumePayload { pub executionId: StrBuf }
+
+@view
+pub struct Route {
+    pub workflow: Slice[u8],
+    pub operation: Operation,
+    pub path: Slice[u8],
+    pub tag: Slice[u8],
+    pub annotations: Attributes,
+}
+
+impl Route {
+    fn text(self, key: Slice[u8]) -> SmallStr[128] {
+        if let Some(Value.Text(value)) = self.annotations.get(key) { return value; }
+        return SmallStr::[128].new();
+    }
+
+    fn deprecated(self) -> Option[bool] {
+        if let Some(Value.Bool(value)) = self.annotations.get("deprecated") { return Some(value); }
+        return None;
+    }
+}
+
+linear struct Names {
+    annotations: Attributes,
+    name: StrBuf, path: StrBuf, discard: StrBuf, resume: StrBuf,
+    tag: StrBuf, discard_tag: StrBuf, resume_tag: StrBuf,
+}
+
+fn joined(first: Slice[u8], second: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+    var text = StrBuf.new();
+    errdefer (move text).dispose();
+    text.append(first);
+    text.append(second);
+    ensure(!text.failed(), SqlError.OutOfMemory);
+    return Ok(move text);
+}
+
+fn valid_route(name: Slice[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for b in name {
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue; }
+        if b != '/' && b != '_' && b != '-' && b != '.' { return false; }
+    }
+    var start = 0usize;
+    for i in 0usize..(name.len()+1usize) {
+        if i < name.len() && name[i] != '/' { continue; }
+        if i == start || slice_eq(name[start..i],".") || slice_eq(name[start..i],"..") { return false; }
+        start = i + 1usize;
+    }
+    return true;
+}
+
+impl Names {
+    fn new(workflow: Slice[u8], prefix: Slice[u8], annotations: Attributes) -> Result[Names,SqlError] can(Alloc) {
+        ensure(valid_route(workflow), SqlError.Invalid);
+        let name = try joined("",workflow);
+        errdefer (move name).dispose();
+        var path = StrBuf.new();
+        errdefer (move path).dispose();
+        path.write_byte('/');
+        for b in workflow { path.write_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }); }
+        ensure(!path.failed(),SqlError.OutOfMemory);
+        let discard = try joined(path.as_slice(),"/discard");
+        errdefer (move discard).dispose();
+        let resume = try joined(path.as_slice(),"/resume");
+        errdefer (move resume).dispose();
+        let tag = try joined(prefix,workflow);
+        errdefer (move tag).dispose();
+        let discard_tag = try joined(tag.as_slice(),"Discard");
+        errdefer (move discard_tag).dispose();
+        let resume_tag = try joined(tag.as_slice(),"Resume");
+        return Ok(Names { annotations, name: move name, path: move path, discard: move discard, resume: move resume,
+            tag: move tag, discard_tag: move discard_tag, resume_tag: move resume_tag });
+    }
+
+    fn route(self, op: Operation) -> Route {
+        let path = match op { Operation.Execute => self.path.as_slice(), Operation.Discard => self.discard.as_slice(), Operation.Resume => self.resume.as_slice() };
+        let tag = match op { Operation.Execute => self.tag.as_slice(), Operation.Discard => self.discard_tag.as_slice(), Operation.Resume => self.resume_tag.as_slice() };
+        return Route { annotations: self.annotations, workflow: self.name.as_slice(), operation: op, path: path, tag: tag };
+    }
+
+    fn find(self, value: Slice[u8], rpc: bool) -> Option[Operation] {
+        if (if rpc { self.tag.eq_slice(value) } else { self.path.eq_slice(value) }) { return Some(Operation.Execute); }
+        if (if rpc { self.discard_tag.eq_slice(value) } else { self.discard.eq_slice(value) }) { return Some(Operation.Discard); }
+        if (if rpc { self.resume_tag.eq_slice(value) } else { self.resume.eq_slice(value) }) { return Some(Operation.Resume); }
+        return None;
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Names { annotations: _,name,path,discard,resume,tag,discard_tag,resume_tag } = move self;
+        (move name).dispose();
+        (move path).dispose();
+        (move discard).dispose();
+        (move resume).dispose();
+        (move tag).dispose();
+        (move discard_tag).dispose();
+        (move resume_tag).dispose();
+    }
+}
+
+interface Handler {
+    fn describe_http(self, route: Route, op: ApiOperation, inout api: OpenApiBuilder) -> Result[(),SchemaErr] can(Alloc);
+    fn describe_rpc(self, route: Route, notes: RpcAnnotations, inout spec: OpenRpcBuilder) -> Result[(),SchemaErr] can(Alloc);
+
+    fn http_request(self, route: Route, req: RequestView, inout writer: ResponseWriter, deadline: Option[Instant])
+        -> Result[(),ServerError] can(Database,Alloc,Block,Ffi);
+    fn rpc_request(self, route: Route, req: RequestView, envelope: Envelope, inout writer: ResponseWriter, deadline: Option[Instant])
+        -> Result[(),ServerError] can(Database,Alloc,Block,Ffi);
+}
+
+struct Bound[linear P,linear S,linear X,const N: usize] {
+    policy: Schedule[N],
+    key: fn(P) -> Result[StrBuf,SqlError] can(Alloc),
+    lease: i64,
+}
+
+fn failure(inout w: ResponseWriter, code: u16) -> Result[(),ServerError] can(Alloc,Ffi,Block) {
+    try w.status(code);
+    return w.bytes("","");
+}
+
+fn status(e: EngineError) -> u16 {
+    return match e {
+        EngineError.Wait(WaitError.Timeout) => 504,
+        EngineError.ScheduleExhausted => 504,
+        EngineError.Wait(_) => 499,
+        EngineError.Store(SqlError.Invalid) => 400,
+        EngineError.Store(SqlError.InvalidPayload) => 400,
+        EngineError.Store(SqlError.Duplicate) => 409,
+        _ => 503,
+    };
+}
+
+fn rpc_fault[linear S,linear X](inout output: RpcOutput[S,X], e: EngineError) -> Result[(),SchemaErr] can(Alloc) {
+    if let EngineError.Wait(_) = e { return output.interrupt(None); }
+    let text = match status(e) { 400 => "\"Invalid workflow request\"",409 => "\"Workflow key conflict\"",_ => "\"Workflow unavailable\"" };
+    let defect = try JsonDoc.parse(text) else |err| return Err(SchemaErr.OutOfMemory);
+    defer (move defect).dispose();
+    return output.die(defect);
+}
+
+fn send[linear T](inout writer: ResponseWriter, own value: T, code: u16) -> Result[(),ServerError] can(Alloc,Block,Ffi) {
+    defer json_dispose_value::[T](move value);
+    let data = try json_stringify::[T](value) else |e| return failure(inout writer,500);
+    defer (move data).dispose();
+    try writer.status(code);
+    return writer.json(data.as_slice());
+}
+
+impl[linear P,linear S,linear X,const N: usize] Bound[P,S,X,N] {
+    fn submit(self, flow: Workflow[P,S,X], input: P, stop: Cancellation) -> Result[StrBuf,EngineError] can(Database,Alloc,Block,Ffi) {
+        try stop.check() else |e| return Err(EngineError.Wait(e));
+        let project = self.key;
+        let key = try project(input) else |e| return Err(EngineError.Store(e));
+        errdefer (move key).dispose();
+        let now = try wall_clock() else |e| return Err(EngineError.Store(SqlError.System(e)));
+        let at = now.unix_ms() ?? return Err(EngineError.Store(SqlError.Invalid));
+        let _ = try flow.submit(key.as_slice(),input,at) else |e| return Err(EngineError.Store(e));
+        return Ok(move key);
+    }
+
+    fn discard(self, flow: Workflow[P,S,X], input: P, stop: Cancellation) -> Result[StrBuf,EngineError] can(Database,Alloc,Block,Ffi) {
+        let key = try self.submit(flow,input,stop);
+        defer (move key).dispose();
+        return Ok(try flow.execution_id(key.as_slice()) else |e| return Err(EngineError.Store(e)));
+    }
+
+    fn execute(self, flow: Workflow[P,S,X], input: P, deadline: Option[Instant], stop: Cancellation)
+        -> Result[RunStatus[S,X],EngineError] can(Database,Alloc,Block,Ffi) {
+        let key = try self.submit(flow,input,stop);
+        defer (move key).dispose();
+        return flow.await_complete(key.as_slice(),self.policy,deadline,stop);
+    }
+
+    fn rpc(self, flow: Workflow[P,S,X], op: Operation, req: RequestView, envelope: Envelope,
+        inout w: ResponseWriter, deadline: Option[Instant]) -> Result[(),ServerError] can(Database,Alloc,Block,Ffi) {
+        if op == Operation.Resume {
+            let method = Rpc::[ResumePayload,(),()] { path: req.path, tag: envelope.tag(), ..default };
+            return method.serve_messages(req,envelope,inout w,|input,i,stop,inout out| {
+                try flow.resume_execution(input.executionId.as_slice()) else |e| return rpc_fault::[(),()](inout out,EngineError.Store(e));
+                return out.succeed(());
+            });
+        }
+        if op == Operation.Discard {
+            let method = Rpc::[P,StrBuf,()] { path: req.path, tag: envelope.tag(), ..default };
+            return method.serve_messages(req,envelope,inout w,|input,i,stop,inout out| {
+                let id = try self.discard(flow,input,stop) else |e| return rpc_fault::[StrBuf,()](inout out,e);
+                defer (move id).dispose();
+                return out.succeed(id);
+            });
+        }
+        let method = Rpc::[P,S,X] { path: req.path, tag: envelope.tag(), ..default };
+        return method.serve_messages(req,envelope,inout w,|input,i,stop,inout out| {
+            let result = try self.execute(flow,input,deadline,stop) else |e| return rpc_fault::[S,X](inout out,e);
+            return match move result {
+                RunStatus.Succeeded(value) => { defer json_dispose_value::[S](move value); out.succeed(value) }
+                RunStatus.Failed(error) => { defer json_dispose_value::[X](move error); out.fail(error) }
+                RunStatus.Defected(value) => {
+                    defer json_dispose_value::[X](move value);
+                    let data = try json_stringify::[X](value) else |e| return Err(SchemaErr.OutOfMemory);
+                    defer (move data).dispose();
+                    let defect = try JsonDoc.parse(data.as_slice()) else |err| return Err(SchemaErr.OutOfMemory);
+                    defer (move defect).dispose();
+                    out.die(defect)
+                }
+                _ => out.interrupt(None),
+            };
+        });
+    }
+
+    fn http(self, flow: Workflow[P,S,X], op: Operation, req: RequestView,
+        inout w: ResponseWriter, deadline: Option[Instant]) -> Result[(),ServerError] can(Database,Alloc,Block,Ffi) {
+        let content = req.header("Content-Type") ?? "application/json";
+        var len = 0usize;
+        while len < content.len() && content[len] != ';' && content[len] != ' ' { len += 1usize; }
+        if !slice_eq_ascii_ci(content[..len],"application/json") { return failure(inout w,415); }
+        var issues = ValidationErrors.new();
+        defer (move issues).dispose();
+        if op == Operation.Resume {
+            let event = try ResumePayload.decode_validated(req.body,inout issues) else |e| return failure(inout w,if e == SchemaErr.OutOfMemory { 503 } else { 400 });
+            defer json_dispose_value::[ResumePayload](move event);
+            try flow.resume_execution(event.executionId.as_slice()) else |e| return failure(inout w,status(EngineError.Store(e)));
+            return failure(inout w,204);
+        }
+        let payload = try P.decode_validated(req.body,inout issues) else |e| return failure(inout w,if e == SchemaErr.OutOfMemory { 503 } else { 400 });
+        defer json_dispose_value::[P](move payload);
+        if op == Operation.Discard {
+            let request = try w.with_downstream::[Result[StrBuf,EngineError]](|stop| self.discard(flow,payload,stop));
+            let id = try move request else |e| return failure(inout w,status(e));
+            return send::[StrBuf](inout w,move id,200);
+        }
+        let request = try w.with_downstream::[Result[RunStatus[S,X],EngineError]](|stop| self.execute(flow,payload,deadline,stop));
+        let result = try move request else |e| return failure(inout w,status(e));
+        return match move result {
+            RunStatus.Succeeded(value) => send::[S](inout w,move value,200),
+            RunStatus.Failed(error) => send::[X](inout w,move error,500),
+            RunStatus.Defected(value) => { json_dispose_value::[X](move value); failure(inout w,500) }
+            _ => failure(inout w,409),
+        };
+    }
+}
+
+fn response[linear T](inout out: JsonWriter, code: Slice[u8], label: Slice[u8])
+    -> Result[(),SchemaErr] can(Alloc) {
+    var schema = StrBuf.new();
+    defer (move schema).dispose();
+    try json_schema_value::[T](inout schema) else |e| return Err(SchemaErr.OutOfMemory);
+    out.begin_field_object(code);
+    out.field_str("description",label);
+    out.begin_field_object("content");
+    out.begin_field_object("application/json");
+    out.field_raw("schema",schema.as_slice());
+    out.end_object();
+    out.end_object();
+    out.end_object();
+    return Ok(());
+}
+
+fn no_body(inout out: JsonWriter, code: Slice[u8], label: Slice[u8]) can(Alloc) {
+    out.begin_field_object(code);
+    out.field_str("description",label);
+    out.end_object();
+}
+
+impl[linear P,linear S,linear X,const N: usize] Handler for Bound[P,S,X,N] {
+    fn describe_http(self, route: Route, op: ApiOperation, inout api: OpenApiBuilder) -> Result[(),SchemaErr] can(Alloc) {
+        return api.project("POST",route.path,op,|inout builder,inout out| {
+            if route.operation == Operation.Resume {
+                try builder.register_type::[ResumePayload]();
+                try builder.request(inout out,type_name::[ResumePayload]());
+            } else {
+                try builder.register_type::[P]();
+                try builder.request(inout out,type_name::[P]());
+            }
+            out.begin_field_object("responses");
+            if route.operation == Operation.Resume {
+                no_body(inout out,"204","Resumed");
+            } else {
+                if route.operation == Operation.Execute {
+                    try response::[S](inout out,"200","Success");
+                    try response::[X](inout out,"500","Workflow failure");
+                    no_body(inout out,"504","Deadline expired");
+                } else {
+                    try response::[StrBuf](inout out,"200","Execution ID");
+                }
+                no_body(inout out,"409","Conflicting input or interrupted workflow");
+                no_body(inout out,"499","Client cancelled");
+            }
+            no_body(inout out,"400","Invalid request");
+            no_body(inout out,"415","Expected JSON");
+            no_body(inout out,"503","Workflow unavailable");
+            out.end_object();
+            return Ok(());
+        });
+    }
+
+    fn describe_rpc(self, route: Route, notes: RpcAnnotations, inout spec: OpenRpcBuilder) -> Result[(),SchemaErr] can(Alloc) {
+        let summary = route.text("summary");
+        let description = route.text("description");
+        let local = RpcAnnotations {
+            summary: if summary.is_empty() { None } else { Some(summary.as_slice()) },
+            description: if description.is_empty() { None } else { Some(description.as_slice()) },
+            deprecated: route.deprecated(), ..default };
+        let op = RpcOperation { group: Some(notes), annotations: Some(local) };
+        return match route.operation {
+            Operation.Execute => spec.add::[P,S,X](route.tag,false,op),
+            Operation.Discard => spec.add::[P,StrBuf,()](route.tag,false,op),
+            Operation.Resume => spec.add::[ResumePayload,(),()](route.tag,false,op),
+        };
+    }
+
+    fn http_request(self, route: Route, req: RequestView, inout writer: ResponseWriter, deadline: Option[Instant])
+        -> Result[(),ServerError] can(Database,Alloc,Block,Ffi) {
+        let flow = Workflow::[P,S,X] { name: route.workflow, lease_ms: self.lease, annotations: Some(route.annotations) };
+        return self.http(flow,route.operation,req,inout writer,deadline);
+    }
+
+    fn rpc_request(self, route: Route, req: RequestView, envelope: Envelope, inout writer: ResponseWriter, deadline: Option[Instant])
+        -> Result[(),ServerError] can(Database,Alloc,Block,Ffi) {
+        let flow = Workflow::[P,S,X] { name: route.workflow, lease_ms: self.lease, annotations: Some(route.annotations) };
+        return self.rpc(flow,route.operation,req,envelope,inout writer,deadline);
+    }
+}
+
+linear struct Entry { names: Names, handler: Box[dyn Handler] }
+impl Entry {
+    pub fn dispose(own self) can(Alloc) {
+        let Entry { names,handler } = move self;
+        (move names).dispose();
+        (move handler).dispose();
+    }
+}
+
+pub linear struct WorkflowProxy {
+    entries: LinearVec[Entry],
+    prefix: StrBuf,
+    path: StrBuf,
+}
+
+impl WorkflowProxy {
+    pub fn new(prefix: Slice[u8], rpc_path: Slice[u8]) -> Result[WorkflowProxy,SqlError] can(Alloc) {
+        ensure(is_valid_utf8(prefix) && !slice_contains(prefix,"\0"), SqlError.Invalid);
+        ensure(rpc_path.len() > 1 && rpc_path[0] == '/' && valid_route(rpc_path[1..]),SqlError.Invalid);
+        let path = try joined("",rpc_path);
+        errdefer (move path).dispose();
+        let base = try joined("",prefix);
+        return Ok(WorkflowProxy { entries: LinearVec::[Entry].new(), prefix: move base, path: move path });
+    }
+
+    /// The projected key is hashed with the workflow name by the engine.
+    /// Both transports share this projection and one durable result.
+    pub fn register[linear P,linear S,linear X,const N: usize](inout self, flow: Workflow[P,S,X],
+        key: fn(P) -> Result[StrBuf,SqlError] can(Alloc), policy: Schedule[N]) -> Result[(),SqlError] can(Alloc) {
+        ensure(flow.lease_ms >= 3,SqlError.Invalid);
+        let names = try Names.new(flow.name,self.prefix.as_slice(),flow.annotations ?? Attributes.new());
+        errdefer (move names).dispose();
+        for op in [Operation.Execute,Operation.Discard,Operation.Resume] {
+            let route = names.route(op);
+            ensure(!slice_eq(self.path.as_slice(),route.path),SqlError.Duplicate);
+            for i in 0usize..self.entries.len() {
+                let conflicts = self.entries.with::[bool](i,|entry|
+                    entry.names.find(route.tag,true) != None || entry.names.find(route.path,false) != None) ?? true;
+                ensure(!conflicts,SqlError.Duplicate);
+            }
+        }
+        let binding = Bound::[P,S,X,N] { key, policy, lease: flow.lease_ms };
+        let handler = try box_dyn::[Handler](binding) else |e| return Err(SqlError.OutOfMemory);
+        let entry = Entry { names: move names, handler: move handler };
+        try self.entries.push_or_dispose(move entry) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+    pub fn routes[cap E](self, visit: inout scoped fn(Route) can(E)) can(E) {
+        for i in 0usize..self.entries.len() {
+            let _ = self.entries.with::[()](i,|entry| {
+                for op in [Operation.Execute,Operation.Discard,Operation.Resume] { visit(entry.names.route(op)); }
+            });
+        }
+    }
+
+    pub fn openapi(self, group: ApiGroup, inout api: OpenApiBuilder) -> Result[(),SchemaErr] can(Alloc) {
+        for i in 0usize..self.entries.len() {
+            let result = self.entries.with::[Result[(),SchemaErr]](i,|entry| {
+                for op in [Operation.Execute,Operation.Discard,Operation.Resume] {
+                    let route = entry.names.route(op);
+                    let summary = route.text("summary");
+                    let description = route.text("description");
+                    let operation = ApiOperation { group, name: route.tag[self.prefix.len()..],
+                        summary: if summary.is_empty() { None } else { Some(summary.as_slice()) },
+                        description: if description.is_empty() { None } else { Some(description.as_slice()) },
+                        deprecated: route.deprecated(), ..default };
+                    try entry.handler.describe_http(route,operation,inout api);
+                }
+                return Ok(());
+            }) ?? return Err(SchemaErr.Invalid);
+            try result;
+        }
+        return Ok(());
+    }
+
+    pub fn openrpc(self, notes: RpcAnnotations, inout spec: OpenRpcBuilder) -> Result[(),SchemaErr] can(Alloc) {
+        for i in 0usize..self.entries.len() {
+            let result = self.entries.with::[Result[(),SchemaErr]](i,|entry| {
+                for op in [Operation.Execute,Operation.Discard,Operation.Resume] {
+                    try entry.handler.describe_rpc(entry.names.route(op),notes,inout spec);
+                }
+                return Ok(());
+            }) ?? return Err(SchemaErr.Invalid);
+            try result;
+        }
+        return Ok(());
+    }
+
+    pub fn serve(self, req: RequestView, inout w: ResponseWriter, deadline: Option[Instant])
+        -> Result[(),ServerError] can(Database,Alloc,Block,Ffi) {
+        if !slice_eq(req.method,"POST") { return failure(inout w,405); }
+        if Database.depth() != 0 { return failure(inout w,503); }
+        let path = self.path.as_slice();
+        if slice_eq(req.path,path) || (slice_starts_with(req.path,path) && req.path.len() == path.len()+1usize && req.path[path.len()] == '/') {
+            let message = try Envelope.parse(req) else |e| return failure(inout w,if e == SchemaErr.OutOfMemory { 503 } else { 400 });
+            defer (move message).dispose();
+            for i in 0usize..self.entries.len() {
+                let served = self.entries.with::[Option[Result[(),ServerError]]](i,|entry| {
+                    let op = entry.names.find(message.tag(),true) ?? return None;
+                    return Some(entry.handler.rpc_request(entry.names.route(op),req,message,inout w,deadline));
+                }) ?? return Err(ServerError.InvalidState);
+                if let Some(result) = served { return result; }
+            }
+        } else {
+            for i in 0usize..self.entries.len() {
+                let served = self.entries.with::[Option[Result[(),ServerError]]](i,|entry| {
+                    let op = entry.names.find(req.path,false) ?? return None;
+                    return Some(entry.handler.http_request(entry.names.route(op),req,inout w,deadline));
+                }) ?? return Err(ServerError.InvalidState);
+                if let Some(result) = served { return result; }
+            }
+        }
+        return failure(inout w,404);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let WorkflowProxy { entries,prefix,path } = move self;
+        (move entries).dispose();
+        (move prefix).dispose();
+        (move path).dispose();
+    }
+}

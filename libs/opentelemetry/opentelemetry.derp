@@ -1,0 +1,2617 @@
+// Fixed storage on the recording path. Only flush performs network I/O.
+// A snapshot stays in the queue while it is in flight. Acknowledgement removes
+// its exact prefix and clears only those metric revisions sent to the collector.
+import std.alloc.str.{StrBuf};
+import std.core.effect.{Logger};
+import std.core.float.{is_finite};
+import std.core.log.{Level};
+import std.core.ring.{RingBuf};
+import std.core.sync.{SpinMutex};
+import std.core.telemetry.{TracerIface, MetricsIface, SpanId, SpanStatus, SpanOptions, SpanDetails, SpanAttributes, SpanUpdate, SpanKind, Attributes, Value};
+import std.core.text.{SmallStr, is_valid_utf8, slice_eq, parse_u64};
+import std.codec.json_dom.{JsonDoc, JsonErr, JsonWriter, JSON_OBJECT};
+import std.linux.time.{wall_clock, deadline_after_ms};
+import std.linux.thread.{scoped};
+import std.core.layer.{ScopeError};
+import std.linux.posix.{EOVERFLOW};
+import std.linux.rand.{next_u64};
+import std.linux.reactor.{Cancellation, CancelToken, Selector, Selection};
+import http_client.{HttpPool, HttpClientErr, Request, Header, HttpFailure, RetryPolicy, is_retryable_status, is_retryable_error};
+
+pub enum Signal { Traces, Logs, Metrics }
+pub enum ExportError {
+    InvalidConfig, System(i32), Allocation, Busy, Transport(Signal, HttpClientErr),
+    Status(Signal, u16), InvalidResponse(Signal), Partial(Signal, u64),
+}
+
+import std.codec.json_dom.{JSON_ARRAY, JSON_STR, JSON_BOOL, JSON_INT, JSON_FLOAT, JsonWriteError};
+import std.codec.url.{percent_decode, PercentMode};
+import std.core.text.{trim_unicode};
+import std.linux.proc.{getenv_str};
+
+/// Frozen once before the exporter is shared. Only validated resource
+/// objects reach field_raw and no temporary views escape construction.
+pub struct Resource {
+    name: Option[SmallStr[128]],
+    encoded: SmallStr[8192],
+    wire: SmallStr[8192],
+}
+
+import std.codec.base64.{base64_encode};
+import std.core.float.{is_nan};
+import std.core.text.{parse_i64};
+
+@view
+pub struct ResourceField { pub key: Slice[u8], pub value: OtlpValue }
+
+@view
+pub enum OtlpValue {
+    Text(Slice[u8]), Bool(bool), Integer(i64), Decimal(Slice[u8]), Double(f64),
+    Bytes(Slice[u8]), Array(Slice[OtlpValue]), KeyValues(Slice[ResourceField]),
+}
+
+fn resource_decimal(inout out: JsonWriter, text: Slice[u8]) can(Alloc) {
+    var start = 0usize;
+    if text.len() != 0usize && text[0] == '-' { start = 1usize; }
+    if start == text.len() || (text[start] == '0' && (start != 0usize || text.len() > 1usize)) {
+        out.mark_failed(JsonWriteError.InvalidNumber);
+        return;
+    }
+    for i in start..text.len() {
+        if text[i] < '0' || text[i] > '9' {
+            out.mark_failed(JsonWriteError.InvalidNumber);
+            return;
+        }
+    }
+    if let Some(_) = parse_i64(text) { out.field_str("intValue",text); }
+    else { out.field_str("stringValue",text); }
+}
+
+impl OtlpValue {
+    fn emit_value(self, inout out: JsonWriter, depth: usize) can(Alloc) {
+        if depth >= 14usize { out.mark_failed(JsonWriteError.Depth); return; }
+        match self {
+            OtlpValue.Text(text) => out.field_str("stringValue",text),
+            OtlpValue.Bool(flag) => out.field_bool("boolValue",flag),
+            OtlpValue.Integer(n) => resource_number(inout out,n),
+            OtlpValue.Decimal(text) => resource_decimal(inout out,text),
+            OtlpValue.Double(n) => {
+                if is_nan(n) { out.field_str("doubleValue","NaN"); }
+                else if !is_finite(n) { out.field_str("doubleValue",if n < 0.0 { "-Infinity" } else { "Infinity" }); }
+                else { out.field_f64("doubleValue",n); }
+            }
+            OtlpValue.Bytes(data) => {
+                var text = StrBuf.new();
+                defer (move text).dispose();
+                try base64_encode(data,inout text) else |e| return out.mark_failed(JsonWriteError.Storage(e));
+                out.field_str("bytesValue",text.as_slice());
+            }
+            OtlpValue.Array(list) => {
+                out.begin_field_object("arrayValue");
+                out.begin_field_array("values");
+                for v in list {
+                    out.begin_object();
+                    v.emit_value(inout out,depth+1usize);
+                    out.end_object();
+                }
+                out.end_array();
+                out.end_object();
+            }
+            OtlpValue.KeyValues(list) => {
+                out.begin_field_object("kvlistValue");
+                out.begin_field_array("values");
+                for field in list {
+                    out.begin_object();
+                    out.field_str("key",field.key);
+                    out.begin_field_object("value");
+                    field.value.emit_value(inout out,depth+1usize);
+                    out.end_object();
+                    out.end_object();
+                }
+                out.end_array();
+                out.end_object();
+            }
+        }
+    }
+}
+
+fn emit_typed(inout out: JsonWriter, entries: Option[Slice[ResourceField]], key: Slice[u8]) -> bool can(Alloc) {
+    let list = entries ?? return false;
+    var n = list.len();
+    while n > 0usize {
+        n -= 1usize;
+        if !slice_eq(list[n].key,key) { continue; }
+        out.begin_object();
+        out.field_str("key",key);
+        out.begin_field_object("value");
+        list[n].value.emit_value(inout out,0usize);
+        out.end_object();
+        out.end_object();
+        return true;
+    }
+    return false;
+}
+
+@view
+pub struct ResourceOptions {
+    pub entries: Option[Slice[ResourceField]] = None,
+    pub name: Option[Slice[u8]] = None,
+    pub version: Option[Slice[u8]] = None,
+    pub attributes: Option[Slice[u8]] = None,
+}
+
+@view
+pub struct ResourceEnvironment {
+    pub service: Option[Slice[u8]] = None,
+    pub version: Option[Slice[u8]] = None,
+    pub attributes: Option[Slice[u8]] = None,
+}
+
+fn resource_string(inout doc: JsonDoc, root: u32, key: Slice[u8], value: Slice[u8]) -> Result[(),ExportError] can(Alloc) {
+    ensure(is_valid_utf8(key) && is_valid_utf8(value), ExportError.InvalidConfig);
+    let node = try doc.add_str(value) else |e| return Err(ExportError.Allocation);
+    let added = try doc.obj_set(root,key,node) else |e| return Err(ExportError.Allocation);
+    ensure(added, ExportError.InvalidConfig);
+    return Ok(());
+}
+
+fn resource_environment(inout doc: JsonDoc, root: u32, text: Slice[u8]) -> Result[(),ExportError] can(Alloc) {
+    var start = 0usize;
+    while start < text.len() {
+        var end = start;
+        while end < text.len() && text[end] != ',' { end += 1usize; }
+        var split = start;
+        while split < end && text[split] != '=' { split += 1usize; }
+        if split < end {
+            var key = StrBuf.new();
+            defer (move key).dispose();
+            var value = StrBuf.new();
+            defer (move value).dispose();
+            try percent_decode(trim_unicode(text[start..split]),PercentMode.Strict,inout key)
+                else |e| return Err(ExportError.InvalidConfig);
+            try percent_decode(trim_unicode(text[(split+1usize)..end]),PercentMode.Strict,inout value)
+                else |e| return Err(ExportError.InvalidConfig);
+            if !key.is_empty() { try resource_string(inout doc,root,key.as_slice(),value.as_slice()); }
+        }
+        start = end + 1usize;
+    }
+    return Ok(());
+}
+
+fn resource_number(inout out: JsonWriter, n: i64) can(Alloc) {
+    if n >= -9007199254740991i64 && n <= 9007199254740991i64 {
+        out.field_i64("intValue",n);
+    } else {
+        var text = StrBuf.new();
+        defer (move text).dispose();
+        try text.push_i64(n) else |e| return out.mark_failed(JsonWriteError.Storage(e));
+        out.field_str("intValue",text.as_slice());
+    }
+}
+
+fn resource_value(inout out: JsonWriter, doc: JsonDoc, node: u32, depth: usize) can(Alloc) {
+    if depth >= 20usize { out.mark_failed(JsonWriteError.Depth); return; }
+    let kind = doc.kind(node);
+    if kind == JSON_ARRAY {
+        out.begin_field_object("arrayValue");
+        out.begin_field_array("values");
+        var cursor = doc.array_first_child(node);
+        while let Some(item) = cursor {
+            out.begin_object();
+            resource_value(inout out, doc, item, depth + 1usize);
+            out.end_object();
+            cursor = doc.node_next_sibling(item);
+        }
+        out.end_array();
+        out.end_object();
+    } else if kind == JSON_BOOL {
+        out.field_bool("boolValue",doc.as_bool(node) ?? false);
+    } else if kind == JSON_STR {
+        out.field_str("stringValue",doc.str_slice(node));
+    } else if kind == JSON_INT || kind == JSON_FLOAT {
+        if let Some(n) = doc.as_i64(node) {
+            resource_number(inout out,n);
+            return;
+        }
+        let value = doc.as_f64(node) ?? return out.mark_failed(JsonWriteError.InvalidNumber);
+        if value >= -9223372036854775808.0 && value < 9223372036854775808.0 && ((value as i64) as f64) == value {
+            resource_number(inout out,value as i64);
+        } else { out.field_f64("doubleValue",value); }
+    } else {
+        var text = StrBuf.new();
+        defer (move text).dispose();
+        try doc.serialize(node,inout text) else |e| return out.mark_failed(e);
+        out.field_str("stringValue",text.as_slice());
+    }
+}
+
+fn resource_slot(inout index: JsonDoc, root: u32, key: Slice[u8], direct: Option[Slice[u8]],
+    explicit: JsonDoc, env: Option[Slice[u8]], config: bool) -> Result[Option[SmallStr[128]],ExportError] can(Alloc) {
+    let source = explicit.obj_get_str(explicit.root(),key);
+    let fallback = index.obj_get_str(root,key);
+    let raw = direct ?? source ?? env ?? fallback ?? return Ok(None);
+    let saved = bounded::[128](raw) ?? return Err(ExportError.InvalidConfig);
+    if config { let _ = index.obj_remove(root,key); }
+    if saved.is_empty() { return Ok(None); }
+    try resource_string(inout index,root,key,saved.as_slice());
+    return Ok(Some(saved));
+}
+
+impl Resource {
+    pub fn service_name(self) -> Result[SmallStr[128],ExportError] {
+        return Ok(self.name ?? return Err(ExportError.InvalidConfig));
+    }
+
+    pub fn json(self) -> Slice[u8] { return self.encoded.as_slice(); }
+
+    pub fn make(options: ResourceOptions) -> Result[Resource,ExportError] can(Alloc) {
+        return build_resource(options,ResourceEnvironment { ..default },false);
+    }
+
+    pub fn from_config(options: ResourceOptions, environment: ResourceEnvironment) -> Result[Resource,ExportError] can(Alloc) {
+        return build_resource(options,environment,true);
+    }
+
+    pub fn from_env(options: ResourceOptions) -> Result[Resource,ExportError] can(Alloc,Ffi) {
+        let name = try getenv_str(c_literal("OTEL_SERVICE_NAME")) else |e| return Err(ExportError.Allocation);
+        let has_name = match name { Some(_) => true, None => false };
+        let name_value = match move name { Some(s) => move s, None => StrBuf.new() };
+        defer (move name_value).dispose();
+        let version = try getenv_str(c_literal("OTEL_SERVICE_VERSION")) else |e| return Err(ExportError.Allocation);
+        let has_version = match version { Some(_) => true, None => false };
+        let version_value = match move version { Some(s) => move s, None => StrBuf.new() };
+        defer (move version_value).dispose();
+        let attrs = try getenv_str(c_literal("OTEL_RESOURCE_ATTRIBUTES")) else |e| return Err(ExportError.Allocation);
+        let has_attrs = match attrs { Some(_) => true, None => false };
+        let attrs_value = match move attrs { Some(s) => move s, None => StrBuf.new() };
+        defer (move attrs_value).dispose();
+        return Resource.from_config(options, ResourceEnvironment {
+            service: if has_name { Some(name_value.as_slice()) } else { None },
+            version: if has_version { Some(version_value.as_slice()) } else { None },
+            attributes: if has_attrs { Some(attrs_value.as_slice()) } else { None },
+        });
+    }
+}
+
+fn build_resource(options: ResourceOptions, env: ResourceEnvironment, config: bool) -> Result[Resource,ExportError] can(Alloc) {
+    let explicit = try JsonDoc.parse(options.attributes ?? "{}") else |e| return Err(ExportError.InvalidConfig);
+    defer (move explicit).dispose();
+    ensure(explicit.kind(explicit.root()) == JSON_OBJECT, ExportError.InvalidConfig);
+    var index = JsonDoc.new();
+    defer (move index).dispose();
+    let root = try index.add_object() else |e| return Err(ExportError.Allocation);
+    try resource_string(inout index,root,"telemetry.sdk.name","derpl");
+    try resource_string(inout index,root,"telemetry.sdk.language","derpl");
+    try resource_string(inout index,root,"telemetry.sdk.version","0.1.0");
+    if let Some(raw) = env.attributes { try resource_environment(inout index,root,raw); }
+    var cursor = explicit.obj_first_child(explicit.root());
+    while let Some(node) = cursor {
+        let key = explicit.node_key_slice(node);
+        if slice_eq(key,"service.name") || slice_eq(key,"service.version") {
+            ensure(explicit.kind(node) == JSON_STR, ExportError.InvalidConfig);
+        } else {
+            // Reserve in insertion order. Values are read from the original
+            // document so that arrays and object values keep their types.
+            try resource_string(inout index,root,key,"");
+        }
+        cursor = explicit.node_next_sibling(node);
+    }
+    var service = options.name;
+    var version = options.version;
+    if let Some(entries) = options.entries {
+        for field in entries {
+            if slice_eq(field.key,"service.name") || slice_eq(field.key,"service.version") {
+                if let OtlpValue.Text(text) = field.value {
+                    if slice_eq(field.key,"service.name") {
+                        if options.name == None { service = Some(text); }
+                    } else if options.version == None { version = Some(text); }
+                } else { return Err(ExportError.InvalidConfig); }
+            } else {
+                try resource_string(inout index,root,field.key,"");
+            }
+        }
+    }
+    let name = try resource_slot(inout index,root,"service.name",service,explicit,env.service,config);
+    if config && name == None && service == None && env.service == None &&
+        explicit.obj_get(explicit.root(),"service.name") == None { return Err(ExportError.InvalidConfig); }
+    let _ = try resource_slot(inout index,root,"service.version",version,explicit,env.version,config);
+    var out = JsonWriter.new();
+    out.begin_object();
+    out.begin_field_array("attributes");
+    cursor = index.obj_first_child(root);
+    while let Some(node) = cursor {
+        let key = index.node_key_slice(node);
+        if slice_eq(key,"service.name") || slice_eq(key,"service.version") {
+            attribute(inout out,key,index.str_slice(node));
+        } else if emit_typed(inout out,options.entries,key) {
+            // Typed entries take precedence over JSON and environment values.
+        } else if let Some(source) = explicit.obj_get(explicit.root(),key) {
+            out.begin_object();
+            out.field_str("key",key);
+            out.begin_field_object("value");
+            resource_value(inout out,explicit,source,0usize);
+            out.end_object();
+            out.end_object();
+        } else { attribute(inout out,key,index.str_slice(node)); }
+        cursor = index.node_next_sibling(node);
+    }
+    out.end_array();
+    out.field_u32("droppedAttributesCount",0u32);
+    out.end_object();
+    let body = try (move out).finish() else |e| return Err(ExportError.InvalidConfig);
+    defer (move body).dispose();
+    let encoded = SmallStr::[8192].from_slice(body.as_slice()) ?? return Err(ExportError.InvalidConfig);
+    let wire = try binary_resource(body.as_slice());
+    return Ok(Resource { name, encoded, wire });
+}
+
+import std.protocol.url.{parse_url};
+import std.protocol.http1.{valid_header_name, valid_header_value, find_header};
+import std.core.text.{slice_eq_ascii_ci, slice_find_byte};
+import compress.{gzip_compress};
+
+pub enum Routing { Export, Proxy }
+
+/// Each endpoint owns its URL and decoded headers. No captured environment
+/// pointer or HTTP request view survives configuration.
+pub struct Destination {
+    url: SmallStr[2048],
+    headers: SmallStr[4096],
+    pub gzip: bool,
+    pub timeout_ms: Option[u64],
+}
+
+pub struct Destinations { slots: [Option[Destination];3] }
+
+impl Signal {
+    fn slot(self) -> usize {
+        return match self { Signal.Traces => 0usize, Signal.Logs => 1usize, Signal.Metrics => 2usize };
+    }
+}
+
+impl Destination {
+    pub fn url(self) -> Slice[u8] { return self.url.as_slice(); }
+    pub fn headers(self) -> Slice[u8] { return self.headers.as_slice(); }
+
+    fn header(inout self, name: Slice[u8], value: Slice[u8]) -> Result[(),ExportError] {
+        let invalid = ExportError.InvalidConfig;
+        ensure(valid_header_name(name) && valid_header_value(value),invalid);
+        ensure(!slice_eq_ascii_ci(name,"Content-Length") && !slice_eq_ascii_ci(name,"Transfer-Encoding")
+            && !slice_eq_ascii_ci(name,"Host") && !slice_eq_ascii_ci(name,"Connection"),invalid);
+        ensure(self.headers.push_slice(name) && self.headers.push_slice(": ") &&
+            self.headers.push_slice(value) && self.headers.push_slice("\r\n"),invalid);
+        return Ok(());
+    }
+
+    pub fn new(url: Slice[u8], headers: Slice[Header]) -> Result[Destination,ExportError] {
+        let invalid = ExportError.InvalidConfig;
+        let parts = parse_url(url) ?? return Err(invalid);
+        ensure(parts.host_len > 0usize && (slice_eq_ascii_ci(parts.scheme(url),"http") ||
+            slice_eq_ascii_ci(parts.scheme(url),"https")) && !slice_contains(url,"#"),invalid);
+        let text = bounded::[2048](url) ?? return Err(invalid);
+        var target = Destination { url: text, headers: SmallStr::[4096].new(),gzip: false,timeout_ms: None };
+        for h in headers { try target.header(h.name,h.value); }
+        return Ok(target);
+    }
+
+    pub fn under(base: Slice[u8], signal: Signal, headers: Slice[Header]) -> Result[Destination,ExportError] {
+        let pos = slice_find_byte(base,'?') ?? base.len();
+        var url = SmallStr::[2048].new();
+        ensure(url.push_slice(slice_strip_suffix(base[..pos],"/")) && url.push_slice(signal.path()) &&
+            url.push_slice(base[pos..]),ExportError.InvalidConfig);
+        return Destination.new(url.as_slice(),headers);
+    }
+
+    fn decoded(inout self, raw: Slice[u8]) -> Result[(),ExportError] can(Alloc) {
+        var index = 0usize;
+        while index < raw.len() {
+            let tail = raw[index..];
+            let end = slice_find_byte(tail,',') ?? tail.len();
+            let item = tail[..end];
+            index += end+1usize;
+            let split = slice_find_byte(item,'=') ?? continue;
+            let key = trim_unicode(item[..split]);
+            let encoded = trim_unicode(item[(split+1usize)..]);
+            if key.is_empty() || encoded.is_empty() { continue; }
+            var value = StrBuf.new();
+            defer (move value).dispose();
+            try percent_decode(encoded,PercentMode.Strict,inout value) else |e| return Err(ExportError.InvalidConfig);
+            ensure(is_valid_utf8(value.as_slice()),ExportError.InvalidConfig);
+            try self.header(key,value.as_slice());
+        }
+        return Ok(());
+    }
+}
+
+fn setting(name: *u8) -> Result[Option[SmallStr[4096]],ExportError] can(Alloc,Ffi) {
+    let source = try getenv_str(name) else |e| return Err(ExportError.Allocation);
+    let text = move source ?? return Ok(None);
+    defer (move text).dispose();
+    return Ok(Some(bounded::[4096](text.as_slice()) ?? return Err(ExportError.InvalidConfig)));
+}
+
+fn exporter_selected(list: Slice[u8]) -> bool {
+    var offset = 0usize;
+    while offset < list.len() {
+        let rest = list[offset..];
+        let end = slice_find_byte(rest,',') ?? rest.len();
+        if slice_eq_ascii_ci(trim_unicode(rest[..end]),"otlp") { return true; }
+        offset += end+1usize;
+    }
+    return false;
+}
+
+impl Destinations {
+    pub fn empty() -> Destinations { return Destinations { slots: [None;3] }; }
+
+    pub fn under(base: Slice[u8], headers: Slice[Header]) -> Result[Destinations,ExportError] {
+        var routes = Destinations.empty();
+        for signal in [Signal.Traces, Signal.Logs, Signal.Metrics] {
+            routes.set(signal,Some(try Destination.under(base,signal,headers)));
+        }
+        return Ok(routes);
+    }
+
+    pub fn set(inout self, signal: Signal, destination: Option[Destination]) {
+        self.slots[signal.slot()] = destination;
+    }
+
+    pub fn get(self, signal: Signal) -> Option[Destination] { return self.slots[signal.slot()]; }
+
+    pub fn from_env(mode: Routing) -> Result[Destinations,ExportError] can(Alloc,Ffi) {
+        var targets = Destinations.empty();
+        if mode == Routing.Export {
+            if let Some(disabled) = try setting(c_literal("OTEL_SDK_DISABLED")) {
+                let v = trim_unicode(disabled.as_slice());
+                if slice_eq_ascii_ci(v,"true") || slice_eq(v,"1") || slice_eq_ascii_ci(v,"yes") { return Ok(targets); }
+                ensure(slice_eq_ascii_ci(v,"false") || slice_eq(v,"0") || slice_eq_ascii_ci(v,"no"),ExportError.InvalidConfig);
+            }
+        }
+        let base = try setting(c_literal("OTEL_EXPORTER_OTLP_ENDPOINT"));
+        let headers = try setting(c_literal("OTEL_EXPORTER_OTLP_HEADERS"));
+        for signal in [Signal.Traces,Signal.Logs,Signal.Metrics] {
+            if mode == Routing.Export {
+                let list = (try setting(match signal {
+                    Signal.Traces => c_literal("OTEL_TRACES_EXPORTER"),
+                    Signal.Logs => c_literal("OTEL_LOGS_EXPORTER"),
+                    Signal.Metrics => c_literal("OTEL_METRICS_EXPORTER"),
+                })) ?? continue;
+                if !exporter_selected(list.as_slice()) { continue; }
+            }
+            let override_url = try setting(match signal {
+                Signal.Traces => c_literal("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+                Signal.Logs => c_literal("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
+                Signal.Metrics => c_literal("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
+            });
+            var route = if let Some(url) = override_url { try Destination.new(url.as_slice(),[]) }
+                else if let Some(url) = base { try Destination.under(url.as_slice(),signal,[]) }
+                else { continue };
+            let specific = try setting(match signal {
+                Signal.Traces => c_literal("OTEL_EXPORTER_OTLP_TRACES_HEADERS"),
+                Signal.Logs => c_literal("OTEL_EXPORTER_OTLP_LOGS_HEADERS"),
+                Signal.Metrics => c_literal("OTEL_EXPORTER_OTLP_METRICS_HEADERS"),
+            });
+            if let Some(h) = specific { try route.decoded(h.as_slice()); }
+            else if let Some(h) = headers { try route.decoded(h.as_slice()); }
+            if mode == Routing.Export {
+                let compression = try setting(match signal {
+                    Signal.Traces => c_literal("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION"),
+                    Signal.Logs => c_literal("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION"),
+                    Signal.Metrics => c_literal("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION"),
+                });
+                let fallback = try setting(c_literal("OTEL_EXPORTER_OTLP_COMPRESSION"));
+                let codec = match compression { Some(v) => Some(v), None => fallback };
+                if let Some(v) = codec {
+                    route.gzip = slice_eq(v.as_slice(),"gzip");
+                    ensure(route.gzip || slice_eq(v.as_slice(),"none"),ExportError.InvalidConfig);
+                }
+                let timeout = try setting(match signal {
+                    Signal.Traces => c_literal("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"),
+                    Signal.Logs => c_literal("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT"),
+                    Signal.Metrics => c_literal("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT"),
+                });
+                let common = try setting(c_literal("OTEL_EXPORTER_OTLP_TIMEOUT"));
+                let limit = match timeout { Some(v) => Some(v), None => common };
+                if let Some(v) = limit {
+                    let ms = parse_u64(v.as_slice()) ?? return Err(ExportError.InvalidConfig);
+                    ensure(ms > 0u64,ExportError.InvalidConfig);
+                    route.timeout_ms = Some(ms);
+                }
+            }
+            targets.set(signal,Some(route));
+        }
+        return Ok(targets);
+    }
+}
+
+pub struct Collector {
+    pub encoding: Encoding,
+    pub targets: Destinations,
+    pub timeout_ms: u64 = 10000u64,
+    pub retry: Option[RetryPolicy] = None,
+}
+
+pub struct Stats {
+    pub active: usize, pub traces: usize, pub logs: usize, pub metrics: usize,
+    pub dropped: u64, pub clock_errors: u64,
+}
+
+struct Span {
+    details: SpanDetails, name: SmallStr[128], id: SpanId, start: u64, end: u64, status: SpanStatus,
+}
+
+struct Log {
+    span: Option[SpanId], attrs: Attributes, level: Level, time: u64, target: SmallStr[96], message: SmallStr[512],
+}
+
+import std.core.math.{ceil_f64};
+
+// Store finite bounds only. The final bucket always includes the overflow.
+pub struct Boundaries { values: [f64;34], len: usize }
+
+impl Boundaries {
+    fn insert(inout self, value: f64, quantile: bool) -> bool {
+        if !is_finite(value) { return false; }
+        if quantile && (value < 0.0 || value > 1.0) { return false; }
+        var index = 0usize;
+        while index < self.len && self.values[index] < value { index += 1; }
+        if !quantile && index < self.len && self.values[index] == value { return true; }
+        if self.len == 34 { return false; }
+        var i = self.len;
+        while i > index {
+            self.values[i] = self.values[i - 1];
+            i -= 1;
+        }
+        self.values[index] = value;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn from_values(values: Slice[f64]) -> Option[Boundaries] {
+        var result = Boundaries { values: [0.0f64;34], len: 0 };
+        for x in values {
+            if x > 0.0 && !result.insert(x, false) { return None; }
+        }
+        return Some(result);
+    }
+
+    pub fn linear_bounds(start: f64, width: f64, count: usize) -> Option[Boundaries] {
+        if count == 0 || count > 35 || !is_finite(width) || !is_finite(start) { return None; }
+        var result = Boundaries { values: [0.0f64;34], len: 0 };
+        for i in 0usize..(count - 1) {
+            let value = start + (i as f64) * width;
+            if value > 0.0 && !result.insert(value, false) { return None; }
+        }
+        return Some(result);
+    }
+
+    pub fn exponential_bounds(start: f64, factor: f64, count: usize) -> Option[Boundaries] {
+        if count == 0 || count > 35 || !is_finite(start) || !is_finite(factor) { return None; }
+        var value = start;
+        var result = Boundaries { values: [0.0f64;34], len: 0 };
+        for i in 0usize..(count - 1) {
+            if value > 0.0 && !result.insert(value, false) { return None; }
+            value = value * factor;
+        }
+        return Some(result);
+    }
+
+    pub fn len(self) -> usize { return self.len; }
+
+    pub fn at(self, index: usize) -> Option[f64] {
+        if index >= self.len { return None; }
+        return Some(self.values[index]);
+    }
+}
+
+pub struct Window { quantiles: Boundaries, size: usize, age_ms: u64 }
+
+impl Window {
+    pub fn new(size: usize, max_age_ms: u64, quantiles: Slice[f64]) -> Option[Window] {
+        if size > 32 { return None; }
+        var points = Boundaries { values: [0.0f64;34], len: 0 };
+        for q in quantiles { if !points.insert(q, true) { return None; } }
+        return Some(Window { quantiles: points, size: size, age_ms: max_age_ms });
+    }
+}
+
+pub enum Instrument { Counter(bool), Gauge, Frequency, Histogram(Boundaries), Timer(Boundaries), Summary(Window) }
+pub enum Input { Integer(i64), Number(f64), Timed(f64,u64), Word(SmallStr[64]), Nanos(u64) }
+
+pub struct Metric {
+    pub name: SmallStr[128],
+    pub description: SmallStr[128],
+    pub instrument: Instrument,
+    pub attrs: Attributes,
+}
+
+import std.linux.effect_runtime.{RuntimeMetrics};
+
+/// Per-call context is explicit, so the same adapter can safely be used by
+/// multiple workers. The mapping runs before entering the registry lock.
+enum Mapping[T] { Convert(fn(T, Attributes) -> Input), Constant(Input) }
+
+pub struct MetricInput[T] { pub metric: Metric, mapping: Mapping[T] }
+
+impl[T] MetricInput[T] {
+    fn apply(self, value: T, current: Attributes) -> Input {
+        return match self.mapping {
+            Mapping.Convert(convert) => convert(value, current),
+            Mapping.Constant(fixed) => fixed,
+        };
+    }
+
+    pub fn update[const N: usize](self, sink: Exporter[N], value: T, current: Attributes) -> bool can(Ffi) {
+        let series = self.metric.with_attributes(current) ?? return false;
+        return sink.update(series, self.apply(value, current));
+    }
+
+    pub fn modify[const N: usize](self, sink: Exporter[N], value: T, current: Attributes) -> bool can(Ffi) {
+        let series = self.metric.with_attributes(current) ?? return false;
+        return sink.modify(series, self.apply(value, current));
+    }
+
+    pub fn value[const N: usize](self, sink: Exporter[N], current: Attributes) -> Option[Series] can(Ffi) {
+        return sink.value(try self.metric.with_attributes(current));
+    }
+}
+
+fn started_count() -> i64 { return min(RuntimeMetrics.started(), i64.MAX as u64) as i64; }
+fn active_count() -> i64 { return min(RuntimeMetrics.active(), i64.MAX as u64) as i64; }
+fn success_count() -> i64 { return min(RuntimeMetrics.successes(), i64.MAX as u64) as i64; }
+fn failure_count() -> i64 { return min(RuntimeMetrics.failures(), i64.MAX as u64) as i64; }
+
+impl Metric {
+    pub fn map_input[T](self, convert: fn(T, Attributes) -> Input) -> MetricInput[T] {
+        return MetricInput::[T] { metric: self, mapping: Mapping::[T].Convert(convert) };
+    }
+
+    pub fn with_constant_input[T](self, fixed: Input) -> MetricInput[T] {
+        return MetricInput::[T] { metric: self, mapping: Mapping::[T].Constant(fixed) };
+    }
+
+    // Normalize the unit after merging the series attributes. Explicit
+    // "unit" wins over "time_unit", as in the Effect OTLP exporter.
+    pub fn unit(self) -> SmallStr[128] {
+        let empty = SmallStr::[128].new();
+        let v = self.attrs.get("unit") ?? (self.attrs.get("time_unit") ?? return empty);
+        let unit = match v { Value.Text(s) => s, _ => return empty };
+        let text = unit.as_slice();
+        if slice_eq(text, "nanoseconds") { return SmallStr::[128].from_slice("ns") ?? empty; }
+        if slice_eq(text, "microseconds") { return SmallStr::[128].from_slice("us") ?? empty; }
+        if slice_eq(text, "milliseconds") { return SmallStr::[128].from_slice("ms") ?? empty; }
+        if slice_eq(text, "seconds") { return SmallStr::[128].from_slice("s") ?? empty; }
+        if slice_eq(text, "bytes") { return SmallStr::[128].from_slice("By") ?? empty; }
+        return unit;
+    }
+
+    pub fn new(name: Slice[u8], instrument: Instrument) -> Option[Metric] {
+        if name.len() == 0 { return None; }
+        var attrs = Attributes.new();
+        if let Instrument.Timer(_) = instrument {
+            if !attrs.text("time_unit", "milliseconds") { return None; }
+        }
+        return Some(Metric { name: try bounded::[128](name), description: SmallStr::[128].new(),
+            instrument: instrument, attrs: attrs });
+    }
+
+    pub fn describe(self, text: Slice[u8]) -> Option[Metric] {
+        var copy = self;
+        copy.description = try bounded::[128](text);
+        return Some(copy);
+    }
+
+    pub fn with_attributes(self, attrs: Attributes) -> Option[Metric] {
+        var copy = self;
+        for i in 0usize..4usize {
+            if let Some(field) = attrs.at(i) {
+                if !copy.attrs.put(field.key.as_slice(), field.value) { return None; }
+            }
+        }
+        return Some(copy);
+    }
+}
+
+struct Sample { time: u64, value: f64 }
+struct Occurrence { word: SmallStr[64], count: u64 }
+pub struct Quantile { pub fraction: f64, pub value: Option[f64] }
+
+pub struct Series {
+    pub metric: Metric,
+    pub value: i64 = 0,
+    pub count: u64 = 0,
+    pub sum: f64 = 0.0,
+    pub low: f64 = 0.0,
+    pub high: f64 = 0.0,
+    occurrences: [Option[Occurrence];8],
+    samples: [Option[Sample];32],
+    buckets: [u64;35],
+    start: u64, time: u64, revision: u64, dirty: bool = true,
+    read: Option[fn() -> i64] = None,
+    registration: u64 = 0,
+}
+
+impl Series {
+    fn new(metric: Metric, time: u64) -> Series {
+        return Series { metric: metric, time: time, start: time, revision: 0, occurrences: [None;8],
+            buckets: [0u64;35], samples: [None;32], ..default };
+    }
+
+    pub fn frequency(self, word: Slice[u8]) -> Option[u64] {
+        for i in 0usize..8usize {
+            let item = self.occurrences[i] ?? return None;
+            if slice_eq(item.word.as_slice(), word) { return Some(item.count); }
+        }
+        return None;
+    }
+
+    /// The public histogram is cumulative. OTLP exports disjoint counts.
+    pub fn bucket(self, index: usize) -> Option[u64] {
+        let bounds = match self.metric.instrument {
+            Instrument.Histogram(b) => b, Instrument.Timer(b) => b, _ => return None,
+        };
+        if index > bounds.len { return None; }
+        var total = 0u64;
+        for i in 0usize..(index + 1) { total += self.buckets[i]; }
+        return Some(total);
+    }
+
+    /// The ring controls quantiles. The other summary statistics are lifetime totals.
+    pub fn quantiles(self, now_ms: u64) -> [Option[Quantile];34] {
+        var result: [Option[Quantile];34] = [None;34];
+        let window = match self.metric.instrument { Instrument.Summary(w) => w, _ => return result };
+        var sorted = [0.0f64;32];
+        var n = 0usize;
+        for i in 0usize..window.size {
+            let sample = self.samples[i] ?? continue;
+            if sample.time > now_ms || now_ms - sample.time > window.age_ms { continue; }
+            var j = n;
+            while j > 0 && sorted[j - 1] > sample.value {
+                sorted[j] = sorted[j - 1];
+                j -= 1;
+            }
+            sorted[j] = sample.value;
+            n += 1;
+        }
+        for i in 0usize..window.quantiles.len {
+            let q = window.quantiles.values[i];
+            var value: Option[f64] = None;
+            if n > 0 {
+                let rank = max(1usize, ceil_f64(q * (n as f64)) as usize);
+                value = Some(sorted[rank - 1]);
+            }
+            result[i] = Some(Quantile { fraction: q, value: value });
+        }
+        return result;
+    }
+
+    fn observe(inout self, v: f64) -> bool {
+        if !is_finite(v) || !is_finite(self.sum + v) { return false; }
+        if self.count == 0 || v < self.low { self.low = v; }
+        if self.count == 0 || v > self.high { self.high = v; }
+        self.count = checked_add(self.count, 1u64) ?? return false;
+        self.sum = self.sum + v;
+        return true;
+    }
+
+    fn apply(inout self, sample: Input, modify: bool, time: u64) -> bool {
+        match self.metric.instrument {
+            Instrument.Counter(monotonic) => {
+                let n = match sample { Input.Integer(v) => v, _ => return false };
+                if !monotonic || n >= 0 { self.value = checked_add(self.value, n) ?? return false; }
+            }
+            Instrument.Gauge => {
+                let n = match sample { Input.Integer(v) => v, _ => return false };
+                self.value = if modify { checked_add(self.value, n) ?? return false } else { n };
+            }
+            Instrument.Frequency => {
+                let word = match sample { Input.Word(w) => w, _ => return false };
+                if !is_valid_utf8(word.as_slice()) { return false; }
+                for i in 0usize..8usize {
+                    var item = self.occurrences[i] ?? Occurrence { word: word, count: 0 };
+                    if !slice_eq(item.word.as_slice(), word.as_slice()) { continue; }
+                    item.count = checked_add(item.count, 1u64) ?? return false;
+                    self.occurrences[i] = Some(item);
+                    return true;
+                }
+                return false;
+            }
+            Instrument.Summary(window) => {
+                var stamp = time / 1000000u64;
+                let v = match sample {
+                    Input.Number(n) => n,
+                    Input.Timed(n, t) => { stamp = t; n },
+                    _ => return false,
+                };
+                if !self.observe(v) { return false; }
+                if window.size > 0 {
+                    let slot = ((self.count - 1) % (window.size as u64)) as usize;
+                    self.samples[slot] = Some(Sample { time: stamp, value: v });
+                }
+            }
+            Instrument.Histogram(b) => {
+                let v = match sample { Input.Number(n) => n, _ => return false };
+                return self.histogram(v, b);
+            }
+            Instrument.Timer(b) => {
+                let v = match sample { Input.Nanos(n) => (n as f64) / 1000000.0, _ => return false };
+                return self.histogram(v, b);
+            }
+        }
+        return true;
+    }
+
+    fn histogram(inout self, value: f64, bounds: Boundaries) -> bool {
+        if !self.observe(value) { return false; }
+        var low = 0usize;
+        var high = bounds.len;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if value <= bounds.values[mid] { high = mid; }
+            else { low = mid + 1; }
+        }
+        self.buckets[low] += 1;
+        return true;
+    }
+}
+
+pub struct Registration { owner: u64, slot: usize, generation: u64 }
+
+struct Batch[const N: usize] {
+    traces: RingBuf[Span, N], logs: RingBuf[Log, N], metrics: [Option[Series]; N],
+}
+
+struct State[const N: usize] {
+    pending: Batch[N], active: [Option[Span]; N], sequence: u64, version: u64,
+    dropped: u64, clock_errors: u64, flushing: bool,
+}
+
+fn unix_ns() -> Result[u64, i32] can(Ffi) {
+    let now = try wall_clock();
+    ensure(now.unix_secs() >= 0i64, EOVERFLOW);
+    let base = checked_mul(now.unix_secs() as u64, 1000000000u64) ?? return Err(EOVERFLOW);
+    return Ok(checked_add(base, now.subsec_ns() as u64) ?? return Err(EOVERFLOW));
+}
+
+fn bounded[const N: usize](text: Slice[u8]) -> Option[SmallStr[N]] {
+    if text.len() > N || !is_valid_utf8(text) { return None; }
+    return SmallStr::[N].from_slice(text);
+}
+
+impl[const N: usize] State[N] {
+    fn drop_record(inout self, clock: bool) {
+        self.dropped = self.dropped +% 1u64;
+        if clock { self.clock_errors = self.clock_errors +% 1u64; }
+    }
+
+    // Search beyond empty slots left by removal. Validate the whole instrument
+    // family before accepting a new label set.
+    fn locate(self, metric: Metric) -> Option[usize] {
+        if metric.name.is_empty() || !is_valid_utf8(metric.name.as_slice()) || !is_valid_utf8(metric.description.as_slice()) { return None; }
+        if metric.instrument == Instrument.Frequency && metric.attrs.get("key") != None { return None; }
+        var vacant: Option[usize] = None;
+        for i in 0usize..N {
+            if let Some(old) = self.pending.metrics[i] {
+                if !slice_eq(old.metric.name.as_slice(), metric.name.as_slice()) { continue; }
+                if old.metric.instrument != metric.instrument || !slice_eq(old.metric.description.as_slice(), metric.description.as_slice()) { return None; }
+                if old.metric.unit() != metric.unit() { return None; }
+                if old.metric.attrs.same(metric.attrs) { return Some(i); }
+            } else if vacant == None { vacant = Some(i); }
+        }
+        return vacant;
+    }
+
+    fn assign(inout self, slot: usize, series: Series) {
+        self.version = self.version +% 1;
+        var point = series;
+        point.revision = self.version;
+        point.dirty = true;
+        self.pending.metrics[slot] = Some(point);
+    }
+
+    fn observe(inout self, metric: Metric, input: Input, modify: bool, time: u64) -> bool {
+        let slot = self.locate(metric) ?? return false;
+        var point = self.pending.metrics[slot] ?? Series.new(metric, time);
+        if point.read != None { return true; }
+        point.time = max(point.time, time);
+        if !point.apply(input, modify, time) { return false; }
+        self.assign(slot, point);
+        return true;
+    }
+}
+
+pub struct Exporter[const N: usize] {
+    resource: Resource, started: u64, prefix: u64, state: SpinMutex[State[N]],
+}
+
+impl[const N: usize] Exporter[N] {
+    pub fn new(resource: Resource) -> Result[Exporter[N], ExportError] can(Ffi, Block) {
+        ensure(N > 0usize, ExportError.InvalidConfig);
+        let _ = try resource.service_name();
+        let started = try unix_ns() else |e| return Err(ExportError.System(e));
+        let prefix = try next_u64() else |e| return Err(ExportError.System(e));
+        let sequence = try next_u64() else |e| return Err(ExportError.System(e));
+        let batch = Batch::[N] { traces: RingBuf::[Span, N].new(), logs: RingBuf::[Log, N].new(), metrics: [None; N] };
+        let state = State::[N] { pending: batch, active: [None; N], sequence: sequence, version: 0,
+            dropped: 0u64, clock_errors: 0u64, flushing: false };
+        return Ok(Exporter { resource, started: started, prefix: prefix, state: SpinMutex::[State[N]].new(state) });
+    }
+
+    pub fn stats(self) -> Stats {
+        return self.state.with::[Stats](|inout s| {
+            var active = 0usize;
+            var dirty = 0usize;
+            for i in 0usize..N {
+                if let Some(_) = s.active[i] { active += 1usize; }
+                if let Some(m) = s.pending.metrics[i] { if m.dirty { dirty += 1usize; } }
+            }
+            return Stats { active: active, traces: s.pending.traces.len(), logs: s.pending.logs.len(),
+                metrics: dirty, dropped: s.dropped, clock_errors: s.clock_errors };
+        });
+    }
+
+    fn observe(self, metric: Metric, input: Input, modify: bool) -> bool can(Ffi) {
+        let stamp = unix_ns();
+        return self.state.with::[bool](|inout s| {
+            if let Ok(time) = stamp {
+                if s.observe(metric, input, modify, max(time, self.started)) { return true; }
+                s.drop_record(false);
+            } else { s.drop_record(true); }
+            return false;
+        });
+    }
+
+    pub fn update(self, metric: Metric, input: Input) -> bool can(Ffi) {
+        return self.observe(metric, input, false);
+    }
+
+    pub fn modify(self, metric: Metric, input: Input) -> bool can(Ffi) {
+        return self.observe(metric, input, true);
+    }
+
+    /// The initial state becomes visible even before the first observation.
+    pub fn value(self, metric: Metric) -> Option[Series] can(Ffi) {
+        let stamp = match unix_ns() { Ok(t) => t, Err(_) => return None };
+        var result = self.state.with::[Option[Series]](|inout s| {
+            let slot = try s.locate(metric);
+            if let Some(point) = s.pending.metrics[slot] { return Some(point); }
+            s.assign(slot, Series.new(metric, stamp));
+            return s.pending.metrics[slot];
+        }) ?? return None;
+        if let Some(read) = result.read { result.value = read(); }
+        return Some(result);
+    }
+
+    pub fn snapshot(self) -> [Option[Series];N] {
+        var points = self.state.with::[[Option[Series];N]](|inout s| s.pending.metrics);
+        for i in 0usize..N {
+            var point = points[i] ?? continue;
+            if let Some(read) = point.read {
+                point.value = read();
+                points[i] = Some(point);
+            }
+        }
+        return points;
+    }
+
+    pub fn remove(self, metric: Metric) -> bool {
+        return self.state.with::[bool](|inout s| {
+            let slot = s.locate(metric) ?? return false;
+            if s.pending.metrics[slot] == None { return false; }
+            s.pending.metrics[slot] = None;
+            return true;
+        });
+    }
+
+    /// Publish cumulative worker totals without resetting them on scrape or
+    /// retry. A collision or insufficient capacity leaves every slot intact.
+    pub fn register_fibers(self, labels: Attributes) -> Option[[Registration;4]] can(Ffi) {
+        let stamp = match unix_ns() { Ok(t) => t, Err(_) => return None };
+        let metrics = [
+            try (try Metric.new("child_fibers_started", Instrument.Counter(true))).describe("The total number of child fibers that have been started"),
+            try (try Metric.new("child_fibers_active", Instrument.Gauge)).describe("The current count of active child fibers"),
+            try (try Metric.new("child_fiber_successes", Instrument.Counter(true))).describe("The total number of child fibers that have succeeded"),
+            try (try Metric.new("child_fiber_failures", Instrument.Counter(true))).describe("The total number of child fibers that have failed")
+        ];
+        let hooks: [fn() -> i64;4] = [started_count, active_count, success_count, failure_count];
+        return self.state.with::[Option[[Registration;4]]](|inout s| {
+            let before = s.version;
+            var ids = [Registration { owner: self.prefix, slot: 0usize, generation: 0u64 };4];
+            for i in 0usize..4usize {
+                var metric = metrics[i];
+                metric.attrs = labels;
+                let slot = s.locate(metric) ?? N;
+                if slot == N || s.pending.metrics[slot] != None {
+                    for j in 0usize..i { s.pending.metrics[ids[j].slot] = None; }
+                    s.version = before;
+                    return None;
+                }
+                var point = Series.new(metric, stamp);
+                point.read = Some(hooks[i]);
+                point.registration = s.version +% 1;
+                s.assign(slot, point);
+                ids[i] = Registration { owner: self.prefix, slot, generation: point.registration };
+            }
+            return Some(ids);
+        });
+    }
+
+    /// Hooks are read outside the recorder lock. Removing a replaced hook
+    /// cannot remove its replacement, even when it occupies the same slot.
+    pub fn register(self, metric: Metric, read: fn() -> i64) -> Option[Registration] can(Ffi) {
+        if metric.instrument != Instrument.Gauge { return None; }
+        let stamp = match unix_ns() { Ok(t) => t, Err(_) => return None };
+        return self.state.with::[Option[Registration]](|inout s| {
+            let index = try s.locate(metric);
+            var point = Series.new(metric, stamp);
+            point.read = Some(read);
+            point.registration = s.version +% 1;
+            s.assign(index, point);
+            return Some(Registration { owner: self.prefix, slot: index, generation: point.registration });
+        });
+    }
+
+    pub fn unregister(self, token: Registration) -> bool {
+        if token.owner != self.prefix || token.slot >= N { return false; }
+        return self.state.with::[bool](|inout s| {
+            let point = s.pending.metrics[token.slot] ?? return false;
+            if point.read == None || point.registration != token.generation { return false; }
+            s.pending.metrics[token.slot] = None;
+            return true;
+        });
+    }
+
+    fn standard(self, name: Slice[u8], instrument: Instrument, input: Input) can(Ffi) {
+        if let Some(metric) = Metric.new(name, instrument) {
+            var standard = metric;
+            if let Instrument.Histogram(_) = instrument { let _ = standard.attrs.text("time_unit", "nanoseconds"); }
+            let _ = self.update(standard, input);
+        } else { self.state.with::[()](|inout s| s.drop_record(false)); }
+    }
+}
+
+impl[const N: usize] MetricsIface for Exporter[N] {
+    fn counter_add(self, name: Slice[u8], delta: u64) can(Ffi) {
+        if delta > i64.MAX as u64 { self.state.with::[()](|inout s| s.drop_record(false)); return; }
+        self.standard(name, Instrument.Counter(true), Input.Integer(delta as i64));
+    }
+    fn gauge_set(self, name: Slice[u8], value: i64) can(Ffi) {
+        self.standard(name, Instrument.Gauge, Input.Integer(value));
+    }
+    fn histogram_observe(self, name: Slice[u8], value_ns: u64) can(Ffi) {
+        let bounds = Boundaries { values: [0.0f64;34], len: 0 };
+        self.standard(name, Instrument.Histogram(bounds), Input.Number(value_ns as f64));
+    }
+}
+
+impl[const N: usize] Logger for Exporter[N] {
+    fn log(self, level: Level, target: Slice[u8], message: Slice[u8]) can(Ffi) {
+        self.log_record(level, target, message, None, Attributes.new());
+    }
+}
+
+impl[const N: usize] Exporter[N] {
+    pub fn log_record(self, level: Level, target: Slice[u8], message: Slice[u8], span: Option[SpanId],
+        attrs: Attributes) can(Ffi) {
+        if level == Level.Off { return; }
+        let stamp = unix_ns();
+        let topic = bounded::[96](target);
+        let body = bounded::[512](message);
+        self.state.with::[()](|inout s| {
+            let time = match stamp { Ok(ns) => ns, Err(_) => return s.drop_record(true) };
+            let name = topic ?? return s.drop_record(false);
+            let text = body ?? return s.drop_record(false);
+            if let Err(_) = s.pending.logs.push(Log { span: span, attrs: attrs, level: level, time: time, target: name, message: text }) {
+                s.drop_record(false);
+            }
+        });
+    }
+
+}
+
+impl[const N: usize] TracerIface for Exporter[N] {
+    fn start_span(self, name: Slice[u8], options: SpanOptions) -> SpanId can(Ffi) {
+        if options.disabled { return options.identify(0); }
+        let stamp = match options.start_ns { Some(ns) => Ok(ns), None => unix_ns() };
+        let label = bounded::[128](name);
+        return self.state.with::[SpanId](|inout s| {
+            s.sequence = max(1u64, s.sequence +% 1u64);
+            var id = options.identify(s.sequence);
+            if options.parent == None { id.trace_high = self.prefix; }
+            if (id.flags & 1u8) == 0u8 { return id; }
+            if let Ok(time) = stamp {
+                if let Some(text) = label {
+                    if !text.is_empty() {
+                        for i in 0usize..N {
+                            if let Some(_) = s.active[i] { continue; }
+                            s.active[i] = Some(Span { details: SpanDetails.new(options), name: text, id: id, start: time, end: time, status: SpanStatus.Ok });
+                            return id;
+                        }
+                    }
+                }
+            }
+            s.drop_record(match stamp { Ok(_) => false, Err(_) => true });
+            return id;
+        });
+    }
+
+    fn record(self, id: SpanId, update: SpanUpdate) -> bool {
+        return self.state.with::[bool](|inout s| {
+            for i in 0usize..N {
+                if let Some(span) = s.active[i] {
+                    if span.id != id { continue; }
+                    var updated = span;
+                    let accepted = updated.details.record(update);
+                    s.active[i] = Some(updated);
+                    return accepted;
+                }
+            }
+            return false;
+        });
+    }
+
+    fn end_span(self, id: SpanId, status: SpanStatus, duration_ns: Result[u64, i32]) {
+        self.state.with::[()](|inout s| {
+            for i in 0usize..N {
+                if let Some(active) = s.active[i] {
+                    if active.id != id { continue; }
+                    s.active[i] = None;
+                    let elapsed = match duration_ns { Ok(ns) => ns, Err(_) => return s.drop_record(true) };
+                    var span = active;
+                    span.status = status;
+                    span.end = checked_add(active.start, elapsed) ?? return s.drop_record(true);
+                    if let Err(_) = s.pending.traces.push(span) { s.drop_record(false); }
+                    return;
+                }
+            }
+        });
+    }
+}
+
+import std.core.fmt.{FixedWriter};
+import std.core.text.{slice_strip_suffix, slice_contains};
+
+// ProtoJSON requires decimal strings for 64-bit integers. Both the largest
+// u64 and the most negative i64 fit in exactly 20 bytes.
+fn decimal(n: u64) -> FixedWriter[20] {
+    var buf = FixedWriter::[20].new();
+    let _ = fmt_into(inout buf, "{}", n);
+    return buf;
+}
+
+fn string_u64(inout out: JsonWriter, name: Slice[u8], n: u64) can(Alloc) {
+    let buf = decimal(n);
+    out.field_str(name, buf.bytes[..buf.len]);
+}
+
+fn attribute(inout out: JsonWriter, name: Slice[u8], value: Slice[u8]) can(Alloc) {
+    out.begin_object();
+    out.field_str("key", name);
+    out.begin_field_object("value");
+    out.field_str("stringValue", value);
+    out.end_object();
+    out.end_object();
+}
+
+fn fields[A](inout out: JsonWriter, attrs: A, reserved: Slice[u8]) can(Alloc) {
+    var index = 0usize;
+    while let Some(field) = attrs.at(index) {
+        index += 1usize;
+        if slice_eq(field.key.as_slice(), reserved) { continue; }
+        out.begin_object();
+        out.field_str("key", field.key.as_slice());
+        out.begin_field_object("value");
+        match field.value {
+            Value.Text(s) => out.field_str("stringValue", s.as_slice()),
+            Value.Texts(list) => {
+                out.begin_field_object("arrayValue");
+                out.begin_field_array("values");
+                list.for_each(|s| {
+                    out.begin_object();
+                    out.field_str("stringValue", s);
+                    out.end_object();
+                });
+                out.end_array();
+                out.end_object();
+            }
+            Value.Int(n) => {
+                var value = FixedWriter::[20].new();
+                let _ = fmt_into(inout value, "{}", n as i64);
+                out.field_str("intValue", value.bytes[..value.len]);
+            }
+            Value.Double(v) => out.field_f64("doubleValue", v),
+            Value.Bool(b) => out.field_bool("boolValue", b),
+        }
+        out.end_object();
+        out.end_object();
+    }
+}
+
+import std.core.float.{f64_from_bits, f64_to_bits};
+import std.core.bytes.{ByteReader};
+import std.codec.base64.{base64_decode};
+
+pub enum Encoding { Json, Protobuf }
+
+/// Write into one contiguous buffer. A nested message reserves one byte
+/// for its length. Larger messages grow that prefix only when needed.
+linear struct Proto { buf: StrBuf }
+
+impl Proto {
+    fn new() -> Proto { return Proto { buf: StrBuf.new() }; }
+    fn finish(own self) -> Result[StrBuf,ExportError] can(Alloc) {
+        let Proto { buf } = move self;
+        if buf.failed() {
+            (move buf).dispose();
+            return Err(ExportError.Allocation);
+        }
+        return Ok(move buf);
+    }
+    fn varint(inout self, value: u64) can(Alloc) {
+        var n = value;
+        while n >= 128u64 {
+            self.buf.write_byte(((n & 127u64) as u8) | 128u8);
+            n = n >> 7u64;
+        }
+        self.buf.write_byte(n as u8);
+    }
+    fn uint(inout self, key: u64, n: u64) can(Alloc) {
+        self.varint(key << 3u64);
+        self.varint(n);
+    }
+    fn fixed(inout self, key: u64, n: u64) can(Alloc) {
+        self.varint((key << 3u64) | 1u64);
+        var bytes = [0u8;8];
+        for i in 0usize..8usize { bytes[i] = ((n >> (8u64 * i as u64)) & 255u64) as u8; }
+        self.buf.append(bytes[..]);
+    }
+    fn flags(inout self, key: u64, n: u8) can(Alloc) {
+        self.varint((key << 3u64) | 5u64);
+        self.buf.append([n,0u8,0u8,0u8]);
+    }
+    fn bytes(inout self, key: u64, data: Slice[u8]) can(Alloc) {
+        self.varint((key << 3u64) | 2u64);
+        self.varint(data.len() as u64);
+        self.buf.append(data);
+    }
+    fn begin(inout self, key: u64) -> usize can(Alloc) {
+        self.varint((key << 3u64) | 2u64);
+        let pos = self.buf.len();
+        self.buf.write_byte(0u8);
+        return pos;
+    }
+    fn end(inout self, pos: usize) can(Alloc) {
+        if self.buf.failed() { return; }
+        let limit = self.buf.len();
+        let size = limit - pos - 1usize;
+        if size < 128usize {
+            let _ = self.buf.set_byte(pos,size as u8);
+            return;
+        }
+        var n = size;
+        var extra = 0usize;
+        while n >= 128usize {
+            self.buf.write_byte(0u8);
+            n = n >> 7usize;
+            extra += 1usize;
+        }
+        if self.buf.failed() { return; }
+        let data = self.buf.as_mut_slice();
+        var i = limit;
+        while i > pos + 1usize {
+            i -= 1usize;
+            data[i+extra] = data[i];
+        }
+        n = size;
+        for j in 0usize..extra {
+            data[pos+j] = ((n & 127usize) as u8) | 128u8;
+            n = n >> 7usize;
+        }
+        data[pos+extra] = n as u8;
+    }
+
+    fn trace_id(inout self, field: u64, id: SpanId) can(Alloc) {
+        var data = [0u8;16];
+        for i in 0usize..8usize {
+            let shift = 56u64 - 8u64 * i as u64;
+            data[i] = ((id.trace_high >> shift) & 255u64) as u8;
+            data[i+8usize] = ((id.trace_id >> shift) & 255u64) as u8;
+        }
+        self.bytes(field,data[..]);
+    }
+
+    fn span_id(inout self, field: u64, id: u64) can(Alloc) {
+        var data = [0u8;8];
+        for i in 0usize..8usize { data[i] = ((id >> (56u64 - 8u64 * i as u64)) & 255u64) as u8; }
+        self.bytes(field,data[..]);
+    }
+
+    fn attribute_text(inout self, tag: u64, key: Slice[u8], value: Slice[u8]) can(Alloc) {
+        let pair = self.begin(tag);
+        self.bytes(1,key);
+        let inner = self.begin(2);
+        self.bytes(1,value);
+        self.end(inner);
+        self.end(pair);
+    }
+
+    fn attributes[A](inout self, tag: u64, fields: A, skip: Slice[u8]) can(Alloc) {
+        var i = 0usize;
+        while let Some(field) = fields.at(i) {
+            i += 1usize;
+            if slice_eq(field.key.as_slice(),skip) { continue; }
+            let pair = self.begin(tag);
+            self.bytes(1,field.key.as_slice());
+            let value = self.begin(2);
+            match field.value {
+                Value.Text(text) => self.bytes(1,text.as_slice()),
+                Value.Bool(flag) => self.uint(2,if flag { 1u64 } else { 0u64 }),
+                Value.Int(n) => self.uint(3,n as u64),
+                Value.Double(v) => self.fixed(4,f64_to_bits(v)),
+                Value.Texts(list) => {
+                    let array = self.begin(5);
+                    list.for_each(|text| {
+                        let item = self.begin(1);
+                        self.bytes(1,text);
+                        self.end(item);
+                    });
+                    self.end(array);
+                }
+            }
+            self.end(value);
+            self.end(pair);
+        }
+    }
+
+    // Only the frozen resource goes through the JSON representation.
+    // Convert it once at construction, outside recording and flush.
+    fn resource_items(inout self, doc: JsonDoc, array: u32, pairs: bool) -> Result[(),ExportError] can(Alloc) {
+        var cursor = doc.array_first_child(array);
+        while let Some(item) = cursor {
+            let start = self.begin(1);
+            if pairs {
+                self.bytes(1,doc.obj_get_str_slice(item,"key"));
+                let at = self.begin(2);
+                try self.resource_item(doc,doc.obj_get(item,"value") ?? return Err(ExportError.InvalidConfig));
+                self.end(at);
+            } else { try self.resource_item(doc,item); }
+            self.end(start);
+            cursor = doc.node_next_sibling(item);
+        }
+        return Ok(());
+    }
+
+    fn resource_item(inout self, doc: JsonDoc, node: u32) -> Result[(),ExportError] can(Alloc) {
+        let invalid = ExportError.InvalidConfig;
+        if let Some(text) = doc.obj_get_str(node,"stringValue") { self.bytes(1,text); }
+        else if let Some(b) = doc.obj_get(node,"boolValue") { self.uint(2,if doc.as_bool(b) ?? false { 1u64 } else { 0u64 }); }
+        else if let Some(i) = doc.obj_get(node,"intValue") {
+            let n = doc.as_i64(i) ?? parse_i64(doc.str_slice(i)) ?? return Err(invalid);
+            self.uint(3,n as u64);
+        } else if let Some(d) = doc.obj_get(node,"doubleValue") {
+            let value = if let Some(n) = doc.as_f64(d) { n }
+                else if slice_eq(doc.str_slice(d),"NaN") { f64_from_bits(0x7ff8000000000000u64) }
+                else if slice_eq(doc.str_slice(d),"Infinity") { f64_from_bits(0x7ff0000000000000u64) }
+                else { f64_from_bits(0xfff0000000000000u64) };
+            self.fixed(4,f64_to_bits(value));
+        } else if let Some(s) = doc.obj_get_str(node,"bytesValue") {
+            var bytes = StrBuf.new();
+            defer (move bytes).dispose();
+            try base64_decode(s,inout bytes) else |e| return Err(invalid);
+            self.bytes(7,bytes.as_slice());
+        } else {
+            let kv = doc.obj_get(node,"kvlistValue");
+            let container = kv ?? doc.obj_get(node,"arrayValue") ?? return Err(invalid);
+            let start = self.begin(if kv != None { 6u64 } else { 5u64 });
+            try self.resource_items(doc,doc.obj_get(container,"values") ?? return Err(invalid),kv != None);
+            self.end(start);
+        }
+        return Ok(());
+    }
+}
+
+fn binary_resource(json: Slice[u8]) -> Result[SmallStr[8192],ExportError] can(Alloc) {
+    let doc = try JsonDoc.parse(json) else |e| return Err(ExportError.InvalidConfig);
+    defer (move doc).dispose();
+    let array = doc.obj_get(doc.root(),"attributes") ?? return Err(ExportError.InvalidConfig);
+    var wire = Proto.new();
+    let status = wire.resource_items(doc,array,true);
+    let bytes = try (move wire).finish();
+    defer (move bytes).dispose();
+    try status;
+    return Ok(SmallStr::[8192].from_slice(bytes.as_slice()) ?? return Err(ExportError.InvalidConfig));
+}
+fn otlp_kind(kind: SpanKind) -> u32 {
+    return match kind {
+        SpanKind.Internal => 1u32, SpanKind.Server => 2u32, SpanKind.Client => 3u32,
+        SpanKind.Producer => 4u32, SpanKind.Consumer => 5u32,
+    };
+}
+
+fn otlp_level(level: Level) -> u32 {
+    return match level {
+        Level.Trace => 1u32, Level.Debug => 5u32, Level.Info => 9u32, Level.Warn => 13u32,
+        Level.Error => 17u32, Level.Fatal => 21u32, Level.Off => 0u32,
+    };
+}
+
+impl Proto {
+    fn span(inout self, span: Span) can(Alloc) {
+        let start = self.begin(2);
+        self.trace_id(1,span.id);
+        self.span_id(2,span.id.span_id);
+        if span.id.parent_id != 0u64 { self.span_id(4,span.id.parent_id); }
+        self.bytes(5,span.name.as_slice());
+        self.uint(6,otlp_kind(span.details.kind) as u64);
+        self.fixed(7,span.start);
+        self.fixed(8,span.end);
+        self.attributes::[SpanAttributes](9,span.details.attrs,"");
+        if span.details.dropped_attributes > 0 { self.uint(10,span.details.dropped_attributes as u64); }
+        var message: Option[SmallStr[128]] = None;
+        for i in 0usize..2usize {
+            let event = span.details.events[i] ?? break;
+            let at = self.begin(11);
+            self.fixed(1,event.time);
+            self.bytes(2,event.name.as_slice());
+            self.attributes::[Attributes](3,event.attrs,"");
+            self.end(at);
+            if span.status == SpanStatus.Error && slice_eq(event.name.as_slice(),"exception") {
+                if let Some(value) = event.attrs.get("exception.message") {
+                    if let Value.Text(text) = value { message = Some(text); }
+                }
+            }
+        }
+        if span.details.dropped_events > 0 { self.uint(12,span.details.dropped_events as u64); }
+        for i in 0usize..2usize {
+            let link = span.details.links[i] ?? break;
+            let at = self.begin(13);
+            self.trace_id(1,link.id);
+            self.span_id(2,link.id.span_id);
+            self.attributes::[Attributes](4,link.attrs,"");
+            self.flags(6,link.id.flags);
+            self.end(at);
+        }
+        if span.details.dropped_links > 0 { self.uint(14,span.details.dropped_links as u64); }
+        let status = self.begin(15);
+        if let Some(text) = message { if !text.is_empty() { self.bytes(2,text.as_slice()); } }
+        self.uint(3,if span.status == SpanStatus.Ok { 1u64 } else { 2u64 });
+        self.end(status);
+        self.flags(16,span.id.flags);
+        self.end(start);
+    }
+
+    fn log(inout self, entry: Log) can(Alloc) {
+        let start = self.begin(2);
+        self.fixed(1,entry.time);
+        self.uint(2,otlp_level(entry.level) as u64);
+        self.bytes(3,entry.level.label());
+        let body = self.begin(5);
+        self.bytes(1,entry.message.as_slice());
+        self.end(body);
+        self.attribute_text(6,"target",entry.target.as_slice());
+        self.attributes::[Attributes](6,entry.attrs,"target");
+        if let Some(id) = entry.span {
+            self.flags(8,id.flags);
+            self.trace_id(9,id);
+            self.span_id(10,id.span_id);
+        }
+        self.fixed(11,entry.time);
+        self.end(start);
+    }
+
+    fn point(inout self, stamp: u64, p: Series) can(Alloc) {
+        let now = max(stamp,p.time);
+        if p.metric.instrument == Instrument.Frequency {
+            for i in 0usize..8usize {
+                let item = p.occurrences[i] ?? break;
+                let entry = self.begin(1);
+                self.fixed(2,p.start);
+                self.fixed(3,now);
+                self.fixed(6,item.count);
+                self.attributes::[Attributes](7,p.metric.attrs,"key");
+                self.attribute_text(7,"key",item.word.as_slice());
+                self.end(entry);
+            }
+            return;
+        }
+        let entry = self.begin(1);
+        if p.metric.instrument != Instrument.Gauge { self.fixed(2,p.start); }
+        self.fixed(3,now);
+        match p.metric.instrument {
+            Instrument.Counter(_) | Instrument.Gauge => {
+                self.fixed(6,p.value as u64);
+                self.attributes::[Attributes](7,p.metric.attrs,"");
+            }
+            Instrument.Histogram(_) | Instrument.Timer(_) => {
+                let bounds = match p.metric.instrument { Instrument.Histogram(b) => b, Instrument.Timer(b) => b, _ => return };
+                self.fixed(4,p.count);
+                self.fixed(5,f64_to_bits(p.sum));
+                for i in 0usize..(bounds.len+1usize) { self.fixed(6,p.buckets[i]); }
+                for i in 0usize..bounds.len { self.fixed(7,f64_to_bits(bounds.values[i])); }
+                self.attributes::[Attributes](9,p.metric.attrs,"");
+                if p.count > 0u64 {
+                    self.fixed(11,f64_to_bits(p.low));
+                    self.fixed(12,f64_to_bits(p.high));
+                }
+            }
+            Instrument.Summary(_) => {
+                self.fixed(4,p.count);
+                self.fixed(5,f64_to_bits(p.sum));
+                let quantiles = p.quantiles(now / 1000000u64);
+                for i in 0usize..34usize {
+                    let q = quantiles[i] ?? break;
+                    let value = q.value ?? continue;
+                    let fraction = self.begin(6);
+                    self.fixed(1,f64_to_bits(q.fraction));
+                    self.fixed(2,f64_to_bits(value));
+                    self.end(fraction);
+                }
+                self.attributes::[Attributes](7,p.metric.attrs,"");
+            }
+            Instrument.Frequency => {}
+        }
+        self.end(entry);
+    }
+
+    fn metrics[const N: usize](inout self, inout batch: Batch[N], stamp: u64) can(Alloc) {
+        for i in 0usize..N {
+            let p = batch.metrics[i] ?? continue;
+            if !p.dirty { continue; }
+            let start = self.begin(2);
+            self.bytes(1,p.metric.name.as_slice());
+            if !p.metric.description.is_empty() { self.bytes(2,p.metric.description.as_slice()); }
+            let unit = p.metric.unit();
+            if !unit.is_empty() { self.bytes(3,unit.as_slice()); }
+            let kind = match p.metric.instrument {
+                Instrument.Gauge => 5u64, Instrument.Counter(_) | Instrument.Frequency => 7u64,
+                Instrument.Histogram(_) | Instrument.Timer(_) => 9u64, Instrument.Summary(_) => 11u64,
+            };
+            let data = self.begin(kind);
+            self.point(stamp,p);
+            for j in (i+1usize)..N {
+                var other = batch.metrics[j] ?? continue;
+                if !other.dirty || !slice_eq(p.metric.name.as_slice(),other.metric.name.as_slice()) { continue; }
+                self.point(stamp,other);
+                other.dirty = false;
+                batch.metrics[j] = Some(other);
+            }
+            if kind == 7u64 || kind == 9u64 { self.uint(2,2); }
+            if kind == 7u64 { self.uint(3,if p.metric.instrument == Instrument.Counter(false) { 0u64 } else { 1u64 }); }
+            self.end(data);
+            self.end(start);
+        }
+    }
+}
+
+impl[const N: usize] Batch[N] {
+    fn protobuf(inout self, signal: Signal, resource: Resource, now: u64) -> Result[StrBuf,ExportError] can(Alloc) {
+        var wire = Proto.new();
+        let top = wire.begin(1);
+        wire.bytes(1,resource.wire.as_slice());
+        let group = wire.begin(2);
+        let scope = wire.begin(1);
+        wire.bytes(1,"derpl");
+        wire.end(scope);
+        match signal {
+            Signal.Traces => { while let Some(item) = self.traces.pop() { wire.span(item); } }
+            Signal.Logs => { while let Some(item) = self.logs.pop() { wire.log(item); } }
+            Signal.Metrics => wire.metrics::[N](inout self,now),
+        }
+        wire.end(group);
+        wire.end(top);
+        return (move wire).finish();
+    }
+}
+
+impl Signal {
+    /// An empty Export*ServiceResponse is a successful protobuf message.
+    /// Unknown fields are skipped using their declared wire type.
+    fn check_binary(self, body: Slice[u8], partial: bool) -> Result[(), ExportError] {
+        let invalid = ExportError.InvalidResponse(self);
+        var input = ByteReader.new(body);
+        var rejected = 0u64;
+        var message = false;
+        while input.remaining().len() > 0usize {
+            let tag = try input.read_varint_u64() else |e| return Err(invalid);
+            let field = tag >> 3u64;
+            let kind = tag & 7u64;
+            ensure(field > 0u64 && field < 536870912u64,invalid);
+            if field == 1u64 { ensure(kind == (if partial { 0u64 } else { 2u64 }),invalid); }
+            if partial && field == 2u64 { ensure(kind == 2u64,invalid); }
+            if kind == 0u64 {
+                let value = try input.read_varint_u64() else |e| return Err(invalid);
+                if partial && field == 1u64 {
+                    ensure(value <= i64.MAX as u64,invalid);
+                    rejected = value;
+                }
+            } else if kind == 1u64 || kind == 5u64 {
+                try input.skip(if kind == 1u64 { 8usize } else { 4usize }) else |e| return Err(invalid);
+            } else if kind == 2u64 {
+                let len = try input.read_varint_u64() else |e| return Err(invalid);
+                ensure(len <= input.remaining().len() as u64,invalid);
+                let bytes = try input.read_bytes(len as usize) else |e| return Err(invalid);
+                if field == 1u64 && !partial { try self.check_binary(bytes,true); }
+                if field == 2u64 && partial {
+                    ensure(is_valid_utf8(bytes),invalid);
+                    message = !bytes.is_empty();
+                }
+            } else { return Err(invalid); }
+        }
+        if rejected != 0u64 || message { return Err(ExportError.Partial(self,rejected)); }
+        return Ok(());
+    }
+
+    pub fn acknowledgement(self, encoding: Encoding, body: Slice[u8]) -> Result[(),ExportError] can(Alloc) {
+        return match encoding { Encoding.Json => self.check(body), Encoding.Protobuf => self.check_binary(body,false) };
+    }
+}
+
+fn correlation(inout out: JsonWriter, span: SpanId) can(Alloc) {
+    var trace = FixedWriter::[32].new();
+    let _ = fmt_into(inout trace, "{:016x}{:016x}", span.trace_high, span.trace_id);
+    var id = FixedWriter::[16].new();
+    let _ = fmt_into(inout id, "{:016x}", span.span_id);
+    out.field_str("traceId", trace.bytes[..]);
+    out.field_str("spanId", id.bytes[..]);
+    out.field_u32("flags", span.flags as u32);
+}
+
+fn write_span(inout out: JsonWriter, span: Span) can(Alloc) {
+    out.begin_object();
+    correlation(inout out, span.id);
+    if span.id.parent_id != 0u64 {
+        var parent = FixedWriter::[16].new();
+        let _ = fmt_into(inout parent, "{:016x}", span.id.parent_id);
+        out.field_str("parentSpanId", parent.bytes[..]);
+    }
+    out.field_str("name", span.name.as_slice());
+    out.field_u32("kind", otlp_kind(span.details.kind));
+    out.begin_field_array("attributes");
+    fields(inout out, span.details.attrs, "");
+    out.end_array();
+    string_u64(inout out, "startTimeUnixNano", span.start);
+    string_u64(inout out, "endTimeUnixNano", span.end);
+    var message: Option[SmallStr[128]] = None;
+    out.begin_field_array("events");
+    for i in 0usize..2usize {
+        if let Some(event) = span.details.events[i] {
+            out.begin_object();
+            out.field_str("name", event.name.as_slice());
+            string_u64(inout out, "timeUnixNano", event.time);
+            out.begin_field_array("attributes");
+            fields(inout out, event.attrs, "");
+            out.end_array();
+            out.end_object();
+            if span.status == SpanStatus.Error && slice_eq(event.name.as_slice(), "exception") {
+                for j in 0usize..4usize {
+                    if let Some(field) = event.attrs.at(j) {
+                        if slice_eq(field.key.as_slice(), "exception.message") {
+                            if let Value.Text(text) = field.value { message = Some(text); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.end_array();
+    out.begin_field_array("links");
+    for i in 0usize..2usize {
+        if let Some(link) = span.details.links[i] {
+            out.begin_object();
+            correlation(inout out, link.id);
+            out.begin_field_array("attributes");
+            fields(inout out, link.attrs, "");
+            out.end_array();
+            out.end_object();
+        }
+    }
+    out.end_array();
+    out.field_u32("droppedAttributesCount", span.details.dropped_attributes);
+    out.field_u32("droppedLinksCount", span.details.dropped_links);
+    out.field_u32("droppedEventsCount", span.details.dropped_events);
+    out.begin_field_object("status");
+    if let Some(text) = message { out.field_str("message", text.as_slice()); }
+    out.field_u32("code", if span.status == SpanStatus.Ok { 1u32 } else { 2u32 });
+    out.end_object();
+    out.end_object();
+}
+
+fn write_log(inout out: JsonWriter, record: Log) can(Alloc) {
+    out.begin_object();
+    string_u64(inout out, "timeUnixNano", record.time);
+    string_u64(inout out, "observedTimeUnixNano", record.time);
+    out.field_str("severityText", record.level.label());
+    out.field_u32("severityNumber", otlp_level(record.level));
+    out.begin_field_object("body");
+    out.field_str("stringValue", record.message.as_slice());
+    out.end_object();
+    if let Some(id) = record.span { correlation(inout out, id); }
+    out.begin_field_array("attributes");
+    attribute(inout out, "target", record.target.as_slice());
+    fields(inout out, record.attrs, "target");
+    out.end_array();
+    out.end_object();
+}
+
+fn start_metric(inout out: JsonWriter, point: Series) can(Alloc) {
+    out.begin_object();
+    out.field_str("name", point.metric.name.as_slice());
+    let unit = point.metric.unit();
+    if !unit.is_empty() { out.field_str("unit", unit.as_slice()); }
+    if point.metric.description.len() > 0 { out.field_str("description", point.metric.description.as_slice()); }
+    match point.metric.instrument {
+        Instrument.Counter(monotonic) => {
+            out.begin_field_object("sum");
+            out.field_bool("isMonotonic", monotonic);
+            out.field_u32("aggregationTemporality", 2u32);
+        }
+        Instrument.Frequency => {
+            out.begin_field_object("sum");
+            out.field_bool("isMonotonic", true);
+            out.field_u32("aggregationTemporality", 2u32);
+        }
+        Instrument.Gauge => out.begin_field_object("gauge"),
+        Instrument.Histogram(_) | Instrument.Timer(_) => {
+            out.begin_field_object("histogram");
+            out.field_u32("aggregationTemporality", 2u32);
+        }
+        Instrument.Summary(_) => out.begin_field_object("summary"),
+    }
+    out.begin_field_array("dataPoints");
+}
+
+fn write_point(inout out: JsonWriter, stamp: u64, point: Series) can(Alloc) {
+    let now = max(point.time, stamp);
+    if point.metric.instrument == Instrument.Frequency {
+        for i in 0usize..8usize {
+            let item = point.occurrences[i] ?? break;
+            out.begin_object();
+            out.begin_field_array("attributes");
+            fields(inout out, point.metric.attrs, "key");
+            attribute(inout out, "key", item.word.as_slice());
+            out.end_array();
+            string_u64(inout out, "startTimeUnixNano", point.start);
+            string_u64(inout out, "timeUnixNano", now);
+            string_u64(inout out, "asInt", item.count);
+            out.end_object();
+        }
+        return;
+    }
+    out.begin_object();
+    out.begin_field_array("attributes");
+    fields(inout out, point.metric.attrs, "");
+    out.end_array();
+    if point.metric.instrument != Instrument.Gauge { string_u64(inout out, "startTimeUnixNano", point.start); }
+    string_u64(inout out, "timeUnixNano", now);
+    match point.metric.instrument {
+        Instrument.Histogram(_) | Instrument.Timer(_) => {
+            let bounds = match point.metric.instrument { Instrument.Histogram(b) => b, Instrument.Timer(b) => b, _ => return };
+            string_u64(inout out, "count", point.count);
+            out.field_f64("sum", point.sum);
+            if point.count > 0 {
+                out.field_f64("min", point.low);
+                out.field_f64("max", point.high);
+            }
+            out.begin_field_array("bucketCounts");
+            for i in 0usize..(bounds.len + 1) {
+                let count = decimal(point.buckets[i]);
+                out.elem_str(count.bytes[..count.len]);
+            }
+            out.end_array();
+            out.begin_field_array("explicitBounds");
+            for i in 0usize..bounds.len { out.elem_f64(bounds.values[i]); }
+            out.end_array();
+        }
+        Instrument.Summary(_) => {
+            string_u64(inout out, "count", point.count);
+            out.field_f64("sum", point.sum);
+            out.begin_field_array("quantileValues");
+            let quantiles = point.quantiles(now / 1000000u64);
+            for i in 0usize..34usize {
+                let q = quantiles[i] ?? break;
+                let v = q.value ?? continue;
+                out.begin_object();
+                out.field_f64("quantile", q.fraction);
+                out.field_f64("value", v);
+                out.end_object();
+            }
+            out.end_array();
+        }
+        Instrument.Gauge | Instrument.Counter(_) => {
+            var value = FixedWriter::[20].new();
+            let _ = fmt_into(inout value, "{}", point.value);
+            out.field_str("asInt", value.bytes[..value.len]);
+        }
+        Instrument.Frequency => {}
+    }
+    out.end_object();
+}
+
+impl Signal {
+    pub fn path(self) -> Slice[u8] {
+        return match self { Signal.Traces => "/v1/traces", Signal.Logs => "/v1/logs", Signal.Metrics => "/v1/metrics" };
+    }
+
+    fn envelope(self, resource: Resource) -> JsonWriter can(Alloc) {
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.begin_field_array(match self {
+            Signal.Traces => "resourceSpans", Signal.Logs => "resourceLogs", Signal.Metrics => "resourceMetrics",
+        });
+        out.begin_object();
+        out.field_raw("resource",resource.json());
+        out.begin_field_array(match self {
+            Signal.Traces => "scopeSpans", Signal.Logs => "scopeLogs", Signal.Metrics => "scopeMetrics",
+        });
+        out.begin_object();
+        out.begin_field_object("scope");
+        out.field_str("name", "derpl");
+        out.end_object();
+        out.begin_field_array(match self {
+            Signal.Traces => "spans", Signal.Logs => "logRecords", Signal.Metrics => "metrics",
+        });
+        return move out;
+    }
+
+    fn check(self, body: Slice[u8]) -> Result[(), ExportError] can(Alloc) {
+        let invalid = ExportError.InvalidResponse(self);
+        let doc = try JsonDoc.parse(body) else |e| return Err(if e == JsonErr.OutOfMemory { ExportError.Allocation } else { invalid });
+        defer (move doc).dispose();
+        ensure(doc.kind(doc.root()) == JSON_OBJECT, invalid);
+        let partial = doc.obj_get(doc.root(), "partialSuccess") ?? return Ok(());
+        ensure(doc.kind(partial) == JSON_OBJECT, invalid);
+        let key = match self {
+            Signal.Traces => "rejectedSpans", Signal.Logs => "rejectedLogRecords", Signal.Metrics => "rejectedDataPoints",
+        };
+        var count = 0u64;
+        if let Some(_) = doc.obj_get(partial, key) {
+            count = if let Some(s) = doc.obj_get_str(partial, key) {
+                parse_u64(s) ?? return Err(invalid)
+            } else {
+                doc.obj_get_u64(partial, key) ?? return Err(invalid)
+            };
+            ensure(count <= i64.MAX as u64, invalid);
+        }
+        if count > 0u64 || doc.obj_get_str_slice(partial, "errorMessage").len() > 0usize {
+            return Err(ExportError.Partial(self, count));
+        }
+        return Ok(());
+    }
+
+    fn attempt(self, pool: HttpPool, config: Collector, stop: Cancellation, body: Slice[u8], gzip: bool, inout delay: u64)
+        -> Result[(), ExportError] can(Alloc, Block, Ffi) {
+        let target = config.targets.get(self) ?? return Err(ExportError.InvalidConfig);
+        let timeout = target.timeout_ms ?? config.timeout_ms;
+        let encoding = [Header { name: "Content-Encoding",value: "gzip" }];
+        let req = Request { method: "POST", url: target.url(), body: body,
+            media: match config.encoding { Encoding.Json => "application/json", Encoding.Protobuf => "application/x-protobuf" },
+            timeout_ms: timeout, header_block: target.headers(),
+            extra_headers: if gzip { Some(encoding[..]) } else { None }, ..default };
+        var cause = HttpFailure.new();
+        let response = try pool.collect(req, stop, inout cause, timeout, 65536usize)
+            else |e| return Err(ExportError.Transport(self, e));
+        defer (move response).dispose();
+        if response.status == 429u16 || response.status == 503u16 {
+            if let Some(value) = response.header("Retry-After") {
+                if let Some(seconds) = parse_u64(value) {
+                    delay = min(config.policy().max_delay_ms, checked_mul(seconds, 1000u64) ?? u64.MAX);
+                }
+            }
+        }
+        ensure(response.status == 200u16, ExportError.Status(self, response.status));
+        return self.acknowledgement(config.encoding,response.body.as_slice());
+    }
+
+    fn send(self, pool: HttpPool, config: Collector, stop: Cancellation, body: Slice[u8], gzip: bool)
+        -> Result[(), ExportError] can(Alloc, Block, Ffi) {
+        var attempts = 0u32;
+        var backoff = min(config.policy().initial_delay_ms, config.policy().max_delay_ms);
+        var selector = Selector::[1].new();
+        loop {
+            attempts += 1u32;
+            var delay = backoff;
+            let failure = match self.attempt(pool, config, stop, body, gzip, inout delay) {
+                Ok(_) => return Ok(()), Err(e) => e,
+            };
+            if attempts >= config.policy().max_attempts || !failure.retryable() { return Err(failure); }
+            let deadline = try deadline_after_ms(delay) else |e| return Err(ExportError.System(e));
+            let wake = try selector.wait([], Some(deadline), stop) else |e| return Err(ExportError.System(e));
+            if wake == Selection.Cancelled { return Err(ExportError.Transport(self, HttpClientErr.Cancelled)); }
+            backoff = min(config.policy().max_delay_ms, checked_mul(backoff, config.policy().factor as u64) ?? u64.MAX);
+        }
+    }
+}
+
+impl ExportError {
+    fn retryable(self) -> bool {
+        return match self {
+            ExportError.Status(_, status) => is_retryable_status(status),
+            ExportError.Transport(_, error) => is_retryable_error(error),
+            _ => false,
+        };
+    }
+
+    // The collector may already have accepted some data. In particular OTLP
+    // explicitly forbids retrying partial success.
+    fn consume(self) -> bool {
+        return match self {
+            ExportError.Status(_, status) => !is_retryable_status(status),
+            ExportError.Partial(_, _) | ExportError.InvalidResponse(_) => true,
+            _ => false,
+        };
+    }
+}
+
+impl[const N: usize] Batch[N] {
+    fn count(self, signal: Signal) -> usize {
+        match signal {
+            Signal.Traces => return self.traces.len(),
+            Signal.Logs => return self.logs.len(),
+            Signal.Metrics => {
+                var count = 0usize;
+                for i in 0usize..N {
+                    if let Some(point) = self.metrics[i] { if point.dirty { count += 1usize; } }
+                }
+                return count;
+            }
+        }
+    }
+
+    fn encode(inout self, signal: Signal, resource: Resource, now: u64) -> Result[StrBuf, ExportError] can(Alloc) {
+        var out = signal.envelope(resource);
+        match signal {
+            Signal.Traces => { while let Some(span) = self.traces.pop() { write_span(inout out, span); } }
+            Signal.Logs => { while let Some(record) = self.logs.pop() { write_log(inout out, record); } }
+            Signal.Metrics => {
+                for i in 0usize..N {
+                    let point = self.metrics[i] ?? continue;
+                    if !point.dirty { continue; }
+                    start_metric(inout out, point);
+                    write_point(inout out, now, point);
+                    for j in (i + 1usize)..N {
+                        let other = self.metrics[j] ?? continue;
+                        if other.dirty && slice_eq(point.metric.name.as_slice(), other.metric.name.as_slice()) {
+                            write_point(inout out, now, other);
+                            var sent = other;
+                            sent.dirty = false;
+                            self.metrics[j] = Some(sent);
+                        }
+                    }
+                    out.end_array();
+                    out.end_object();
+                    out.end_object();
+                }
+            }
+        }
+        out.end_array();
+        out.end_object();
+        out.end_array();
+        out.end_object();
+        out.end_array();
+        out.end_object();
+        let body = try (move out).finish() else |e| return Err(ExportError.Allocation);
+        return Ok(move body);
+    }
+
+    fn acknowledge(inout self, signal: Signal, count: usize, snapshot: Batch[N]) {
+        match signal {
+            Signal.Traces => { for i in 0usize..count { let _ = self.traces.pop(); } }
+            Signal.Logs => { for i in 0usize..count { let _ = self.logs.pop(); } }
+            Signal.Metrics => {
+                for i in 0usize..N {
+                    if let Some(point) = snapshot.metrics[i] {
+                        if let Some(current) = self.metrics[i] {
+                            if point.revision == current.revision {
+                                var clean = current;
+                                clean.dirty = false;
+                                self.metrics[i] = Some(clean);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl[const N: usize] Exporter[N] {
+    pub fn flush(self, pool: HttpPool, config: Collector, stop: Cancellation) -> Result[(), ExportError] can(Alloc, Block, Ffi) {
+        return self.deliver(pool, config, stop, false);
+    }
+
+    fn deliver(self, pool: HttpPool, config: Collector, stop: Cancellation, all: bool)
+        -> Result[(), ExportError] can(Alloc, Block, Ffi) {
+        try config.validate();
+        var error: Option[ExportError] = None;
+        var snapshot = self.state.with::[Option[Batch[N]]](|inout s| {
+            if s.flushing { return None; }
+            s.flushing = true;
+            return Some(s.pending);
+        }) ?? return Err(ExportError.Busy);
+        defer self.state.with::[()](|inout s| { s.flushing = false; });
+        for i in 0usize..N {
+            var point = snapshot.metrics[i] ?? continue;
+            if let Some(read) = point.read {
+                point.value = read();
+                point.dirty = true;
+                snapshot.metrics[i] = Some(point);
+            }
+        }
+        for signal in [Signal.Traces, Signal.Logs, Signal.Metrics] {
+            let count = snapshot.count(signal);
+            if count == 0usize { continue; }
+            let target = config.targets.get(signal) ?? {
+                self.state.with::[()](|inout s| { s.pending.acknowledge(signal,count,snapshot); });
+                continue
+            };
+            let now = try unix_ns() else |e| return Err(ExportError.System(e));
+            let body = try match config.encoding {
+                Encoding.Json => snapshot.encode(signal,self.resource,now),
+                Encoding.Protobuf => snapshot.protobuf(signal,self.resource,now),
+            };
+            defer (move body).dispose();
+            let result = if target.gzip && body.len() >= 1024usize && find_header(target.headers(),"content-encoding") == None {
+                let zipped = try gzip_compress(body.as_slice(),6i32) else |e| return Err(ExportError.Allocation);
+                defer (move zipped).dispose();
+                signal.send(pool,config,stop,zipped.as_slice(),true)
+            } else { signal.send(pool,config,stop,body.as_slice(),false) };
+            if let Err(e) = result {
+                if let ExportError.Transport(_, HttpClientErr.Cancelled) = e { return Err(e); }
+                if error == None || !e.retryable() { error = Some(e); }
+                if !e.consume() {
+                    if !all { return Err(e); }
+                    continue;
+                }
+            }
+            self.state.with::[()](|inout s| { s.pending.acknowledge(signal, count, snapshot); });
+            if !all { try result; }
+        }
+        if let Some(e) = error { return Err(e); }
+        return Ok(());
+    }
+}
+
+impl Collector {
+    fn policy(self) -> RetryPolicy {
+        return self.retry ?? RetryPolicy { max_attempts: 4u32, initial_delay_ms: 1000u64, factor: 1u32, ..default };
+    }
+
+    fn validate(self) -> Result[(), ExportError] {
+        ensure(self.timeout_ms > 0u64 && self.policy().max_attempts > 0u32,ExportError.InvalidConfig);
+        for signal in [Signal.Traces,Signal.Logs,Signal.Metrics] {
+            if let Some(target) = self.targets.get(signal) {
+                ensure(target.timeout_ms != Some(0u64),ExportError.InvalidConfig);
+            }
+        }
+        return Ok(());
+    }
+}
+
+impl[const N: usize] Exporter[N] {
+    fn periodic(self, pool: HttpPool, config: Collector, interval_ms: u64, done: Cancellation, abort: Cancellation)
+        -> Result[(), ExportError] can(Alloc, Block, Ffi) {
+        var selector = Selector::[1].new();
+        var error: Option[ExportError] = None;
+        loop {
+            let at = try deadline_after_ms(interval_ms) else |e| return Err(ExportError.System(e));
+            let wake = try selector.wait([], Some(at), done) else |e| return Err(ExportError.System(e));
+            // An orderly close wakes the timer and preserves an in-flight
+            // request. Only expiry of the shutdown budget interrupts I/O.
+            if let Err(e) = self.deliver(pool, config, abort, true) {
+                if let ExportError.Transport(signal, HttpClientErr.Cancelled) = e {
+                    return Err(ExportError.Transport(signal, HttpClientErr.Timeout));
+                }
+                if (!e.retryable() || wake == Selection.Cancelled) && error == None { error = Some(e); }
+            }
+            if wake == Selection.Cancelled { break; }
+        }
+        if let Some(e) = error { return Err(e); }
+        return Ok(());
+    }
+
+    // The body's typed failure and the export error are independent.
+    pub fn run[T, B, cap E](self, pool: HttpPool, config: Collector, interval_ms: u64, shutdown_ms: u64,
+        body: inout scoped fn() -> Result[T, B] can(E))
+        -> Result[T, ScopeError[T, ExportError, B, ExportError]] can(Alloc, Block, Ffi, Panic, E) {
+        try config.validate() else |e| return Err(ScopeError::[T, ExportError, B, ExportError].Acquire(e));
+        if interval_ms == 0u64 || shutdown_ms == 0u64 {
+            return Err(ScopeError::[T, ExportError, B, ExportError].Acquire(ExportError.InvalidConfig));
+        }
+        let _ = try deadline_after_ms(interval_ms) else |e| return Err(ScopeError::[T, ExportError, B, ExportError].Acquire(ExportError.InvalidConfig));
+        let _ = try deadline_after_ms(shutdown_ms) else |e| return Err(ScopeError::[T, ExportError, B, ExportError].Acquire(ExportError.InvalidConfig));
+        let done = try CancelToken.new() else |e| return Err(ScopeError::[T, ExportError, B, ExportError].Acquire(ExportError.System(e)));
+        defer { let _ = (move done).close(); }
+        let finished = try CancelToken.new() else |e| return Err(ScopeError::[T, ExportError, B, ExportError].Acquire(ExportError.System(e)));
+        defer { let _ = (move finished).close(); }
+        let abort = try CancelToken.new() else |e| return Err(ScopeError::[T, ExportError, B, ExportError].Acquire(ExportError.System(e)));
+        defer { let _ = (move abort).close(); }
+        let errors = SpinMutex::[Option[ExportError]].new(None);
+        var outcome: Option[Result[T, B]] = None;
+        let joined = scoped(|| {
+            defer { let _ = finished.cancel(); }
+            if let Err(e) = self.periodic(pool, config, interval_ms, done.watch(), abort.watch()) {
+                errors.with::[()](|inout slot| { slot = Some(e); });
+            }
+        }, || {
+            outcome = Some(body());
+            defer { let _ = abort.cancel(); }
+            try done.cancel();
+            let at = try deadline_after_ms(shutdown_ms);
+            var selector = Selector::[1].new();
+            let _ = try selector.wait([], Some(at), finished.watch());
+            return Ok(());
+        });
+        let result = outcome ?? return Err(ScopeError::[T, ExportError, B, ExportError].Acquire(
+            ExportError.System(match joined { Err(e) => e, Ok(_) => panic("missing exporter body") })));
+        var closed: Result[(), ExportError] = Ok(());
+        if let Some(e) = (move errors).into_inner() { closed = Err(e); }
+        if let Err(e) = joined { closed = Err(ExportError.System(e)); }
+        return match result {
+            Ok(v) => match closed { Ok(_) => Ok(v), Err(e) => Err(ScopeError::[T, ExportError, B, ExportError].Release(v, e)) },
+            Err(b) => match closed { Ok(_) => Err(ScopeError::[T, ExportError, B, ExportError].Body(b)),
+                Err(e) => Err(ScopeError::[T, ExportError, B, ExportError].Both(b, e)) },
+        };
+    }
+}
+
+// Metric.dump uses JS string order and UTF-16 column widths. UTF-8 is
+// order-preserving except that surrogate pairs sort before U+E000..FFFF.
+fn metric_units(s: Slice[u8]) -> usize {
+    var n = 0usize;
+    for b in s {
+        if b < 128u8 || b >= 192u8 { n += 1; }
+        if b >= 240u8 { n += 1; }
+    }
+    return n;
+}
+fn metric_before(a: Slice[u8], b: Slice[u8]) -> bool {
+    for i in 0usize..min(a.len(), b.len()) {
+        if a[i] == b[i] { continue; }
+        let x = if a[i] == 238u8 || a[i] == 239u8 { a[i] + 8u8 } else { a[i] };
+        let y = if b[i] == 238u8 || b[i] == 239u8 { b[i] + 8u8 } else { b[i] };
+        return x < y;
+    }
+    return a.len() < b.len();
+}
+
+fn metric_kind(inst: Instrument) -> Slice[u8] {
+    return match inst {
+        Instrument.Frequency => "Frequency", Instrument.Counter(_) => "Counter",
+        Instrument.Gauge => "Gauge", Instrument.Summary(_) => "Summary",
+        Instrument.Timer(_) | Instrument.Histogram(_) => "Histogram",
+    };
+}
+
+fn metric_column(inout out: StrBuf, text: Slice[u8], width: usize) can(Alloc) {
+    out.append(text);
+    var n = metric_units(text);
+    while n < width { out.write_byte(' '); n += 1; }
+}
+
+fn metric_number(inout out: StrBuf, value: f64) can(Alloc) {
+    if value >= -9007199254740991.0 && value <= 9007199254740991.0 && (value as i64) as f64 == value {
+        out.write_i64(value as i64);
+    } else { out.write_f64(value); }
+}
+
+fn metric_labels(inout out: StrBuf, attrs: Attributes) can(Alloc) {
+    out.append("attributes=[");
+    var used = [false;4];
+    for i in 0usize..4usize {
+        var index = 4usize;
+        var name = SmallStr::[64].new();
+        for j in 0usize..4usize {
+            if used[j] { continue; }
+            let field = attrs.at(j) ?? break;
+            if index == 4usize || metric_before(field.key.as_slice(), name.as_slice()) {
+                name = field.key;
+                index = j;
+            }
+        }
+        let next = attrs.at(index) ?? break;
+        used[index] = true;
+        if i > 0 { out.append(", "); }
+        out.append(next.key.as_slice());
+        out.append(": ");
+        match next.value {
+            Value.Text(s) => out.append(s.as_slice()),
+            Value.Bool(b) => out.write_bool(b),
+            Value.Double(v) => metric_number(inout out,v),
+            Value.Int(n) => out.write_i64(n),
+            Value.Texts(list) => {
+                var first = true;
+                list.for_each(|s| {
+                    if !first { out.write_byte(','); }
+                    first = false;
+                    out.append(s);
+                });
+            }
+        }
+    }
+    out.write_byte(']');
+}
+
+impl Series {
+    fn distribution(self, inout out: StrBuf) can(Alloc) {
+        out.append("], count: [");
+        out.write_u64(self.count);
+        out.append("], min: [");
+        if self.count == 0 { out.append("1.7976931348623157e+308"); }
+        else { metric_number(inout out,self.low); }
+        out.append("], max: [");
+        if self.count == 0 { out.append("-1.7976931348623157e+308"); }
+        else { metric_number(inout out,self.high); }
+        out.append("], sum: [");
+        metric_number(inout out,self.sum);
+        out.write_byte(']');
+    }
+
+    fn render(self, inout out: StrBuf, now_ms: u64) can(Alloc) {
+        out.append("state=[");
+        match self.metric.instrument {
+            Instrument.Counter(_) | Instrument.Gauge => {
+                out.append(if self.metric.instrument == Instrument.Gauge { "value: [" } else { "count: [" });
+                out.write_i64(self.value);
+                out.write_byte(']');
+            }
+            Instrument.Frequency => {
+                out.append("occurrences: ");
+                for i in 0usize..8usize {
+                    let term = self.occurrences[i] ?? break;
+                    if i != 0 { out.append(", "); }
+                    out.write_byte('(');
+                    out.append(term.word.as_slice());
+                    out.append(" -> ");
+                    out.write_u64(term.count);
+                    out.write_byte(')');
+                }
+            }
+            Instrument.Summary(_) => {
+                out.append("quantiles: [");
+                var first = true;
+                for entry in self.quantiles(now_ms) {
+                    let q = entry ?? break;
+                    if !first { out.append(", "); }
+                    first = false;
+                    out.write_byte('(');
+                    metric_number(inout out,q.fraction);
+                    out.append(" -> ");
+                    metric_number(inout out,q.value ?? 0.0);
+                    out.write_byte(')');
+                }
+                self.distribution(inout out);
+            }
+            Instrument.Histogram(_) | Instrument.Timer(_) => {
+                let bounds = match self.metric.instrument { Instrument.Histogram(b) => b, Instrument.Timer(b) => b, _ => return };
+                out.append("buckets: [");
+                var cumulative = 0u64;
+                for i in 0usize..bounds.len {
+                    if i != 0 { out.append(", "); }
+                    cumulative += self.buckets[i];
+                    out.write_byte('(');
+                    metric_number(inout out,bounds.values[i]);
+                    out.append(" -> ");
+                    out.write_u64(cumulative);
+                    out.write_byte(')');
+                }
+                self.distribution(inout out);
+            }
+        }
+        out.write_byte(']');
+    }
+}
+
+impl[const N: usize] Exporter[N] {
+    /// Seed zero counts without disturbing existing values. A rejected
+    /// batch never consumes a slot or installs a prefix of the words.
+    pub fn preregister(self, metric: Metric, words: Slice[SmallStr[64]]) -> bool can(Ffi) {
+        if metric.instrument != Instrument.Frequency { return false; }
+        let stamp = match unix_ns() { Ok(t) => t, Err(_) => return false };
+        return self.state.with::[bool](|inout s| {
+            let slot = s.locate(metric) ?? return false;
+            var point = s.pending.metrics[slot] ?? Series.new(metric,stamp);
+            for word in words {
+                if !is_valid_utf8(word.as_slice()) { return false; }
+                if point.frequency(word.as_slice()) != None { continue; }
+                var found = false;
+                for i in 0usize..8usize {
+                    if point.occurrences[i] == None {
+                        point.occurrences[i] = Some(Occurrence { word, count: 0 });
+                        found = true;
+                        break;
+                    }
+                }
+                if !found { return false; }
+            }
+            s.assign(slot,point);
+            return true;
+        });
+    }
+
+    /// Sort indices, never the large series. Read registered hooks once
+    /// outside the lock and use a common timestamp for every quantile.
+    pub fn dump(self) -> Result[StrBuf,ExportError] can(Alloc,Ffi) {
+        let now = try unix_ns() else |e| return Err(ExportError.System(e));
+        let points = self.snapshot();
+        var order = [0usize;N];
+        var n = 0usize;
+        var names = 2usize;
+        var descriptions = 2usize;
+        var kinds = 2usize;
+        var labels = 2usize;
+        var scratch = StrBuf.new();
+        defer (move scratch).dispose();
+        for i in 0usize..N {
+            let p = points[i] ?? continue;
+            let m = p.metric;
+            names = max(names,metric_units(m.name.as_slice()) + 2usize);
+            descriptions = max(descriptions,metric_units(m.description.as_slice()) + 2usize);
+            kinds = max(kinds,metric_units(metric_kind(m.instrument)) + 2usize);
+            if m.attrs.at(0usize) != None {
+                scratch.clear();
+                metric_labels(inout scratch,m.attrs);
+                if scratch.failed() { return Err(ExportError.Allocation); }
+                labels = max(labels,metric_units(scratch.as_slice()) + 2usize);
+            }
+            var j = n;
+            while j > 0usize {
+                let prior = points[order[j-1usize]] ?? break;
+                if !metric_before(m.name.as_slice(),prior.metric.name.as_slice()) { break; }
+                order[j] = order[j-1usize];
+                j -= 1;
+            }
+            order[j] = i;
+            n += 1;
+        }
+        var out = StrBuf.new();
+        for i in 0usize..n {
+            let point = points[order[i]] ?? continue;
+            let m = point.metric;
+            if i != 0 { out.write_byte(10u8); }
+            out.append("name=");
+            metric_column(inout out,m.name.as_slice(),names);
+            out.append("description=");
+            metric_column(inout out,m.description.as_slice(),descriptions);
+            out.append("type=");
+            metric_column(inout out,metric_kind(m.instrument),kinds);
+            scratch.clear();
+            metric_labels(inout scratch,m.attrs);
+            if scratch.failed() { (move out).dispose(); return Err(ExportError.Allocation); }
+            metric_column(inout out,scratch.as_slice(),labels);
+            point.render(inout out, now / 1000000u64);
+        }
+        if out.failed() { (move out).dispose(); return Err(ExportError.Allocation); }
+        return Ok(move out);
+    }
+}
+
+import std.alloc.map.{StrMap};
+
+/// Text exposition from the same recording state used by the OTLP exporter.
+/// The mapper writes an unsanitized metric name and runs outside registry locks.
+@view
+pub struct Prometheus {
+    pub prefix: Option[Slice[u8]] = None,
+    pub metric_name_mapper: Option[fn(Slice[u8],inout StrBuf) can(Alloc)] = None,
+}
+
+fn prometheus_name(inout out: StrBuf,name: Slice[u8],label: bool) can(Alloc) {
+    var underscore = false;
+    var start = true;
+    for b in name {
+        let digit = b >= '0' && b <= '9';
+        let colon = !label && b == ':';
+        if start && (digit || colon) { out.write_byte('_'); }
+        start = false;
+        if digit || colon || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            if underscore { out.write_byte('_'); }
+            underscore = false;
+            out.write_byte(b);
+        } else { underscore = true; }
+    }
+    if label && underscore { out.write_byte('_'); }
+}
+
+fn prometheus_text(inout out: StrBuf,value: Slice[u8],label: bool) can(Alloc) {
+    var begin = 0usize;
+    for i in 0usize..value.len() {
+        let b = value[i];
+        if b != '\\' && b != '\n' && (!label || b != '"') { continue; }
+        out.append(value[begin..i]);
+        out.write_byte('\\');
+        out.write_byte(if b == '\n' { 'n' } else { b });
+        begin = i+1usize;
+    }
+    out.append(value[begin..]);
+}
+
+fn prometheus_attrs(inout out: StrBuf,attrs: Attributes) can(Alloc) {
+    for i in 0usize..4usize {
+        let field = attrs.at(i) ?? break;
+        let key = field.key.as_slice();
+        if slice_eq(key,"unit") || slice_eq(key,"time_unit") { continue; }
+        if !out.is_empty() { out.write_byte(','); }
+        prometheus_name(inout out,key,true);
+        out.append("=\"");
+        match field.value {
+            Value.Text(s) => prometheus_text(inout out,s.as_slice(),true),
+            Value.Bool(b) => out.write_bool(b),
+            Value.Double(v) => metric_number(inout out,v),
+            Value.Int(n) => out.write_i64(n),
+            Value.Texts(list) => {
+                var first = true;
+                list.for_each(|s| {
+                    if !first { out.write_byte(','); }
+                    first = false;
+                    prometheus_text(inout out,s,true);
+                });
+            }
+        }
+        out.write_byte('"');
+    }
+}
+
+fn prometheus_line(inout out: StrBuf,name: Slice[u8],suffix: Slice[u8],labels: Slice[u8],key: Slice[u8]) can(Alloc) {
+    out.append(name);
+    out.append(suffix);
+    if !labels.is_empty() || !key.is_empty() {
+        out.write_byte('{');
+        out.append(labels);
+        if !key.is_empty() {
+            if !labels.is_empty() { out.write_byte(','); }
+            out.append(key);
+            out.append("=\"");
+            return;
+        }
+        out.write_byte('}');
+    }
+    out.write_byte(' ');
+}
+
+fn prometheus_header(inout out: StrBuf,name: Slice[u8],metric: Metric) can(Alloc) {
+    if !metric.description.as_slice().is_empty() {
+        out.append("# HELP ");
+        out.append(name);
+        out.write_byte(' ');
+        prometheus_text(inout out,metric.description.as_slice(),false);
+        out.write_byte('\n');
+    }
+    out.append("# TYPE ");
+    out.append(name);
+    out.append(match metric.instrument {
+        Instrument.Counter(_) | Instrument.Frequency => " counter\n",
+        Instrument.Gauge => " gauge\n",
+        Instrument.Histogram(_) | Instrument.Timer(_) => " histogram\n",
+        Instrument.Summary(_) => " summary\n",
+    });
+}
+
+impl Series {
+    fn prometheus_samples(self,inout out: StrBuf,name: Slice[u8],labels: Slice[u8],now_ms: u64) can(Alloc) {
+        match self.metric.instrument {
+            Instrument.Counter(_) | Instrument.Gauge => {
+                prometheus_line(inout out,name,"",labels,"");
+                out.write_i64(self.value);
+                out.write_byte('\n');
+                return;
+            }
+            Instrument.Frequency => {
+                for entry in self.occurrences {
+                    let term = entry ?? break;
+                    prometheus_line(inout out,name,"",labels,"key");
+                    prometheus_text(inout out,term.word.as_slice(),true);
+                    out.append("\"} ");
+                    out.write_u64(term.count);
+                    out.write_byte('\n');
+                }
+                return;
+            }
+            Instrument.Summary(_) => {
+                for entry in self.quantiles(now_ms) {
+                    let q = entry ?? break;
+                    let value = q.value ?? continue;
+                    prometheus_line(inout out,name,"",labels,"quantile");
+                    metric_number(inout out,q.fraction);
+                    out.append("\"} ");
+                    metric_number(inout out,value);
+                    out.write_byte('\n');
+                }
+            }
+            Instrument.Histogram(_) | Instrument.Timer(_) => {
+                let bounds = match self.metric.instrument { Instrument.Histogram(b) => b, Instrument.Timer(b) => b, _ => return };
+                var cumulative = 0u64;
+                for i in 0usize..bounds.len {
+                    cumulative += self.buckets[i];
+                    prometheus_line(inout out,name,"_bucket",labels,"le");
+                    metric_number(inout out,bounds.values[i]);
+                    out.append("\"} ");
+                    out.write_u64(cumulative);
+                    out.write_byte('\n');
+                }
+                prometheus_line(inout out,name,"_bucket",labels,"le");
+                out.append("+Inf\"} ");
+                out.write_u64(self.count);
+                out.write_byte('\n');
+            }
+        }
+        prometheus_line(inout out,name,"_sum",labels,"");
+        metric_number(inout out,self.sum);
+        out.write_byte('\n');
+        prometheus_line(inout out,name,"_count",labels,"");
+        out.write_u64(self.count);
+        out.write_byte('\n');
+    }
+}
+
+struct MetricFamily { begin: usize, end: usize, first: usize, last: usize }
+impl Prometheus {
+    /// Group after mapping. Distinct instruments can acquire the same name.
+    /// Keep family and series order without sorting or acquiring the registry again.
+    pub fn format_snapshot[const N: usize](self,points: [Option[Series];N],now_ms: u64)
+        -> Result[StrBuf,ExportError] can(Alloc) {
+        var index = StrMap::[usize].new();
+        defer (move index).dispose();
+        var names = StrBuf.new();
+        defer (move names).dispose();
+        var scratch = StrBuf.new();
+        defer (move scratch).dispose();
+        var families = [MetricFamily { begin: 0usize, end: 0usize, first: 0usize, last: 0usize };N];
+        var next = [N;N];
+        var count = 0usize;
+        for i in 0usize..N {
+            let item = points[i] ?? continue;
+            let begin = names.len();
+            if let Some(mapper) = self.metric_name_mapper {
+                scratch.clear();
+                mapper(item.metric.name.as_slice(),inout scratch);
+                ensure(!scratch.failed(),ExportError.Allocation);
+                prometheus_name(inout names,scratch.as_slice(),false);
+            } else { prometheus_name(inout names,item.metric.name.as_slice(),false); }
+            ensure(!names.failed(),ExportError.Allocation);
+            if let Some(slot) = index.get(names.as_slice()[begin..]) {
+                next[families[slot].last] = i;
+                families[slot].last = i;
+                names.truncate(begin);
+            } else {
+                let _ = try index.insert(names.as_slice()[begin..],count) else |e| return Err(ExportError.Allocation);
+                families[count] = MetricFamily { begin, end: names.len(), first: i, last: i };
+                count += 1usize;
+            }
+        }
+        var name = StrBuf.new();
+        defer (move name).dispose();
+        if let Some(prefix) = self.prefix {
+            if !prefix.is_empty() {
+                prometheus_name(inout name,prefix,false);
+                name.write_byte('_');
+            }
+        }
+        let prefix_size = name.len();
+        var out = StrBuf.new();
+        errdefer (move out).dispose();
+        for i in 0usize..count {
+            let family = families[i];
+            name.truncate(prefix_size);
+            name.append(names.as_slice()[family.begin..family.end]);
+            ensure(!name.failed(),ExportError.Allocation);
+            var position = family.first;
+            while position < N {
+                let point = points[position] ?? return Err(ExportError.InvalidConfig);
+                if position == family.first { prometheus_header(inout out,name.as_slice(),point.metric); }
+                scratch.clear();
+                prometheus_attrs(inout scratch,point.metric.attrs);
+                ensure(!scratch.failed(),ExportError.Allocation);
+                point.prometheus_samples(inout out,name.as_slice(),scratch.as_slice(),now_ms);
+                ensure(!out.failed(),ExportError.Allocation);
+                position = next[position];
+            }
+        }
+        return Ok(move out);
+    }
+
+    pub fn format[const N: usize](self,source: Exporter[N]) -> Result[StrBuf,ExportError] can(Alloc,Ffi) {
+        let now = try unix_ns() else |e| return Err(ExportError.System(e));
+        let points = source.snapshot();
+        return self.format_snapshot::[N](points,now / 1000000u64);
+    }
+}
