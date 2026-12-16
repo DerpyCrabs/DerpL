@@ -1,0 +1,3800 @@
+// Named at-least-once queues. Times are absolute Unix milliseconds in one
+// clock domain. Each claim receives a fresh token, including after rollback.
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.core.storage.{Unstored};
+import std.core.effect.{Clock, Rng};
+import std.core.time.{Instant};
+import std.linux.reactor.{Cancellation, Selector, Selection, WaitError, timeout_ms};
+import std.linux.time.{deadline_after_ms};
+import std.core.retry.{RetryState, Schedule};
+import std.codec.json.{json_emit_value, json_read_value, json_dispose_value};
+import std.codec.json_dom.{JsonDoc, JsonErr, JsonWriteError};
+import sql.{update_journal, column_exists, Database, SqlError, Dialect, exec, find_one, query_each, transaction};
+import postgres.{PgParam};
+
+pub enum JobState { Pending, Running, Completed, Dead }
+pub enum Deduplicate { UntilRemoved, UntilExecuted }
+
+@view
+pub struct OfferOptions {
+    pub id: Option[Slice[u8]] = None,
+    pub delay_ms: Option[i64],
+    pub deduplicate: Deduplicate,
+}
+
+pub linear struct Offered { pub id: StrBuf, pub inserted: bool }
+impl Offered {
+    pub fn dispose(own self) can(Alloc) {
+        let Offered { id, inserted: _ } = move self;
+        (move id).dispose();
+    }
+}
+
+fn current_ms() -> Result[i64, SqlError] can(Clock) {
+    let wall = try Clock.wall_time() else |e| return Err(SqlError.System(e));
+    return Ok(wall.unix_ms() ?? return Err(SqlError.Invalid));
+}
+
+pub fn install_queue() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    return update_journal(|| {
+        let ddl = match Database.dialect() {
+            Dialect.Sqlite => "CREATE TABLE IF NOT EXISTS derp_jobs(seq INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, visible_ms BIGINT NOT NULL, attempts BIGINT NOT NULL DEFAULT 0, max_attempts BIGINT NOT NULL, state INTEGER NOT NULL DEFAULT 0, lease TEXT, last_failure TEXT, failure_kind INTEGER NOT NULL DEFAULT 0, UNIQUE(queue,id))",
+            Dialect.Postgres => "CREATE TABLE IF NOT EXISTS derp_jobs(seq BIGSERIAL PRIMARY KEY, queue TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, visible_ms BIGINT NOT NULL, attempts BIGINT NOT NULL DEFAULT 0, max_attempts BIGINT NOT NULL, state INTEGER NOT NULL DEFAULT 0, lease TEXT, last_failure TEXT, failure_kind INTEGER NOT NULL DEFAULT 0, UNIQUE(queue,id))",
+        };
+        let _ = try exec(ddl, []);
+        if !(try column_exists("derp_jobs", "last_failure")) {
+            let _ = try exec("ALTER TABLE derp_jobs ADD COLUMN last_failure TEXT", []);
+        }
+        if !(try column_exists("derp_jobs", "failure_kind")) {
+            let _ = try exec("ALTER TABLE derp_jobs ADD COLUMN failure_kind INTEGER NOT NULL DEFAULT 0", []);
+        }
+        let _ = try exec("CREATE INDEX IF NOT EXISTS derp_jobs_ready ON derp_jobs(queue,visible_ms,seq) WHERE state IN (0,1)", []);
+        // Reaping a final attempt must not scan every retained idempotency key.
+        let _ = try exec("CREATE INDEX IF NOT EXISTS derp_jobs_exhausted ON derp_jobs(queue,visible_ms) WHERE state=1 AND attempts>=max_attempts", []);
+        let _ = try exec("CREATE INDEX IF NOT EXISTS derp_jobs_retention ON derp_jobs(queue,state,visible_ms) WHERE state IN (2,3)", []);
+        return Ok(());
+    });
+}
+
+// A duplicate key, including one in a terminal state, never replaces the payload.
+pub fn offer[linear T](name: Slice[u8], id: Slice[u8], item: T, visible_ms: i64, max_attempts: i64)
+    -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+    return insert_job::[T](name, id, item, visible_ms, max_attempts, Deduplicate.UntilRemoved);
+}
+
+fn insert_job[linear T](name: Slice[u8], id: Slice[u8], item: T, visible_ms: i64, max_attempts: i64, mode: Deduplicate)
+    -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(name.len() > 0usize && id.len() > 0usize && visible_ms >= 0i64 && max_attempts > 0i64, SqlError.Invalid);
+    let encoded = try encoded_value::[T](item);
+    defer (move encoded).dispose();
+    // A re-opened job gets a fresh sequence behind other equal-time jobs.
+    let command = match mode {
+        Deduplicate.UntilRemoved => "INSERT INTO derp_jobs(queue,id,payload,visible_ms,max_attempts) VALUES($1,$2,$3,$4,$5) ON CONFLICT(queue,id) DO NOTHING",
+        Deduplicate.UntilExecuted => "INSERT INTO derp_jobs(queue,id,payload,visible_ms,max_attempts) VALUES($1,$2,$3,$4,$5) ON CONFLICT(queue,id) DO UPDATE SET seq=excluded.seq,payload=excluded.payload,visible_ms=excluded.visible_ms,max_attempts=excluded.max_attempts,state=0,lease=NULL,attempts=0,last_failure=NULL,failure_kind=0 WHERE derp_jobs.state IN (2,3)",
+    };
+    let count = try exec(command,
+        [PgParam.Text(name), PgParam.Text(id), PgParam.Text(encoded.as_slice()), PgParam.Int64(visible_ms), PgParam.Int64(max_attempts)]);
+    return Ok(count == 1i64);
+}
+
+struct Status { pub state: i32 }
+pub fn status(name: Slice[u8], id: Slice[u8]) -> Result[Option[JobState], SqlError] can(Database, Alloc, Block, Ffi) {
+    let found = try find_one::[Status]("SELECT state FROM derp_jobs WHERE queue=$1 AND id=$2", [PgParam.Text(name), PgParam.Text(id)]);
+    let row = found ?? return Ok(None);
+    return Ok(Some(match row.state {
+        0 => JobState.Pending, 1 => JobState.Running, 2 => JobState.Completed, 3 => JobState.Dead,
+        _ => return Err(SqlError.Invalid),
+    }));
+}
+
+// Removing a completed record also releases its idempotency key.
+pub fn prune_completed(name: Slice[u8], before_ms: i64) -> Result[i64, SqlError] can(Database, Alloc, Block, Ffi) {
+    return exec("DELETE FROM derp_jobs WHERE queue=$1 AND state=2 AND visible_ms<$2", [PgParam.Text(name), PgParam.Int64(before_ms)]);
+}
+
+pub fn requeue_dead(name: Slice[u8], id: Slice[u8], visible_ms: i64, extra_attempts: i64)
+    -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(visible_ms >= 0i64 && extra_attempts > 0i64, SqlError.Invalid);
+    let count = try exec("UPDATE derp_jobs SET visible_ms=$1, max_attempts=attempts+$2, state=0 WHERE queue=$3 AND id=$4 AND state=3 AND attempts<=$5",
+        [PgParam.Int64(visible_ms), PgParam.Int64(extra_attempts), PgParam.Text(name), PgParam.Text(id), PgParam.Int64(i64.MAX - extra_attempts)]);
+    return Ok(count == 1i64);
+}
+
+linear struct Stored {
+    pub seq: i64, pub id: StrBuf, pub attempts: i64, pub max_attempts: i64, pub payload: StrBuf, pub lease: StrBuf,
+}
+
+impl Stored {
+    pub fn dispose(own self) can(Alloc) {
+        let Stored { seq: _, id, attempts: _, max_attempts: _, payload, lease } = move self;
+        (move lease).dispose();
+        (move id).dispose();
+        (move payload).dispose();
+    }
+}
+
+pub linear struct Delivery[linear T] {
+    pub id: StrBuf,
+    pub item: T,
+    pub attempts: i64,
+    last: bool,
+    seq: i64,
+    lease: StrBuf,
+}
+
+/// Handler payloads use the caller's JSON schema. Decode failures and
+/// terminal lease expiry are infrastructure events, never forged domain errors.
+pub enum JobFailure[linear E] { Handler(E), DeadLetter(StrBuf), Expired }
+
+impl[linear E] JobFailure[E] {
+    pub fn is_dead_letter(self) -> bool {
+        return match self { JobFailure.DeadLetter(_) => true, _ => false };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        match move self {
+            JobFailure.Handler(e) => { json_dispose_value::[E](move e); }
+            JobFailure.DeadLetter(text) => { (move text).dispose(); }
+            JobFailure.Expired => {},
+        }
+    }
+}
+
+linear struct FailureRow { pub failure_kind: i32, pub last_failure: StrBuf }
+
+pub fn last_failure[linear E](queue: Slice[u8], id: Slice[u8]) -> Result[Option[JobFailure[E]],SqlError]
+    can(Database,Alloc,Ffi,Block) {
+    let row = (try find_one::[FailureRow]("SELECT failure_kind,last_failure FROM derp_jobs WHERE queue=$1 AND id=$2 AND last_failure IS NOT NULL",
+        [PgParam.Text(queue),PgParam.Text(id)])) ?? return Ok(None);
+    let FailureRow { failure_kind, last_failure: text } = move row;
+    if failure_kind == 2 { return Ok(Some(JobFailure::[E].DeadLetter(move text))); }
+    defer (move text).dispose();
+    if failure_kind == 3 { return Ok(Some(JobFailure::[E].Expired)); }
+    ensure(failure_kind == 1, SqlError.InvalidPayload);
+    let error = try decoded_value::[E](text.as_slice());
+    return Ok(Some(JobFailure::[E].Handler(move error)));
+}
+
+fn settle(seq: i64, lease: Slice[u8], now_ms: i64, state: i64, next_ms: i64, kind: i64, message: Slice[u8])
+    -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+    ensure(now_ms >= 0i64 && next_ms >= now_ms, SqlError.Invalid);
+    let count = if state == 2 {
+        // Successful redelivery preserves the previous diagnostic until removal.
+        try exec("UPDATE derp_jobs SET visible_ms=$1,lease=NULL,state=2 WHERE seq=$2 AND lease=$3 AND state=1 AND visible_ms>$1",
+            [PgParam.Int64(now_ms),PgParam.Int64(seq),PgParam.Text(lease)])
+    } else {
+        try exec("UPDATE derp_jobs SET visible_ms=$1,lease=NULL,state=$2,failure_kind=$3,last_failure=$4 WHERE seq=$5 AND lease=$6 AND state=1 AND visible_ms>$7",
+            [PgParam.Int64(next_ms),PgParam.Int64(state),PgParam.Int64(kind),PgParam.Text(message),
+             PgParam.Int64(seq),PgParam.Text(lease),PgParam.Int64(now_ms)])
+    };
+    ensure(count == 1i64, SqlError.LostLease);
+    return Ok(());
+}
+
+// Both queue retries and breaker openings reconstruct elapsed time from
+// prior decisions. Round up so storage never permits a premature retry.
+fn replay_delay[const N: usize](policy: Schedule[N], index: i64) -> Result[i64, i32] can(Rng) {
+    var driver = RetryState::[N].at(policy, 0u64);
+    var now = 0u64;
+    var delay = 0u64;
+    var i = 0i64;
+    loop {
+        let next = (try driver.next_at(now)) ?? break;
+        delay = next.delay_ns;
+        if i == index { break; }
+        i += 1i64;
+        now = saturating_add(now, delay);
+    }
+    return Ok((delay / 1000000u64) as i64 + if delay % 1000000u64 == 0 { 0i64 } else { 1i64 });
+}
+
+impl[linear T] Delivery[T] {
+    /// Verify the source queue and the current lease identity. Only settlement
+    /// checks the deadline and consumes the lease.
+    pub fn matches(self, queue: Slice[u8]) -> Result[bool, SqlError] can(Database, Alloc, Ffi, Block) {
+        let row = try find_one::[Status]("SELECT state FROM derp_jobs WHERE seq=$1 AND queue=$2 AND id=$3 AND lease=$4 AND state=1",
+            [PgParam.Int64(self.seq), PgParam.Text(queue), PgParam.Text(self.id.as_slice()), PgParam.Text(self.lease.as_slice())]);
+        return Ok(row != None);
+    }
+
+    // Drop local ownership without changing durable state (e.g. shutting down).
+    // The next consumer must wait for expiry, exactly as after a process crash.
+    pub fn abandon(own self) can(Alloc) {
+        let Delivery { id, item, attempts: _, last: _, seq: _, lease } = move self;
+        (move lease).dispose();
+        (move id).dispose();
+        json_dispose_value::[T](move item);
+    }
+
+    pub fn renew(self, now_ms: i64, lease_ms: i64) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        let until = checked_add(now_ms, lease_ms) ?? return Err(SqlError.Invalid);
+        ensure(now_ms >= 0i64 && lease_ms > 0i64, SqlError.Invalid);
+        let count = try exec("UPDATE derp_jobs SET visible_ms=CASE WHEN visible_ms<$1 THEN $1 ELSE visible_ms END WHERE seq=$2 AND lease=$3 AND state=1 AND visible_ms>$4",
+            [PgParam.Int64(until), PgParam.Int64(self.seq), PgParam.Text(self.lease.as_slice()), PgParam.Int64(now_ms)]);
+        ensure(count == 1i64, SqlError.LostLease);
+        return Ok(());
+    }
+
+    /// Cooperative interruption releases a live claim and refunds the attempt.
+    /// A process that disappears instead leaves its attempt charged.
+    pub fn interrupt(own self, now_ms: i64) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        defer (move self).abandon();
+        ensure(now_ms >= 0, SqlError.Invalid);
+        let count = try exec("UPDATE derp_jobs SET visible_ms=$1,state=0,lease=NULL,attempts=attempts-1 WHERE seq=$2 AND lease=$3 AND state=1 AND visible_ms>$1",
+            [PgParam.Int64(now_ms), PgParam.Int64(self.seq), PgParam.Text(self.lease.as_slice())]);
+        ensure(count == 1, SqlError.LostLease);
+        return Ok(());
+    }
+
+    pub fn ack(own self, now_ms: i64) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        defer (move self).abandon();
+        return settle(self.seq, self.lease.as_slice(), now_ms, 2i64, now_ms, 0, "");
+    }
+
+    pub fn retry[linear E](own self, now_ms: i64, delay_ms: i64, error: E) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        defer (move self).abandon();
+        ensure(delay_ms >= 0, SqlError.Invalid);
+        let text = try encoded_value::[E](error);
+        defer (move text).dispose();
+        let next = checked_add(now_ms, if self.last { 0i64 } else { delay_ms }) ?? return Err(SqlError.Invalid);
+        return settle(self.seq, self.lease.as_slice(), now_ms, if self.last { 3i64 } else { 0i64 }, next, 1, text.as_slice());
+    }
+
+    /// Reconstruct the retry cursor from the persistent attempt number.
+    /// A finite schedule repeats its last delay until the job budget runs out.
+    pub fn retry_scheduled[linear E, const N: usize](own self, now_ms: i64, policy: Schedule[N], error: E)
+        -> Result[(), SqlError] can(Database, Alloc, Ffi, Block, Rng) {
+        errdefer (move self).abandon();
+        let delay = if self.last { 0i64 } else {
+            try replay_delay(policy, self.attempts - 1) else |e| return Err(SqlError.System(e))
+        };
+        return (move self).retry::[E](now_ms, delay, error);
+    }
+
+    /// The lease check and transition lock the row before exposing the item
+    /// to the SQL callback. Failure rolls back both writes. The next worker
+    /// can claim again after lease expiry.
+    pub fn ack_with[cap E](own self, now_ms: i64,
+        write: inout scoped fn(Delivery[T]) -> Result[(), SqlError] can(E))
+        -> Result[(), SqlError] can(Database, Alloc, Ffi, Block, E) {
+        defer (move self).abandon();
+        return transaction(|| {
+            try settle(self.seq, self.lease.as_slice(), now_ms, 2, now_ms, 0, "");
+            return write(self);
+        });
+    }
+
+    pub fn dead_letter(own self, now_ms: i64, message: Slice[u8]) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        defer (move self).abandon();
+        return settle(self.seq, self.lease.as_slice(), now_ms, 3i64, now_ms, 2, message);
+    }
+}
+
+fn decode[linear T](input: Slice[u8]) -> Result[T, JsonErr] can(Alloc) {
+    let doc = try JsonDoc.parse(input);
+    defer (move doc).dispose();
+    return json_read_value::[T](doc, doc.root());
+}
+
+fn reserve(name: Slice[u8], now_ms: i64, until: i64, limit: i64, inout batch: LinearVec[Stored])
+    -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+    let cleanup = match Database.dialect() {
+        Dialect.Sqlite => "UPDATE derp_jobs SET state=3,lease=NULL,visible_ms=$2,failure_kind=CASE WHEN last_failure IS NULL THEN 3 ELSE failure_kind END,last_failure=COALESCE(last_failure,'Lock expired after final attempt') WHERE queue=$1 AND state=1 AND visible_ms<=$2 AND attempts>=max_attempts",
+        Dialect.Postgres => "UPDATE derp_jobs SET state=3,lease=NULL,visible_ms=$2,failure_kind=CASE WHEN last_failure IS NULL THEN 3 ELSE failure_kind END,last_failure=COALESCE(last_failure,'Lock expired after final attempt') WHERE seq IN (SELECT seq FROM derp_jobs WHERE queue=$1 AND state=1 AND visible_ms<=$2 AND attempts>=max_attempts FOR UPDATE SKIP LOCKED)",
+    };
+    let _ = try exec(cleanup, [PgParam.Text(name), PgParam.Int64(now_ms)]);
+    let query = match Database.dialect() {
+        Dialect.Sqlite => "UPDATE derp_jobs SET state=1, attempts=attempts+1, lease=hex(randomblob(16)), visible_ms=$1 WHERE seq IN (SELECT seq FROM derp_jobs WHERE queue=$2 AND state IN (0,1) AND visible_ms<=$3 AND attempts<max_attempts ORDER BY visible_ms,seq LIMIT $4) RETURNING seq,id,attempts,max_attempts,payload,lease",
+        Dialect.Postgres => "UPDATE derp_jobs SET state=1, attempts=attempts+1, lease=gen_random_uuid()::text, visible_ms=$1 WHERE seq IN (SELECT seq FROM derp_jobs WHERE queue=$2 AND state IN (0,1) AND visible_ms<=$3 AND attempts<max_attempts ORDER BY visible_ms,seq LIMIT $4 FOR UPDATE SKIP LOCKED) RETURNING seq,id,attempts,max_attempts,payload,lease",
+    };
+    try query_each::[Stored](query, [PgParam.Int64(until), PgParam.Text(name), PgParam.Int64(now_ms), PgParam.Int64(limit)], |own record| {
+        try batch.push_or_dispose(move record) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    });
+    return Ok(());
+}
+
+pub fn claim_batch[linear T](name: Slice[u8], now_ms: i64, lease_ms: i64, limit: i64)
+    -> Result[LinearVec[Delivery[T]], SqlError] can(Database, Alloc, Ffi, Block) {
+    ensure(name.len() > 0usize && now_ms >= 0i64 && lease_ms > 0i64 && limit > 0i64, SqlError.Invalid);
+    let until = checked_add(now_ms, lease_ms) ?? return Err(SqlError.Invalid);
+    var batch = LinearVec::[Stored].new();
+    defer (move batch).dispose();
+    try transaction(|| reserve(name, now_ms, until, limit, inout batch));
+    var deliveries = LinearVec::[Delivery[T]].new();
+    errdefer (move deliveries).into_each(|own d| (move d).abandon());
+    while true {
+        let record = batch.pop() ?? break;
+        let Stored { seq, id, attempts, max_attempts, payload, lease } = move record;
+        defer (move payload).dispose();
+        let item = match decode::[T](payload.as_slice()) {
+            Ok(x) => move x,
+            Err(JsonErr.OutOfMemory) => { (move lease).dispose(); (move id).dispose(); return Err(SqlError.OutOfMemory); }
+            Err(_) => {
+                (move id).dispose();
+                defer (move lease).dispose();
+                try settle(seq, lease.as_slice(), now_ms, 3i64, now_ms, 2, "Invalid queue payload");
+                continue;
+            }
+        };
+        let d = Delivery::[T] { id: move id, item: move item, attempts: attempts, last: attempts >= max_attempts, seq: seq, lease: move lease };
+        if let Err(f) = deliveries.push(move d) {
+            let Unstored { item: failed, reason: _ } = move f;
+            (move failed).abandon();
+            return Err(SqlError.OutOfMemory);
+        }
+    }
+    return Ok(move deliveries);
+}
+
+pub fn claim[linear T](name: Slice[u8], now_ms: i64, lease_ms: i64)
+    -> Result[Option[Delivery[T]], SqlError] can(Database, Alloc, Ffi, Block) {
+    var batch = try claim_batch::[T](name, now_ms, lease_ms, 1i64);
+    defer (move batch).into_each(|own d| (move d).abandon());
+    return Ok(batch.pop());
+}
+
+// An application can bind independent keys for several queues of the same type.
+pub interface PersistedQueue[linear T] {
+    fn publish(self, id: Slice[u8], item: T, visible_ms: i64) -> Result[bool, SqlError] can(Alloc, Ffi, Block);
+    fn take(self, now_ms: i64, lease_ms: i64) -> Result[Option[Delivery[T]], SqlError] can(Alloc, Ffi, Block);
+}
+
+@view
+pub struct NamedQueue[linear T] { pub name: Slice[u8], pub max_attempts: i64 = 10i64 }
+
+impl[linear T] PersistedQueue[T] for NamedQueue[T] {
+    fn publish(self, id: Slice[u8], item: T, visible_ms: i64)
+        -> Result[bool, SqlError] can(Database, Alloc, Ffi, Block) {
+        return offer::[T](self.name, id, item, visible_ms, self.max_attempts);
+    }
+    fn take(self, now_ms: i64, lease_ms: i64)
+        -> Result[Option[Delivery[T]], SqlError] can(Database, Alloc, Ffi, Block) {
+        return claim::[T](self.name, now_ms, lease_ms);
+    }
+}
+
+linear struct Generated { pub id: StrBuf }
+struct Wakeup { pub due: Option[i64] }
+
+pub struct TakeOptions {
+    pub lease_ms: i64 = 30000i64,
+    pub poll_ms: u64 = 100u64,
+    pub deadline: Option[Instant] = None,
+}
+
+pub struct Retention {
+    pub completed_ms: i64 = 2592000000i64,
+    pub failed_ms: Option[i64] = None,
+    pub interval_ms: u64 = 3600000u64,
+    pub batch_size: i64 = 1000i64,
+    pub deadline: Option[Instant] = None,
+}
+
+pub enum TakeError { Storage(SqlError), Wait(WaitError) }
+pub enum ProcessError[E] { Lease(TakeError), Handler(E), Settlement(E, TakeError) }
+
+fn wait_check(deadline: Option[Instant], stop: Cancellation) -> Result[(), TakeError] can(Ffi) {
+    try stop.check() else |e| return Err(TakeError.Wait(e));
+    let left = try timeout_ms(deadline) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+    ensure(left != 0, TakeError.Wait(WaitError.Timeout));
+    return Ok(());
+}
+
+fn next_poll(name: Slice[u8], now: i64, interval: u64) -> Result[Instant,TakeError] can(Database,Alloc,Block,Ffi) {
+    let row = try find_one::[Wakeup]("SELECT min(visible_ms) AS due FROM derp_jobs WHERE queue=$1 AND state IN (0,1)",
+        [PgParam.Text(name)]) else |e| return Err(TakeError.Storage(e));
+    var delay = interval;
+    if let Some(info) = row {
+        if let Some(due) = info.due {
+            // Another PostgreSQL consumer may still hold the earliest row.
+            delay = min(delay, if due <= now { 1u64 } else { (due - now) as u64 });
+        }
+    }
+    return Ok(try deadline_after_ms(delay) else |e| return Err(TakeError.Wait(WaitError.System(e))));
+}
+
+impl[linear T] NamedQueue[T] {
+    /// Insert the idempotency key before the business write. A duplicate
+    /// returns false without running write. Both writes use the bound client.
+    pub fn outbox[cap E](self, id: Slice[u8], item: T, visible_ms: i64,
+        write: inout scoped fn() -> Result[(), SqlError] can(E))
+        -> Result[bool, SqlError] can(Database, Alloc, Ffi, Block, E) {
+        var inserted = false;
+        try transaction(|| {
+            inserted = try offer::[T](self.name, id, item, visible_ms, self.max_attempts);
+            if inserted { try write(); }
+            return Ok(());
+        });
+        return Ok(inserted);
+    }
+
+    /// A relative delay uses the bound wall clock. None means no delivery and
+    /// leaves the idempotency key free. The payload is borrowed.
+    pub fn enqueue(self, item: T, options: OfferOptions) -> Result[Offered, SqlError] can(Database, Clock, Alloc, Ffi, Block) {
+        ensure(self.name.len() > 0 && self.max_attempts > 0, SqlError.Invalid);
+        let id = match options.id {
+            Some(key) => {
+                ensure(key.len() > 0, SqlError.Invalid);
+                try StrBuf.from_slice(key) else |e| return Err(SqlError.OutOfMemory)
+            }
+            None => {
+                let query = match Database.dialect() {
+                    Dialect.Sqlite => "SELECT hex(randomblob(16)) AS id",
+                    Dialect.Postgres => "SELECT gen_random_uuid()::text AS id",
+                };
+                let record = (try find_one::[Generated](query, [])) ?? return Err(SqlError.Invalid);
+                let Generated { id } = move record;
+                move id
+            }
+        };
+        errdefer (move id).dispose();
+        let delay = options.delay_ms ?? return Ok(Offered { id: move id, inserted: false });
+        let now = try current_ms();
+        let visible = checked_add(now, max(delay, 0i64)) ?? return Err(SqlError.Invalid);
+        let inserted = try insert_job::[T](self.name, id.as_slice(), item, visible, self.max_attempts, options.deduplicate);
+        return Ok(Offered { id: move id, inserted: inserted });
+    }
+
+    /// Inclusive cutoffs. Keep failed jobs indefinitely unless explicitly selected.
+    pub fn cleanup(self, completed_before_ms: i64, failed_before_ms: Option[i64], limit: i64)
+        -> Result[i64, SqlError] can(Database, Alloc, Ffi, Block) {
+        ensure(limit > 0 && completed_before_ms >= 0 && (failed_before_ms ?? 0) >= 0, SqlError.Invalid);
+        return self.sweep(completed_before_ms, failed_before_ms ?? -1i64, limit);
+    }
+
+    fn sweep(self, completed_before_ms: i64, failed: i64, limit: i64)
+        -> Result[i64, SqlError] can(Database, Alloc, Ffi, Block) {
+        return exec("DELETE FROM derp_jobs WHERE seq IN (SELECT seq FROM derp_jobs WHERE queue=$1 AND state IN (2,3) AND ((state=2 AND visible_ms<=$2) OR (state=3 AND visible_ms<=$3)) ORDER BY visible_ms,seq LIMIT $4) AND state IN (2,3)",
+            [PgParam.Text(self.name), PgParam.Int64(completed_before_ms), PgParam.Int64(failed), PgParam.Int64(limit)]);
+    }
+
+    /// Run one sweep immediately and then at spaced intervals. Observe each
+    /// batch (including failures) and return false to stop. A full batch
+    /// triggers another pass at the same cutoff before sleeping.
+    pub fn run_cleanup[cap E](self, policy: Retention, stop: Cancellation,
+        observe: inout scoped fn(Result[i64, SqlError]) -> bool can(E))
+        -> Result[(), TakeError] can(Database, Clock, Alloc, Block, Ffi, E) {
+        ensure(Database.depth() == 0 && self.name.len() > 0 && policy.batch_size > 0 && policy.interval_ms > 0 &&
+            policy.completed_ms >= 0 && (policy.failed_ms ?? 0) >= 0, TakeError.Storage(SqlError.Invalid));
+        var selector = Selector::[1].new();
+        loop {
+            try wait_check(policy.deadline, stop);
+            let now = try current_ms() else |e| return Err(TakeError.Storage(e));
+            ensure(now >= 0, TakeError.Storage(SqlError.Invalid));
+            let done = now - policy.completed_ms;
+            let dead = if let Some(ttl) = policy.failed_ms { now - ttl } else { -1i64 };
+            loop {
+                try wait_check(policy.deadline, stop);
+                let result = self.sweep(done, dead, policy.batch_size);
+                if !observe(result) { return Ok(()); }
+                if result != Ok(policy.batch_size) { break; }
+            }
+            var end = try deadline_after_ms(policy.interval_ms) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+            if let Some(limit) = policy.deadline { if limit.before(end) { end = limit; } }
+            let event = try selector.wait([], Some(end), stop) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+            ensure(event != Selection.Cancelled, TakeError.Wait(WaitError.Cancelled));
+        }
+        return Ok(());
+    }
+
+    /// Wait outside transactions. A malformed record is moved aside by claim
+    /// and never reaches the handler.
+    pub fn take_until(self, options: TakeOptions, stop: Cancellation)
+        -> Result[Delivery[T], TakeError] can(Database, Clock, Alloc, Ffi, Block) {
+        ensure(Database.depth() == 0 && options.poll_ms > 0 && options.lease_ms > 0, TakeError.Storage(SqlError.Invalid));
+        var selector = Selector::[1].new();
+        loop {
+            try wait_check(options.deadline, stop);
+            let now = try current_ms() else |e| return Err(TakeError.Storage(e));
+            let item = try claim::[T](self.name, now, options.lease_ms) else |e| return Err(TakeError.Storage(e));
+            if let Some(job) = move item {
+                if let Err(stopped) = wait_check(options.deadline, stop) {
+                    let clock = match current_ms() {
+                        Ok(t) => t,
+                        Err(e) => { (move job).abandon(); return Err(TakeError.Storage(e)); }
+                    };
+                    try (move job).interrupt(clock) else |e| return Err(TakeError.Storage(e));
+                    return Err(stopped);
+                }
+                return Ok(move job);
+            }
+            var end = try next_poll(self.name,now,options.poll_ms);
+            if let Some(limit) = options.deadline { if limit.before(end) { end = limit; } }
+            let event = try selector.wait([], Some(end), stop) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+            ensure(event != Selection.Cancelled, TakeError.Wait(WaitError.Cancelled));
+        }
+        return Err(TakeError.Storage(SqlError.Invalid));
+    }
+
+}
+
+impl[linear T: Sync] NamedQueue[T] {
+    pub fn process[linear A: Send, E: Send + Sync, const N: usize](self, options: TakeOptions, stop: Cancellation, policy: Schedule[N],
+        handler: sync scoped fn(Delivery[T], Cancellation) -> Result[A, E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+        -> Result[A, ProcessError[E]] can(Database, Clock, Rng, Alloc, Ffi, Block, Panic, A.dispose) {
+        let job = try self.take_until(options, stop) else |e| return Err(ProcessError::[E].Lease(e));
+        let result = job.run_renewing::[A,E](options.lease_ms, options.deadline, stop, handler);
+        let now = match current_ms() {
+            Ok(t) => t,
+            Err(e) => {
+                (move job).abandon();
+                match move result {
+                    Ok(v) => { (move v).dispose(); }
+                    Err(ProcessError.Handler(x)) => return Err(ProcessError::[E].Settlement(x, TakeError.Storage(e))),
+                    Err(_) => {},
+                }
+                return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+            }
+        };
+        match move result {
+            Ok(value) => {
+                errdefer (move value).dispose();
+                try (move job).ack(now) else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+                return Ok(move value);
+            }
+            Err(ProcessError.Handler(x)) => {
+                try (move job).retry_scheduled::[E,N](now, policy, x) else |e| return Err(ProcessError::[E].Settlement(x, TakeError.Storage(e)));
+                return Err(ProcessError::[E].Handler(x));
+            }
+            Err(e) => {
+                try (move job).interrupt(now) else |error| return Err(ProcessError::[E].Lease(TakeError.Storage(error)));
+                return Err(e);
+            }
+        }
+    }
+}
+
+import std.alloc.arc.{Arc};
+import std.linux.thread.{PoolView, ThreadPool};
+import std.linux.mutex.{OnceLock};
+import std.linux.reactor.{CancelToken};
+import std.linux.posix.{Rejected};
+import std.linux.time.{monotonic};
+
+/// One SQL owner supervises a bounded number of independent deliveries.
+/// A limit counts handler invocations, including retries, and drains them.
+pub struct Consumers {
+    pub take: TakeOptions,
+    pub concurrency: usize = 1,
+    pub retry_ms: i64 = 0,
+    pub limit: Option[usize] = None,
+}
+
+// Only the supervisor and one submitted callback can hold a slot. The
+// callback releases its reference before waking the supervisor, so the last
+// remaining owner can recover both the result and the original delivery.
+linear struct DispatchSlot[linear T: Send + Sync, linear A: Send + Sync, E: Send + Sync] {
+    job: Delivery[T],
+    reply: OnceLock[Result[A,E]],
+}
+
+impl[linear T: Send + Sync, linear A: Send + Sync, E: Send + Sync] DispatchSlot[T,A,E] {
+    pub fn dispose(own self) can(Alloc,A.dispose) {
+        let DispatchSlot { job, reply } = move self;
+        (move job).abandon();
+        if let Some(value) = (move reply).into_inner() {
+            if let Ok(item) = move value { (move item).dispose(); }
+        }
+    }
+
+    fn refund(own self) -> Result[(),SqlError] can(Database,Clock,Alloc,Ffi,Block,A.dispose) {
+        let DispatchSlot { job, reply } = move self;
+        if let Some(value) = (move reply).into_inner() {
+            if let Ok(item) = move value { (move item).dispose(); }
+        }
+        errdefer (move job).abandon();
+        let now = try current_ms();
+        return (move job).interrupt(now);
+    }
+
+    fn finish[cap C](own self, retry_ms: i64,
+        commit: inout scoped fn(Delivery[T], A) -> Result[(),SqlError] can(C))
+        -> Result[(),ProcessError[E]] can(Database,Clock,Alloc,Ffi,Block,C,A.dispose) {
+        let DispatchSlot { job, reply } = move self;
+        errdefer (move job).abandon();
+        let answer = (move reply).into_inner() ?? return Err(ProcessError::[E].Lease(TakeError.Storage(SqlError.Invalid)));
+        match move answer {
+            Ok(value) => {
+                defer (move value).dispose();
+                // Write the callback before locking the queue row. Producers
+                // and workflow workers both acquire the locks in this order.
+                try transaction(|| {
+                    try commit(job,value);
+                    let now = try current_ms();
+                    return settle(job.seq,job.lease.as_slice(),now,2,now,0,"");
+                }) else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+                (move job).abandon();
+            }
+            Err(error) => {
+                let now = try current_ms() else |e| return Err(ProcessError::[E].Settlement(error,TakeError.Storage(e)));
+                try (move job).retry::[E](now,retry_ms,error)
+                    else |e| return Err(ProcessError::[E].Settlement(error,TakeError.Storage(e)));
+            }
+        }
+        return Ok(());
+    }
+}
+
+fn dispatch_loop[linear T: Send + Sync, linear A: Send + Sync, E: Send + Sync, cap C](
+    name: Slice[u8], config: Consumers, stop: Cancellation, ready: Event,
+    inout active: LinearVec[Arc[DispatchSlot[T,A,E]]], inout pool: PoolView[Arc[DispatchSlot[T,A,E]],64],
+    validate: inout scoped fn(Delivery[T]) -> Result[(),SqlError] can(C),
+    commit: inout scoped fn(Delivery[T], A) -> Result[(),SqlError] can(C))
+    -> Result[(),ProcessError[E]] can(Database,Clock,Alloc,Ffi,Block,C,A.dispose) {
+    var selector = Selector::[2].new();
+    let options = config.take;
+    let invalid = ProcessError::[E].Lease(TakeError.Storage(SqlError.Invalid));
+    let oom = ProcessError::[E].Lease(TakeError.Storage(SqlError.OutOfMemory));
+    let heartbeat = max(1i64,options.lease_ms / 3) as u64;
+    var renew_at = Instant.at_ns(0);
+    var poll_at = Instant.at_ns(0);
+    var remaining = config.limit ?? usize.MAX;
+    loop {
+        try wait_check(options.deadline, stop) else |e| return Err(ProcessError::[E].Lease(e));
+        try ready.clear() else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+        var i = 0usize;
+        while i < active.len() {
+            if active.with::[bool](i, |entry| entry.strong_count() == 1) == Some(true) {
+                try wait_check(options.deadline,stop) else |e| return Err(ProcessError::[E].Lease(e));
+                let owner = active.swap_remove(i) ?? return Err(invalid);
+                let slot = (move owner).into_last() ?? return Err(invalid);
+                try (move slot).finish(config.retry_ms,commit);
+                poll_at = Instant.at_ns(0);
+            } else { i += 1usize; }
+        }
+        if remaining == 0 && active.len() == 0 { return Ok(()); }
+        let tick = try monotonic() else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+        if !tick.before(renew_at) {
+            renew_at = try deadline_after_ms(heartbeat) else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+            if active.len() > 0 {
+                let now = try current_ms() else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+                try transaction(|| {
+                    for j in 0usize..active.len() {
+                        let renewed = active.with::[Result[(),SqlError]](j, |entry| {
+                            return entry.with::[Result[(),SqlError]](|slot| slot.job.renew(now,options.lease_ms));
+                        }) ?? return Err(SqlError.Invalid);
+                        try renewed;
+                    }
+                    return Ok(());
+                }) else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+            }
+        }
+        let credit = min(remaining,config.concurrency - active.len());
+        if credit > 0 && !tick.before(poll_at) {
+            let now = try current_ms() else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+            var pending = try claim_batch::[T](name,now,options.lease_ms,credit as i64)
+                else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+            defer (move pending).into_each(|own job| {
+                match current_ms() {
+                    Ok(at) => { let _ = (move job).interrupt(at); }
+                    Err(_) => (move job).abandon(),
+                }
+            });
+            poll_at = if pending.len() < credit {
+                try next_poll(name,now,options.poll_ms) else |e| return Err(ProcessError::[E].Lease(e))
+            } else { Instant.at_ns(0) };
+            if active.len() == 0 {
+                renew_at = try deadline_after_ms(heartbeat) else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+            }
+            while let Some(job) = pending.pop() {
+                if let Err(e) = validate(job) {
+                    if e == SqlError.InvalidPayload {
+                        try (move job).dead_letter(now,"Invalid queue route")
+                            else |x| return Err(ProcessError::[E].Lease(TakeError.Storage(x)));
+                        poll_at = Instant.at_ns(0);
+                        continue;
+                    }
+                    let _ = (move job).interrupt(now);
+                    return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+                }
+                let task = DispatchSlot::[T,A,E] { job: move job, reply: OnceLock::[Result[A,E]].new() };
+                let owner = try Arc::[DispatchSlot[T,A,E]].new(move task) else |e| {
+                    let Unstored { item, reason: _ } = move e;
+                    let _ = (move item).refund();
+                    return Err(oom);
+                };
+                let worker = owner.clone() ?? { (move owner).dispose(); return Err(oom); };
+                try active.push_or_dispose(move owner) else |e| { (move worker).dispose(); return Err(oom); };
+                if let Err(e) = wait_check(options.deadline,stop) {
+                    (move worker).dispose();
+                    return Err(ProcessError::[E].Lease(e));
+                }
+                if let Err(rejected) = pool.submit(move worker) {
+                    let Rejected { code, item } = move rejected;
+                    (move item).dispose();
+                    return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(code))));
+                }
+                if config.limit != None { remaining -= 1usize; }
+            }
+        }
+        var end = if active.len() == 0 { poll_at } else { renew_at };
+        if remaining > 0 && active.len() < config.concurrency && poll_at.before(end) { end = poll_at; }
+        if let Some(deadline) = options.deadline { if deadline.before(end) { end = deadline; } }
+        let _ = try selector.wait([Interest.read(ready.borrow())],Some(end),stop)
+            else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+    }
+    return Ok(());
+}
+
+impl[linear T: Send + Sync] NamedQueue[T] {
+    /// Validate before submitting, process concurrently, then commit each
+    /// accepted result and its acknowledgement in one transaction. A is
+    /// released after commit. E is the persisted retry diagnostic.
+    pub fn consume[linear A: Send + Sync, E: Send + Sync, cap C](self, config: Consumers, stop: Cancellation,
+        validate: inout scoped fn(Delivery[T]) -> Result[(),SqlError] can(C),
+        handler: sync scoped fn(Delivery[T], Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535),
+        commit: inout scoped fn(Delivery[T], A) -> Result[(),SqlError] can(C))
+        -> Result[(),ProcessError[E]] can(Database,Clock,Alloc,Ffi,Block,Panic,C,A.dispose) {
+        ensure(Database.depth() == 0 && self.name.len() > 0 && config.take.lease_ms > 0 && config.take.poll_ms > 0 &&
+            config.concurrency > 0 && config.concurrency <= 64 && config.retry_ms >= 0,
+            ProcessError::[E].Lease(TakeError.Storage(SqlError.Invalid)));
+        try wait_check(config.take.deadline,stop) else |e| return Err(ProcessError::[E].Lease(e));
+        if config.limit == Some(0usize) { return Ok(()); }
+        let ready = try Event.new() else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+        defer { let _ = (move ready).close(); }
+        let shutdown = try CancelToken.new() else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+        defer { let _ = (move shutdown).close(); }
+        var active = try LinearVec::[Arc[DispatchSlot[T,A,E]]].with_capacity(config.concurrency)
+            else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(SqlError.OutOfMemory)));
+        defer (move active).dispose();
+        var result: Result[(),ProcessError[E]] = Ok(());
+        let work = BorrowedHandler { entry: trust(RawPtr) { raw_ptr(handler) as *u8 } };
+        let pool = ThreadPool::[Arc[DispatchSlot[T,A,E]],64].scoped(config.concurrency,config.concurrency,|own entry| {
+            let callback = work.entry as *sync scoped fn(Delivery[T],Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535);
+            // The Arc pins the immutable job until this worker releases it.
+            // Invoke outside the visitor so the callback retains its lock budget.
+            let slot = entry.with::[*DispatchSlot[T,A,E]](|item| trust(RawPtr) { raw_ptr(item) });
+            let value = trust(RawPtr) { (*callback)((*slot).job,shutdown.watch()) };
+            if let Err(other) = trust(RawPtr) { (*slot).reply.set(move value) } {
+                if let Ok(item) = move other { (move item).dispose(); }
+            }
+            (move entry).dispose();
+            let _ = ready.signal();
+        }, |inout workers| {
+            defer { let _ = shutdown.cancel(); }
+            result = dispatch_loop::[T,A,E](self.name,config,stop,ready,inout active,inout workers,validate,commit);
+            return Ok(());
+        });
+        // No callback can still be borrowing the job after the pool joins.
+        var refund: Result[(),SqlError] = Ok(());
+        while let Some(owner) = active.pop() {
+            if let Some(slot) = (move owner).into_last() {
+                if let Err(e) = (move slot).refund() { if refund == Ok(()) { refund = Err(e); } }
+            }
+        }
+        try pool else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+        // A sibling may have been reassigned while cancellation was
+        // propagating. Its stale token cannot mask a failed commit or
+        // replace the typed failure of another delivery.
+        if let Err(failure) = result {
+            match failure {
+                ProcessError.Lease(TakeError.Wait(_)) => {},
+                _ => return Err(failure),
+            }
+        }
+        try refund else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+        return result;
+    }
+}
+
+// Durable typed values. The SQL deadline is absolute and survives a restart.
+import std.core.cache.{Cache};
+
+pub fn install_store() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    return update_journal(|| {
+        let _ = try exec("CREATE TABLE IF NOT EXISTS derp_store(ns TEXT NOT NULL,entry TEXT NOT NULL,payload TEXT NOT NULL,expires_ms BIGINT,PRIMARY KEY(ns,entry))", []);
+        let _ = try exec("CREATE INDEX IF NOT EXISTS derp_store_expiry ON derp_store(ns,expires_ms) WHERE expires_ms IS NOT NULL", []);
+        return Ok(());
+    });
+}
+
+import sql.{quote_identifier};
+import std.core.text.{is_valid_utf8, slice_contains};
+
+/// Shared names are SQL values. Dedicated stores use Effect's exact physical
+/// table layout. Limit these names before quoting to prevent truncation on
+/// PostgreSQL or accidental schema qualification by other clients.
+@view
+pub enum StoreId { Shared(Slice[u8]), Table(Slice[u8]), KeyValue(Slice[u8]) }
+
+impl StoreId {
+    fn name(self) -> Slice[u8] {
+        return match self { StoreId.Shared(ns) => ns, StoreId.Table(ns) => ns, StoreId.KeyValue(ns) => ns };
+    }
+
+    fn kv_key(self, key: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+        let ns = self.name();
+        ensure(ns.len() > 0 && valid_key(ns) && valid_key(key), SqlError.Invalid);
+        var full = StrBuf.new();
+        errdefer (move full).dispose();
+        escape_segment(inout full,ns);
+        full.write_byte(':');
+        full.append(key);
+        ensure(!full.failed(), SqlError.OutOfMemory);
+        return Ok(move full);
+    }
+
+    fn table(self) -> Result[StrBuf,SqlError] can(Alloc) {
+        let name = self.name();
+        ensure(name.len() > 0 && name.len() <= 44 && is_valid_utf8(name) &&
+            !slice_contains(name, ".") && !slice_contains(name, "\0"), SqlError.Invalid);
+        var full = StrBuf.new();
+        defer (move full).dispose();
+        full.append("effect_persistence_");
+        full.append(name);
+        ensure(!full.failed(), SqlError.OutOfMemory);
+        return quote_identifier(full.as_slice());
+    }
+
+    fn query(self, prefix: Slice[u8], suffix: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+        let quoted = try self.table();
+        defer (move quoted).dispose();
+        var statement = StrBuf.new();
+        errdefer (move statement).dispose();
+        statement.append(prefix);
+        statement.append(quoted.as_slice());
+        statement.append(suffix);
+        ensure(!statement.failed(), SqlError.OutOfMemory);
+        return Ok(move statement);
+    }
+
+    /// Initialize this store and reclaim expired entries in its namespace.
+    pub fn install(self, now_ms: i64) -> Result[(),SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(now_ms >= 0 && self.name().len() > 0, SqlError.Invalid);
+        if let StoreId.Shared(ns) = self {
+            try install_store();
+            let _ = try exec("DELETE FROM derp_store WHERE ns=$1 AND expires_ms<=$2", [PgParam.Text(ns), PgParam.Int64(now_ms)]);
+            return Ok(());
+        }
+        if let StoreId.KeyValue(ns) = self {
+            ensure(valid_key(ns), SqlError.Invalid);
+            return update_journal(|| {
+                let _ = try exec(match Database.dialect() {
+                    Dialect.Sqlite => "CREATE TABLE IF NOT EXISTS effect_key_value_store(id TEXT PRIMARY KEY, value BLOB NOT NULL, value_type INTEGER NOT NULL)",
+                    Dialect.Postgres => "CREATE TABLE IF NOT EXISTS effect_key_value_store(id TEXT PRIMARY KEY, value BYTEA NOT NULL, value_type SMALLINT NOT NULL)",
+                }, []);
+                return Ok(());
+            });
+        }
+        let create = try self.query("CREATE TABLE IF NOT EXISTS ", "(id TEXT PRIMARY KEY, value TEXT NOT NULL, expires BIGINT)");
+        defer (move create).dispose();
+        let cleanup = try self.query("DELETE FROM ", " WHERE expires<=$1");
+        defer (move cleanup).dispose();
+        return update_journal(|| {
+            let _ = try exec(create.as_slice(), []);
+            let _ = try exec(cleanup.as_slice(), [PgParam.Int64(now_ms)]);
+            return Ok(());
+        });
+    }
+}
+
+@view
+pub struct Store[linear T] { pub id: StoreId }
+linear struct Record { pub payload: StrBuf }
+linear struct Slot { pub payload: Option[StrBuf] }
+
+fn encoded_value[linear T](item: T) -> Result[StrBuf, SqlError] can(Alloc) {
+    var encoded = StrBuf.new();
+    errdefer (move encoded).dispose();
+    try encode_field::[T](item, inout encoded);
+    return Ok(move encoded);
+}
+
+fn decoded_value[linear T](input: Slice[u8]) -> Result[T, SqlError] can(Alloc) {
+    let value = try decode::[T](input) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    return Ok(move value);
+}
+
+fn escape_segment(inout full: StrBuf, text: Slice[u8]) can(Alloc) {
+    for b in text {
+        match b {
+            '%' => full.append("%25"),
+            ':' => full.append("%3A"),
+            _ => full.write_byte(b),
+        }
+    }
+}
+
+// SQLite TEXT bindings accept embedded NULs, but its JSON extraction
+// truncates them and libpq rejects them. Keep single and batch keys aligned.
+fn valid_key(key: Slice[u8]) -> bool {
+    return is_valid_utf8(key) && !slice_contains(key, "\0");
+}
+
+// The outer KVS string contains [value, expires]. Keep the inner JSON
+// untouched, including exact integers and escaped string data.
+fn kv_encode(data: Slice[u8], expires: Option[i64]) -> Result[StrBuf,SqlError] can(Alloc) {
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    out.write_byte('[');
+    out.append(data);
+    out.write_byte(',');
+    if let Some(t) = expires { out.write_i64(t); } else { out.append("null"); }
+    out.write_byte(']');
+    ensure(!out.failed(), SqlError.OutOfMemory);
+    return Ok(move out);
+}
+
+@view
+enum KvsCell { Missing, Expired, Data(Slice[u8]) }
+
+fn kv_cell(data: Slice[u8], now_ms: i64) -> Result[KvsCell,SqlError] can(Alloc) {
+    let doc = try JsonDoc.parse(data) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    defer (move doc).dispose();
+    let root = doc.root();
+    if doc.kind(root) != JSON_ARRAY { return Ok(KvsCell.Missing); }
+    let item = doc.array_get(root, 0) ?? return Ok(KvsCell.Missing);
+    if let Some(expiry) = doc.array_get(root, 1) {
+        if doc.kind(expiry) != JSON_NULL {
+            let at = doc.as_i64(expiry) ?? return Err(SqlError.InvalidPayload);
+            if at <= now_ms { return Ok(KvsCell.Expired); }
+        }
+    }
+    var start = 0usize;
+    while start < data.len() && data[start] != '[' { start += 1; }
+    let end = doc.source_end(item);
+    ensure(start < end && end <= data.len(), SqlError.InvalidPayload);
+    return Ok(KvsCell.Data(data[start+1..end]));
+}
+
+fn kv_delete_snapshot(full: Slice[u8], raw: Slice[u8]) -> Result[i64, SqlError] can(Database, Alloc, Block, Ffi) {
+    return exec("DELETE FROM effect_key_value_store WHERE id=$1 AND value_type=0 AND value=$2", [PgParam.Text(full), PgParam.Bytes(raw)]);
+}
+
+fn write_payload(id: StoreId, key: Slice[u8], data: Slice[u8], expires_ms: Option[i64])
+    -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(valid_key(key), SqlError.Invalid);
+    if let StoreId.KeyValue(_) = id {
+        let full = try id.kv_key(key);
+        defer (move full).dispose();
+        let body = try kv_encode(data, expires_ms);
+        defer (move body).dispose();
+        let _ = try exec("INSERT INTO effect_key_value_store(id,value,value_type) VALUES($1,$2,0) ON CONFLICT(id) DO UPDATE SET value=excluded.value,value_type=0",
+            [PgParam.Text(full.as_slice()),PgParam.Bytes(body.as_slice())]);
+        return Ok(());
+    }
+    let end = match expires_ms { Some(t) => PgParam.Int64(t), None => PgParam.Null };
+    if let StoreId.Shared(ns) = id {
+        let _ = try exec("INSERT INTO derp_store(ns,entry,payload,expires_ms) VALUES($1,$2,$3,$4) ON CONFLICT(ns,entry) DO UPDATE SET payload=excluded.payload,expires_ms=excluded.expires_ms",
+            [PgParam.Text(ns), PgParam.Text(key), PgParam.Text(data), end]);
+    } else {
+        let query = try id.query("INSERT INTO ", "(id,value,expires) VALUES($1,$2,$3) ON CONFLICT(id) DO UPDATE SET value=excluded.value,expires=excluded.expires");
+        defer (move query).dispose();
+        let _ = try exec(query.as_slice(), [PgParam.Text(key), PgParam.Text(data), end]);
+    }
+    return Ok(());
+}
+
+// Payloads stay encoded strings through SQL JSON extraction. Numbers inside
+// them (including i64) never pass through the database's JSON number codec.
+fn batch_row(id: StoreId, inout data: StrBuf, key: Slice[u8], value: Slice[u8], expires: Option[i64]) -> Result[(),SqlError] can(Alloc) {
+    ensure(valid_key(key), SqlError.Invalid);
+    data.append(if data.len() == 0 { "[[" } else { ",[" });
+    try encode_field::[Slice[u8]](key,inout data);
+    data.write_byte(',');
+    if let StoreId.KeyValue(_) = id {
+        let body = try kv_encode(value, expires);
+        defer (move body).dispose();
+        try encode_field::[Slice[u8]](body.as_slice(),inout data);
+        data.write_byte(']');
+        ensure(!data.failed(), SqlError.OutOfMemory);
+        return Ok(());
+    }
+    try encode_field::[Slice[u8]](value,inout data);
+    data.write_byte(',');
+    if let Some(t) = expires { data.write_i64(t); } else { data.append("null"); }
+    data.write_byte(']');
+    ensure(!data.failed(), SqlError.OutOfMemory);
+    return Ok(());
+}
+
+// One atomic upsert. Postgres cannot update a row twice in one INSERT,
+// so retain the last occurrence in input order on both engines.
+fn write_batch(id: StoreId, inout data: StrBuf) -> Result[(),SqlError] can(Database, Alloc, Block, Ffi) {
+    if data.len() == 0 { return Ok(()); }
+    data.write_byte(']');
+    ensure(!data.failed(), SqlError.OutOfMemory);
+    var query = StrBuf.new();
+    defer (move query).dispose();
+    if let StoreId.KeyValue(_) = id {
+        let prefix = try id.kv_key("");
+        defer (move prefix).dispose();
+        ensure(!data.failed(), SqlError.OutOfMemory);
+        let statement = match Database.dialect() {
+            Dialect.Sqlite => "INSERT INTO effect_key_value_store(id,value,value_type) SELECT $2||json_extract(value,'$[0]'),CAST(json_extract(value,'$[1]') AS BLOB),0 FROM json_each($1) WHERE true ORDER BY key ON CONFLICT(id) DO UPDATE SET value=excluded.value,value_type=0",
+            Dialect.Postgres => "INSERT INTO effect_key_value_store(id,value,value_type) SELECT $2||(v->>0),convert_to(v->>1,'UTF8'),0 FROM (SELECT DISTINCT ON (v->>0) v FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS r(v,pos) ORDER BY v->>0,pos DESC) AS last_write ON CONFLICT(id) DO UPDATE SET value=excluded.value,value_type=0",
+        };
+        let _ = try exec(statement, [PgParam.Text(data.as_slice()),PgParam.Text(prefix.as_slice())]);
+        return Ok(());
+    }
+    let shared = match id { StoreId.Shared(_) => true, _ => false };
+    if shared {
+        query.append("INSERT INTO derp_store(ns,entry,payload,expires_ms) SELECT $2,");
+    } else {
+        let table = try id.table();
+        defer (move table).dispose();
+        query.append("INSERT INTO ");
+        query.append(table.as_slice());
+        query.append("(id,value,expires) SELECT ");
+    }
+    query.append(match Database.dialect() {
+        Dialect.Sqlite => "json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each($1) WHERE true ORDER BY key",
+        Dialect.Postgres => "v->>0,v->>1,(v->>2)::bigint FROM (SELECT DISTINCT ON (v->>0) v FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS r(v,pos) ORDER BY v->>0,pos DESC) AS last_write WHERE true",
+    });
+    query.append(if shared { " ON CONFLICT(ns,entry) DO UPDATE SET payload=excluded.payload,expires_ms=excluded.expires_ms" }
+        else { " ON CONFLICT(id) DO UPDATE SET value=excluded.value,expires=excluded.expires" });
+    ensure(!query.failed(), SqlError.OutOfMemory);
+    if shared {
+        let _ = try exec(query.as_slice(), [PgParam.Text(data.as_slice()), PgParam.Text(id.name())]);
+    } else {
+        let _ = try exec(query.as_slice(), [PgParam.Text(data.as_slice())]);
+    }
+    return Ok(());
+}
+
+fn read_payload(id: StoreId, key: Slice[u8], now_ms: i64)
+    -> Result[Option[Record], SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(valid_key(key) && id.name().len() > 0 && now_ms >= 0, SqlError.Invalid);
+    if let StoreId.KeyValue(_) = id {
+        let full = try id.kv_key(key);
+        defer (move full).dispose();
+        let statement = match Database.dialect() {
+            Dialect.Sqlite => "SELECT CASE value_type WHEN 0 THEN CAST(value AS TEXT) ELSE '' END AS payload FROM effect_key_value_store WHERE id=$1",
+            Dialect.Postgres => "SELECT CASE value_type WHEN 0 THEN convert_from(value,'UTF8') ELSE '' END AS payload FROM effect_key_value_store WHERE id=$1",
+        };
+        let stored = (try find_one::[Record](statement,[PgParam.Text(full.as_slice())])) ?? return Ok(None);
+        let Record { payload } = move stored;
+        defer (move payload).dispose();
+        match try kv_cell(payload.as_slice(), now_ms) {
+            KvsCell.Missing => return Ok(None),
+            KvsCell.Expired => {
+                let _ = try kv_delete_snapshot(full.as_slice(), payload.as_slice());
+                return Ok(None);
+            }
+            KvsCell.Data(data) => {
+                let copy = try StrBuf.from_slice(data) else |e| return Err(SqlError.OutOfMemory);
+                return Ok(Some(Record { payload: move copy }));
+            }
+        }
+    }
+    if let StoreId.Shared(ns) = id {
+        return find_one::[Record]("SELECT payload FROM derp_store WHERE ns=$1 AND entry=$2 AND (expires_ms IS NULL OR expires_ms>$3)",
+            [PgParam.Text(ns), PgParam.Text(key), PgParam.Int64(now_ms)]);
+    }
+    let query = try id.query("SELECT value AS payload FROM ", " WHERE id=$1 AND (expires IS NULL OR expires>$2)");
+    defer (move query).dispose();
+    return find_one::[Record](query.as_slice(), [PgParam.Text(key),PgParam.Int64(now_ms)]);
+}
+
+fn read_stored_slots(id: StoreId, keys: Slice[Slice[u8]], now_ms: i64,
+    visit: inout scoped fn(own Option[StrBuf]) -> Result[(),SqlError] can(Alloc))
+    -> Result[(),SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(id.name().len() > 0 && now_ms >= 0, SqlError.Invalid);
+    if keys.len() == 0 { return Ok(()); }
+    var encoded = StrBuf.new();
+    defer (move encoded).dispose();
+    encoded.write_byte('[');
+    for i in 0usize..keys.len() {
+        ensure(valid_key(keys[i]), SqlError.Invalid);
+        if i != 0 { encoded.write_byte(','); }
+        try encode_field::[Slice[u8]](keys[i], inout encoded);
+    }
+    encoded.write_byte(']');
+    ensure(!encoded.failed(), SqlError.OutOfMemory);
+    let sqlite = Database.dialect() == Dialect.Sqlite;
+    if let StoreId.KeyValue(_) = id {
+        let prefix = try id.kv_key("");
+        defer (move prefix).dispose();
+        let query = if sqlite { "SELECT CASE WHEN s.id IS NULL THEN NULL WHEN s.value_type=0 THEN CAST(s.value AS TEXT) ELSE '' END AS payload FROM json_each($1) r LEFT JOIN effect_key_value_store s ON s.id=($2||r.value) ORDER BY r.key" }
+            else { "SELECT CASE WHEN s.id IS NULL THEN NULL WHEN s.value_type=0 THEN convert_from(s.value,'UTF8') ELSE '' END AS payload FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS r(value,pos) LEFT JOIN effect_key_value_store s ON s.id=($2||r.value) ORDER BY r.pos" };
+        try query_each::[Slot](query, [PgParam.Text(encoded.as_slice()),PgParam.Text(prefix.as_slice())], |own row| {
+            let Slot { payload } = move row;
+            return visit(move payload);
+        });
+    } else if let StoreId.Shared(ns) = id {
+        let query = if sqlite { "SELECT s.payload FROM json_each($1) r LEFT JOIN derp_store s ON s.entry=r.value AND s.ns=$2 AND (s.expires_ms IS NULL OR s.expires_ms>$3) ORDER BY r.key" }
+            else { "SELECT s.payload FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS r(value,pos) LEFT JOIN derp_store s ON s.entry=r.value AND s.ns=$2 AND (s.expires_ms IS NULL OR s.expires_ms>$3) ORDER BY r.pos" };
+        try query_each::[Slot](query, [PgParam.Text(encoded.as_slice()), PgParam.Text(ns), PgParam.Int64(now_ms)], |own row| {
+            let Slot { payload } = move row;
+            return visit(move payload);
+        });
+    } else {
+        let query = try id.query(
+            if sqlite { "SELECT s.value AS payload FROM json_each($1) r LEFT JOIN " }
+                else { "SELECT s.value AS payload FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS r(value,pos) LEFT JOIN " },
+            if sqlite { " s ON s.id=r.value AND (s.expires IS NULL OR s.expires>$2) ORDER BY r.key" }
+                else { " s ON s.id=r.value AND (s.expires IS NULL OR s.expires>$2) ORDER BY r.pos" });
+        defer (move query).dispose();
+        try query_each::[Slot](query.as_slice(), [PgParam.Text(encoded.as_slice()),PgParam.Int64(now_ms)], |own row| {
+            let Slot { payload } = move row;
+            return visit(move payload);
+        });
+    }
+    return Ok(());
+}
+
+// Defer conditional removal until the statement is closed. Retain the
+// exact bytes read so a concurrent repair is never deleted by a late reader.
+fn read_slots(id: StoreId, keys: Slice[Slice[u8]], now_ms: i64,
+    visit: inout scoped fn(Option[Slice[u8]]) -> Result[bool,SqlError] can(Alloc))
+    -> Result[(),SqlError] can(Database, Alloc, Block, Ffi) {
+    var invalid = LinearVec::[Malformed].new();
+    defer (move invalid).dispose();
+    var index = 0usize;
+    try read_stored_slots(id,keys,now_ms,|own stored| {
+        let pos = index;
+        index += 1;
+        if let Some(raw) = move stored {
+            errdefer (move raw).dispose();
+            let cell = if let StoreId.KeyValue(_) = id { try kv_cell(raw.as_slice(),now_ms) } else { KvsCell.Data(raw.as_slice()) };
+            let remove = match cell {
+                KvsCell.Data(data) => try visit(Some(data)),
+                KvsCell.Expired => { let _ = try visit(None); true }
+                KvsCell.Missing => try visit(None),
+            };
+            if remove {
+                let bad = Malformed { position: pos, payload: move raw };
+                try invalid.push_or_dispose(move bad) else |e| return Err(SqlError.OutOfMemory);
+            } else { (move raw).dispose(); }
+        } else { let _ = try visit(None); }
+        return Ok(());
+    });
+    ensure(index == keys.len(),SqlError.Invalid);
+    while let Some(bad) = invalid.pop() {
+        defer (move bad).dispose();
+        let key = keys[bad.position];
+        if let StoreId.Shared(ns) = id {
+            let _ = try exec("DELETE FROM derp_store WHERE ns=$1 AND entry=$2 AND payload=$3",
+                [PgParam.Text(ns), PgParam.Text(key), PgParam.Text(bad.payload.as_slice())]);
+        } else if let StoreId.KeyValue(_) = id {
+            let full = try id.kv_key(key);
+            defer (move full).dispose();
+            let _ = try kv_delete_snapshot(full.as_slice(),bad.payload.as_slice());
+        } else {
+            let query = try id.query("DELETE FROM ", " WHERE id=$1 AND value=$2");
+            defer (move query).dispose();
+            let _ = try exec(query.as_slice(), [PgParam.Text(key), PgParam.Text(bad.payload.as_slice())]);
+        }
+    }
+    return Ok(());
+}
+
+linear struct KvsEntry { pub id: StrBuf, pub payload: StrBuf }
+
+impl KvsEntry {
+    pub fn dispose(own self) can(Alloc) {
+        let KvsEntry { id, payload } = move self;
+        (move id).dispose();
+        (move payload).dispose();
+    }
+}
+
+fn kv_expire(id: StoreId, now_ms: i64, limit: i64) -> Result[i64,SqlError] can(Database,Alloc,Block,Ffi) {
+    let prefix = try id.kv_key("");
+    defer (move prefix).dispose();
+    var expired = LinearVec::[KvsEntry].new();
+    defer (move expired).dispose();
+    let statement = match Database.dialect() {
+        Dialect.Sqlite => "SELECT id,CAST(value AS TEXT) AS payload FROM effect_key_value_store WHERE value_type=0 AND substr(id,1,length($1))=$1",
+        Dialect.Postgres => "SELECT id,convert_from(value,'UTF8') AS payload FROM effect_key_value_store WHERE value_type=0 AND starts_with(id,$1)",
+    };
+    try query_each::[KvsEntry](statement, [PgParam.Text(prefix.as_slice())], |own row| {
+        errdefer (move row).dispose();
+        if (expired.len() as i64) < limit {
+            if let KvsCell.Expired = try kv_cell(row.payload.as_slice(),now_ms) {
+                try expired.push_or_dispose(move row) else |e| return Err(SqlError.OutOfMemory);
+                return Ok(());
+            }
+        }
+        (move row).dispose();
+        return Ok(());
+    });
+    var count = 0i64;
+    while let Some(row) = expired.pop() {
+        defer (move row).dispose();
+        count += try kv_delete_snapshot(row.id.as_slice(),row.payload.as_slice());
+    }
+    return Ok(count);
+}
+
+impl[linear T] Store[T] {
+    pub fn put(self, key: Slice[u8], item: T, expires_ms: Option[i64]) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(self.id.name().len() > 0 && (expires_ms ?? 0) >= 0, SqlError.Invalid);
+        let body = try encoded_value::[T](item);
+        defer (move body).dispose();
+        return write_payload(self.id, key, body.as_slice(), expires_ms);
+    }
+
+    pub fn get(self, key: Slice[u8], now_ms: i64) -> Result[Option[T], SqlError] can(Database, Alloc, Block, Ffi) {
+        let row = (try read_payload(self.id, key, now_ms)) ?? return Ok(None);
+        let Record { payload } = move row;
+        defer (move payload).dispose();
+        return Ok(Some(try decoded_value::[T](payload.as_slice())));
+    }
+
+    pub fn put_many(self, keys: Slice[Slice[u8]], values: Slice[T], expires_ms: Option[i64])
+        -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(keys.len() == values.len(), SqlError.Parameters);
+        if keys.len() == 0 { return Ok(()); }
+        ensure(self.id.name().len() > 0 && (expires_ms ?? 0) >= 0, SqlError.Invalid);
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        for i in 0usize..keys.len() {
+            let body = try encoded_value::[T](values[i]);
+            defer (move body).dispose();
+            try batch_row(self.id, inout data, keys[i], body.as_slice(), expires_ms);
+        }
+        return write_batch(self.id, inout data);
+    }
+
+    /// One bound JSON array gives each request an ordinal, including duplicates.
+    pub fn get_many(self, keys: Slice[Slice[u8]], now_ms: i64)
+        -> Result[LinearVec[Option[T]], SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(self.id.name().len() > 0 && now_ms >= 0, SqlError.Invalid);
+        var result = LinearVec::[Option[T]].new();
+        errdefer (move result).into_each(|own value| json_dispose_value::[Option[T]](move value));
+        try read_slots(self.id, keys, now_ms, |payload| {
+            let value: Option[T] = match payload {
+                None => None,
+                Some(data) => Some(try decoded_value::[T](data)),
+            };
+            if let Err(failure) = result.push(move value) {
+                let Unstored { item, reason: _ } = move failure;
+                json_dispose_value::[Option[T]](move item);
+                return Err(SqlError.OutOfMemory);
+            }
+            return Ok(false);
+        });
+        ensure(result.len() == keys.len(), SqlError.Invalid);
+        return Ok(move result);
+    }
+
+    pub fn remove(self, key: Slice[u8]) -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(valid_key(key), SqlError.Invalid);
+        if let StoreId.KeyValue(_) = self.id {
+            let full = try self.id.kv_key(key);
+            defer (move full).dispose();
+            return Ok(try exec("DELETE FROM effect_key_value_store WHERE id=$1", [PgParam.Text(full.as_slice())]) != 0);
+        }
+        if let StoreId.Shared(ns) = self.id {
+            let changed = try exec("DELETE FROM derp_store WHERE ns=$1 AND entry=$2", [PgParam.Text(ns), PgParam.Text(key)]);
+            return Ok(changed != 0);
+        }
+        let query = try self.id.query("DELETE FROM ", " WHERE id=$1");
+        defer (move query).dispose();
+        return Ok(try exec(query.as_slice(), [PgParam.Text(key)]) != 0);
+    }
+
+    pub fn expire(self, now_ms: i64, limit: i64) -> Result[i64, SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(now_ms >= 0 && limit > 0, SqlError.Invalid);
+        if let StoreId.KeyValue(_) = self.id { return kv_expire(self.id,now_ms,limit); }
+        if let StoreId.Shared(ns) = self.id {
+            return exec("DELETE FROM derp_store WHERE ns=$1 AND expires_ms<=$2 AND entry IN (SELECT entry FROM derp_store WHERE ns=$1 AND expires_ms<=$2 ORDER BY expires_ms LIMIT $3)",
+                [PgParam.Text(ns), PgParam.Int64(now_ms), PgParam.Int64(limit)]);
+        }
+        let table = try self.id.table();
+        defer (move table).dispose();
+        var query = try self.id.query("DELETE FROM ", " WHERE expires<=$1 AND id IN (SELECT id FROM ");
+        defer (move query).dispose();
+        query.append(table.as_slice());
+        query.append(" WHERE expires<=$1 ORDER BY expires LIMIT $2)");
+        ensure(!query.failed(), SqlError.OutOfMemory);
+        return exec(query.as_slice(), [PgParam.Int64(now_ms), PgParam.Int64(limit)]);
+    }
+
+    pub fn clear(self) -> Result[i64, SqlError] can(Database, Alloc, Block, Ffi) {
+        if let StoreId.KeyValue(_) = self.id {
+            let prefix = try self.id.kv_key("");
+            defer (move prefix).dispose();
+            let statement = match Database.dialect() {
+                Dialect.Sqlite => "DELETE FROM effect_key_value_store WHERE substr(id,1,length($1))=$1",
+                Dialect.Postgres => "DELETE FROM effect_key_value_store WHERE starts_with(id,$1)",
+            };
+            return exec(statement, [PgParam.Text(prefix.as_slice())]);
+        }
+        if let StoreId.Shared(ns) = self.id {
+            return exec("DELETE FROM derp_store WHERE ns=$1", [PgParam.Text(ns)]);
+        }
+        let query = try self.id.query("DELETE FROM ", "");
+        defer (move query).dispose();
+        return exec(query.as_slice(), []);
+    }
+}
+
+import std.core.cause.{Exit, Cause, Reason};
+import std.codec.json_dom.{JSON_ARRAY, JSON_NULL};
+
+fn encode_field[linear T](item: T, inout output: StrBuf) -> Result[(), SqlError] can(Alloc) {
+    try json_emit_value::[T](item, inout output) else |e| return Err(match e {
+        JsonWriteError.Storage(_) => SqlError.OutOfMemory, _ => SqlError.InvalidPayload,
+    });
+    return Ok(());
+}
+
+fn encode_exit_field[linear T](item: T, inout output: StrBuf) -> Result[(),SqlError] can(Alloc) {
+    comptime if is_same_type::[T,()]() {
+        output.append("null");
+        return Ok(());
+    } else { return encode_field::[T](item, inout output); }
+}
+
+fn decode_exit_field[linear T](doc: JsonDoc, node: u32, key: Slice[u8]) -> Result[T, SqlError] can(Alloc) {
+    let child = doc.obj_get(node, key) ?? return Err(SqlError.InvalidPayload);
+    comptime if is_same_type::[T,()]() {
+        ensure(doc.kind(child) == JSON_NULL, SqlError.InvalidPayload);
+        return Ok(());
+    } else {
+        let value = try json_read_value::[T](doc, child) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+        return Ok(move value);
+    }
+}
+
+/// JSON envelope used by Effect's Persistable.serializeExit. Payloads use
+/// their own JSON codecs. No private Cause layout or unused slots are stored.
+pub fn serialize_exit[linear A, E, D, const N: usize](exit: Exit[A,E,D,N]) -> Result[StrBuf, SqlError] can(Alloc) {
+    var output = StrBuf.new();
+    errdefer (move output).dispose();
+    try write_exit::[A,E,D,N](exit, inout output);
+    return Ok(move output);
+}
+
+/// Append an Exit to the enclosing JSON value without copying its payload.
+pub fn write_exit[linear A, E, D, const N: usize](exit: Exit[A,E,D,N], inout output: StrBuf)
+    -> Result[(),SqlError] can(Alloc) {
+    match exit {
+        Exit.Success(value) => {
+            output.append("{\"_tag\":\"Success\",\"value\":");
+            try encode_exit_field::[A](value, inout output);
+        }
+        Exit.Failure(cause) => {
+            output.append("{\"_tag\":\"Failure\",\"cause\":");
+            try write_cause::[E,D,N](cause, inout output);
+        }
+    }
+    output.write_byte('}');
+    ensure(!output.failed(), SqlError.OutOfMemory);
+    return Ok(());
+}
+
+pub fn write_cause[E,D,const N: usize](cause: Cause[E,D,N], inout output: StrBuf)
+    -> Result[(),SqlError] can(Alloc) {
+    output.write_byte('[');
+    var first = true;
+    for reason in cause.reasons() {
+        if !first { output.write_byte(','); }
+        first = false;
+        match reason {
+            Reason.Fail(e) => {
+                output.append("{\"_tag\":\"Fail\",\"error\":");
+                try encode_exit_field::[E](e, inout output);
+            }
+            Reason.Die(d) => {
+                output.append("{\"_tag\":\"Die\",\"defect\":");
+                try encode_exit_field::[D](d, inout output);
+            }
+            Reason.Interrupt(id) => {
+                output.append("{\"_tag\":\"Interrupt\",\"fiberId\":");
+                try encode_field::[Option[u64]](id, inout output);
+            }
+        }
+        output.write_byte('}');
+    }
+    output.write_byte(']');
+    ensure(!output.failed(), SqlError.OutOfMemory);
+    return Ok(());
+}
+
+pub fn deserialize_exit[linear A, E, D, const N: usize](input: Slice[u8]) -> Result[Exit[A,E,D,N], SqlError] can(Alloc) {
+    let doc = try JsonDoc.parse(input) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    defer (move doc).dispose();
+    return read_exit::[A,E,D,N](doc, doc.root());
+}
+
+/// Decode an Exit subtree from an existing document.
+pub fn read_exit[linear A,E,D,const N: usize](doc: JsonDoc, root: u32) -> Result[Exit[A,E,D,N],SqlError] can(Alloc) {
+    let kind = doc.obj_get(root, "_tag") ?? return Err(SqlError.InvalidPayload);
+    if doc.str_eq(kind, "Success") {
+        let item = try decode_exit_field::[A](doc, root, "value");
+        return Ok(Exit::[A,E,D,N].Success(move item));
+    }
+    ensure(doc.str_eq(kind, "Failure"), SqlError.InvalidPayload);
+    let list = doc.obj_get(root, "cause") ?? return Err(SqlError.InvalidPayload);
+    return Ok(Exit::[A,E,D,N].Failure(try read_cause::[E,D,N](doc, list)));
+}
+
+pub fn read_cause[E,D,const N: usize](doc: JsonDoc, list: u32) -> Result[Cause[E,D,N],SqlError] can(Alloc) {
+    ensure(doc.kind(list) == JSON_ARRAY && doc.array_len(list) <= N, SqlError.InvalidPayload);
+    var reasons = [Reason::[E,D].Interrupt(None); N];
+    var count = 0usize;
+    var current = doc.array_first_child(list);
+    while let Some(node) = current {
+        let tag = doc.obj_get(node, "_tag") ?? return Err(SqlError.InvalidPayload);
+        if doc.str_eq(tag, "Fail") {
+            reasons[count] = Reason::[E,D].Fail(try decode_exit_field::[E](doc, node, "error"));
+        } else if doc.str_eq(tag, "Die") {
+            reasons[count] = Reason::[E,D].Die(try decode_exit_field::[D](doc, node, "defect"));
+        } else if doc.str_eq(tag, "Interrupt") {
+            reasons[count] = Reason::[E,D].Interrupt(try decode_exit_field::[Option[u64]](doc, node, "fiberId"));
+        } else { return Err(SqlError.InvalidPayload); }
+        count += 1usize;
+        current = doc.node_next_sibling(node);
+    }
+    let cause = try Cause::[E,D,N].from_reasons(reasons[..count]) else |e| return Err(SqlError.InvalidPayload);
+    return Ok(cause);
+}
+
+/// The namespace selects one persisted success, error and defect schema.
+/// A missing TTL means forever. A nonpositive duration skips the write.
+@view
+pub struct ExitStore[linear A, E, D, const N: usize] {
+    pub id: StoreId,
+}
+
+linear struct Malformed { position: usize, payload: StrBuf }
+impl Malformed {
+    pub fn dispose(own self) can(Alloc) {
+        let Malformed { position: _, payload } = move self;
+        (move payload).dispose();
+    }
+}
+
+fn discard_exit[linear A, E, D, const N: usize](own item: Option[Exit[A,E,D,N]]) can(Alloc) {
+    if let Some(value) = move item {
+        if let Exit.Success(payload) = move value { json_dispose_value::[A](move payload); }
+    }
+}
+
+impl[linear A, E, D, const N: usize] ExitStore[A,E,D,N] {
+    pub fn put(self, key: Slice[u8], value: Exit[A,E,D,N], now_ms: i64, ttl_ms: Option[i64]) -> Result[(),SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(now_ms >= 0 && self.id.name().len() > 0, SqlError.Invalid);
+        var expires: Option[i64] = None;
+        if let Some(ms) = ttl_ms {
+            if ms <= 0 { return Ok(()); }
+            expires = Some(checked_add(now_ms, ms) ?? return Err(SqlError.Invalid));
+        }
+        let body = try serialize_exit::[A,E,D,N](value);
+        defer (move body).dispose();
+        return write_payload(self.id, key, body.as_slice(), expires);
+    }
+
+    pub fn put_many(self, keys: Slice[Slice[u8]], values: Slice[Exit[A,E,D,N]], now_ms: i64,
+        ttl: scoped fn(Slice[u8], Exit[A,E,D,N]) -> Option[i64])
+        -> Result[(),SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(keys.len() == values.len(), SqlError.Parameters);
+        if keys.len() == 0 { return Ok(()); }
+        ensure(self.id.name().len() > 0 && now_ms >= 0, SqlError.Invalid);
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        for i in 0usize..keys.len() {
+            var expires: Option[i64] = None;
+            if let Some(ms) = ttl(keys[i], values[i]) {
+                if ms <= 0 { continue; }
+                expires = Some(checked_add(now_ms, ms) ?? return Err(SqlError.Invalid));
+            }
+            let body = try serialize_exit::[A,E,D,N](values[i]);
+            defer (move body).dispose();
+            try batch_row(self.id, inout data, keys[i], body.as_slice(), expires);
+        }
+        return write_batch(self.id, inout data);
+    }
+
+    pub fn get(self, key: Slice[u8], now_ms: i64) -> Result[Option[Exit[A,E,D,N]],SqlError] can(Database, Alloc, Block, Ffi) {
+        let record = (try read_payload(self.id, key, now_ms)) ?? return Ok(None);
+        let Record { payload } = move record;
+        defer (move payload).dispose();
+        return Ok(Some(try deserialize_exit::[A,E,D,N](payload.as_slice())));
+    }
+
+    /// Keep the request order and duplicates. Invalid rows are misses. Remove
+    /// only the offending payload, after the read statement has been closed.
+    pub fn get_many(self, keys: Slice[Slice[u8]], now_ms: i64)
+        -> Result[LinearVec[Option[Exit[A,E,D,N]]],SqlError] can(Database, Alloc, Block, Ffi) {
+        var result = LinearVec::[Option[Exit[A,E,D,N]]].new();
+        errdefer (move result).into_each(|own value| discard_exit::[A,E,D,N](move value));
+        try read_slots(self.id, keys, now_ms, |payload| {
+            var remove = false;
+            let value: Option[Exit[A,E,D,N]] = match payload {
+                None => None,
+                Some(data) => match deserialize_exit::[A,E,D,N](data) {
+                    Err(SqlError.InvalidPayload) => { remove = true; None }
+                    Err(e) => return Err(e),
+                    Ok(v) => Some(move v),
+                }
+            };
+            if let Err(failure) = result.push(move value) {
+                let Unstored { item, reason: _ } = move failure;
+                discard_exit::[A,E,D,N](move item);
+                return Err(SqlError.OutOfMemory);
+            }
+            return Ok(remove);
+        });
+        ensure(result.len() == keys.len(), SqlError.Invalid);
+        return Ok(move result);
+    }
+
+    pub fn remove(self, key: Slice[u8]) -> Result[bool,SqlError] can(Database, Alloc, Block, Ffi) {
+        let store = Store::[A] { id: self.id };
+        return store.remove(key);
+    }
+
+    pub fn clear(self) -> Result[i64,SqlError] can(Database, Alloc, Block, Ffi) {
+        let store = Store::[A] { id: self.id };
+        return store.clear();
+    }
+}
+
+/// Independent lifetimes. None means forever. A nonpositive duration skips
+/// just the selected level, including for a typed failure.
+pub struct CacheTtl {
+    pub memory_ms: Option[i64],
+    pub storage_ms: Option[i64] = None,
+}
+
+enum StoreLayout { Shared, Table, KeyValue }
+
+pub linear struct PersistedCache[K, linear A, E, D, const C: usize, const N: usize] {
+    name: StrBuf,
+    layout: StoreLayout,
+    memory: Cache[K,Exit[A,E,D,C],N],
+    ttl: fn(K, Exit[A,E,D,C]) -> CacheTtl,
+}
+
+impl[K, linear A, E, D, const C: usize, const N: usize] PersistedCache[K,A,E,D,C,N] {
+    pub fn new(id: StoreId, fill: K, hash: fn(K) -> u64, same: fn(K,K) -> bool, ttl: fn(K, Exit[A,E,D,C]) -> CacheTtl)
+        -> Result[PersistedCache[K,A,E,D,C,N], SqlError] can(Alloc) {
+        let name = id.name();
+        ensure(name.len() > 0, SqlError.Invalid);
+        let ns = try StrBuf.from_slice(name) else |e| return Err(SqlError.OutOfMemory);
+        let layout = match id {
+            StoreId.Table(_) => StoreLayout.Table, StoreId.Shared(_) => StoreLayout.Shared, StoreId.KeyValue(_) => StoreLayout.KeyValue,
+        };
+        return Ok(PersistedCache { name: move ns, layout: layout, memory: Cache::[K,Exit[A,E,D,C],N].new(fill, hash, same), ttl: ttl });
+    }
+
+    fn store_id(self) -> StoreId {
+        return match self.layout {
+            StoreLayout.Table => StoreId.Table(self.name.as_slice()),
+            StoreLayout.Shared => StoreId.Shared(self.name.as_slice()),
+            StoreLayout.KeyValue => StoreId.KeyValue(self.name.as_slice()),
+        };
+    }
+
+    /// Inspect one live local entry without touching SQL or changing LRU order.
+    pub fn peek[linear R, cap F](inout self, key: K, now_ms: u64,
+        visit: inout scoped fn(Exit[A,E,D,C]) -> R can(F)) -> Option[R] can(Alloc, F) {
+        return self.memory.peek::[R](key, now_ms, |own v| discard_exit::[A,E,D,C](Some(move v)), visit);
+    }
+
+    /// Load either a typed success or a full cause. A loader or storage error
+    /// leaves no local entry. A schema mismatch forces a fresh load.
+    pub fn with[linear R, cap F](inout self, key: K, now_ms: i64,
+        load: inout scoped fn(K) -> Result[Exit[A,E,D,C], SqlError] can(F),
+        visit: inout scoped fn(Exit[A,E,D,C]) -> R can(F))
+        -> Result[R, SqlError] can(Database, Alloc, Block, Ffi, F) {
+        ensure(Database.depth() == 0 && now_ms >= 0, SqlError.Invalid);
+        if let Some(hit) = self.memory.with::[R](key, now_ms as u64, |own v| discard_exit::[A,E,D,C](Some(move v)), visit) {
+            return Ok(move hit);
+        }
+        let encoded = try encoded_value::[K](key);
+        defer (move encoded).dispose();
+        let store = ExitStore::[A,E,D,C] { id: self.store_id() };
+        let record = match store.get(encoded.as_slice(), now_ms) {
+            Err(SqlError.InvalidPayload) => None,
+            Err(e) => return Err(e),
+            Ok(value) => move value,
+        };
+        let missed = record == None;
+        let value = (move record) ?? try load(key);
+        errdefer discard_exit::[A,E,D,C](Some(move value));
+        let lifetime = self.ttl;
+        let policy = lifetime(key, value);
+        if missed { try store.put(encoded.as_slice(), value, now_ms, policy.storage_ms); }
+        let result = visit(value);
+        let expires: Option[u64] = match policy.memory_ms {
+            None => None, Some(ms) => Some(saturating_add(now_ms, max(0i64, ms)) as u64),
+        };
+        let interrupted = match value.cause() { None => false, Some(cause) => cause.has_interrupts() };
+        if !interrupted && (policy.memory_ms ?? 1i64) > 0 {
+            let replaced = self.memory.put(key, move value, expires);
+            discard_exit::[A,E,D,C](move replaced);
+        } else { discard_exit::[A,E,D,C](Some(move value)); }
+        return Ok(move result);
+    }
+
+    /// Evict only the local copy. The next lookup checks durable storage.
+    pub fn evict(inout self, key: K) can(Alloc) {
+        discard_exit::[A,E,D,C](self.memory.invalidate(key));
+    }
+
+    pub fn invalidate(inout self, key: K) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        ensure(Database.depth() == 0, SqlError.Invalid);
+        let store = ExitStore::[A,E,D,C] { id: self.store_id() };
+        let encoded = try encoded_value::[K](key);
+        defer (move encoded).dispose();
+        let _ = try store.remove(encoded.as_slice());
+        self.evict(key);
+        return Ok(());
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let PersistedCache { name, layout: _, memory, ttl: _ } = move self;
+        (move name).dispose();
+        (move memory).close(|own value| discard_exit::[A,E,D,C](Some(move value)));
+    }
+}
+
+// Serialize read/modify/write even when the key is absent. SQLite already
+// holds a write reservation. On PostgreSQL, hash collisions only add waiting.
+enum Change { Keep, Save(Option[i64]) }
+fn change[linear T](ns: Slice[u8], key: Slice[u8], now_ms: i64, initial: scoped fn() -> T,
+    update: inout scoped fn(inout T) -> Result[Change, SqlError] can(Alloc))
+    -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(now_ms >= 0 && key.len() != 0 && Database.depth() == 0, SqlError.Invalid);
+    let store = Store::[T] { id: StoreId.Shared(ns) };
+    return transaction(|| {
+        if Database.dialect() == Dialect.Postgres {
+            let _ = try exec("SELECT pg_advisory_xact_lock(1146245201, hashtext($1))", [PgParam.Text(key)]);
+        }
+        var state = (try store.get(key, now_ms)) ?? initial();
+        defer json_dispose_value::[T](move state);
+        let action = try update(inout state);
+        if let Change.Save(end) = action { try store.put(key, state, end); }
+        return Ok(());
+    });
+}
+
+pub enum Algorithm { FixedWindow, TokenBucket }
+pub enum Overflow { Reject, Reserve }
+pub struct Consumption { pub limit: i64, pub remaining: i64, pub delay_ms: i64, pub reset_ms: i64 }
+pub enum RateDecision { Admitted(Consumption), Rejected(Option[i64]) }
+pub struct RateLimiter { pub algorithm: Algorithm, pub limit: i64, pub window_ms: i64 }
+
+struct Quota {
+    pub policy: RateLimiter,
+    pub start: i64,
+    pub used: i64,
+    pub debt: i64,
+}
+
+fn ceil_divide(value: i64, unit: i64) -> i64 {
+    return if value == 0 { 0i64 } else { (value - 1i64) / unit + 1i64 };
+}
+
+impl RateLimiter {
+    fn normalized(self) -> RateLimiter {
+        return RateLimiter { algorithm: self.algorithm, limit: self.limit, window_ms: max(1i64,self.window_ms) };
+    }
+
+    fn immediate(self, key: Slice[u8], tokens: i64, now_ms: i64, overflow: Overflow)
+        -> Result[Option[RateDecision],SqlError] {
+        ensure(tokens >= 0 && now_ms >= 0 && key.len() != 0,SqlError.Invalid);
+        if overflow == Overflow.Reject && tokens > self.limit { return Ok(Some(RateDecision.Rejected(Some(self.window_ms)))); }
+        if self.limit == 0 && tokens == 0 {
+            return Ok(Some(RateDecision.Admitted(Consumption { limit: 0, remaining: 0, delay_ms: 0, reset_ms: 0 })));
+        }
+        if self.limit <= 0 { return Ok(Some(RateDecision.Rejected(None))); }
+        return Ok(None);
+    }
+
+    // Only the returned Save transition mutates the backing store. Failed
+    // assertions and rejections discard this candidate snapshot in full.
+    fn apply(self, inout q: Quota, tokens: i64, now_ms: i64, overflow: Overflow, inout result: RateDecision)
+        -> Result[Change,SqlError] {
+        let capacity = checked_mul(self.window_ms,self.limit) ?? return Err(SqlError.Invalid);
+        let cost = checked_mul(tokens,self.window_ms) ?? return Err(SqlError.Invalid);
+        ensure(q.policy == self && q.used >= 0 && q.start >= 0 && q.debt >= 0, SqlError.Invalid);
+        // Debt is denominated in token * window_ms. Elapsed milliseconds
+        // repay limit units each, preserving fractional replenishment.
+        let elapsed = max(0i64, now_ms - q.start);
+        let replenished = checked_mul(elapsed, self.limit) ?? i64.MAX;
+        q.debt = max(0i64, q.debt - replenished);
+        q.start = max(now_ms, q.start);
+        var remaining = 0i64;
+        var over = 0i64;
+        if self.algorithm == Algorithm.FixedWindow {
+            if overflow == Overflow.Reject {
+                if tokens > self.limit - q.used || q.start > now_ms {
+                    let ttl = checked_add(q.start - now_ms, ceil_divide(q.debt, self.limit)) ?? return Err(SqlError.Invalid);
+                    result = RateDecision.Rejected(Some(ttl));
+                    return Ok(Change.Keep);
+                }
+                if q.used == 0 && tokens > 0 { q.debt = capacity; }
+            } else {
+                q.debt = checked_add(q.debt, cost) ?? return Err(SqlError.Invalid);
+            }
+            q.used = checked_add(q.used, tokens) ?? return Err(SqlError.Invalid);
+            remaining = self.limit - q.used;
+            let in_window = (q.used - 1i64) % self.limit + 1i64;
+            if overflow == Overflow.Reserve { over = max(0i64, q.debt - in_window * self.window_ms); }
+        } else {
+            q.debt = checked_add(q.debt, cost) ?? return Err(SqlError.Invalid);
+            remaining = self.limit - ceil_divide(q.debt, self.window_ms);
+            over = max(0i64, q.debt - capacity);
+        }
+        let delay = checked_add(q.start - now_ms, ceil_divide(over, self.limit)) ?? return Err(SqlError.Invalid);
+        if delay > 0 && overflow == Overflow.Reject {
+            result = RateDecision.Rejected(Some(delay));
+            return Ok(Change.Keep);
+        }
+        let deadline = checked_add(q.start, ceil_divide(q.debt, self.limit)) ?? return Err(SqlError.Invalid);
+        result = RateDecision.Admitted(Consumption { limit: self.limit, remaining: remaining, delay_ms: delay, reset_ms: deadline - now_ms });
+        if tokens == 0 { return Ok(Change.Keep); }
+        return Ok(Change.Save(Some(deadline)));
+    }
+
+    /// Reservations can cross multiple windows. A rejection leaves the
+    /// previous reservation and fractional refill position untouched.
+    pub fn consume(self, key: Slice[u8], tokens: i64, now_ms: i64, overflow: Overflow)
+        -> Result[RateDecision, SqlError] can(Database, Alloc, Block, Ffi) {
+        let policy = self.normalized();
+        if let Some(value) = try policy.immediate(key,tokens,now_ms,overflow) { return Ok(value); }
+        let initial = Quota { policy: policy, start: now_ms, used: 0, debt: 0 };
+        var result = RateDecision.Rejected(None);
+        try change::[Quota]("derp.rate", key, now_ms, || initial, |inout q| {
+            return policy.apply(inout q,tokens,now_ms,overflow,inout result);
+        });
+        return Ok(result);
+    }
+
+    /// The SQL transaction ends before waiting. The charge remains visible
+    /// to other workers even if this caller is interrupted during the delay.
+    pub fn sleep(self, key: Slice[u8], tokens: i64, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Consumption, TakeError] can(Database, Clock, Alloc, Ffi, Block) {
+        try wait_check(deadline, stop);
+        let now = try current_ms() else |e| return Err(TakeError.Storage(e));
+        let decision = try self.consume(key, tokens, now, Overflow.Reserve) else |e| return Err(TakeError.Storage(e));
+        return wait_receipt(decision,deadline,stop);
+    }
+}
+
+fn wait_receipt(decision: RateDecision, deadline: Option[Instant], stop: Cancellation)
+    -> Result[Consumption,TakeError] can(Ffi,Block) {
+    let delay: Option[i64] = match decision {
+        RateDecision.Admitted(value) => Some(value.delay_ms),
+        RateDecision.Rejected(_) => None,
+    };
+    try wait_charge(delay, deadline, stop);
+    return match decision {
+        RateDecision.Admitted(value) => Ok(value),
+        RateDecision.Rejected(_) => Err(TakeError.Wait(WaitError.Timeout)),
+    };
+}
+
+pub enum AdaptivePhase { Inactive, Cooldown, Learning, Learned }
+
+pub struct AdaptiveDecision {
+    tokens: i64,
+    pub phase: AdaptivePhase, pub epoch: i64, pub delay_ms: i64,
+}
+
+const GRACE_MS: i64 = 60000i64;
+const MAX_WINDOW_MS: i64 = 3600000i64;
+
+struct Adaptive {
+    pub phase: AdaptivePhase,
+    pub epoch: i64 = 0i64,
+    pub until: i64 = 0i64,
+    pub start: i64 = 0i64,
+    pub observed: i64 = 0i64,
+    pub limit: i64 = 0i64,
+    pub window: i64 = 0i64,
+    pub expires: i64 = 0i64,
+}
+
+impl Adaptive {
+    fn valid(self) -> bool {
+        return self.epoch >= 0 && self.start >= 0 && self.until >= 0 && self.observed >= 0 &&
+            (self.phase != AdaptivePhase.Learned || (self.limit > 0 && self.window > 0 && self.window <= MAX_WINDOW_MS));
+    }
+
+    fn expire(inout self, end: i64) -> Result[Change, SqlError] {
+        self.expires = checked_add(end, GRACE_MS) ?? return Err(SqlError.Invalid);
+        return Ok(Change.Save(Some(self.expires)));
+    }
+
+    fn feedback(inout self, now: i64, tokens: i64, retry_ms: i64) -> Result[Change, SqlError] {
+        let until = checked_add(now, retry_ms) ?? return Err(SqlError.Invalid);
+        if self.phase == AdaptivePhase.Cooldown {
+            self.until = max(self.until, until);
+            return self.expire(self.until);
+        }
+        if self.phase == AdaptivePhase.Learning && self.observed > tokens {
+            let window = min(MAX_WINDOW_MS, max(1i64, until - self.start));
+            self.phase = AdaptivePhase.Learned;
+            self.epoch = checked_add(self.epoch, 1i64) ?? return Err(SqlError.Invalid);
+            self.limit = self.observed - tokens;
+            self.observed = self.limit;
+            self.window = window;
+            self.until = checked_add(self.start, window) ?? return Err(SqlError.Invalid);
+            return self.expire(checked_add(now, window) ?? return Err(SqlError.Invalid));
+        }
+        // No accepted tokens to learn from, or a learned limit was exceeded.
+        self = Adaptive { phase: AdaptivePhase.Cooldown, epoch: self.epoch, until: until, ..default };
+        return self.expire(until);
+    }
+
+    fn consume(inout self, now: i64, tokens: i64, fallback: i64, inout delay: i64) -> Result[Change, SqlError] {
+        match self.phase {
+            AdaptivePhase.Inactive => return Ok(Change.Keep),
+            AdaptivePhase.Cooldown => {
+                if self.until > now { delay = self.until - now; return Ok(Change.Keep); }
+                self.phase = AdaptivePhase.Learning;
+                self.epoch = checked_add(self.epoch, 1i64) ?? return Err(SqlError.Invalid);
+                self.start = now;
+                self.observed = tokens;
+                return self.expire(checked_add(now, fallback) ?? return Err(SqlError.Invalid));
+            }
+            AdaptivePhase.Learning => {
+                self.observed = checked_add(self.observed, tokens) ?? return Err(SqlError.Invalid);
+            }
+            AdaptivePhase.Learned => {
+                if self.until <= now { self.start = now; self.observed = 0; }
+                self.observed = checked_add(self.observed, tokens) ?? return Err(SqlError.Invalid);
+                // Compute from the beginning of the burst so a fractional
+                // refill interval never rounds once per request.
+                let scaled = checked_mul(self.observed, self.window) ?? return Err(SqlError.Invalid);
+                self.until = checked_add(self.start, ceil_divide(scaled, self.limit)) ?? return Err(SqlError.Invalid);
+                let windows = (self.observed - 1i64) / self.limit;
+                let next = checked_add(self.start, windows * self.window) ?? return Err(SqlError.Invalid);
+                delay = max(0i64, next - now);
+            }
+        }
+        return Ok(Change.Save(Some(self.expires)));
+    }
+}
+
+impl RateLimiter {
+    /// A separate adaptive budget. Inactive keys leave fallback enforcement
+    /// to the caller. Use the same key for response feedback.
+    pub fn adaptive_consume(self, key: Slice[u8], tokens: i64, now_ms: i64)
+        -> Result[AdaptiveDecision, SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(tokens > 0 && self.window_ms > 0, SqlError.Invalid);
+        var phase = AdaptivePhase.Inactive;
+        var epoch = 0i64;
+        var delay = 0i64;
+        try change::[Adaptive]("derp.adaptive", key, now_ms, || Adaptive { phase: AdaptivePhase.Inactive, ..default }, |inout state| {
+            ensure(state.valid(), SqlError.InvalidPayload);
+            let result = try state.consume(now_ms, tokens, self.window_ms, inout delay);
+            phase = state.phase;
+            epoch = state.epoch;
+            return Ok(result);
+        });
+        return Ok(AdaptiveDecision { tokens: tokens, phase: phase, epoch: epoch, delay_ms: delay });
+    }
+}
+
+impl AdaptiveDecision {
+    pub fn feedback(self, key: Slice[u8], status: u16, retry_after_ms: Option[i64], now_ms: i64)
+        -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+        if status != 429u16 { return Ok(()); }
+        let delay = retry_after_ms ?? return Ok(());
+        return change::[Adaptive]("derp.adaptive", key, now_ms, || Adaptive { phase: AdaptivePhase.Inactive, ..default }, |inout state| {
+            ensure(state.valid(), SqlError.InvalidPayload);
+            if state.epoch != self.epoch { return Ok(Change.Keep); }
+            return state.feedback(now_ms, self.tokens, min(MAX_WINDOW_MS, max(1i64, delay)));
+        });
+    }
+}
+
+import std.core.resilience.{Outcome};
+
+pub enum TripPolicy { Consecutive(i64), Rolling(i64, i64, f64) }
+pub struct SharedBreaker {
+    pub policy: TripPolicy,
+    pub open_ms: i64,
+    pub max_open_ms: i64,
+    pub probe_ms: i64,
+}
+pub enum CircuitState { Closed, Open(i64, i64), HalfOpen(i64), Probing(i64, i64) }
+pub enum CircuitReport { Stale, Recorded, Tripped(i64, i64), Reopened(i64, i64), Closed }
+pub struct OpenOptions {
+    pub delay_ms: Option[i64] = None,
+    pub retry_after_ms: Option[i64] = None,
+    pub max_hint_ms: i64 = 3600000i64,
+}
+pub linear struct Permit {
+    key: StrBuf, config: SharedBreaker, epoch: i64,
+    pub openings: i64, pub probe: bool, pub entered_half_open: bool,
+}
+pub enum CircuitAdmission { Run(Permit), Blocked(CircuitState) }
+
+enum Mode { Closed, Open, HalfOpen }
+linear struct Circuit {
+    pub config: SharedBreaker,
+    pub mode: Mode,
+    pub epoch: i64,
+    pub streak: i64,
+    pub history: StrBuf,
+    pub cursor: usize,
+    pub failures: i64,
+    pub openings: i64,
+    pub open_until: i64,
+    pub probe_until: i64,
+    pub previous_ms: i64,
+    pub reset_ms: i64,
+}
+
+impl Circuit {
+    fn fresh(config: SharedBreaker) -> Circuit {
+        return Circuit { config: config, mode: Mode.Closed, epoch: 0, streak: 0, history: StrBuf.new(), cursor: 0,
+            failures: 0, openings: 0, open_until: 0, probe_until: 0, previous_ms: 0, reset_ms: 0 };
+    }
+
+    fn state(self, now_ms: i64) -> CircuitState {
+        if self.mode == Mode.Closed { return CircuitState.Closed; }
+        if self.mode == Mode.Open { return CircuitState.Open(max(0i64, self.open_until - now_ms), self.openings); }
+        if self.probe_until > now_ms { return CircuitState.Probing(self.probe_until - now_ms, self.openings); }
+        return CircuitState.HalfOpen(self.openings);
+    }
+
+    fn trips(inout self, failed: bool) -> Result[bool, SqlError] can(Alloc) {
+        match self.config.policy {
+            TripPolicy.Consecutive(n) => {
+                self.streak = if failed { saturating_add(self.streak, 1i64) } else { 0i64 };
+                return Ok(self.streak >= n);
+            }
+            TripPolicy.Rolling(window, minimum, threshold) => {
+                let size = window as usize;
+                let mark = if failed { '1' } else { '0' };
+                ensure(self.history.len() <= size && self.cursor < size, SqlError.InvalidPayload);
+                if self.history.len() == size {
+                    if self.history.as_slice()[self.cursor] == '1' { self.failures -= 1i64; }
+                    ensure(self.history.set_byte(self.cursor, mark), SqlError.InvalidPayload);
+                    self.cursor = (self.cursor + 1usize) % size;
+                } else {
+                    try self.history.push_byte(mark) else |e| return Err(SqlError.OutOfMemory);
+                }
+                if failed { self.failures += 1i64; }
+                let calls = self.history.len() as i64;
+                return Ok(calls >= minimum && self.failures > 0 && (self.failures as f64) / (calls as f64) >= threshold);
+            }
+        }
+        return Err(SqlError.Invalid);
+    }
+
+    fn advance(inout self) -> Result[(), SqlError] {
+        self.epoch = checked_add(self.epoch, 1i64) ?? return Err(SqlError.Invalid);
+        return Ok(());
+    }
+
+    fn record(inout self, outcome: Outcome, now_ms: i64, delay: i64, inout result: CircuitReport) -> Result[Change, SqlError] can(Alloc) {
+        let testing = self.mode == Mode.HalfOpen;
+        result = CircuitReport.Recorded;
+        if !testing && outcome == Outcome.Ignored { return Ok(Change.Keep); }
+        if !testing && !(try self.trips(outcome == Outcome.Failure)) { return Ok(Change.Save(None)); }
+        try self.advance();
+        self.probe_until = 0;
+        self.streak = 0;
+        self.history.clear();
+        self.cursor = 0;
+        self.failures = 0;
+        if testing && outcome == Outcome.Ignored { return Ok(Change.Save(None)); }
+        if testing && outcome == Outcome.Success {
+            result = CircuitReport.Closed;
+            self.mode = Mode.Closed;
+            self.open_until = 0;
+            self.reset_ms = saturating_add(now_ms, self.previous_ms);
+        } else {
+            self.mode = Mode.Open;
+            self.openings = checked_add(self.openings, 1i64) ?? return Err(SqlError.Invalid);
+            self.previous_ms = delay;
+            self.open_until = checked_add(now_ms, delay) ?? return Err(SqlError.Invalid);
+            result = if testing { CircuitReport.Reopened(delay, self.openings) } else { CircuitReport.Tripped(delay, self.openings) };
+        }
+        return Ok(Change.Save(None));
+    }
+}
+
+impl SharedBreaker {
+    pub fn state(self, key: Slice[u8], now_ms: i64) -> Result[CircuitState, SqlError] can(Database, Alloc, Block, Ffi) {
+        let store = Store::[Circuit] { id: StoreId.Shared("derp.circuit") };
+        let row = (try store.get(key, now_ms)) ?? return Ok(CircuitState.Closed);
+        defer json_dispose_value::[Circuit](move row);
+        ensure(row.config == self, SqlError.Invalid);
+        return Ok(row.state(now_ms));
+    }
+
+    fn validate(self) -> Result[(),SqlError] {
+        ensure(self.open_ms > 0 && self.max_open_ms >= self.open_ms && self.probe_ms > 0, SqlError.Invalid);
+        match self.policy {
+            TripPolicy.Consecutive(n) => { ensure(n > 0, SqlError.Invalid); }
+            TripPolicy.Rolling(window, minimum, threshold) => {
+                ensure(minimum > 0 && minimum <= window && threshold >= 0.0 && threshold <= 1.0, SqlError.Invalid);
+            }
+        }
+        return Ok(());
+    }
+
+    pub fn admit(self, key: Slice[u8], now_ms: i64) -> Result[CircuitAdmission, SqlError] can(Database, Alloc, Block, Ffi) {
+        try self.validate();
+        let name = try StrBuf.from_slice(key) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move name).dispose();
+        var epoch = 0i64;
+        var openings = 0i64;
+        var probe = false;
+        var entered = false;
+        var block: Option[CircuitState] = None;
+        try change::[Circuit]("derp.circuit", key, now_ms, || Circuit.fresh(self), |inout c| {
+            ensure(c.config == self && c.openings >= 0, SqlError.Invalid);
+            let current = c.state(now_ms);
+            if current == CircuitState.Closed {
+                if now_ms >= c.reset_ms { c.openings = 0; }
+            } else {
+                if c.open_until > now_ms || c.probe_until > now_ms { block = Some(current); return Ok(Change.Keep); }
+                entered = c.mode == Mode.Open;
+                probe = true;
+                c.mode = Mode.HalfOpen;
+                try c.advance();
+                c.probe_until = checked_add(now_ms, self.probe_ms) ?? return Err(SqlError.Invalid);
+            }
+            epoch = c.epoch;
+            openings = c.openings;
+            return Ok(Change.Save(None));
+        });
+        if let Some(state) = block { (move name).dispose(); return Ok(CircuitAdmission.Blocked(state)); }
+        return Ok(CircuitAdmission.Run(Permit { key: move name, config: self, epoch: epoch,
+            openings: openings, probe: probe, entered_half_open: entered }));
+    }
+}
+
+fn opening_delay(config: SharedBreaker, openings: i64, outcome: Outcome, options: OpenOptions) -> Result[i64,SqlError] {
+    ensure(options.max_hint_ms >= 0 && (options.delay_ms ?? 0) >= 0, SqlError.Invalid);
+    var delay = config.open_ms;
+    if let Some(value) = options.delay_ms { delay = value; }
+    else {
+        var n = openings;
+        while n > 0 && delay < config.max_open_ms {
+            delay = min(config.max_open_ms, saturating_add(delay, delay));
+            n -= 1i64;
+        }
+    }
+    if outcome == Outcome.Failure { delay = max(delay, min(options.retry_after_ms ?? 0, options.max_hint_ms)); }
+    return Ok(delay);
+}
+
+impl Permit {
+    /// Count only time spent open. Once a finite schedule ends its last delay repeats.
+    pub fn scheduled[const N: usize](self, policy: Schedule[N]) -> Result[i64, i32] can(Rng) {
+        return replay_delay(policy, self.openings);
+    }
+
+    /// The generation fences a late renewal after a replacement was admitted.
+    pub fn renew(self, now_ms: i64) -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+        if !self.probe { return Ok(false); }
+        var renewed = false;
+        try change::[Circuit]("derp.circuit", self.key.as_slice(), now_ms, || Circuit.fresh(self.config), |inout c| {
+            ensure(c.config == self.config, SqlError.Invalid);
+            if c.epoch != self.epoch || c.mode != Mode.HalfOpen { return Ok(Change.Keep); }
+            c.probe_until = checked_add(now_ms, self.config.probe_ms) ?? return Err(SqlError.Invalid);
+            renewed = true;
+            return Ok(Change.Save(None));
+        });
+        return Ok(renewed);
+    }
+
+    /// A slow call retains the backoff count from admission. A new admission
+    /// may have reset the stored count while the call was running.
+    pub fn report(own self, outcome: Outcome, now_ms: i64, options: OpenOptions)
+        -> Result[CircuitReport, SqlError] can(Database, Alloc, Block, Ffi) {
+        let Permit { key, config, epoch, openings, probe, entered_half_open: _ } = move self;
+        defer (move key).dispose();
+        let delay = try opening_delay(config,openings,outcome,options);
+        var result = CircuitReport.Stale;
+        try change::[Circuit]("derp.circuit", key.as_slice(), now_ms, || Circuit.fresh(config), |inout c| {
+            ensure(c.config == config && c.failures >= 0 && c.failures <= (c.history.len() as i64), SqlError.Invalid);
+            if c.epoch != epoch || c.mode == Mode.Open || (c.mode == Mode.HalfOpen) != probe { return Ok(Change.Keep); }
+            return c.record(outcome, now_ms, delay, inout result);
+        });
+        return Ok(result);
+    }
+}
+
+import std.linux.task.{concurrent, TaskError};
+import std.linux.fd.{Event};
+import std.linux.reactor.{Interest};
+
+// Scoped callbacks cannot be captured as views by another worker closure.
+// The pointed-to callback is Sync and scoped() joins before it can expire.
+@trusted_sync
+struct BorrowedHandler { entry: *u8 }
+
+fn monitor_lease(lease_ms: i64, deadline: Option[Instant], stop: Cancellation, finish: Interest,
+    extend: scoped fn(i64) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi))
+    -> Result[(), TakeError] can(Database, Clock, Alloc, Block, Ffi) {
+    var selector = Selector::[2].new();
+    loop {
+        let period = max(1i64, lease_ms / 3i64);
+        var next = try deadline_after_ms(period as u64) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+        if let Some(end) = deadline { if end.before(next) { next = end; } }
+        let event = try selector.wait([finish], Some(next), stop) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+        ensure(event != Selection.Cancelled, TakeError.Wait(WaitError.Cancelled));
+        try wait_check(deadline, stop);
+        if event == Selection.Source(0) { return Ok(()); }
+        let now = try current_ms() else |e| return Err(TakeError.Storage(e));
+        try extend(now) else |e| return Err(TakeError.Storage(e));
+    }
+}
+
+fn supervise[linear L: Sync, linear A: Send, E: Send + Sync](lease: L, lease_ms: i64, deadline: Option[Instant],
+    stop: Cancellation, extend: scoped fn(i64) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi),
+    handler: sync scoped fn(L, Cancellation) -> Result[A, E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+    -> Result[A, ProcessError[E]] can(Database, Clock, Alloc, Block, Ffi, Panic, A.dispose) {
+    ensure(lease_ms > 0 && Database.depth() == 0, ProcessError::[E].Lease(TakeError.Storage(SqlError.Invalid)));
+    try wait_check(deadline, stop) else |e| return Err(ProcessError::[E].Lease(e));
+    let now = try current_ms() else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+    try extend(now) else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+    try wait_check(deadline, stop) else |e| return Err(ProcessError::[E].Lease(e));
+    let done = try Event.new() else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+    defer { let _ = (move done).close(); }
+    let work = BorrowedHandler { entry: trust(RawPtr) { raw_ptr(handler) as *u8 } };
+    let joined = concurrent::[A, (), ProcessError[E]](|cancel| {
+        defer { let _ = done.signal(); }
+        let callback = work.entry as *sync scoped fn(L, Cancellation) -> Result[A,E] can(Block, Alloc, Ffi, LockLevel <= 65535);
+        let result = trust(RawPtr) { (*callback)(lease, cancel) };
+        return match move result { Ok(value) => Ok(move value), Err(e) => Err(ProcessError::[E].Handler(e)) };
+    }, |cancel| {
+        try monitor_lease(lease_ms, deadline, stop, Interest.read(done.borrow()), extend) else |e| return Err(ProcessError::[E].Lease(e));
+        return Ok(());
+    });
+    if let Err(stopped) = wait_check(deadline, stop) {
+        if let Ok(pair) = move joined { let (v, _) = move pair; (move v).dispose(); }
+        return Err(ProcessError::[E].Lease(stopped));
+    }
+    return match move joined {
+        Ok(pair) => { let (v, _) = move pair; Ok(move v) }
+        Err(TaskError.Wait(e)) => Err(ProcessError::[E].Lease(TakeError.Wait(e))),
+        Err(TaskError.Failed(e)) => Err(e),
+    };
+}
+
+impl[linear T: Sync] Delivery[T] {
+    /// Keep the database on the caller. The scoped worker only borrows a
+    /// delivery, so the owner can still atomically publish a workflow result.
+    pub fn run_renewing[linear A: Send, E: Send + Sync](self, lease_ms: i64, deadline: Option[Instant], stop: Cancellation,
+        handler: sync scoped fn(Delivery[T], Cancellation) -> Result[A, E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+        -> Result[A, ProcessError[E]] can(Database, Clock, Alloc, Block, Ffi, Panic, A.dispose) {
+        return supervise::[Delivery[T], A, E](self, lease_ms, deadline, stop, |at| self.renew(at, lease_ms), handler);
+    }
+}
+
+impl Permit {
+    /// The caller retains the permit to classify and record the result.
+    pub fn run_renewing[linear A: Send, E: Send + Sync](self, deadline: Option[Instant], stop: Cancellation,
+        handler: sync scoped fn(Permit, Cancellation) -> Result[A, E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+        -> Result[A, ProcessError[E]] can(Database, Clock, Alloc, Block, Ffi, Panic, A.dispose) {
+        return supervise::[Permit, A, E](self, self.config.probe_ms, deadline, stop, |at| {
+            if self.probe { ensure(try self.renew(at), SqlError.LostLease); }
+            return Ok(());
+        }, handler);
+    }
+}
+
+import std.core.batch.{Resolver, Request};
+import std.core.fixed.{FixedVec};
+
+fn stored_exits[K, V, const N: usize](store: Store[V], entries: Slice[Request[K]], now_ms: i64)
+    -> Result[LinearVec[Option[V]], SqlError] can(Database, Alloc, Block, Ffi) {
+    var bytes = StrBuf.new();
+    defer (move bytes).dispose();
+    var ends = [0usize; N];
+    for i in 0usize..entries.len() {
+        try json_emit_value::[K](entries[i].key, inout bytes) else |e| return Err(match e {
+            JsonWriteError.Storage(_) => SqlError.OutOfMemory, _ => SqlError.InvalidPayload,
+        });
+        ends[i] = bytes.len();
+    }
+    var keys: [Slice[u8]; N] = [""; N];
+    var start = 0usize;
+    for i in 0usize..entries.len() {
+        keys[i] = bytes.as_slice()[start..ends[i]];
+        start = ends[i];
+    }
+    return store.get_many(keys[..entries.len()], now_ms);
+}
+
+/// Read one eligible batch. Hits are ready before the loader runs, including
+/// stale values selected for refresh. Loader failures fill only unfinished
+/// entries. Completed exits are published before the write transaction.
+pub fn resolve_persisted[K, V, const N: usize, cap E](inout resolver: Resolver[K,V,N,0], store: Store[V],
+    now_ns: u64, now_ms: i64, flush: bool, missing: V,
+    read_error: scoped fn(SqlError) -> V, refresh: scoped fn(K,V) -> bool, expires: scoped fn(K,V) -> Option[i64],
+    load: inout scoped fn(inout Resolver[K,V,N,0], Slice[Request[K]], MutSlice[Option[V]]) -> Result[(),V] can(E))
+    -> Result[usize, SqlError] can(Database, Alloc, Block, Ffi, E) {
+    let batch = resolver.take(now_ns, flush, N) ?? return Ok(0usize);
+    let entries = batch.as_slice();
+    let hits = try stored_exits::[K,V,N](store, entries, now_ms) else |e| {
+        let failure = read_error(e);
+        for entry in entries { let _ = resolver.interrupt(entry, failure); }
+        return Err(e);
+    };
+    defer (move hits).into_each(|own value| {});
+    var pending = FixedVec::[Request[K],N].new(entries[0]);
+    var stale = [false; N];
+    for i in 0usize..entries.len() {
+        let entry = entries[i];
+        if let Some(value) = hits.at[i] {
+            let _ = resolver.complete(entry, value);
+            if !refresh(entry.key, value) { continue; }
+            stale[pending.len()] = true;
+        }
+        let _ = pending.push(entry);
+    }
+    let count = pending.len();
+    if count == 0usize { return Ok(entries.len()); }
+    var results: [Option[V]; N] = [None; N];
+    let failure = match load(inout resolver, pending.as_slice(), results.as_mut_slice()[..count]) {
+        Ok(_) => missing, Err(e) => e,
+    };
+    var writes = 0usize;
+    for i in 0usize..count {
+        let entry = pending.as_slice()[i];
+        if let Some(value) = results[i] {
+            if resolver.complete(entry, value) == 0usize && !stale[i] { results[i] = None; }
+            else { writes += 1usize; }
+        } else { let _ = resolver.interrupt(entry, failure); }
+    }
+    if writes != 0usize {
+        try transaction(|| {
+            for i in 0usize..count {
+                if let Some(value) = results[i] {
+                    let key = pending.as_slice()[i].key;
+                    let encoded = try encoded_value::[K](key);
+                    defer (move encoded).dispose();
+                    try store.put(encoded.as_slice(), value, expires(key, value));
+                }
+            }
+            return Ok(());
+        });
+    }
+    return Ok(entries.len());
+}
+
+import std.linux.coordination.{PubSub, Subscription};
+import std.core.stream.{Overflow as BusOverflow};
+
+pub struct RateLimitExceeded {
+    pub limit: i64, pub remaining: i64, pub retry_after_ms: Option[i64],
+}
+pub enum GuardError[E] {
+    Store(SqlError), Wait(WaitError), Exceeded(RateLimitExceeded),
+    Open(i64), HalfOpen, Call(E), Classifier(E, Option[E]), Feedback(SqlError, Option[E]),
+}
+impl[E] GuardError[E] {
+    pub fn message(self) -> Slice[u8] {
+        return match self {
+            GuardError.Exceeded(_) => "Rate limit exceeded",
+            GuardError.Open(_) => "Circuit open",
+            GuardError.HalfOpen => "Circuit half-open",
+            GuardError.Store(_) => "Guard store unavailable",
+            GuardError.Feedback(_,_) => "Failed to record rate feedback",
+            GuardError.Wait(_) => "Guard wait interrupted",
+            GuardError.Call(_) => "Call failed",
+            GuardError.Classifier(_,_) => "Classifier failed",
+        };
+    }
+
+    fn from_wait(e: TakeError) -> GuardError[E] {
+        return match e {
+            TakeError.Wait(w) => GuardError::[E].Wait(w),
+            TakeError.Storage(s) => GuardError::[E].Store(s),
+        };
+    }
+}
+
+pub struct RateOptions {
+    pub tokens: i64 = 1i64,
+    pub overflow: Overflow,
+    pub deadline: Option[Instant] = None,
+}
+pub struct RateFeedback { pub status: u16, pub retry_after_ms: Option[i64] = None }
+
+fn wait_charge(delay: Option[i64], deadline: Option[Instant], stop: Cancellation)
+    -> Result[(), TakeError] can(Ffi, Block) {
+    var end = deadline;
+    if let Some(ms) = delay {
+        if ms == 0 { return wait_check(deadline, stop); }
+        let wake = try deadline_after_ms(ms as u64) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+        if wake.before(deadline ?? wake) || deadline == None { end = Some(wake); }
+    }
+    var selector = Selector::[1].new();
+    let event = try selector.wait([], end, stop) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+    ensure(event != Selection.Cancelled, TakeError.Wait(WaitError.Cancelled));
+    return wait_check(deadline, stop);
+}
+
+impl RateLimiter {
+    /// Reserve the fixed budget once. Supplying an inspector also opts into
+    /// adaptive throttling. A cooldown is a barrier, so re-read the epoch
+    /// after waking. A learned delay already paid for its tokens.
+    pub fn execute[linear A, E, cap F](self, key: Slice[u8], options: RateOptions, stop: Cancellation,
+        inspect: Option[fn(Result[A,E]) -> RateFeedback],
+        call: inout scoped fn(Consumption, Option[AdaptiveDecision], Cancellation) -> Result[A,E] can(F))
+        -> Result[A,GuardError[E]] can(Database, Clock, Alloc, Block, Ffi, F, A.dispose) {
+        return self.enforce::[A,E](options,stop,inspect,call,
+            |now| self.consume(key,options.tokens,now,options.overflow),
+            |now| self.adaptive_consume(key,options.tokens,now),
+            |decision,hint,now| decision.feedback(key,hint.status,hint.retry_after_ms,now));
+    }
+
+    fn enforce[linear A,E,cap F,cap S](self, options: RateOptions, stop: Cancellation,
+        inspect: Option[fn(Result[A,E]) -> RateFeedback],
+        call: inout scoped fn(Consumption,Option[AdaptiveDecision],Cancellation) -> Result[A,E] can(F),
+        charge: scoped fn(i64) -> Result[RateDecision,SqlError] can(S),
+        learn: scoped fn(i64) -> Result[AdaptiveDecision,SqlError] can(S),
+        report: scoped fn(AdaptiveDecision,RateFeedback,i64) -> Result[(),SqlError] can(S))
+        -> Result[A,GuardError[E]] can(Clock,Alloc,Block,Ffi,F,S,A.dispose) {
+        try wait_check(options.deadline,stop) else |e| return Err(GuardError::[E].from_wait(e));
+        if let Some(_) = inspect {
+            ensure(options.tokens > 0 && self.window_ms > 0, GuardError::[E].Store(SqlError.Invalid));
+        }
+        let at = try current_ms() else |e| return Err(GuardError::[E].Store(e));
+        let charged = try charge(at) else |e| return Err(GuardError::[E].Store(e));
+        let receipt = if options.overflow == Overflow.Reserve {
+            try wait_receipt(charged,options.deadline,stop) else |e| return Err(GuardError::[E].from_wait(e))
+        } else {
+            match charged {
+                RateDecision.Admitted(c) => c,
+                RateDecision.Rejected(retry) => return Err(GuardError::[E].Exceeded(
+                    RateLimitExceeded { limit: self.limit, remaining: 0, retry_after_ms: retry })),
+            }
+        };
+        var adaptive: Option[AdaptiveDecision] = None;
+        if let Some(_) = inspect {
+            loop {
+                try wait_check(options.deadline, stop) else |e| return Err(GuardError::[E].from_wait(e));
+                let at = try current_ms() else |e| return Err(GuardError::[E].Store(e));
+                let decision = try learn(at) else |e| return Err(GuardError::[E].Store(e));
+                try wait_charge(Some(decision.delay_ms), options.deadline, stop) else |e| return Err(GuardError::[E].from_wait(e));
+                if decision.phase == AdaptivePhase.Cooldown && decision.delay_ms > 0 { continue; }
+                adaptive = Some(decision);
+                break;
+            }
+        }
+        try wait_check(options.deadline, stop) else |e| return Err(GuardError::[E].from_wait(e));
+        let result = call(receipt, adaptive, stop);
+        if let Some(read) = inspect {
+            let hint = read(result);
+            if let Some(decision) = adaptive {
+                if hint.status == 429 && hint.retry_after_ms != None {
+                    let feedback = match current_ms() {
+                        Ok(t) => report(decision,hint,t),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(failure) = feedback {
+                        let error: Option[E] = match move result {
+                            Ok(value) => { (move value).dispose(); None }
+                            Err(e) => Some(e),
+                        };
+                        return Err(GuardError::[E].Feedback(failure, error));
+                    }
+                }
+            }
+        }
+        return match move result { Ok(value) => Ok(move value), Err(e) => Err(GuardError::[E].Call(e)) };
+    }
+}
+
+fn store_fault(error: SqlError) -> bool {
+    return match error {
+        SqlError.Sqlite(_) => true, SqlError.Postgres(_) => true,
+        SqlError.Aborted => true, SqlError.RecoveryFailed(_,_) => true,
+        _ => false,
+    };
+}
+
+pub struct CircuitOptions {
+    pub deadline: Option[Instant] = None,
+    pub allow_rejected: bool = false,
+    pub fail_on_store_error: bool = false,
+}
+pub struct Classification { pub outcome: Outcome, pub options: OpenOptions }
+pub enum CircuitEvent {
+    Tripped(i64,i64), HalfOpen, Reopened(i64,i64), Closed, StoreFailure(SqlError),
+}
+
+/// One circuit key per instance. Persistence is shared across processes.
+/// The sliding feed describes local admissions and settlements only.
+pub linear struct CircuitBreaker[const S: usize] {
+    key: StrBuf, config: SharedBreaker, bus: PubSub[CircuitEvent,128,S],
+}
+
+impl[const S: usize] CircuitBreaker[S] {
+    pub fn new(key: Slice[u8], config: SharedBreaker) -> Result[CircuitBreaker[S],SqlError] can(Alloc) {
+        ensure(key.len() > 0, SqlError.Invalid);
+        try config.validate();
+        let name = try StrBuf.from_slice(key) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move name).dispose();
+        let bus = try PubSub::[CircuitEvent,128,S].new(BusOverflow.Sliding, 0) else |e| return Err(SqlError.System(e));
+        return Ok(CircuitBreaker::[S] { key: move name, config: config, bus: move bus });
+    }
+
+    pub fn transitions(self) -> Result[Subscription[CircuitEvent,128,S],WaitError] can(Block) {
+        return self.bus.subscribe();
+    }
+
+    pub fn state(self) -> Result[CircuitState,SqlError] can(Database, Clock, Alloc, Block, Ffi) {
+        return self.config.state(self.key.as_slice(), try current_ms());
+    }
+
+    fn emit(self, event: CircuitEvent) can(Alloc, Block, Ffi) {
+        let _ = self.bus.publish(event, None, Cancellation.none());
+    }
+
+    // Recording is best effort. A completed call must not be repeated because
+    // a separate database failed to record its classification.
+    fn finish(self, own permit: Permit, began: i64, decision: Classification) can(Database, Clock, Alloc, Block, Ffi) {
+        let now = match current_ms() {
+            Ok(t) => t,
+            Err(e) => {
+                self.emit(CircuitEvent.StoreFailure(e));
+                let _ = (move permit).report(Outcome.Ignored, began, OpenOptions { ..default });
+                return;
+            }
+        };
+        match (move permit).report(decision.outcome, now, decision.options) {
+            Ok(CircuitReport.Stale) => {},
+            Ok(CircuitReport.Recorded) => {},
+            Ok(CircuitReport.Closed) => self.emit(CircuitEvent.Closed),
+            Ok(CircuitReport.Tripped(ms,n)) => self.emit(CircuitEvent.Tripped(ms,n)),
+            Ok(CircuitReport.Reopened(ms,n)) => self.emit(CircuitEvent.Reopened(ms,n)),
+            Err(e) => self.emit(CircuitEvent.StoreFailure(e)),
+        }
+    }
+
+    /// The handler sees None only when an explicit bypass policy applies.
+    /// Classifiers observe the original result and the probe flag. Returning
+    /// None selects success/failure automatically. Interrupted calls are ignored.
+    pub fn execute[linear A: Send, E: Send + Sync, cap F](self, options: CircuitOptions, stop: Cancellation,
+        call: sync scoped fn(Option[Permit], Cancellation) -> Result[A,E] can(Block, Alloc, Ffi),
+        classify: inout scoped fn(Result[A,E], bool) -> Result[Option[Classification],E] can(F))
+        -> Result[A,GuardError[E]] can(Database, Clock, Alloc, Block, Ffi, Panic, F, A.dispose) {
+        ensure(Database.depth() == 0, GuardError::[E].Store(SqlError.Invalid));
+        try wait_check(options.deadline, stop) else |e| return Err(GuardError::[E].from_wait(e));
+        let began = try current_ms() else |e| return Err(GuardError::[E].Store(e));
+        let lease: Option[Permit] = match self.config.admit(self.key.as_slice(), began) {
+            Err(e) => {
+                if options.fail_on_store_error || !store_fault(e) { return Err(GuardError::[E].Store(e)); }
+                self.emit(CircuitEvent.StoreFailure(e));
+                None
+            }
+            Ok(CircuitAdmission.Blocked(state)) => {
+                if !options.allow_rejected {
+                    if let CircuitState.Open(ms,n) = state { return Err(GuardError::[E].Open(ms)); }
+                    return Err(GuardError::[E].HalfOpen);
+                }
+                None
+            }
+            Ok(CircuitAdmission.Run(p)) => {
+                if p.entered_half_open { self.emit(CircuitEvent.HalfOpen); }
+                Some(move p)
+            }
+        };
+        let probe = match lease { None => false, Some(p) => p.probe };
+        // Closed-circuit calls have no lease to renew. With no deadline
+        // their caller's cancellation handle can go straight to the handler.
+        let run: Result[A,ProcessError[E]] = if probe || options.deadline != None {
+            supervise::[Option[Permit],A,E](lease, self.config.probe_ms, options.deadline, stop, |at| {
+                if let Some(p) = lease {
+                    if p.probe { ensure(try p.renew(at), SqlError.LostLease); }
+                }
+                return Ok(());
+            }, call)
+        } else {
+            match wait_check(None, stop) {
+                Err(e) => Err(ProcessError::[E].Lease(e)),
+                Ok(_) => {
+                    let result = call(lease, stop);
+                    match wait_check(None, stop) {
+                        Err(e) => {
+                            if let Ok(value) = move result { (move value).dispose(); }
+                            Err(ProcessError::[E].Lease(e))
+                        }
+                        Ok(_) => match move result { Ok(v) => Ok(move v), Err(e) => Err(ProcessError::[E].Handler(e)) },
+                    }
+                }
+            }
+        };
+        let ignored = Classification { outcome: Outcome.Ignored, options: OpenOptions { ..default } };
+        let result: Result[A,E] = match move run {
+            Ok(v) => Ok(move v),
+            Err(ProcessError.Handler(e)) => Err(e),
+            Err(ProcessError.Lease(e)) => {
+                if let Some(p) = move lease { self.finish(move p, began, ignored); }
+                return Err(GuardError::[E].from_wait(e));
+            }
+            Err(ProcessError.Settlement(_,e)) => {
+                if let Some(p) = move lease { self.finish(move p, began, ignored); }
+                return Err(GuardError::[E].from_wait(e));
+            }
+        };
+        if let Some(p) = move lease {
+            let assessment = match classify(result, probe) {
+                Err(e) => {
+                    self.finish(move p, began, ignored);
+                    let original: Option[E] = match move result {
+                        Err(error) => Some(error),
+                        Ok(v) => { (move v).dispose(); None }
+                    };
+                    return Err(GuardError::[E].Classifier(e, original));
+                }
+                Ok(Some(choice)) => choice,
+                Ok(None) => {
+                    let outcome = match result { Err(_) => Outcome.Failure, Ok(_) => Outcome.Success };
+                    Classification { outcome: outcome, options: OpenOptions { ..default } }
+                }
+            };
+            self.finish(move p, began, assessment);
+        }
+        return match move result { Ok(v) => Ok(move v), Err(e) => Err(GuardError::[E].Call(e)) };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let CircuitBreaker { key, config: _, bus } = move self;
+        (move bus).dispose();
+        (move key).dispose();
+    }
+}
+
+import std.alloc.map.{StrMap};
+import std.linux.mutex.{Mutex};
+import std.linux.effect.{SystemClock};
+
+struct TimedQuota { quota: Quota, expires: i64 }
+linear struct RateMaps {
+    fixed: StrMap[TimedQuota],
+    buckets: StrMap[TimedQuota],
+    adaptive: StrMap[Adaptive],
+}
+
+impl RateMaps {
+    pub fn dispose(own self) can(Alloc) {
+        let RateMaps { fixed, buckets, adaptive } = move self;
+        (move fixed).dispose();
+        (move buckets).dispose();
+        (move adaptive).dispose();
+    }
+
+    fn lookup(inout self, key: Slice[u8], now_ms: i64) -> Adaptive can(Alloc) {
+        if let Some(state) = self.adaptive.get(key) {
+            if state.expires > now_ms { return state; }
+            let _ = self.adaptive.remove(key);
+        }
+        return Adaptive { phase: AdaptivePhase.Inactive, ..default };
+    }
+}
+
+fn memory_charge(inout table: StrMap[TimedQuota], policy: RateLimiter, key: Slice[u8], tokens: i64,
+    now_ms: i64, overflow: Overflow) -> Result[RateDecision,SqlError] can(Alloc) {
+    var current = Quota { policy: policy, start: now_ms, used: 0, debt: 0 };
+    if let Some(slot) = table.get(key) {
+        if slot.expires > now_ms { current = slot.quota; }
+        else { let _ = table.remove(key); }
+    }
+    var result = RateDecision.Rejected(None);
+    if let Change.Save(Some(until)) = try policy.apply(inout current,tokens,now_ms,overflow,inout result) {
+        let _ = try table.insert(key,TimedQuota { quota: current, expires: until }) else |e| return Err(SqlError.OutOfMemory);
+    }
+    return Ok(result);
+}
+
+/// A process-local, shareable budget. No SQL or JSON is involved in admission.
+/// Sweep explicitly with a logical clock or use scoped with live Unix time.
+pub linear struct MemoryRateStore { inner: Mutex[RateMaps] }
+
+impl MemoryRateStore {
+    pub fn new() -> Result[MemoryRateStore,SqlError] can(Alloc) {
+        let state = RateMaps { fixed: StrMap::[TimedQuota].new(), buckets: StrMap::[TimedQuota].new(),
+            adaptive: StrMap::[Adaptive].new() };
+        let inner = try Mutex::[RateMaps].new(move state) else |e| {
+            let Rejected { code, item } = move e;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        return Ok(MemoryRateStore { inner: move inner });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let MemoryRateStore { inner } = move self;
+        (move inner).dispose();
+    }
+
+    pub fn size(self) -> usize can(Block) {
+        return self.inner.with::[usize](|inout state| state.fixed.len() + state.buckets.len() + state.adaptive.len());
+    }
+
+    /// Remove entries that are indistinguishable from an untouched budget.
+    pub fn sweep(self, now_ms: i64) -> usize can(Alloc,Block) {
+        return self.inner.with::[usize](|inout state| {
+            let fixed = state.fixed.retain(|key,slot| slot.expires > now_ms);
+            let buckets = state.buckets.retain(|key,slot| slot.expires > now_ms);
+            let adaptive = state.adaptive.retain(|key,slot| slot.expires > now_ms);
+            return fixed + buckets + adaptive;
+        });
+    }
+
+    /// One joined sweeper releases idle keys even if the caller stops charging.
+    /// Use a 60000 ms interval for Effect's cadence.
+    pub fn scoped[linear A,cap C](interval_ms: u64,
+        use: inout scoped fn(MemoryRateStore,Cancellation) -> Result[A,SqlError] can(C))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,Panic,C,A.dispose) {
+        ensure(interval_ms > 0,SqlError.Invalid);
+        let store = try MemoryRateStore.new();
+        defer (move store).dispose();
+        let done = try CancelToken.new() else |e| return Err(SqlError.System(e));
+        defer { let _ = (move done).close(); }
+        let pair = concurrent::[(),A,SqlError](|stop| {
+            with Clock = SystemClock {};
+            var selector = Selector::[1].new();
+            loop {
+                let next = try deadline_after_ms(interval_ms) else |e| return Err(SqlError.System(e));
+                let event = try selector.wait([],Some(next),done.watch()) else |e| return Err(SqlError.System(e));
+                if event == Selection.Cancelled { break; }
+                let _ = store.sweep(try current_ms());
+            }
+            return Ok(());
+        },|stop| {
+            defer { let _ = done.cancel(); }
+            return use(store,stop);
+        });
+        let (_,output) = try move pair else |e| return Err(match e {
+            TaskError.Failed(error) => error,
+            TaskError.Wait(WaitError.System(code)) => SqlError.System(code),
+            _ => SqlError.Aborted,
+        });
+        return Ok(move output);
+    }
+
+    pub fn consume(self, policy: RateLimiter, key: Slice[u8], tokens: i64, now_ms: i64, overflow: Overflow)
+        -> Result[RateDecision,SqlError] can(Alloc,Block) {
+        let rate = policy.normalized();
+        if let Some(value) = try rate.immediate(key,tokens,now_ms,overflow) { return Ok(value); }
+        return self.inner.with::[Result[RateDecision,SqlError]](|inout state| {
+            if rate.algorithm == Algorithm.FixedWindow {
+                return memory_charge(inout state.fixed,rate,key,tokens,now_ms,overflow);
+            }
+            return memory_charge(inout state.buckets,rate,key,tokens,now_ms,overflow);
+        });
+    }
+
+    pub fn sleep(self, policy: RateLimiter, key: Slice[u8], tokens: i64, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Consumption,TakeError] can(Clock,Alloc,Block,Ffi) {
+        try wait_check(deadline,stop);
+        let now = try current_ms() else |e| return Err(TakeError.Storage(e));
+        let decision = try self.consume(policy,key,tokens,now,Overflow.Reserve) else |e| return Err(TakeError.Storage(e));
+        return wait_receipt(decision,deadline,stop);
+    }
+
+    pub fn adaptive_consume(self, policy: RateLimiter, key: Slice[u8], tokens: i64, now_ms: i64)
+        -> Result[AdaptiveDecision,SqlError] can(Alloc,Block) {
+        ensure(tokens > 0 && policy.window_ms > 0 && now_ms >= 0 && key.len() > 0,SqlError.Invalid);
+        return self.inner.with::[Result[AdaptiveDecision,SqlError]](|inout maps| {
+            var state = maps.lookup(key,now_ms);
+            var delay = 0i64;
+            if let Change.Save(_) = try state.consume(now_ms,tokens,policy.window_ms,inout delay) {
+                let _ = try maps.adaptive.insert(key,state) else |e| return Err(SqlError.OutOfMemory);
+            }
+            return Ok(AdaptiveDecision { tokens: tokens, phase: state.phase, epoch: state.epoch, delay_ms: delay });
+        });
+    }
+
+    pub fn feedback(self, receipt: AdaptiveDecision, key: Slice[u8], status: u16, retry_after_ms: Option[i64], now_ms: i64)
+        -> Result[(),SqlError] can(Alloc,Block) {
+        if status != 429u16 { return Ok(()); }
+        let delay = retry_after_ms ?? return Ok(());
+        ensure(now_ms >= 0 && key.len() > 0,SqlError.Invalid);
+        return self.inner.with::[Result[(),SqlError]](|inout maps| {
+            var state = maps.lookup(key,now_ms);
+            if state.epoch != receipt.epoch { return Ok(()); }
+            let _ = try state.feedback(now_ms,receipt.tokens,min(MAX_WINDOW_MS,max(1i64,delay)));
+            let _ = try maps.adaptive.insert(key,state) else |e| return Err(SqlError.OutOfMemory);
+            return Ok(());
+        });
+    }
+
+    pub fn execute[linear A,E,cap F](self, policy: RateLimiter, key: Slice[u8], options: RateOptions, stop: Cancellation,
+        inspect: Option[fn(Result[A,E]) -> RateFeedback],
+        call: inout scoped fn(Consumption,Option[AdaptiveDecision],Cancellation) -> Result[A,E] can(F))
+        -> Result[A,GuardError[E]] can(Clock,Alloc,Block,Ffi,F,A.dispose) {
+        return policy.enforce::[A,E](options,stop,inspect,call,
+            |now| self.consume(policy,key,options.tokens,now,options.overflow),
+            |now| self.adaptive_consume(policy,key,options.tokens,now),
+            |decision,hint,now| self.feedback(decision,key,hint.status,hint.retry_after_ms,now));
+    }
+}
+
+// Redis persistence uses RESP2 scalar and flat-array replies. The linear
+// session owns one socket and never retries a partially sent operation.
+import std.alloc.vec.{Vec};
+import std.core.io.{Reason as IoReason};
+import std.core.text.{parse_i64, slice_eq, slice_starts_with};
+import std.core.crypto.{sha1, hex_encode_into};
+import std.linux.net.{TcpStream, TcpConnectErr};
+import std.linux.fd.{BorrowedFd};
+import std.linux.reactor.{wait_for};
+
+pub enum RedisError { Connection, Wait(WaitError), Protocol, Server, NoScript, Limit, Codec(SqlError), LostLease }
+
+@view
+pub struct RedisIo { pub deadline: Option[Instant], pub stop: Cancellation }
+
+impl RedisIo {
+    fn check(self) -> Result[(),RedisError] can(Ffi) {
+        try self.stop.check() else |e| return Err(RedisError.Wait(e));
+        let left = try timeout_ms(self.deadline) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+        ensure(left != 0,RedisError.Wait(WaitError.Timeout));
+        return Ok(());
+    }
+
+    fn send(self, fd: BorrowedFd, data: Slice[u8]) -> Result[(),RedisError] can(Ffi,Block) {
+        var offset = 0usize;
+        while offset < data.len() {
+            try self.check();
+            if let Some(sent) = try fd.try_send(data[offset..]) else |e| return Err(RedisError.Wait(WaitError.System(e))) {
+                ensure(sent > 0,RedisError.Connection);
+                offset += sent;
+            } else {
+                try wait_for(Interest.write(fd),self.stop,self.deadline) else |e| return Err(RedisError.Wait(e));
+            }
+        }
+        return Ok(());
+    }
+}
+
+fn resp_memory() -> RedisError { return RedisError.Codec(SqlError.OutOfMemory); }
+
+const REPLY_LIMIT: usize = 16777216;
+const COMMAND_LIMIT: usize = 65536;
+
+fn bulk(inout frame: StrBuf, text: Slice[u8]) can(Alloc) {
+    frame.write_byte('$');
+    frame.write_u64(text.len() as u64);
+    frame.append("\r\n");
+    frame.append(text);
+    frame.append("\r\n");
+}
+
+fn number_arg(inout frame: StrBuf, n: i64) can(Alloc) {
+    var size = if n < 0 { 2u64 } else { 1u64 };
+    var value = n;
+    while value <= -10 || value >= 10 { value = value / 10; size += 1; }
+    frame.write_byte('$');
+    frame.write_u64(size);
+    frame.append("\r\n");
+    frame.write_i64(n);
+    frame.append("\r\n");
+}
+
+fn command(inout frame: StrBuf, n: usize, op: Slice[u8]) can(Alloc) {
+    frame.write_byte('*');
+    frame.write_u64(n as u64);
+    frame.append("\r\n");
+    bulk(inout frame,op);
+}
+
+struct ReplyField { start: usize, end: usize }
+linear struct Reply { data: StrBuf, fields: Vec[Option[ReplyField]], pos: usize }
+
+impl Reply {
+    fn dispose(own self) can(Alloc) {
+        let Reply { data, fields, pos: _ } = move self;
+        (move data).dispose();
+        (move fields).dispose();
+    }
+
+    fn item(self, index: usize) -> Option[Slice[u8]] {
+        if index >= self.fields.len() { return None; }
+        let field = self.fields.at[index] ?? return None;
+        return Some(self.data.as_slice()[field.start..field.end]);
+    }
+
+    fn integer(self, index: usize) -> Result[i64,RedisError] {
+        let data = self.item(index) ?? return Err(RedisError.Protocol);
+        return Ok(parse_i64(data) ?? return Err(RedisError.Protocol));
+    }
+
+    fn read_more(inout self, fd: BorrowedFd, io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        var part = [0u8; 8192];
+        loop {
+            try io.check();
+            match fd.try_recv(part.as_mut_slice()) {
+                Ok(n) => {
+                    ensure(n > 0,RedisError.Connection);
+                    ensure(n <= REPLY_LIMIT - self.data.len(),RedisError.Limit);
+                    try self.data.push_slice(part[..n]) else |e| return Err(resp_memory());
+                    return Ok(());
+                }
+                Err(e) => {
+                    ensure(e.reason == IoReason.WouldBlock,RedisError.Wait(WaitError.System(e.code)));
+                    try wait_for(Interest.read(fd),io.stop,io.deadline) else |e| return Err(RedisError.Wait(e));
+                }
+            }
+        }
+        return Err(RedisError.Connection);
+    }
+
+    fn line(inout self, fd: BorrowedFd, io: RedisIo) -> Result[ReplyField,RedisError] can(Alloc,Ffi,Block) {
+        let begin = self.pos;
+        loop {
+            if self.pos >= self.data.len() { try self.read_more(fd,io); }
+            let byte = self.data.as_slice()[self.pos];
+            self.pos += 1;
+            if byte == '\n' {
+                ensure(self.pos >= begin+3 && self.data.as_slice()[self.pos-2] == '\r',RedisError.Protocol);
+                return Ok(ReplyField { start: begin, end: self.pos-2 });
+            }
+        }
+        return Err(RedisError.Connection);
+    }
+
+    fn field(inout self, head: ReplyField, fd: BorrowedFd, io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        let kind = self.data.as_slice()[head.start];
+        var value: Option[ReplyField] = None;
+        if kind == '+' || kind == ':' {
+            value = Some(ReplyField { start: head.start+1, end: head.end });
+        } else {
+            ensure(kind == '$', RedisError.Protocol);
+            let len = parse_i64(self.data.as_slice()[head.start+1..head.end]) ?? return Err(RedisError.Protocol);
+            ensure(len >= -1,RedisError.Protocol);
+            if len >= 0 {
+                ensure(len as usize <= REPLY_LIMIT-self.pos,RedisError.Limit);
+                let end = self.pos + len as usize;
+                while self.data.len() < end+2 { try self.read_more(fd,io); }
+                ensure(self.data.as_slice()[end] == '\r' && self.data.as_slice()[end+1] == '\n',RedisError.Protocol);
+                value = Some(ReplyField { start: self.pos, end });
+                self.pos = end+2;
+            }
+        }
+        try self.fields.push(value) else |e| return Err(resp_memory());
+        return Ok(());
+    }
+
+    fn read(inout self, fd: BorrowedFd, io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        let head = try self.line(fd,io);
+        let kind = self.data.as_slice()[head.start];
+        if kind == '-' {
+            ensure(self.pos == self.data.len(),RedisError.Protocol);
+            if slice_starts_with(self.data.as_slice(),"-NOSCRIPT ") { return Err(RedisError.NoScript); }
+            return Err(RedisError.Server);
+        }
+        if kind == '*' {
+            let count = parse_i64(self.data.as_slice()[head.start+1..head.end]) ?? return Err(RedisError.Protocol);
+            ensure(count >= 0 && count <= COMMAND_LIMIT as i64,RedisError.Limit);
+            try self.fields.reserve(count as usize) else |e| return Err(resp_memory());
+            for i in 0i64..count {
+                let item = try self.line(fd,io);
+                try self.field(item,fd,io);
+            }
+        } else { try self.field(head,fd,io); }
+        ensure(self.pos == self.data.len(),RedisError.Protocol);
+        return Ok(());
+    }
+}
+
+@not_sync
+pub linear struct RedisClient { socket: TcpStream, unusable: bool, hashes: [Option[[u8;40]];8] }
+
+impl RedisClient {
+    pub fn connect(host: Slice[u8], port: u16, io: RedisIo) -> Result[RedisClient,RedisError] can(Alloc,Ffi,Block) {
+        try io.check();
+        let socket = try TcpStream.connect_host(host,port,io.deadline,io.stop) else |e| return Err(match e {
+            TcpConnectErr.Wait(w) => RedisError.Wait(w), _ => RedisError.Connection,
+        });
+        return Ok(RedisClient { socket: move socket, unusable: false, hashes: [None;8] });
+    }
+
+    pub fn dispose(own self) can(Ffi,Block) {
+        let RedisClient { socket, unusable: _, hashes: _ } = move self;
+        let _ = (move socket).close();
+    }
+
+    fn send(inout self, frame: StrBuf, io: RedisIo) -> Result[Reply,RedisError] can(Alloc,Ffi,Block) {
+        ensure(!self.unusable,RedisError.Connection);
+        ensure(!frame.failed(),resp_memory());
+        ensure(frame.len() <= REPLY_LIMIT,RedisError.Limit);
+        try io.check();
+        self.unusable = true;
+        let fd = self.socket.borrow();
+        try io.send(fd,frame.as_slice());
+        var reply = Reply { data: StrBuf.new(), fields: Vec::[Option[ReplyField]].new(), pos: 0 };
+        errdefer (move reply).dispose();
+        try reply.read(fd,io) else |e| {
+            if e == RedisError.Server || e == RedisError.NoScript { self.unusable = false; }
+            return Err(e);
+        };
+        self.unusable = false;
+        return Ok(move reply);
+    }
+}
+
+pub struct RedisJson[linear T] {}
+pub struct RedisExit[linear A,E,D,const N: usize] {}
+
+impl[linear T] RedisJson[T] {
+    fn invalid(self, input: Slice[u8]) -> Result[bool,RedisError] { return Ok(false); }
+    fn encode(self, value: T) -> Result[StrBuf,SqlError] can(Alloc) { return encoded_value::[T](value); }
+    fn decode(self, value: Slice[u8]) -> Result[T,SqlError] can(Alloc) { return decoded_value::[T](value); }
+    fn discard(self, own item: Option[T]) can(Alloc) { json_dispose_value::[Option[T]](move item); }
+}
+
+impl[linear A,E,D,const N: usize] RedisExit[A,E,D,N] {
+    fn invalid(self, input: Slice[u8]) -> Result[bool,RedisError] can(Alloc) {
+        // Only well-formed JSON rejected by the exit schema is removed.
+        // MGET treats invalid JSON as an absent backing value.
+        let doc = try JsonDoc.parse(input) else |e| {
+            if e == JsonErr.OutOfMemory { return Err(resp_memory()); }
+            return Ok(false);
+        };
+        (move doc).dispose();
+        return Ok(true);
+    }
+    fn encode(self, value: Exit[A,E,D,N]) -> Result[StrBuf,SqlError] can(Alloc) { return serialize_exit::[A,E,D,N](value); }
+    fn decode(self, value: Slice[u8]) -> Result[Exit[A,E,D,N],SqlError] can(Alloc) { return deserialize_exit::[A,E,D,N](value); }
+    fn discard(self, own item: Option[Exit[A,E,D,N]]) can(Alloc) { discard_exit::[A,E,D,N](move item); }
+}
+
+@view
+pub struct RedisStore[linear T,Format] { name: Slice[u8], format: Format }
+
+pub fn redis_json[linear T](name: Slice[u8]) -> RedisStore[T,RedisJson[T]] {
+    return RedisStore::[T,RedisJson[T]] { name, format: RedisJson::[T] {} };
+}
+
+pub fn redis_exits[linear A,E,D,const N: usize](name: Slice[u8]) -> RedisStore[Exit[A,E,D,N],RedisExit[A,E,D,N]] {
+    return RedisStore::[Exit[A,E,D,N],RedisExit[A,E,D,N]] { name, format: RedisExit::[A,E,D,N] {} };
+}
+
+impl[linear T,Format] RedisStore[T,Format] {
+    fn key(self, key: Slice[u8]) -> Result[StrBuf,RedisError] can(Alloc) {
+        let ns = StoreId.KeyValue(self.name);
+        return Ok(try ns.kv_key(key) else |e| return Err(RedisError.Codec(e)));
+    }
+
+    pub fn get(self, inout db: RedisClient, key: Slice[u8], io: RedisIo)
+        -> Result[Option[T],RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key);
+        defer (move name).dispose();
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,2,"GET");
+        bulk(inout frame,name.as_slice());
+        let reply = try db.send(frame,io);
+        defer (move reply).dispose();
+        let data = reply.item(0) ?? return Ok(None);
+        return Ok(Some(try self.format.decode(data) else |e| return Err(RedisError.Codec(e))));
+    }
+
+    pub fn put(self, inout db: RedisClient, key: Slice[u8], item: T, ttl_ms: Option[i64], io: RedisIo)
+        -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        if (ttl_ms ?? 1) <= 0 { return Ok(()); }
+        ensure((ttl_ms ?? 0) <= MAX_REDIS_NUMBER,RedisError.Limit);
+        let name = try self.key(key);
+        defer (move name).dispose();
+        let data = try self.format.encode(item) else |e| return Err(RedisError.Codec(e));
+        defer (move data).dispose();
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,if ttl_ms == None { 3usize } else { 5usize },"SET");
+        bulk(inout frame,name.as_slice());
+        bulk(inout frame,data.as_slice());
+        if let Some(duration) = ttl_ms {
+            bulk(inout frame,"PX");
+            number_arg(inout frame,duration);
+        }
+        let reply = try db.send(frame,io);
+        defer (move reply).dispose();
+        ensure(slice_eq(reply.item(0) ?? "", "OK"),RedisError.Protocol);
+        return Ok(());
+    }
+
+    /// MGET preserves omissions and duplicate positions. Corrupt entries
+    /// are misses in a batch. A direct get exposes the decoding error.
+    pub fn get_many(self, inout db: RedisClient, keys: Slice[Slice[u8]], io: RedisIo)
+        -> Result[LinearVec[Option[T]],RedisError] can(Alloc,Ffi,Block) {
+        let format = self.format;
+        var entries = LinearVec::[Option[T]].new();
+        errdefer (move entries).into_each(|own value| format.discard(move value));
+        if keys.len() == 0 { return Ok(move entries); }
+        ensure(keys.len() <= COMMAND_LIMIT,RedisError.Limit);
+        try entries.reserve(keys.len()) else |e| return Err(resp_memory());
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,keys.len()+1,"MGET");
+        for key in keys {
+            let name = try self.key(key);
+            defer (move name).dispose();
+            bulk(inout frame,name.as_slice());
+        }
+        let reply = try db.send(frame,io);
+        defer (move reply).dispose();
+        ensure(reply.fields.len() == keys.len(),RedisError.Protocol);
+        for i in 0usize..keys.len() {
+            let value: Option[T] = match reply.item(i) {
+                None => None,
+                Some(data) => match format.decode(data) {
+                    Err(SqlError.InvalidPayload) => {
+                        if try format.invalid(data) {
+                            let name = try self.key(keys[i]);
+                            defer (move name).dispose();
+                            frame.clear();
+                            number_arg(inout frame,1);
+                            bulk(inout frame,name.as_slice());
+                            bulk(inout frame,data);
+                            let deleted = try db.eval(REMOVE_INVALID,2,frame,io);
+                            (move deleted).dispose();
+                        }
+                        None
+                    }
+                    Err(e) => return Err(RedisError.Codec(e)),
+                    Ok(v) => Some(move v),
+                }
+            };
+            if let Err(failure) = entries.push(move value) {
+                let Unstored { item, reason: _ } = move failure;
+                format.discard(move item);
+                return Err(resp_memory());
+            }
+        }
+        return Ok(move entries);
+    }
+
+    /// Build and validate every row before sending the single atomic script.
+    /// Apply expirations after values so the last finite TTL of a repeated
+    /// key survives a later unbounded write in this same batch.
+    pub fn put_many(self, inout db: RedisClient, keys: Slice[Slice[u8]], values: Slice[T],
+        ttl: scoped fn(Slice[u8],T) -> Option[i64], io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        ensure(keys.len() == values.len(),RedisError.Codec(SqlError.Parameters));
+        ensure(keys.len() <= COMMAND_LIMIT,RedisError.Limit);
+        var arguments = StrBuf.new();
+        defer (move arguments).dispose();
+        var names = StrBuf.new();
+        defer (move names).dispose();
+        var count = 0usize;
+        for i in 0usize..keys.len() {
+            let ms = ttl(keys[i],values[i]);
+            if (ms ?? 1) <= 0 { continue; }
+            ensure((ms ?? 0) <= MAX_REDIS_NUMBER,RedisError.Limit);
+            let name = try self.key(keys[i]);
+            defer (move name).dispose();
+            let data = try self.format.encode(values[i]) else |e| return Err(RedisError.Codec(e));
+            defer (move data).dispose();
+            bulk(inout names,name.as_slice());
+            bulk(inout arguments,data.as_slice());
+            number_arg(inout arguments,ms ?? 0);
+            count += 1;
+        }
+        if count == 0 { return Ok(()); }
+        ensure(!names.failed() && !arguments.failed(),resp_memory());
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        number_arg(inout frame,count as i64);
+        frame.append(names.as_slice());
+        frame.append(arguments.as_slice());
+        let reply = try db.eval(SET_BATCH,count*3,frame,io);
+        defer (move reply).dispose();
+        ensure((try reply.integer(0)) == count as i64,RedisError.Protocol);
+        return Ok(());
+    }
+
+    pub fn remove(self, inout db: RedisClient, key: Slice[u8], io: RedisIo)
+        -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key);
+        defer (move name).dispose();
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,2,"DEL");
+        bulk(inout frame,name.as_slice());
+        let reply = try db.send(frame,io);
+        defer (move reply).dispose();
+        return Ok((try reply.integer(0)) == 1);
+    }
+
+    pub fn clear(self, inout db: RedisClient, io: RedisIo) -> Result[i64,RedisError] can(Alloc,Ffi,Block) {
+        let prefix = try self.key("");
+        defer (move prefix).dispose();
+        var pattern = StrBuf.new();
+        defer (move pattern).dispose();
+        for c in prefix.as_slice() {
+            if c == '\\' || c == '*' || c == '?' || c == '[' || c == ']' { pattern.write_byte('\\'); }
+            pattern.write_byte(c);
+        }
+        pattern.write_byte('*');
+        ensure(!pattern.failed(),resp_memory());
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        number_arg(inout frame,0);
+        bulk(inout frame,pattern.as_slice());
+        let reply = try db.eval(CLEAR_STORE,1,frame,io);
+        defer (move reply).dispose();
+        return reply.integer(0);
+    }
+}
+
+const MAX_REDIS_NUMBER: i64 = 9007199254740991i64;
+const SET_BATCH: usize = 0;
+const CLEAR_STORE: usize = 1;
+const REMOVE_INVALID: usize = 2;
+const RATE_FIXED: usize = 3;
+const RATE_BUCKET: usize = 4;
+const RATE_ADAPTIVE: usize = 5;
+const REDIS_CIRCUIT: usize = 6;
+const REDIS_QUEUE: usize = 7;
+
+fn script_source(script: usize, inout lua: StrBuf) can(Alloc) {
+    if script == SET_BATCH {
+        lua.append("for i,k in ipairs(KEYS) do redis.call('SET',k,ARGV[i*2-1]) end ");
+        lua.append("for i,k in ipairs(KEYS) do local ms=ARGV[i*2] if ms~='0' then redis.call('PEXPIRE',k,ms) end end return #KEYS");
+    } else if script == CLEAR_STORE {
+        lua.append("local n=0 for _,k in ipairs(redis.call('KEYS',ARGV[1])) do n=n+redis.call('DEL',k) end return n");
+    } else if script == REMOVE_INVALID {
+        lua.append("if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0");
+    } else if script == RATE_FIXED {
+        // Capped windows have one expiry. Uncapped reservations extend it.
+        lua.append("local n,w,l,cap=unpack(ARGV) n,w,l=tonumber(n),tonumber(w),tonumber(l) ");
+        lua.append("local used=tonumber(redis.call('GET',KEYS[1])) or 0 local ttl=math.max(0,redis.call('PTTL',KEYS[1])) ");
+        lua.append("local total=used+n if total>9007199254740991 then return redis.error_reply('range') end ");
+        lua.append("if cap=='1' and total>l then return {total,ttl,0} end ");
+        lua.append("local delay=0 if cap=='1' then if used==0 and n>0 then ttl=w end ");
+        lua.append("else ttl=math.max(1,ttl+math.ceil(n*w/l)) delay=math.max(0,math.ceil(ttl-((total-1)%l+1)*w/l)) end ");
+        lua.append("if ttl>0 then redis.call('SET',KEYS[1],total,'PX',ttl) end return {total,ttl,delay}");
+    } else if script == RATE_BUCKET {
+        lua.append("local n,w,l,cap,now=unpack(ARGV) n,w,l,now=tonumber(n),tonumber(w),tonumber(l),tonumber(now) ");
+        lua.append("local r=w/l local balance=tonumber(redis.call('GET',KEYS[1])) or l local start=tonumber(redis.call('GET',KEYS[2])) or now ");
+        lua.append("local refill=math.floor((now-start)/r) if refill>0 then balance=math.min(l,balance+refill) start=start+refill*r end ");
+        lua.append("if balance>=l then start=now end local elapsed=math.max(0,now-start) local next=balance-n ");
+        lua.append("local used=math.ceil((l-next)*r-elapsed) local wait=math.max(0,math.ceil(-next*r-elapsed)) ");
+        lua.append("if used>9007199254740991 or next< -9007199254740991 then return redis.error_reply('range') end ");
+        lua.append("if next>=0 or cap=='0' then balance=next end local ttl=math.max(1,math.ceil((l-balance)*r-elapsed)) ");
+        lua.append("redis.call('SET',KEYS[1],balance,'PX',ttl) redis.call('SET',KEYS[2],start,'PX',ttl) return {next,used,wait}");
+    } else if script == RATE_ADAPTIVE {
+        adaptive_script(inout lua);
+    } else if script == REDIS_CIRCUIT {
+        circuit_script(inout lua);
+    } else {
+        queue_script(inout lua);
+    }
+}
+
+fn adaptive_script(inout lua: StrBuf) can(Alloc) {
+    // All workers use server time for transitions and a receipt epoch to
+    // fence feedback from earlier learning windows.
+    lua.append("local k=KEYS[1] local t=redis.call('TIME') local now=t[1]*1000+math.floor(t[2]/1000) ");
+    lua.append("local v=redis.call('HMGET',k,'phase','epoch','cooldownUntil','learningStartedAt','observedTokens','learnedLimit','learnedWindowMillis') ");
+    lua.append("local phase=v[1] or 'inactive' local epoch=tonumber(v[2]) or 0 local due=tonumber(v[3]) or 0 local start=tonumber(v[4]) or now ");
+    lua.append("local count=tonumber(v[5]) or 0 local limit=tonumber(v[6]) or 0 local window=tonumber(v[7]) or 0 ");
+    lua.append("local tokens=tonumber(ARGV[1]) local ms=tonumber(ARGV[2]) local feedback=tonumber(ARGV[3]) local grace=tonumber(ARGV[4]) ");
+    lua.append("local function save(state,next,expiry,began,n,l,w,ttl) ");
+    lua.append("redis.call('HSET',k,'phase',state,'epoch',next,'cooldownUntil',expiry,'learningStartedAt',began,'observedTokens',n,'learnedLimit',l,'learnedWindowMillis',w) ");
+    lua.append("redis.call('PEXPIRE',k,math.ceil(ttl+grace)) return 1 end ");
+    lua.append("if feedback>=0 then if feedback~=epoch then return 0 end ");
+    lua.append("if phase=='learning' and count>tokens then local accepted=count-tokens ");
+    lua.append("local span=math.max(1,math.min(tonumber(ARGV[5]),now+ms-start)) return save('learned',epoch+1,start+span,start,accepted,accepted,span,span) end ");
+    lua.append("if phase=='cooldown' then ms=math.max(ms,due-now) end return save('cooldown',epoch,now+ms,0,0,0,0,ms) end ");
+    lua.append("if phase=='cooldown' then if due>now then return {math.ceil(due-now),epoch,phase} end ");
+    lua.append("save('learning',epoch+1,0,now,tokens,0,0,ms) return {0,epoch+1,'learning'} end ");
+    lua.append("if phase=='learning' then redis.call('HSET',k,'observedTokens',count+tokens) end ");
+    lua.append("if phase=='learned' then if due<=now then count=0 due=now end count=count+tokens due=due+tokens*window/limit ");
+    lua.append("local wait=math.floor((count-1)/limit)*window-count*window/limit+due-now ");
+    lua.append("redis.call('HSET',k,'observedTokens',count,'cooldownUntil',due) return {math.max(0,math.ceil(wait)),epoch,phase} end ");
+    lua.append("return {0,epoch,phase}");
+}
+
+impl RedisClient {
+    // After SCRIPT FLUSH the server explicitly reports that nothing ran.
+    // Retry just that case with EVAL, which also populates its script cache.
+    fn eval(inout self, script: usize, argc: usize, payload: StrBuf, io: RedisIo)
+        -> Result[Reply,RedisError] can(Alloc,Ffi,Block) {
+        ensure(!payload.failed(),resp_memory());
+        var lua = StrBuf.new();
+        defer (move lua).dispose();
+        if self.hashes[script] == None {
+            script_source(script,inout lua);
+            ensure(!lua.failed(),resp_memory());
+            var hex = [0u8;40];
+            let digest = sha1(lua.as_slice());
+            let _ = try hex_encode_into(digest.bytes.as_slice(),hex.as_mut_slice()) else |e| return Err(RedisError.Protocol);
+            self.hashes[script] = Some(hex);
+        }
+        let sha = self.hashes[script] ?? return Err(RedisError.Protocol);
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,3+argc,"EVALSHA");
+        bulk(inout frame,sha.as_slice());
+        frame.append(payload.as_slice());
+        match self.send(frame,io) {
+            Err(RedisError.NoScript) => {},
+            other => return move other,
+        }
+        if lua.is_empty() { script_source(script,inout lua); }
+        ensure(!lua.failed(),resp_memory());
+        frame.clear();
+        command(inout frame,3+argc,"EVAL");
+        bulk(inout frame,lua.as_slice());
+        frame.append(payload.as_slice());
+        return self.send(frame,io);
+    }
+}
+
+/// Shared Redis state. Distinct limiter algorithms need distinct keys.
+@view
+pub struct RedisRateStore { pub prefix: Slice[u8] = "ratelimiter:" }
+
+impl RedisRateStore {
+    fn key(self, key: Slice[u8], suffix: Slice[u8]) -> Result[StrBuf,RedisError] can(Alloc) {
+        ensure(key.len() > 0 && valid_key(key) && valid_key(self.prefix),RedisError.Codec(SqlError.Invalid));
+        var name = StrBuf.new();
+        errdefer (move name).dispose();
+        name.append(self.prefix);
+        escape_segment(inout name,key);
+        name.append(suffix);
+        ensure(!name.failed(),resp_memory());
+        return Ok(move name);
+    }
+
+    pub fn consume(self, inout db: RedisClient, policy: RateLimiter, key: Slice[u8], tokens: i64,
+        now_ms: i64, overflow: Overflow, io: RedisIo) -> Result[RateDecision,RedisError] can(Alloc,Ffi,Block) {
+        let p = policy.normalized();
+        let decision = try p.immediate(key,tokens,now_ms,overflow) else |e| return Err(RedisError.Codec(e));
+        if let Some(result) = decision { return Ok(result); }
+        ensure(tokens <= MAX_REDIS_NUMBER && p.limit <= MAX_REDIS_NUMBER && p.window_ms <= MAX_REDIS_NUMBER
+            && now_ms <= MAX_REDIS_NUMBER,RedisError.Limit);
+        let name = try self.key(key,"");
+        defer (move name).dispose();
+        let bucket = p.algorithm == Algorithm.TokenBucket;
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        number_arg(inout body,if bucket { 2i64 } else { 1i64 });
+        bulk(inout body,name.as_slice());
+        if bucket {
+            let refill = try self.key(key,":refill");
+            defer (move refill).dispose();
+            bulk(inout body,refill.as_slice());
+        }
+        number_arg(inout body,tokens);
+        number_arg(inout body,p.window_ms);
+        number_arg(inout body,p.limit);
+        number_arg(inout body,if overflow == Overflow.Reject { 1i64 } else { 0i64 });
+        if bucket { number_arg(inout body,now_ms); }
+        let reply = try db.eval(if bucket { RATE_BUCKET } else { RATE_FIXED },if bucket { 7usize } else { 5usize },body,io);
+        defer (move reply).dispose();
+        let value = try reply.integer(0);
+        let reset = try reply.integer(1);
+        let delay = try reply.integer(2);
+        ensure(value >= -MAX_REDIS_NUMBER && value <= MAX_REDIS_NUMBER && delay >= 0,RedisError.Protocol);
+        let remaining = if bucket { value } else { p.limit-value };
+        if remaining < 0 && overflow == Overflow.Reject {
+            return Ok(RateDecision.Rejected(Some(if bucket { delay } else { reset })));
+        }
+        return Ok(RateDecision.Admitted(Consumption { limit: p.limit, remaining, delay_ms: delay, reset_ms: max(0i64,reset) }));
+    }
+
+    fn adaptive(self, inout db: RedisClient, key: Slice[u8], tokens: i64, ms: i64, epoch: i64, io: RedisIo)
+        -> Result[Reply,RedisError] can(Alloc,Ffi,Block) {
+        ensure(tokens > 0 && ms > 0,RedisError.Codec(SqlError.Invalid));
+        ensure(tokens <= MAX_REDIS_NUMBER && ms <= MAX_REDIS_NUMBER-GRACE_MS,RedisError.Limit);
+        let name = try self.key(key,":adaptive");
+        defer (move name).dispose();
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        number_arg(inout body,1);
+        bulk(inout body,name.as_slice());
+        number_arg(inout body,tokens);
+        number_arg(inout body,ms);
+        number_arg(inout body,epoch);
+        number_arg(inout body,GRACE_MS);
+        number_arg(inout body,MAX_WINDOW_MS);
+        return db.eval(RATE_ADAPTIVE,6,body,io);
+    }
+
+    pub fn adaptive_consume(self, inout db: RedisClient, policy: RateLimiter, key: Slice[u8], tokens: i64, io: RedisIo)
+        -> Result[AdaptiveDecision,RedisError] can(Alloc,Ffi,Block) {
+        let reply = try self.adaptive(inout db,key,tokens,policy.window_ms,-1,io);
+        defer (move reply).dispose();
+        let name = reply.item(2) ?? return Err(RedisError.Protocol);
+        var phase = AdaptivePhase.Inactive;
+        if slice_eq(name,"learning") { phase = AdaptivePhase.Learning; }
+        else if slice_eq(name,"learned") { phase = AdaptivePhase.Learned; }
+        else if slice_eq(name,"cooldown") { phase = AdaptivePhase.Cooldown; }
+        else { ensure(slice_eq(name,"inactive"),RedisError.Protocol); }
+        return Ok(AdaptiveDecision { tokens, phase, epoch: try reply.integer(1), delay_ms: try reply.integer(0) });
+    }
+
+    pub fn feedback(self, inout db: RedisClient, receipt: AdaptiveDecision, key: Slice[u8], status: u16,
+        retry_after_ms: Option[i64], io: RedisIo) -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+        if status != 429u16 { return Ok(false); }
+        let delay = retry_after_ms ?? return Ok(false);
+        let reply = try self.adaptive(inout db,key,receipt.tokens,min(MAX_WINDOW_MS,max(1i64,delay)),receipt.epoch,io);
+        defer (move reply).dispose();
+        return Ok((try reply.integer(0)) == 1);
+    }
+}
+
+fn circuit_script(inout lua: StrBuf) can(Alloc) {
+    // Decimal generation strings retain microsecond precision across processes.
+    lua.append("local k=KEYS[1] local cmd=ARGV[1] local lease,idle=tonumber(ARGV[2]),tonumber(ARGV[3]) ");
+    lua.append("local ts=redis.call('TIME') local us=ts[1]*1000000+ts[2] local now=math.floor(us/1000) ");
+    lua.append("local function int(n) return string.format('%.0f',n) end local function extend(ms) redis.call('PEXPIRE',k,int(ms+idle)) end ");
+    lua.append("local v=redis.call('HMGET',k,'state','generation','openUntil','openings','leaseUntil','resetAt','lastOpenFor','streak','ring','failures') ");
+    lua.append("local state=v[1] or 'Closed' local gen=v[2] local opens=tonumber(v[4]) or 0 local next=int(math.max(us,(tonumber(gen) or 0)+1)) ");
+    lua.append("local remain=math.max(0,(tonumber(v[3]) or 0)-now) local probing=math.max(0,(tonumber(v[5]) or 0)-now) ");
+    lua.append("if cmd=='state' then return {state,remain,opens,probing} end ");
+    lua.append("if cmd=='admit' then if state=='Closed' then if not gen then gen=next redis.call('HSET',k,'state','Closed','generation',gen) end ");
+    lua.append("if opens>0 and now>=(tonumber(v[6]) or 0) then opens=0 redis.call('HSET',k,'openings',0) end extend(0) return {'run',gen,opens,0,0} end ");
+    lua.append("if state=='Open' and remain>0 then return {'open',remain,opens} end ");
+    lua.append("if state=='HalfOpen' and probing>0 then return {'busy',probing,opens} end ");
+    lua.append("redis.call('HSET',k,'state','HalfOpen','generation',next,'leaseUntil',int(now+lease)) extend(lease) ");
+    lua.append("return {'run',next,opens,1,state=='Open' and 1 or 0} end ");
+    lua.append("if cmd=='renew' then if gen~=ARGV[4] or state~='HalfOpen' then return 0 end ");
+    lua.append("redis.call('HSET',k,'leaseUntil',int(now+lease)) extend(lease) return 1 end ");
+    lua.append("if gen~=ARGV[4] or state=='Open' then return {0,0} end local outcome=ARGV[5] local delay=tonumber(ARGV[6]) ");
+    lua.append("local function reset() redis.call('HSET',k,'generation',next,'streak',0,'ring','','failures',0,'leaseUntil',0) end ");
+    lua.append("if outcome=='ignored' then if state=='HalfOpen' then reset() end extend(0) return {1,opens} end ");
+    lua.append("local fail=outcome=='failure' if state=='HalfOpen' and not fail then reset() ");
+    lua.append("redis.call('HSET',k,'state','Closed','resetAt',int(now+(tonumber(v[7]) or 0))) extend(0) return {4,opens} end ");
+    lua.append("if state=='Closed' then local streak=fail and (tonumber(v[8]) or 0)+1 or 0 local history=v[9] or '' local failures=tonumber(v[10]) or 0 ");
+    lua.append("local size,minimum,threshold=tonumber(ARGV[7]),tonumber(ARGV[8]),tonumber(ARGV[9]) local trip=streak>=minimum ");
+    lua.append("if size>0 then history=string.sub(history..(fail and '1' or '0'),-size) local _,n=history:gsub('1','') failures=n ");
+    lua.append("trip=#history>=minimum and failures>0 and failures/#history>=threshold end ");
+    lua.append("if not trip then redis.call('HSET',k,'streak',streak,'ring',history,'failures',failures) extend(0) return {1,opens} end end ");
+    lua.append("reset() redis.call('HSET',k,'state','Open','openUntil',int(now+delay),'lastOpenFor',int(delay),'openings',opens+1) ");
+    lua.append("extend(delay) return {state=='Closed' and 2 or 3,opens+1}");
+}
+
+const MAX_CIRCUIT_ARGUMENT: i64 = 1125899906842624i64;
+
+@view
+pub struct RedisCircuit {
+    pub prefix: Slice[u8] = "circuitbreaker:",
+    pub idle_ms: i64 = 3600000i64,
+    pub config: SharedBreaker,
+}
+
+pub enum RedisAdmission { Run(RedisPermit), Blocked(CircuitState) }
+pub linear struct RedisPermit {
+    key: StrBuf, config: SharedBreaker, idle_ms: i64, generation: i64,
+    pub openings: i64, pub probe: bool, pub entered_half_open: bool,
+}
+
+fn circuit_frame(inout body: StrBuf, key: Slice[u8], op: Slice[u8], lease: i64, idle: i64) can(Alloc) {
+    number_arg(inout body,1);
+    bulk(inout body,key);
+    bulk(inout body,op);
+    number_arg(inout body,lease);
+    number_arg(inout body,idle);
+}
+
+impl RedisCircuit {
+    fn key(self, key: Slice[u8]) -> Result[StrBuf,RedisError] can(Alloc) {
+        try self.config.validate() else |e| return Err(RedisError.Codec(e));
+        ensure(key.len() > 0 && valid_key(key) && valid_key(self.prefix) && self.idle_ms > 0,RedisError.Codec(SqlError.Invalid));
+        ensure(self.idle_ms <= MAX_CIRCUIT_ARGUMENT && self.config.probe_ms <= MAX_CIRCUIT_ARGUMENT,RedisError.Limit);
+        match self.config.policy {
+            TripPolicy.Consecutive(n) => { ensure(n <= MAX_CIRCUIT_ARGUMENT,RedisError.Limit); }
+            TripPolicy.Rolling(n,_,_) => { ensure(n <= MAX_CIRCUIT_ARGUMENT,RedisError.Limit); }
+        }
+        var name = StrBuf.new();
+        errdefer (move name).dispose();
+        name.append(self.prefix);
+        name.append(key);
+        ensure(!name.failed(),resp_memory());
+        return Ok(move name);
+    }
+
+    pub fn state(self, inout db: RedisClient, key: Slice[u8], io: RedisIo)
+        -> Result[CircuitState,RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key);
+        defer (move name).dispose();
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        circuit_frame(inout body,name.as_slice(),"state",self.config.probe_ms,self.idle_ms);
+        let reply = try db.eval(REDIS_CIRCUIT,4,body,io);
+        defer (move reply).dispose();
+        let kind = reply.item(0) ?? return Err(RedisError.Protocol);
+        let count = try reply.integer(2);
+        if slice_eq(kind,"Closed") { return Ok(CircuitState.Closed); }
+        if slice_eq(kind,"Open") { return Ok(CircuitState.Open(try reply.integer(1),count)); }
+        ensure(slice_eq(kind,"HalfOpen"),RedisError.Protocol);
+        let remaining = try reply.integer(3);
+        return Ok(if remaining == 0 { CircuitState.HalfOpen(count) } else { CircuitState.Probing(remaining,count) });
+    }
+
+    pub fn admit(self, inout db: RedisClient, key: Slice[u8], io: RedisIo)
+        -> Result[RedisAdmission,RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key);
+        errdefer (move name).dispose();
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        circuit_frame(inout body,name.as_slice(),"admit",self.config.probe_ms,self.idle_ms);
+        let reply = try db.eval(REDIS_CIRCUIT,4,body,io);
+        defer (move reply).dispose();
+        let kind = reply.item(0) ?? return Err(RedisError.Protocol);
+        let value = try reply.integer(1);
+        let count = try reply.integer(2);
+        if slice_eq(kind,"open") || slice_eq(kind,"busy") {
+            (move name).dispose();
+            return Ok(RedisAdmission.Blocked(if slice_eq(kind,"open") { CircuitState.Open(value,count) } else { CircuitState.Probing(value,count) }));
+        }
+        ensure(slice_eq(kind,"run"),RedisError.Protocol);
+        let probe = try reply.integer(3);
+        let entered = try reply.integer(4);
+        return Ok(RedisAdmission.Run(RedisPermit { key: move name, config: self.config, idle_ms: self.idle_ms,
+            generation: value, openings: count, probe: probe == 1, entered_half_open: entered == 1 }));
+    }
+}
+
+impl RedisPermit {
+    pub fn renew(self, inout db: RedisClient, io: RedisIo) -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+        if !self.probe { return Ok(false); }
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        circuit_frame(inout body,self.key.as_slice(),"renew",self.config.probe_ms,self.idle_ms);
+        number_arg(inout body,self.generation);
+        let reply = try db.eval(REDIS_CIRCUIT,5,body,io);
+        defer (move reply).dispose();
+        return Ok((try reply.integer(0)) == 1);
+    }
+
+    pub fn report(own self, inout db: RedisClient, outcome: Outcome, options: OpenOptions, io: RedisIo)
+        -> Result[CircuitReport,RedisError] can(Alloc,Ffi,Block) {
+        let RedisPermit { key, config, idle_ms, generation, openings, probe: _, entered_half_open: _ } = move self;
+        defer (move key).dispose();
+        let delay = try opening_delay(config,openings,outcome,options) else |e| return Err(RedisError.Codec(e));
+        ensure(delay <= MAX_CIRCUIT_ARGUMENT,RedisError.Limit);
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        circuit_frame(inout body,key.as_slice(),"report",config.probe_ms,idle_ms);
+        number_arg(inout body,generation);
+        bulk(inout body,match outcome { Outcome.Success => "success", Outcome.Failure => "failure", Outcome.Ignored => "ignored" });
+        number_arg(inout body,delay);
+        match config.policy {
+            TripPolicy.Consecutive(n) => {
+                number_arg(inout body,0);
+                number_arg(inout body,n);
+                number_arg(inout body,0);
+            }
+            TripPolicy.Rolling(size,minimum,threshold) => {
+                number_arg(inout body,size);
+                number_arg(inout body,minimum);
+                var text = StrBuf.new();
+                defer (move text).dispose();
+                try text.push_f64(threshold) else |e| return Err(resp_memory());
+                bulk(inout body,text.as_slice());
+            }
+        }
+        let reply = try db.eval(REDIS_CIRCUIT,10,body,io);
+        defer (move reply).dispose();
+        let n = try reply.integer(1);
+        return Ok(match try reply.integer(0) {
+            0 => CircuitReport.Stale,
+            1 => CircuitReport.Recorded,
+            2 => CircuitReport.Tripped(delay,n),
+            3 => CircuitReport.Reopened(delay,n),
+            4 => CircuitReport.Closed,
+            _ => return Err(RedisError.Protocol),
+        });
+    }
+
+    pub fn run_renewing[linear A: Send,E: Send + Sync](self, inout db: RedisClient, io: RedisIo,
+        call: sync scoped fn(RedisPermit,Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,RedisProcessError[E]] can(Alloc,Ffi,Block,Panic,A.dispose) {
+        return supervise_redis::[RedisPermit,A,E](self,inout db,if self.probe { self.config.probe_ms } else { 0i64 },io,call);
+    }
+}
+
+pub enum RedisProcessError[E] { Lease(RedisError), Handler(E) }
+
+fn supervise_redis[linear L: Sync,linear A: Send,E: Send + Sync](lease: L, inout db: RedisClient, period_ms: i64, io: RedisIo,
+    handler: sync scoped fn(L,Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+    -> Result[A,RedisProcessError[E]] can(Alloc,Ffi,Block,Panic,A.dispose) {
+    try io.check() else |e| return Err(RedisProcessError::[E].Lease(e));
+    if period_ms > 0 {
+        let active = try lease.renew(inout db,io) else |e| return Err(RedisProcessError::[E].Lease(e));
+        ensure(active,RedisProcessError::[E].Lease(RedisError.LostLease));
+    }
+    let done = try Event.new() else |e| return Err(RedisProcessError::[E].Lease(RedisError.Wait(WaitError.System(e))));
+    defer { let _ = (move done).close(); }
+    let work = BorrowedHandler { entry: trust(RawPtr) { raw_ptr(handler) as *u8 } };
+    let joined = concurrent::[A,(),RedisProcessError[E]](|cancel| {
+        defer { let _ = done.signal(); }
+        let callback = work.entry as *sync scoped fn(L,Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535);
+        let result = trust(RawPtr) { (*callback)(lease,cancel) };
+        return match move result { Ok(value) => Ok(move value), Err(e) => Err(RedisProcessError::[E].Handler(e)) };
+    }, |cancel| {
+        var selector = Selector::[2].new();
+        loop {
+            let period = max(1i64,period_ms/3i64);
+            var next = io.deadline;
+            if period_ms > 0 {
+                let t = try deadline_after_ms(period as u64) else |e| return Err(RedisProcessError::[E].Lease(RedisError.Wait(WaitError.System(e))));
+                if t.before(next ?? t) || next == None { next = Some(t); }
+            }
+            let event = try selector.wait([Interest.read(done.borrow())],next,io.stop)
+                else |e| return Err(RedisProcessError::[E].Lease(RedisError.Wait(WaitError.System(e))));
+            try io.check() else |e| return Err(RedisProcessError::[E].Lease(e));
+            if event == Selection.Source(0) { return Ok(()); }
+            if period_ms > 0 {
+                let active = try lease.renew(inout db,io) else |e| return Err(RedisProcessError::[E].Lease(e));
+                ensure(active,RedisProcessError::[E].Lease(RedisError.LostLease));
+            }
+        }
+        return Ok(());
+    });
+    return match move joined {
+        Ok(pair) => { let (v,_) = move pair; Ok(move v) }
+        Err(TaskError.Wait(e)) => Err(RedisProcessError::[E].Lease(RedisError.Wait(e))),
+        Err(TaskError.Failed(e)) => Err(e),
+    };
+}
+
+import std.linux.rand.{uuid_v4, UuidFormat};
+
+// The script keeps the raw element bytes. Lua's cjson would round large
+// integers and can reject a valid JSON string containing a lone surrogate.
+fn queue_script(inout lua: StrBuf) can(Alloc) {
+    lua.append("local q=KEYS[1] local cmd=ARGV[1] local pending=q..':pending' local owners=q..':owners' local attempts=q..':attempts' ");
+    lua.append("local failed=q..':failed' local ids=q..':ids' local delayed=q..':delayed' local active=1e15 local dead=2e15 ");
+    lua.append("local function int(n) return string.format('%.0f',n) end local function record(payload) ");
+    lua.append("if payload:sub(1,7)~='{\"id\":\"' then return nil end local i=8 while i<=#payload do local b=payload:byte(i) ");
+    lua.append("if b==92 then i=i+2 elseif b==34 then return cjson.decode(payload:sub(7,i)) else i=i+1 end end end ");
+    lua.append("if cmd=='offer' then local id,data,at,mode=ARGV[2],ARGV[3],tonumber(ARGV[4]),ARGV[5] ");
+    lua.append("if mode~='generated' then local score=redis.call('ZSCORE',ids,id) ");
+    lua.append("if score and (mode~='reuse' or score=='inf' or tonumber(score)==active) then return 0 end redis.call('ZADD',ids,int(active),id) end ");
+    lua.append("if at<0 then redis.call('RPUSH',q,data) else redis.call('ZADD',delayed,ARGV[4],data) end return 1 end ");
+    lua.append("if cmd=='clean' then local untilAt,limit=tonumber(ARGV[3]),tonumber(ARGV[4]) local n=redis.call('ZREMRANGEBYSCORE',ids,'-inf','('..ARGV[2]) ");
+    lua.append("if untilAt>=0 then for i=1,limit do local data=redis.call('LINDEX',failed,0) if not data then break end ");
+    lua.append("local at=tonumber(data:match(',\"failedAt\":([^,}]+)%}$')) if at and at>=untilAt then break end ");
+    lua.append("local ok,id=pcall(record,data) if ok and id then local score=redis.call('ZSCORE',ids,id) ");
+    lua.append("if score=='inf' or (at and tonumber(score)==dead+at) then redis.call('ZREM',ids,id) end end ");
+    lua.append("redis.call('LPOP',failed) n=n+1 end end return n end ");
+    lua.append("local function release(id) redis.call('HDEL',pending,id) redis.call('HDEL',owners,id) end ");
+    lua.append("local function fail(id,data,n,msg,at) local row=data:sub(1,-2)..',\"attempts\":'..n..',\"lastFailure\":'..msg..',\"failedAt\":'..at..'}' ");
+    lua.append("redis.call('RPUSH',failed,row) redis.call('HDEL',attempts,id) redis.call('ZADD',ids,'XX',int(dead+at),id) end ");
+    lua.append("if cmd=='claim' then local lock,ttl,now,budget=ARGV[2],ARGV[3],ARGV[4],tonumber(ARGV[5]) ");
+    // Advance a shared recovery cursor instead of scanning the entire pending
+    // hash on every poll. The extra cursor key expires when polling stops.
+    lua.append("local cursor=q..':recovery' local page=redis.call('HSCAN',pending,redis.call('GET',cursor) or '0','COUNT',64) ");
+    lua.append("for i=1,#page[2],2 do local id,data=page[2][i],page[2][i+1] local owner=redis.call('HGET',owners,id) ");
+    lua.append("if not owner or redis.call('EXISTS',owner)==0 then local n=tonumber(redis.call('HGET',attempts,id)) or 0 ");
+    lua.append("if n>=budget then fail(id,data,n,'\"Lock expired after final attempt\"',now) else redis.call('RPUSH',q,data) end release(id) end end ");
+    lua.append("if page[1]=='0' then redis.call('DEL',cursor) else redis.call('SET',cursor,page[1],'EX',3600) end ");
+    lua.append("local due=redis.call('ZRANGEBYSCORE',delayed,'-inf',now,'LIMIT',0,100) ");
+    lua.append("if #due>0 then redis.call('RPUSH',q,unpack(due)) redis.call('ZREM',delayed,unpack(due)) end ");
+    lua.append("local data=redis.call('LINDEX',q,0) if not data then return {} end local id=record(data) ");
+    lua.append("if not id then return redis.error_reply('bad record id') end ");
+    lua.append("local n=redis.call('HINCRBY',attempts,id,1) redis.call('SET',lock,1,'PX',ttl) ");
+    lua.append("redis.call('HSET',owners,id,lock) redis.call('HSET',pending,id,data) redis.call('LPOP',q) return {id,data,n} end ");
+    lua.append("local id,lock,at=ARGV[2],ARGV[3],ARGV[4] if redis.call('HGET',owners,id)~=lock then return 0 end ");
+    lua.append("if cmd=='renew' then redis.call('SET',lock,1,'PX',at) return 1 end ");
+    lua.append("local data=redis.call('HGET',pending,id) if not data then return 0 end ");
+    lua.append("if cmd=='ack' then redis.call('HDEL',attempts,id) redis.call('ZADD',ids,'XX',at,id) ");
+    lua.append("elseif cmd=='interrupt' then if redis.call('HINCRBY',attempts,id,-1)<=0 then redis.call('HDEL',attempts,id) end redis.call('RPUSH',q,data) ");
+    lua.append("elseif cmd=='retry' then redis.call('ZADD',delayed,at,data) ");
+    lua.append("else fail(id,data,redis.call('HGET',attempts,id),ARGV[5],at) end release(id) redis.call('DEL',lock) return 1");
+}
+
+@view
+pub struct RedisQueue[linear T] {
+    pub name: Slice[u8],
+    pub prefix: Slice[u8] = "effectq:",
+    pub max_attempts: i64 = 10i64,
+    pub lease_ms: i64 = 90000i64,
+}
+
+@view
+pub enum RedisSettlement { Ack, Interrupt, Retry(i64,Slice[u8]), DeadLetter(Slice[u8]) }
+
+pub linear struct RedisDelivery[linear T] {
+    queue: StrBuf, lock: StrBuf, lease_ms: i64,
+    pub id: StrBuf, pub attempts: i64, pub last: bool, pub item: T,
+}
+
+const QUEUE_TIME_LIMIT: i64 = 1000000000000000i64;
+
+fn queue_frame(inout body: StrBuf, name: Slice[u8], op: Slice[u8]) can(Alloc) {
+    number_arg(inout body,1);
+    bulk(inout body,name);
+    bulk(inout body,op);
+}
+
+fn queue_settle(inout db: RedisClient, queue: Slice[u8], id: Slice[u8], lock: Slice[u8], op: Slice[u8],
+    argument: i64, reason: Slice[u8], io: RedisIo) -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+    ensure(argument >= 0 && argument < QUEUE_TIME_LIMIT,RedisError.Limit);
+    var body = StrBuf.new();
+    defer (move body).dispose();
+    queue_frame(inout body,queue,op);
+    bulk(inout body,id);
+    bulk(inout body,lock);
+    number_arg(inout body,argument);
+    if slice_eq(op,"fail") {
+        let quoted = try encoded_value::[Slice[u8]](reason) else |e| return Err(RedisError.Codec(e));
+        defer (move quoted).dispose();
+        bulk(inout body,quoted.as_slice());
+    }
+    let reply = try db.eval(REDIS_QUEUE,if slice_eq(op,"fail") { 6usize } else { 5usize },body,io);
+    defer (move reply).dispose();
+    return Ok((try reply.integer(0)) == 1);
+}
+
+fn queue_element[linear T](data: Slice[u8]) -> Result[T,SqlError] can(Alloc) {
+    let doc = try JsonDoc.parse(data) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    defer (move doc).dispose();
+    let node = doc.obj_get(doc.root(),"element") ?? return Err(SqlError.InvalidPayload);
+    return Ok(try json_read_value::[T](doc,node) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload }));
+}
+
+impl[linear T] RedisQueue[T] {
+    fn key(self) -> Result[StrBuf,RedisError] can(Alloc) {
+        ensure(self.name.len() > 0 && valid_key(self.name) && valid_key(self.prefix) && self.max_attempts > 0
+            && self.max_attempts <= MAX_REDIS_NUMBER && self.lease_ms > 0 && self.lease_ms < QUEUE_TIME_LIMIT,RedisError.Codec(SqlError.Invalid));
+        var key = StrBuf.new();
+        errdefer (move key).dispose();
+        key.append(self.prefix);
+        key.append(self.name);
+        ensure(!key.failed(),resp_memory());
+        return Ok(move key);
+    }
+
+    pub fn enqueue(self, inout db: RedisClient, item: T, options: OfferOptions, io: RedisIo)
+        -> Result[Offered,RedisError] can(Clock,Alloc,Ffi,Block) {
+        let key = try self.key();
+        defer (move key).dispose();
+        var id = StrBuf.new();
+        errdefer (move id).dispose();
+        if let Some(text) = options.id {
+            ensure(text.len() > 0 && valid_key(text),RedisError.Codec(SqlError.Invalid));
+            try id.push_slice(text) else |e| return Err(resp_memory());
+        } else {
+            try uuid_v4(UuidFormat.Hyphenated,inout id) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+        }
+        let delay = options.delay_ms ?? return Ok(Offered { id: move id, inserted: false });
+        var at = -1i64;
+        if delay > 0 {
+            let now = try current_ms() else |e| return Err(RedisError.Codec(e));
+            at = checked_add(now,delay) ?? return Err(RedisError.Limit);
+            ensure(now >= 0 && at < QUEUE_TIME_LIMIT,RedisError.Limit);
+        }
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        data.append("{\"id\":");
+        try encode_field::[StrBuf](id,inout data) else |e| return Err(RedisError.Codec(e));
+        data.append(",\"element\":");
+        try encode_field::[T](item,inout data) else |e| return Err(RedisError.Codec(e));
+        data.write_byte('}');
+        ensure(!data.failed(),resp_memory());
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        queue_frame(inout body,key.as_slice(),"offer");
+        bulk(inout body,id.as_slice());
+        bulk(inout body,data.as_slice());
+        number_arg(inout body,at);
+        bulk(inout body,if options.id == None { "generated" } else if options.deduplicate == Deduplicate.UntilExecuted { "reuse" } else { "once" });
+        let reply = try db.eval(REDIS_QUEUE,6,body,io);
+        defer (move reply).dispose();
+        let inserted = try reply.integer(0);
+        return Ok(Offered { id: move id, inserted: inserted == 1 });
+    }
+
+    pub fn claim(self, inout db: RedisClient, now_ms: i64, io: RedisIo)
+        -> Result[Option[RedisDelivery[T]],RedisError] can(Alloc,Ffi,Block) {
+        ensure(now_ms >= 0 && now_ms < QUEUE_TIME_LIMIT,RedisError.Limit);
+        let key = try self.key();
+        errdefer (move key).dispose();
+        loop {
+            try io.check();
+            var lock = StrBuf.new();
+            errdefer (move lock).dispose();
+            lock.append(self.prefix);
+            lock.append("lock:");
+            try uuid_v4(UuidFormat.Hyphenated,inout lock) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+            lock.append(":1");
+            ensure(!lock.failed(),resp_memory());
+            var body = StrBuf.new();
+            defer (move body).dispose();
+            queue_frame(inout body,key.as_slice(),"claim");
+            bulk(inout body,lock.as_slice());
+            number_arg(inout body,self.lease_ms);
+            number_arg(inout body,now_ms);
+            number_arg(inout body,self.max_attempts);
+            let reply = try db.eval(REDIS_QUEUE,6,body,io);
+            defer (move reply).dispose();
+            if reply.fields.len() == 0 {
+                (move lock).dispose();
+                (move key).dispose();
+                return Ok(None);
+            }
+            let name = reply.item(0) ?? return Err(RedisError.Protocol);
+            let data = reply.item(1) ?? return Err(RedisError.Protocol);
+            let attempts = try reply.integer(2);
+            let id = try StrBuf.from_slice(name) else |e| return Err(resp_memory());
+            errdefer (move id).dispose();
+            let item = try queue_element::[T](data) else |e| {
+                if e != SqlError.InvalidPayload { return Err(RedisError.Codec(e)); }
+                ensure(try queue_settle(inout db,key.as_slice(),name,lock.as_slice(),"fail",now_ms,"Invalid payload",io),RedisError.LostLease);
+                (move id).dispose();
+                (move lock).dispose();
+                continue;
+            };
+            return Ok(Some(RedisDelivery::[T] { queue: move key, lock: move lock, lease_ms: self.lease_ms, id: move id,
+                attempts, last: attempts >= self.max_attempts, item: move item }));
+        }
+        return Err(RedisError.Protocol);
+    }
+
+    pub fn take(self, inout db: RedisClient, poll_ms: u64, io: RedisIo)
+        -> Result[RedisDelivery[T],RedisError] can(Clock,Alloc,Ffi,Block) {
+        ensure(poll_ms > 0,RedisError.Codec(SqlError.Invalid));
+        var selector = Selector::[1].new();
+        loop {
+            let now = try current_ms() else |e| return Err(RedisError.Codec(e));
+            if let Some(item) = try self.claim(inout db,now,io) { return Ok(move item); }
+            var until = try deadline_after_ms(poll_ms) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+            if let Some(end) = io.deadline { if end.before(until) { until = end; } }
+            let _ = try selector.wait([],Some(until),io.stop) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+            try io.check();
+        }
+        return Err(RedisError.Protocol);
+    }
+
+    pub fn cleanup(self, inout db: RedisClient, completed_before_ms: i64, failed_before_ms: Option[i64],
+        limit: usize, io: RedisIo) -> Result[i64,RedisError] can(Alloc,Ffi,Block) {
+        ensure(completed_before_ms >= 0 && completed_before_ms < QUEUE_TIME_LIMIT && (failed_before_ms ?? 0) >= 0
+            && (failed_before_ms ?? 0) < QUEUE_TIME_LIMIT && limit > 0 && limit <= 1000,RedisError.Limit);
+        let key = try self.key();
+        defer (move key).dispose();
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        queue_frame(inout body,key.as_slice(),"clean");
+        number_arg(inout body,completed_before_ms);
+        number_arg(inout body,failed_before_ms ?? -1);
+        number_arg(inout body,limit as i64);
+        let reply = try db.eval(REDIS_QUEUE,5,body,io);
+        defer (move reply).dispose();
+        return reply.integer(0);
+    }
+}
+
+impl[linear T] RedisDelivery[T] {
+    pub fn abandon(own self) can(Alloc) {
+        let RedisDelivery { queue, lock, lease_ms: _, id, attempts: _, last: _, item } = move self;
+        (move queue).dispose();
+        (move lock).dispose();
+        (move id).dispose();
+        json_dispose_value::[T](move item);
+    }
+
+    pub fn renew(self, inout db: RedisClient, io: RedisIo) -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+        return queue_settle(inout db,self.queue.as_slice(),self.id.as_slice(),self.lock.as_slice(),"renew",self.lease_ms,"",io);
+    }
+
+    pub fn settle(own self, inout db: RedisClient, outcome: RedisSettlement, now_ms: i64, io: RedisIo)
+        -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        defer (move self).abandon();
+        ensure(now_ms >= 0 && now_ms < QUEUE_TIME_LIMIT,RedisError.Limit);
+        var at = now_ms;
+        var message: Slice[u8] = "";
+        let op = match outcome {
+            RedisSettlement.Ack => "ack",
+            RedisSettlement.Interrupt => "interrupt",
+            RedisSettlement.DeadLetter(reason) => { message = reason; "fail" }
+            RedisSettlement.Retry(delay,reason) => {
+                ensure(delay >= 0,RedisError.Codec(SqlError.Invalid));
+                message = reason;
+                if self.last { "fail" } else {
+                    at = checked_add(now_ms,delay) ?? return Err(RedisError.Limit);
+                    "retry"
+                }
+            }
+        };
+        ensure(try queue_settle(inout db,self.queue.as_slice(),self.id.as_slice(),self.lock.as_slice(),op,at,message,io),RedisError.LostLease);
+        return Ok(());
+    }
+}
+
+impl[linear T: Sync] RedisDelivery[T] {
+    pub fn run_renewing[linear A: Send,E: Send + Sync](self, inout db: RedisClient, io: RedisIo,
+        call: sync scoped fn(RedisDelivery[T],Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,RedisProcessError[E]] can(Alloc,Ffi,Block,Panic,A.dispose) {
+        return supervise_redis::[RedisDelivery[T],A,E](self,inout db,self.lease_ms,io,call);
+    }
+}
