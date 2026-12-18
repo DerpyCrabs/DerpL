@@ -130,6 +130,8 @@ fn main() -> i32 can(Alloc) {
         assert run("fmt", "--stdin", stdin=formatted) == formatted
         (nested / (name + ".derp")).write_text(code)
     compact = "@repr(C)union U{ n:u32 }\neffect Tag=Iface[T];\nwith A=a,B=inout b;\nlet v=S{ x:1,..default };\n"
+    literals = "let values = (010f64, 1.5f32, 1e2f64, -2f32, 0.25, 42u32);\n"
+    assert run("fmt", "--stdin", stdin=literals) == literals
     canonical = run("fmt", "--stdin", stdin=compact)
     assert canonical == "@repr(C) union U { n: u32 }\neffect Tag = Iface[T];\nwith A = a, B = inout b;\nlet v = S { x: 1, ..default };\n"
     src.write_text("fn f(out a:i32){\na=2i32;\n}")
@@ -150,7 +152,7 @@ fn main() -> i32 can(Alloc) {
 
     runner = derp.with_name("derp-test")
     if runner.exists():
-        jobs = records("--fail", "--filter", "aliasing_inout", exe=runner)
+        jobs = records("test", "--tag", "fail", "--filter", "aliasing_inout")
         assert jobs[-1]["passed"] == len(jobs)-1 > 0 and jobs[-1]["failed"] == 0
         assert all(j["kind"] == "job" and j["status"] == "pass" for j in jobs[:-1])
         assert all(j["duration_ms"] >= 0 for j in jobs)

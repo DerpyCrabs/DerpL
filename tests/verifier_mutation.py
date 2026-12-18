@@ -130,10 +130,10 @@ def check_verifier_mutant(derp, derp_test, work, name, old, new):
                    check=True, capture_output=True, text=True, env=env, timeout=90)
 
     # Probe 1: Full native --verify test suite (pass + verify_fail fixtures)
-    t1 = subprocess.run([derp_test, "--verify", "-j", "4", "--derp", mutant_bin, "--std-dir", ROOT / "std"],
+    t1 = subprocess.run([derp_test, "--tag", "verify", "-j", "4", "--derp", mutant_bin, "--std-dir", ROOT / "std"],
                         capture_output=True, text=True, env=env, timeout=90)
     if t1.returncode != 0:
-        return name, True, "derp-test --verify"
+        return name, True, "derp test --tag verify"
 
     # Probe 2: Vacuous requires rejection check
     vac = mdir / "vacuous.derp"

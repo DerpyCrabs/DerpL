@@ -178,7 +178,7 @@ def runner_controls(runner, stub):
         stub.write_text(f"#!/bin/sh\ncat <<'EOF'\n{rows}\nEOF\nexit {child_status}\n")
         stub.chmod(0o700)
         failures = int(not should_pass)
-        result = run([runner, profile, "--filter", name, "--json", "--derp", stub], failures)
+        result = run([runner, "--tag", profile.removeprefix("--"), "--filter", name, "--json", "--derp", stub], failures)
         job, totals = map(json.loads, result.splitlines())
         if job["status"] != ("pass" if should_pass else "fail") or totals["failed"] != failures:
             raise ValueError((job, totals))
@@ -201,7 +201,7 @@ def runner_controls(runner, stub):
                        ([dict(failure, error="other\n" + error), totals], False),
                        ([dict(failure, status="pass"), totals], False), ([failure, failure, totals], False)):
         probe("--miri", "miri-fail:overshift.derp", output, 1, ok)
-    run([runner, "--pass", "--filter", "pass:missing-fixture.derp", "--json"], 1)
+    run([runner, "--tag", "pass", "--filter", "pass:missing-fixture.derp", "--json", "--derp", stub], 1)
 
     # Each source case must be checked, even when the remaining diagnostics
     # are valid, repeated or out of order.

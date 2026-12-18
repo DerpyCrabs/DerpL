@@ -46,6 +46,110 @@ for command in (["test"], ["miri", "--test"]):
     assert not subprocess.check_output([*argv, "--list"], timeout=15).strip()
 
 
+# The reporter must never determine whether an assertion aborts the whole
+# suite. A recorded skip cannot hide an error or satisfy an exact selection.
+with tempfile.TemporaryDirectory() as work:
+    entry = Path(work) / "contract.derp"
+    entry.write_text(r'''
+import std.core.test.{TestError,assert_eq_u64};
+@test fn bad() { assert_eq(11u64, 12u64, "wrong \"value\""); }
+@test fn bad_result() -> Result[(),TestError] {
+    test_skip("superseded");
+    return assert_eq_u64(42u64,43u64);
+}
+@test fn omitted() { test_skip("requires Redis"); return; }
+@test
+@case("positive", 1)
+@case("negative", -1)
+fn after(x: i32) { assert(x != 0); }
+''')
+    for mode in (["test", "--modular"], ["miri", "--test"]):
+        argv = [derp, *mode, entry]
+        result = subprocess.run(argv, capture_output=True, timeout=30)
+        assert result.returncode == 1 and b"PASS after" in result.stdout, result
+        assert b"SKIP omitted requires Redis" in result.stdout, result
+        result = subprocess.run([*argv, "--json"], capture_output=True, timeout=30)
+        assert result.returncode == 1, result
+        bad, returned, omitted, after, last, summary = map(json.loads, result.stdout.splitlines())
+        assert bad["status"] == "fail" and 'wrong "value"' in bad["error"], bad
+        assert all(part in bad["error"] for part in ["11", "12", "contract.derp:3"]), bad
+        assert returned["status"] == "fail" and "Err(TestError)" in returned["error"], returned
+        assert "actual_u64=42" in returned["error"] and "expected_u64=43" in returned["error"], returned
+        assert omitted["status"] == "skip" and omitted["error"] == "requires Redis", omitted
+        assert (after["name"], after["status"]) == ("after__positive", "pass"), after
+        assert (last["name"], last["status"]) == ("after__negative", "pass"), last
+        assert summary == dict(schema=1, kind="summary", passed=2, failed=2, skipped=1)
+        assert subprocess.check_output([*argv, "--list", "--exact", "after__negative"], timeout=30) == b"after__negative\n"
+        assert subprocess.check_output([*argv, "--list", "--exact", "bad"], timeout=30) == b"bad\n"
+        assert not subprocess.check_output([*argv, "--list", "--exact", "ba"], timeout=30)
+        bad_run = subprocess.run([*argv, "--exact", "ba"], capture_output=True, timeout=30)
+        assert bad_run.returncode == 1 and b"no tests selected" in bad_run.stderr, bad_run
+
+
+# Even exit(0) is not evidence that the test returned. A grandchild left
+# running by a trap must be cleaned up before the next test can execute.
+if sys.platform == "linux":
+    with tempfile.TemporaryDirectory() as work:
+        entry = Path(work) / "adopt.derp"
+        entry.write_text('''
+@extern("C") fn fork() -> i32;
+@extern("C") fn sleep(n:u32) -> u32;
+@extern("C") fn _exit(n:i32);
+@test fn adopt() can(Ffi) {
+    if fork() == 0 { let _ = sleep(15u32); _exit(0); }
+    assert(false);
+}
+@test fn early() can(Ffi) { _exit(0); }
+@test fn forgotten() can(Ffi) { if fork() == 0 { _exit(0); } }
+@test fn next() {}
+''')
+        result = subprocess.run([derp, "test", "--json", entry], capture_output=True, timeout=10)
+        assert result.returncode == 1, result
+        orphan, early, forgotten, after, summary = map(json.loads, result.stdout.splitlines())
+        assert orphan["status"] == "fail" and "unreaped child process" in orphan["error"], orphan
+        assert early["status"] == "fail" and "unexpected process exit 0" in early["error"], early
+        assert forgotten["status"] == "fail" and "unreaped child process" in forgotten["error"], forgotten
+        assert after["status"] == "pass" and summary["failed"] == 3
+
+
+    # A recorded counterexample can be replayed without rerunning the
+    # generator. A trapped child cannot clean its own temporary directory.
+    with tempfile.TemporaryDirectory() as work:
+        entry = Path(work) / "hosted.derp"
+        saved = Path(work) / "falsified" / "counterexample.bin"
+        entry.write_text('''
+import std.core.property.{Counterexample};
+import std.linux.property.{generated_bytes,replay_bytes};
+import std.linux.test.{Test};
+import std.linux.fs.{symlink_path,eprintln};
+@test fn falsified() -> Result[(),Counterexample] can(Alloc,Ffi,Block) {
+    return generated_bytes(10usize,0usize,32usize,128usize,|x| x.len() < 3);
+}
+@test fn replay() -> Result[(),Counterexample] can(Alloc,Ffi,Block) {
+    return replay_bytes("SAVED",|x| x.len() < 3);
+}
+@test fn cleanup() can(Alloc,Ffi,Block,Panic) {
+    let dir = try Test.temp_dir() else |e| panic("create");
+    eprintln(dir.path());
+    let link = try dir.join("link") else |e| panic("join");
+    assert(symlink_path("WORK",link.as_slice()) == Ok(()));
+    assert(false);
+    (move link).dispose();
+    assert((move dir).close() == Ok(()));
+}
+'''.replace("SAVED",str(saved)).replace("WORK",work))
+        env = dict(os.environ, DERP_TEST_SEED="914", DERP_TEST_ARTIFACTS=work)
+        result = subprocess.run([derp, "test", "--json", entry], capture_output=True, timeout=30, env=env)
+        assert result.returncode == 1, result
+        prop, replay, cleanup, summary = map(json.loads, result.stdout.splitlines())
+        assert "seed=914" in prop["error"] and "original=32 reduced=3" in prop["error"], prop
+        assert saved.read_bytes() == bytes(3)
+        assert "original=3 reduced=3 probes=0" in replay["error"], replay
+        temp, = [Path(p) for p in result.stderr.decode().splitlines() if p.startswith("/tmp/dt.")]
+        assert "assertion failed" in cleanup["error"] and not temp.parent.exists(), result
+        assert entry.exists() and summary["failed"] == 3
+
+
 # The first schedule serializes the two critical sections. The second
 # lets each thread hold one mutex while waiting for the other.
 def schedule(entry, seed, error=None, test=False):
@@ -553,6 +657,22 @@ fn stack_probe(i: usize, n: u64) -> u64 can(Asm) {
     assert {r["declaration_line"] for r in pushes} == {v["line"] for v in vec if v["name"] == "push"}
     assert all(r["caller_file"] == str(heap) and ".push(" in heap.read_text().splitlines()[r["line"]-1] for r in pushes)
     assert all(r["source_version"] == version(Path(r["file"])) for r in pushes)
+
+    # SpanOptions defaults come from telemetry.derp. A dynamic call belongs
+    # to the caller's source line, even after expanding these defaults.
+    cache = root / "tests/pass/cache_keys_upstream.derp"
+    calls = map(json.loads, subprocess.check_output([derp, "inspect", cache, "--calls"]).splitlines())
+    dispatches = [r for r in calls if r["caller_file"] == str(cache) and r["caller"] == "context"
+                  and r["name"] == "TracerIface" and r["operation"] == "dispatch"]
+    lines = cache.read_text().splitlines()
+    assert dispatches and all("Tracer." in lines[r["line"] - 1] for r in dispatches), dispatches
+
+    browser = root / "tests/pass/log_browser.derp"
+    calls = map(json.loads, subprocess.check_output([derp, "inspect", browser, "--calls"]).splitlines())
+    defaults = [r for r in calls if r["caller_file"] == str(browser) and r["name"] == "PrettyMode"
+                and r["operation"] == "construct"]
+    lines = browser.read_text().splitlines()
+    assert defaults and all("PrettyOptions {" in lines[r["line"] - 1] for r in defaults), defaults
 
     boot = root / "tests/pass/early_boot.derp"
     arena = root / "std/core/arena.derp"
