@@ -26,6 +26,26 @@ def check(*args, ok=True):
     return diagnostics, result.stderr
 
 
+# Direct native tests resolve SDK assets from the same directory as imports.
+with tempfile.TemporaryDirectory() as work:
+    probe = Path(work) / "sdk.derp"
+    probe.write_text("""
+import std.linux.proc.{getenv_slice};
+import std.alloc.str.{StrBuf};
+@test
+fn resolved_sdk() can(Alloc, Ffi, Panic) {
+    var sdk = StrBuf.new();
+    defer (move sdk).dispose();
+    assert(getenv_slice("DERP_STD_DIR", inout sdk) == Ok(true));
+    assert(sdk.eq_slice("EXPECTED"));
+}
+""".replace("EXPECTED", str((root / "std").resolve())))
+    env = os.environ.copy()
+    env.pop("DERP_STD_DIR", None)
+    subprocess.run([derp, "test", probe, "--std-dir", os.path.relpath(root / "std", work)],
+                   cwd=work, env=env, check=True, capture_output=True, timeout=30)
+
+
 # Miri must load the test entry even when invoked via a package directory.
 package = root / "libs/compress"
 def listed_tests(entry):

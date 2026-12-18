@@ -150,6 +150,44 @@ pub fn gauss_sum(n: u32) -> u32
 
 `libs/rune` is a native DerpL Linux port of **[anomalyco/rune](https://github.com/anomalyco/rune)** (MIT-licensed UI framework by Anomaly), targeting upstream revision [`26974aa`](https://github.com/anomalyco/rune/tree/26974aa9e879ee46073ca0c2ca6a2798a5beb0b9) with embedded SIL OFL [Inter](https://rsms.me/inter/). See [libs/rune/README.md](libs/rune/README.md) for upstream credits and licensing.
 
+### Wayland server contracts
+
+Use `wayland.server` at the libwayland boundary. Keep one state machine per resource and run it before changing the scene. The [core protocol](https://wayland.freedesktop.org/docs/html/apa.html) and the [extension XML files](https://gitlab.freedesktop.org/wayland/wayland-protocols) define the legal requests. XML names, opcodes, versions and error codes feed the generator. The rules in the description text are implemented in the following modules and checked with `derp verify` and protocol tests.
+
+| State or obligation | SDK module | Dispatch rule |
+|---|---|---|
+| Surface role | [role](libs/wayland_protocols/role.derp) | Keep the permanent role when the role object goes away. An unused XDG base reserves a choice of role. Check the role again before publishing queued content. |
+| XDG configuration | [configure](libs/wayland_protocols/configure.derp), [configure_events](libs/wayland_protocols/configure_events.derp) | Reserve a serial before role events. Consume the linear reservation by sending the final configure. ACK consumes an ordered prefix, including the matching serial. |
+| Session lock | [session_lock](libs/wayland_protocols/session_lock.derp) | Check the acknowledged logical size on commit. Allow unlock only after the locked event. |
+| Data transfer | [offer](libs/wayland_protocols/offer.derp) | Check each incoming request. Finish requires an accepted MIME type, a final action and a drop on this offer. Only destroy remains legal afterwards. |
+| Subsurface updates | [subsurface](libs/wayland_protocols/subsurface.derp) | Bind a synchronized update to its direct parent update and preserve dependencies when coalescing. |
+| Viewport | [viewport](libs/wayland_protocols/viewport.derp) | Resolve pending scale, transform and source against the committed buffer before queuing the immutable mapping. |
+| Buffer lifetime | [buffer](libs/wayland/buffer.derp), [timeline](libs/wayland_protocols/timeline.derp) | Consume each implicit use or explicit release point once. Defer retirement until the last reader is done. |
+| Presentation | [presentation](libs/wayland_protocols/presentation.derp) | Consume feedback by presenting or discarding it. Software clocks cannot claim hardware presentation flags. |
+| Shell and placement | [shell_rules](libs/wayland_protocols/shell_rules.derp), [layer](libs/wayland_protocols/layer.derp) | Validate positioners, layer commits, popup bounds, associations and configure serials. |
+| Input | [input](libs/wayland_protocols/input.derp) | Match focus and serials, track gesture recipients, keyboard initialization, IM batches, hotkey identity and idle transitions. |
+| Capture and buffers | [capture](libs/wayland_protocols/capture.derp), [dmabuf](libs/wayland_protocols/dmabuf.derp) | Validate one-shot capture, damage, buffer layout and submitted DMA-BUF planes. |
+| Outputs | [output](libs/wayland_protocols/output.derp) | Reject repeated head properties, incomplete configurations and invalid leases. |
+| Activation and security | [authority](libs/wayland_protocols/authority.derp) | Seal metadata at commit. Consume a grant independently of its token resource. |
+| Timing and style | [scheduling](libs/wayland_protocols/scheduling.derp) | Take timestamps and FIFO state once per commit. Keep persistent style separate. |
+| Color | [color](libs/wayland_protocols/color.derp) | Validate transfer functions and luminance against the negotiated version. |
+| Client | [client](libs/wayland_protocols/client.derp) | Track buffer ownership, configure sequences, focus, versions and clipboard framing. |
+
+Generated server senders check the resource class and negotiated version before marshalling. Object arguments must belong to the same client and match the XML interface. Callers must supply live resources, valid storage and a legal event sequence. The checks cannot detect a dangling resource pointer.
+
+Dispatch owns resource lifetimes, peer identity, accurate connector and device events, and conversion of rejected transitions into protocol errors. A failed configure reservation must stop publication. The bounded queues retain all outstanding serials until acknowledgement or reset.
+
+Regenerate the typed core declarations with the same Wayland XML revision as the checked-in bindings.
+
+```sh
+python3 tools/wayland_bindgen.py --contract-interface wl_data_offer --contract-interface wl_surface \
+  --contract-interface wl_subsurface --contract-interface wl_subcompositor --contract-interface wl_pointer \
+  --contract-interface wl_data_device --contract-interface wl_seat /usr/share/wayland/wayland.xml -o libs/wayland_protocols/core_gen.derp
+python3 tools/wayland_bindgen.py --events-only /usr/share/wayland/wayland.xml -o libs/wayland_protocols/core_events.derp
+python3 tests/wayland_bindgen/check.py
+bin/derp test libs/wayland_protocols --sanitize
+```
+
 ### Building a service
 
 The [Effect coverage map](EFFECT_PARITY.md) links the reference sources to implementations, comparisons and remaining gaps.

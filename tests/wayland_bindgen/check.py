@@ -21,6 +21,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -377,6 +378,39 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="derpl_wl_bindgen_") as tmp_str:
         tmp = Path(tmp_str)
+
+        core = Path("/usr/share/wayland/wayland.xml")
+        names = ["wl_data_offer", "wl_surface", "wl_subsurface", "wl_subcompositor", "wl_pointer", "wl_data_device", "wl_seat"]
+        args = [arg for name in names for arg in ("--contract-interface", name)]
+        contracts = run_bindgen(*args, core)
+        assert "WlDataOfferRequest.Finish => 3u32" in contracts
+        assert "WlDataOfferError.InvalidOffer => 3u32" in contracts
+        assert "WlKeyboardRequest" not in contracts
+        assert contracts == run_bindgen(*args, core)
+        checked_in = (ROOT / "libs/wayland_protocols/core_gen.derp").read_text()
+        assert "WlSurfaceError.DefunctRoleObject => 4u32" in checked_in
+        # Distribution XML revisions differ. Compare the entire output at the
+        # pinned versions and all shared opcode, since and error values elsewhere.
+        versions = {i.attrib["name"]: int(i.attrib["version"]) for i in ET.parse(core).findall("interface")}
+        if [versions[name] for name in names] == [4, 7, 1, 1, 11, 4, 11]:
+            assert contracts == checked_in
+        else:
+            def mappings(text: str) -> dict[str, list[str]]:
+                result: dict[str, list[str]] = {}
+                for line in text.splitlines():
+                    if " => " in line:
+                        key, value = line.strip().split(" => ")
+                        result.setdefault(key, []).append(value)
+                return result
+
+            actual, expected = mappings(contracts), mappings(checked_in)
+            for key in actual.keys() & expected.keys():
+                assert actual[key] == expected[key], key
+        unknown = subprocess.run(
+            [sys.executable, BINDGEN, "--contract-interface", "wl_missing", core],
+            capture_output=True, text=True,
+        )
+        assert unknown.returncode == 1 and "unknown contract interface: wl_missing" in unknown.stderr
 
         # 1. Generate xdg-shell bindings across all three --side modes and verify determinism.
         xdg_both = tmp / "xdg_shell_both.derp"
