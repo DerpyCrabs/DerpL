@@ -66,13 +66,40 @@ env.DERP_LAYER_RELEASE = await run(E.gen(function* () {
 }))
 console.log('Concurrent layers and deferred shared release',env.DERP_LAYER_RELEASE)
 assert.equal(env.DERP_LAYER_RELEASE,'213')
-const native = spawnSync(process.env.DERP || 'bin/derp',['test','tests/pass/layer_release.derp','--sanitize'],{
+let provided = ''
+for (const mode of [0,1,2,3]) {
+  const observations = []
+  const release = (id, exit) => E.gen(function* () {
+    observations.push(Exit.isSuccess(exit) ? exit.value : exit.cause.reasons[0].error ?? 'I')
+    return yield* E.die(id)
+  })
+  const raw = service(Raw,3,release)
+  const pair = L.merge(L.provide(service(One,1,release),raw),L.provide(service(Two,2,release),raw))
+  const body = E.gen(function* () {
+    const total = (yield* One) + (yield* Two)
+    if (mode === 1) return yield* E.fail(7)
+    if (mode === 2) return yield* E.interrupt
+    if (mode === 3) {
+      const current = yield* E.fiber
+      yield* E.sync(() => current.interruptUnsafe(41))
+    }
+    return total
+  })
+  const exit = await E.runPromiseExit(E.provide(body,pair))
+  assert.deepEqual(observations,Array(3).fill(mode === 0 ? 3 : mode === 1 ? 7 : 'I'))
+  provided += exit.cause.reasons.map(r => r._tag === 'Interrupt' ? 'I' : r.defect).join('') + '/'
+}
+assert.equal(provided,'213/7213/I213/I213/')
+const path = 'tests/pass/layer_release.derp'
+const native = spawnSync(process.env.DERP || 'bin/derp',process.argv.includes('--miri') ?
+  ['miri','--test',path] : ['test',path,'--sanitize'],{
   cwd:fileURLToPath(new URL('../..',import.meta.url)),encoding:'utf8',env
 })
 if (native.error) throw native.error
 process.stdout.write(native.stdout)
 process.stderr.write(native.stderr)
 assert.equal(native.status,0)
-for (const name of ['layer_shared_release','layer_release_waves','layer_shared_rollback']) {
+assert.equal(native.stdout.split('\n').find(line => /^[0-9I/]+$/.test(line)),provided)
+for (const name of ['layer_masked_release','layer_shared_release','layer_release_waves','layer_shared_rollback']) {
   assert.match(native.stdout + native.stderr,new RegExp('^PASS '+name+'$','m'))
 }

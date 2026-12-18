@@ -59,4 +59,7 @@ const stdout = execFileSync(process.env.DERP || 'bin/derp', [
   '--filter', 'http_raw_contract'
 ], {cwd:fileURLToPath(new URL('../..',import.meta.url)), encoding:'utf8'})
 assert.match(stdout,/^PASS http_raw_contract$/m)
+const fields = [route.params, route.query, route.headers, ...route.payload.get('application/json').schemas]
+  .flatMap(schema => schema.ast.propertySignatures.map(field => field.name))
+assert.deepEqual(stdout.trim().split('\n').slice(0, 4).map(key => key.toLowerCase()), fields)
 console.log('PASS raw handlers, schema projection, live response and decoded response with headers and body')

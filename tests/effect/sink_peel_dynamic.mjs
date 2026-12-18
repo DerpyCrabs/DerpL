@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -29,7 +30,7 @@ const trace = await E.runPromise(E.scoped(E.gen(function* () {
   return out
 })))
 console.log('Sink dynamic peel and leftover trace', trace)
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/sink_peel_dynamic.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/sink_peel_dynamic.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), env: { ...process.env, DERP_PEEL_DYNAMIC: trace }, encoding: 'utf8'
 })
 if (result.error) throw result.error

@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -26,7 +27,7 @@ const trace = await E.runPromise(E.scoped(E.gen(function* () {
 })))
 assert.equal(trace,'1/23456|6/|4/56|0/|T/56|F/56|6/525')
 console.log('Sink selection, quantifiers, leftover cursor and projected numeric totals',trace)
-const result = spawnSync(process.env.DERP || 'bin/derp',['test','tests/pass/sink_cursor.derp','--sanitize'],{
+const result = spawnSync(process.env.DERP || 'bin/derp',testArgs('tests/pass/sink_cursor.derp'),{
   cwd:fileURLToPath(new URL('../..',import.meta.url)), encoding:'utf8',
   env:{...process.env,DERP_SINK_CURSOR:trace}
 })

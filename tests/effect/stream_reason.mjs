@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -19,7 +20,7 @@ const handled = S.catchCauseIf(S.die(7), Cause.hasDies, () => S.make('replacemen
 assert.deepEqual(await run(S.runCollect(handled)), ['replacement'])
 assert.deepEqual(await run(S.runCollect(S.ignoreCause(S.die(7)))), [])
 console.log('Stream nested reason and cause selection', trace)
-const check = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_reason.derp', '--sanitize'], {
+const check = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_reason.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_STREAM_TAGS: trace.join('/') }
 })

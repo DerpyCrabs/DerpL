@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -84,7 +85,7 @@ assert.equal(Exit.findError(success).failure, success)
 assert.equal(Exit.findDefect(success).failure, success)
 assert.equal(Exit.match(Exit.mapBoth(success, { onSuccess: n => n * 2, onFailure: assert.fail }),
   { onSuccess: n => n + 1, onFailure: assert.fail }), 35)
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/cause_projection.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/cause_projection.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_CAUSE_PROJECTION: projection, DERP_CAUSE_PRETTY: pretty,
     DERP_CAUSE_ANNOTATIONS: annotations },

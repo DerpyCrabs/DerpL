@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -46,7 +47,7 @@ assert.ok(Exit.isFailure(failure) && Cause.hasFails(failure.cause))
 const scan = C.scanEffect(C.map(C.succeed(4), n => n * 2), 3, (total, n) => E.succeed(total + n))
 assert.deepEqual(await run(C.runCollect(scan)), [3, 11])
 console.log('Channel sequencing, hooks, chunks and nested completion', branches, chunkTrace, expanded)
-const checked = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/channel.derp', '--sanitize'], {
+const checked = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/channel.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_CHANNEL_SERIES: branches.join('/'), DERP_CHANNEL_CHUNKS: chunkTrace.join('/'), DERP_CHANNEL_FLAT: expanded.join('/') }
 })
@@ -57,7 +58,7 @@ assert.equal(checked.status, 0)
 for (const name of ['channel_series', 'channel_chunks_and_sink', 'channel_flatten', 'channel_recovery']) {
   assert.match(checked.stdout + checked.stderr, new RegExp('^PASS ' + name + '$', 'm'))
 }
-const hosted = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/channel_hosted.derp', '--sanitize'], {
+const hosted = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/channel_hosted.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8'
 })
 if (hosted.error) throw hosted.error

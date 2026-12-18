@@ -83,7 +83,7 @@ try {
     const toolkit = content === hosted ? Toolkit.make(AnthropicTool.WebSearch_20250305({})) : Toolkit.make()
     const prompt = Prompt.make(content)
     fixtures.push({ model, override, parallel, search: content === hosted, prompt: JSON.stringify(Schema.encodeSync(Prompt.Prompt)(prompt)) })
-    const config = { max_tokens: 4096, midConversationSystemMessages: override,
+    const config = { midConversationSystemMessages: override,
       disableParallelToolCalls: parallel === undefined ? undefined : !parallel }
     const layer = AnthropicLanguageModel.layer({ model, config }).pipe(Layer.provide(client))
     const result = await Effect.runPromise(Effect.gen(function*() {

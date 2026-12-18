@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/node_modules', '../package.json'))
 const { RpcSerialization } = await import(req.resolve('effect/rpc'))
 const output = execFileSync(process.env.DERP || 'bin/derp', [
-  'test', 'tests/pass/rpc_json.derp', '--filter', 'json_rpc_', '--sanitize'
+  ...(process.argv.includes('--miri') ? ['miri','--test'] : ['test','--sanitize']), 'tests/pass/rpc_json.derp', '--filter', 'json_rpc_'
 ], { cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8' })
 const lines = output.trim().split('\n')
 const options = { strict: { strict: true }, extended: {}, disabled: { controlMessages: false } }
@@ -47,3 +47,22 @@ for(const framed of [false,true]){
 }
 assert.equal(lines.slice(start,end).join('\n'),trace.join('\n'))
 console.log('PASS JSON and JSON-RPC whole and line framing, mixed and suppressed frames')
+const events = []
+for (const framed of [false,true]) {
+  const format = (framed ? RpcSerialization.ndJsonRpc : RpcSerialization.jsonRpc)({contentType:'application/vnd.demo+json'})
+  events.push(format.contentType)
+  const parser = format.makeUnsafe({onDecodeError:error=>events.push(error._tag)})
+  const data = '[{"id":1,"method":"A"},null,{}, {"method":"B"}]' + (framed ? '\n{\n \t\r\n[]\n{"method":"C"}\n' : '')
+  events.push(...parser.decode(data).map(item=>item.tag))
+}
+const whole=RpcSerialization.json.makeUnsafe()
+events.push(...whole.decode(Uint8Array.of(239,187,191,34,240,159,153,130,34)),...whole.decode(Uint8Array.of(34,255,34)))
+const decoder = RpcSerialization.makeNdjson({maxBufferSize:4}).makeUnsafe()
+for (const byte of [239,187,191,34,240,159,153,130,34,10,34,255,34,10]) events.push(...decoder.decode(Uint8Array.of(byte)))
+for (const overflow of ['42\n12345','"abc"\n','1234\r\n']) {
+  assert.throws(()=>decoder.decode(overflow), error=>error._tag==='MaxBufferSizeExceeded' && error.maxBufferSize===4)
+  assert.deepEqual(decoder.decode('1\n'),[1])
+}
+const eventStart = lines.indexOf('application/vnd.demo+json')
+assert.deepEqual(lines.slice(eventStart,lines.indexOf('PASS json_rpc_reporting')),events)
+console.log('PASS custom media types, recoverable decode order, split scalars and UTF-16 quotas')

@@ -10,7 +10,7 @@ const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/no
 const { Deferred, Effect, Fiber, Stream } = await import(req.resolve('effect'))
 const { SqlStream } = await import(req.resolve('effect/sql'))
 
-const run = failed => Effect.gen(function* () {
+const run = (failed,early = false) => Effect.gen(function* () {
   const started = Deferred.makeUnsafe()
   const entered = Deferred.makeUnsafe()
   const release = Deferred.makeUnsafe()
@@ -20,11 +20,11 @@ const run = failed => Effect.gen(function* () {
   const stream = SqlStream.asyncPauseResume(emit => Effect.sync(() => {
     Deferred.doneUnsafe(started,Effect.succeed(emit))
     return {
-      onPause: () => { changes.push('P'); Deferred.doneUnsafe(release,Effect.void) },
+      onPause: () => { changes.push('P') },
       onResume: () => { changes.push('R'); Deferred.doneUnsafe(resumed,Effect.void) }
     }
   }),1)
-  const consume = Stream.runForEach(stream,item => Effect.gen(function* () {
+  const consume = Stream.runForEach(early ? Stream.take(stream,1) : stream,item => Effect.gen(function* () {
     rows.push(item)
     if (item === 1) {
       yield* Deferred.succeed(entered,undefined)
@@ -40,12 +40,17 @@ const run = failed => Effect.gen(function* () {
   emit.array([])
   assert.deepEqual(changes,[])
   emit.array([3,4])
-  yield* Deferred.await(resumed)
+  emit.single(5)
+  yield* Effect.yieldNow
+  assert.deepEqual(changes,['P'])
   if (failed) emit.fail('stopped')
-  else emit.end()
+  else if (!early) emit.end()
+  emit.single(6)
+  yield* Deferred.succeed(release,undefined)
+  yield* Deferred.await(resumed)
   if (failed) assert.equal(yield* Effect.flip(Fiber.join(fiber)),'stopped')
   else yield* Fiber.join(fiber)
-  assert.deepEqual(rows,[1,2,3,4])
+  assert.deepEqual(rows,early ? [1] : [1,2,3,4,5])
   assert.deepEqual(changes,['P','R'])
   return changes.join('') + rows.join('') + (failed ? '!' : '')
 })
@@ -53,6 +58,7 @@ const run = failed => Effect.gen(function* () {
 const normal = await Effect.runPromise(run(false).pipe(Effect.timeout(3000)))
 const failed = await Effect.runPromise(run(true).pipe(Effect.timeout(3000)))
 assert.equal(failed,normal + '!')
+assert.equal(await Effect.runPromise(run(false,true).pipe(Effect.timeout(3000))),'PR1')
 const mode = process.argv.includes('--miri') ? ['miri','--test','libs/sql'] : ['test','libs/sql','--sanitize']
 const output = execFileSync(process.env.DERP || 'bin/derp',[...mode,'--filter','statement_push'], {
   cwd: fileURLToPath(new URL('../..',import.meta.url)), encoding:'utf8',

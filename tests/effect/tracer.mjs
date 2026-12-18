@@ -6,11 +6,14 @@ import { fileURLToPath } from 'node:url'
 
 const req = createRequire(resolve(process.argv[2] ?? 'node_modules', '../package.json'))
 const { Context, Effect, Exit, Option, Tracer } = await import(req.resolve('effect'))
-const incoming = Tracer.externalSpan({
-  traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
-  spanId: '00f067aa0ba902b7',
-  sampled: false
-})
+const { HttpTraceContext, Headers } = await import(req.resolve('effect/http'))
+const incoming = Option.getOrThrow(HttpTraceContext.w3c(Headers.fromInput({
+  traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02', tracestate: 'acme=abc'
+})))
+assert.equal(incoming._tag, 'ExternalSpan')
+assert.equal(incoming.sampled, false)
+assert.equal(incoming.traceId, '4bf92f3577b34da6a3ce929d0e0e4736')
+assert.equal(incoming.spanId, '00f067aa0ba902b7')
 const seen = []
 const record = Effect.gen(function* () {
   const span = yield* Effect.currentSpan
@@ -47,9 +50,10 @@ const trace = seen.map(span => {
   return span.name + ':' + source + (span.sampled ? '+' : '-') + (Exit.isSuccess(span.status.exit) ? '+' : '!')
 }).join(',')
 assert.equal(trace, 'inherit:R-+,root:0-+,force:R+!,grandchild:P-+,warn:0++')
-const result = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/trace_context.derp', '--sanitize'], {
+const runDerp = process.argv.includes('--miri') ? ['miri','--test'] : ['test','--sanitize']
+const result = execFileSync(process.env.DERP || 'bin/derp', [...runDerp, 'tests/pass/trace_context.derp'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_SPANS: trace }
 })
-for (const name of ['trace_context', 'trace_details', 'trace_workers']) assert.match(result, new RegExp('^PASS ' + name + '$', 'm'))
+for (const name of ['trace_context', 'trace_details', 'trace_workers', 'trace_state_headers']) assert.match(result, new RegExp('^PASS ' + name + '$', 'm'))
 console.log('PASS Effect native span parent, sampled and exit comparison', trace)

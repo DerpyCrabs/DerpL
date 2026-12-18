@@ -15,16 +15,144 @@ const { Effect, Layer, Redacted, Stream, Schema } = await load('effect')
 const { LanguageModel, Prompt, Tool, Toolkit } = await load('effect/ai')
 const { FetchHttpClient } = await load('effect/http')
 const { OpenAiClient, OpenAiLanguageModel, OpenAiTool } = await load('@effect/ai-openai')
+// The Google 0.16 tool descriptors use Effect 3's schema implementation.
+const googleDir = args.filter(s => s !== '--miri')[1] ?? 'target/effect-google-reference/node_modules'
+const google = createRequire(resolve(googleDir, '../package.json'))
+const { GoogleTool } = await import(google.resolve('@effect/ai-google'))
+const { Schema: Schema3 } = await import(google.resolve('effect'))
+const matrix = []
+const projected = []
+function compare(tool, schema, values, runtime = Schema) {
+  const codec = tool[schema + 'Schema']
+  const decode = runtime.decodeUnknownOption(codec)
+  for (const value of values) {
+    const result = decode(value)
+    const valid = result._tag === 'Some'
+    if (valid && tool.requiresHandler && schema === 'parameters' && value?.unused) projected.push(result.value)
+    matrix.push({ id: tool.id, name: tool.name, provider: tool.providerName, handler: tool.requiresHandler,
+      schema, value, valid })
+  }
+}
+const policy = { type: 'allowlist', allowed_domains: ['example.org', 'example.com'],
+  domain_secrets: [{ domain: 'example.org', name: 'fixture', value: 'placeholder' }] }
+const codeTool = OpenAiTool.CodeInterpreter({})
+const auto = extra => ({ container: { type: 'auto', ...extra } })
+compare(codeTool, 'args', [{}, { container: 'box' }, { container: null }, { container: {} }, auto({}),
+  ...['1g', '4g', '16g', '64g', null, '8g'].map(memory_limit => auto({ memory_limit })),
+  ...[[], [2], Array(50).fill('f'), Array(51).fill('f')].map(file_ids => auto({ file_ids })),
+  ...[policy, { type: 'disabled' }, { type: 'unknown' }, { type: 'allowlist' },
+    { ...policy, allowed_domains: [] }, { ...policy, allowed_domains: [1] }, { ...policy, domain_secrets: [] },
+    { ...policy, domain_secrets: [{ domain: 'a', name: '', value: 'v' }] },
+    { ...policy, domain_secrets: [{ domain: 'a', name: 'k' }] }].map(network_policy => auto({ network_policy }))])
+compare(codeTool, 'parameters', [{}, { container_id: 'c' }, { code: null }, { container_id: 'c', code: null },
+  { container_id: 'c', code: 'text' }, { container_id: 'c', code: [] }])
+const searchTool = OpenAiTool.FileSearch({})
+const stores = { vector_store_ids: ['v'] }
+const leaf = { type: 'in', key: 'tag', value: [1, 'two'] }
+compare(searchTool, 'args', [{}, stores, { vector_store_ids: [] }, { vector_store_ids: [1] },
+  ...[1.5, 0, 51, 2 ** 53].map(max_num_results => ({ ...stores, max_num_results })),
+  ...[null, {}, { ranker: 'auto' }, { ranker: 'default-2024-11-15' }, { ranker: 'unknown' },
+    { score_threshold: '0' }, { score_threshold: 1.5 }, { hybrid_search: { text_weight: 1 } },
+    { hybrid_search: { text_weight: 1, embedding_weight: 2 } }].map(ranking_options => ({ ...stores, ranking_options })),
+  ...[null, leaf, { ...leaf, extra: true }, { ...leaf, value: [true] }, { ...leaf, type: 'other' },
+    { type: 'or', filters: [{ type: 'and', filters: [leaf] }] }, { type: 'and', filters: [null] },
+    ...['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'nin'].map(type => ({ ...leaf, type, value: false }))]
+    .map(filters => ({ ...stores, filters }))])
+compare(searchTool, 'parameters', [{}, null, { args: [] }])
+const imageTool = OpenAiTool.ImageGeneration({})
+compare(imageTool, 'args', [{}, { model: 'test', size: 'auto', quality: 'max', output_format: 'webp',
+  moderation: 'low', background: 'transparent', input_fidelity: 'high', input_image_mask: { file_id: 'file' } },
+  { quality: 'xhigh', input_image_mask: { image_url: 'url' } }, { size: 2 }, { model: null }, { quality: 'invalid' },
+  { output_format: 'jpg' }, { moderation: 'high' }, { background: null }, { input_fidelity: null },
+  { input_fidelity: 'auto' }, { input_image_mask: null }, { input_image_mask: { file_id: 1 } },
+  ...[-1, 0, 2.5, 3, 4].map(partial_images => ({ partial_images })),
+  ...[-1, 0, 1.5, 100, 101].map(output_compression => ({ output_compression }))])
+compare(imageTool, 'parameters', [{}, null, { args: [] }])
+const statuses = ['completed', 'failed', 'searching', 'interpreting', 'generating', 'incomplete', 'in_progress', 'unknown']
+const actions = [{}, { action: null }, { action: { type: 'open_page', url: null } },
+  { action: { type: 'find_in_page', pattern: 'a' } }, { action: { type: 'find_in_page', url: null } },
+  { action: { type: 'search', queries: [1] } }, { action: { type: 'search', sources: null } },
+  ...[[{ type: 'url', url: 'u' }, { type: 'api', name: 'n' }], [{ type: 'api', url: 'u' }],
+    [{ type: 'url' }], [{ type: 'other' }]].map(sources => ({ action: { type: 'search', query: 'x', sources } }))]
+for (const tool of [OpenAiTool.WebSearch({}), OpenAiTool.WebSearchPreview({})]) {
+  compare(tool, 'args', [{}, { filters: null }, { filters: { allowed_domains: [1] } },
+    { filters: { allowed_domains: null } }, { search_context_size: 'medium' }, { search_context_size: 'max' },
+    ...[null, {}, { country: 'GB' }, { type: 'approximate', city: null, timezone: 'UTC' },
+      { type: 'exact' }, { type: 'approximate', country: 3 }].map(user_location => ({ user_location }))])
+  compare(tool, 'parameters', actions)
+  for (const schema of ['success', 'failure']) {
+    const status = schema === 'success' ? 'completed' : 'failed'
+    compare(tool, schema, [...statuses.map(status => ({ status })), ...actions.map(a => ({ ...a, status }))])
+  }
+}
+for (const schema of ['success', 'failure']) {
+  const status = schema === 'success' ? 'completed' : 'failed'
+  compare(codeTool, schema, [{ status }, ...statuses.map(status => ({ status, outputs: null })),
+    ...[[], [{ type: 'logs', logs: 'value' }, { type: 'image', url: 'url' }], [{}], [{ type: 'image' }],
+      [{ type: 'logs', logs: 2 }], {}].map(outputs => ({ status, outputs }))])
+  compare(searchTool, schema, [{ status, queries: [] }, { status, results: null }, { status, queries: [1], results: [] },
+    ...statuses.map(status => ({ status, queries: [], results: null })),
+    ...[[{}], [null], [{ score: null }], [{ file_id: 1 }], [{ text: 1 }], [{ filename: null }],
+      [{ filename: 'f', file_id: 'f', text: 'a', score: 2, attributes: { x: 2, y: true, z: 'v' } }],
+      ...[null, [], { nested: {} }, { key: null }, { ['😀'.repeat(64)]: '😀'.repeat(512) },
+        { ['😀'.repeat(65)]: 'a' }, { key: 'x'.repeat(513) }].map(attributes => [{ attributes }])]
+      .map(results => ({ status, queries: ['a'], results }))])
+  compare(imageTool, schema, [{}, { result: null }, { result: 'YQ==' }, { status, result: 123 },
+    ...statuses.map(status => ({ status, result: null }))])
+}
+const mcp = OpenAiTool.Mcp({})
+const serverArgs = { server_label: 'docs' }
+const filter = { read_only: true, tool_names: ['read'] }
+compare(mcp, 'args', [{}, serverArgs, { server_label: null }, { ...serverArgs, authorization: null },
+  { ...serverArgs, server_url: 1 }, { ...serverArgs, server_description: false },
+  ...['dropbox', 'gmail', 'googlecalendar', 'googledrive', 'microsoftteams', 'outlookcalendar', 'outlookemail',
+    'sharepoint', 'unknown'].map(suffix => ({ ...serverArgs, connector_id: 'connector_' + suffix })),
+  ...[null, [], ['read'], [1], filter, { read_only: 1 }, { tool_names: [1] }].map(allowed_tools => ({ ...serverArgs, allowed_tools })),
+  ...[null, 'always', 'never', 'other', { always: filter, never: {} }, { always: null }, { never: [1] }]
+    .map(require_approval => ({ ...serverArgs, require_approval }))])
+compare(mcp, 'parameters', [null, 1, 'x', [1], { x: 1 }])
+const result = { ...serverArgs, type: 'mcp_call', name: 'read', arguments: '{}' }
+for (const schema of ['success', 'failure']) {
+  compare(mcp, schema, [result, { ...result, output: null }, { ...result, error: 'failed' },
+    { ...result, error: {} }, { ...result, output: [], error: 'x' }, { ...result, arguments: {}, error: 'x' },
+    { ...result, server_label: null, error: 'x' }, { ...result, type: 'other', error: 'x' }])
+}
+for (const [tool, params, reply] of [
+  [OpenAiTool.ApplyPatch({}), { unused: 1, call_id: 'tc', operation: { type: 'delete_file', path: 'a', diff: 'ignored' } },
+    { status: 'failed', output: null }],
+  [OpenAiTool.LocalShell({}), { unused: 1, action: { type: 'exec', command: [], env: { custom: 'v' }, extra: 2 } }, { output: 'ok' }],
+  [OpenAiTool.Shell({}), { unused: 1, action: { commands: [], timeout_ms: null, max_output_length: 1, extra: 2 } },
+    { output: [{ stdout: '', stderr: '', outcome: { type: 'exit', exit_code: 1 } }] }],
+]) {
+  compare(tool, 'args', [{}, { x: 1 }])
+  compare(tool, 'parameters', [params, {}])
+  compare(tool, 'success', [reply, {}, { output: false }])
+  compare(tool, 'failure', [reply, {}, { type: 'execution-denied', reason: 'denied' }])
+}
+for (const tool of [GoogleTool.GoogleSearch({}), GoogleTool.GoogleSearchRetrieval({}),
+  GoogleTool.UrlContext({}), GoogleTool.CodeExecution({})]) {
+  compare(tool, 'args', [{}, null, 2, [], { mode: null, dynamicThreshold: null },
+    { mode: 'MODE_UNSPECIFIED' }, { mode: 'MODE_DYNAMIC', dynamicThreshold: 0.7 },
+    { mode: 'OTHER' }, { dynamicThreshold: 2 }, { dynamicThreshold: '1' }], Schema3)
+  compare(tool, 'parameters', [{}, { language: 'PYTHON', code: '' }, { language: 'LANGUAGE_UNSPECIFIED', code: 'x' },
+    { language: 'OTHER', code: 'x' }, { language: 'PYTHON' }, { code: 'x' }], Schema3)
+  compare(tool, 'success', [{}, { outcome: 'OUTCOME_OK' }, { outcome: 'OUTCOME_FAILED', output: 'error' },
+    { outcome: 'OUTCOME_DEADLINE_EXCEEDED', output: null }, { outcome: 'OUTCOME_UNSPECIFIED' },
+    { outcome: 'unknown' }, { outcome: 'OUTCOME_OK', output: 1 }], Schema3)
+}
+assert.equal(new Set(matrix.map(row => row.id)).size, 13)
+assert.equal(projected.length, 3)
+
 const captures = { effect: [], derpl: [] }
 const model = 'gpt-4.1'
 const files = { type: 'file_search_call', id: 'fs_1', queries: ['source'], status: 'failed',
-  results: [{ file_id: 'file-1', text: 'partial', score: 0.75 }] }
+  results: [{ file_id: 'file-1', text: 'partial', score: 0.75, attributes: { tag: 'guide', rank: 2, active: true } }] }
 const code = { type: 'code_interpreter_call', id: 'ci_1', container_id: 'box_1',
-  code: 'print("ok")\n', status: 'completed', outputs: [{ type: 'logs', logs: 'ok\n' }] }
+  code: 'print("ok")\n', status: 'completed', outputs: [{ type: 'logs', logs: 'ok\n' }, { type: 'image', url: 'https://example.org/i' }] }
 const local = { type: 'function_call', id: 'fc_1', call_id: 'tc_1',
   name: 'increment', arguments: '{"x":3}', status: 'completed' }
 const web = { type: 'web_search_call', id: 'ws_1', status: 'completed',
-  action: { type: 'search', query: 'published', sources: [{ type: 'url', url: 'https://example.org' }] } }
+  action: { type: 'search', query: 'published', sources: [{ type: 'url', url: 'https://example.org' }, { type: 'api', name: 'weather' }] } }
 const final = { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed',
   content: [{ type: 'output_text', text: 'ok', annotations: [] }] }
 
@@ -96,7 +224,7 @@ try {
     stored ? OpenAiTool.WebSearchPreview({ search_context_size: 'low',
       user_location: { type: 'approximate', country: 'GB', city: 'London' } }) : OpenAiTool.WebSearch({ filters: { allowed_domains: ['example.org', 'example.com'] },
       search_context_size: 'low', user_location: { type: 'approximate', country: 'GB', city: 'London' } }),
-    OpenAiTool.CodeInterpreter({ container: stored ? 'box_1' : { type: 'auto', file_ids: ['file-1'], memory_limit: '4g' } }),
+    OpenAiTool.CodeInterpreter({ container: stored ? 'box_1' : { type: 'auto', file_ids: ['file-1'], memory_limit: '4g', network_policy: policy } }),
     OpenAiTool.FileSearch({ vector_store_ids: ['vs_1', 'vs_2'], max_num_results: 4,
       filters: { type: 'and', filters: [
         { type: 'gte', key: 'year', value: 2024 }, { type: 'in', key: 'tag', value: ['a', 'b'] },
@@ -160,7 +288,7 @@ try {
     ? ['miri', '--test', 'libs/ai/derp.toml', '--filter', 'effect_ai_hosted']
     : ['test', 'libs/ai', '--filter', 'effect_ai_hosted', '--sanitize', '--target-dir', target], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
-    env: { ...process.env, DERP_EFFECT_AI_HOSTED: origin + '/derpl/responses', DERP_TARGET_DIR: target },
+    env: { ...process.env, DERP_AI_PROVIDER_CONTRACTS: JSON.stringify(matrix), DERP_EFFECT_AI_HOSTED: origin + '/derpl/responses', DERP_TARGET_DIR: target },
   })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (bytes) => { output += bytes })
@@ -168,11 +296,14 @@ try {
   assert.equal(status, 0, output)
   assert.match(output, /^PASS effect_ai_hosted_http$/m)
   assert.match(output, /^PASS effect_ai_hosted_validation$/m)
+  for (const test of ['contracts', 'local_projection', 'boundaries']) assert.ok(output.includes('PASS effect_ai_hosted_' + test), output)
+  assert.ok(output.includes('provider cases ' + matrix.length), output)
+  assert.deepEqual(output.split('\n').filter(line => line.startsWith('projected ')).map(line => JSON.parse(line.slice(10))), projected)
   const actual = output.split('\n').filter((s) => s.startsWith('{"stored"')).map((s) => JSON.parse(s))
   assert.deepEqual(actual, expected)
   assert.equal(captures.effect.length, 4)
   assert.deepEqual(captures.derpl, captures.effect)
-  console.log('PASS 4 HTTP exchanges per SDK, hosted options, interleaved calls, failures, streamed arguments and stored item references')
+  console.log('PASS ' + matrix.length + ' OpenAI and Google schema cases, local projections, 4 HTTP exchanges per SDK, hosted options, interleaved calls, failures, streamed arguments and stored item references')
 } finally {
   server.closeAllConnections()
   server.close()

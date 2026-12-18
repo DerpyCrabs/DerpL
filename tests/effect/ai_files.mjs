@@ -11,7 +11,7 @@ const dir = args.find((s) => s !== '--miri') ?? 'target/effect-reference/node_mo
 const req = createRequire(resolve(dir, '../package.json'))
 const load = (name) => import(req.resolve(name))
 const { Effect, Layer, Redacted, Stream, Schema } = await load('effect')
-const { Chat, Prompt, Tool, Toolkit } = await load('effect/ai')
+const { AiError, Chat, Prompt, Tool, Toolkit } = await load('effect/ai')
 const { FetchHttpClient } = await load('effect/http')
 const { AnthropicTool, AnthropicClient, AnthropicLanguageModel } = await load('@effect/ai-anthropic')
 const captures = { effect: [], derpl: [] }
@@ -52,7 +52,7 @@ const cases = [
   ['Memory_20250818', {}, 'context-management-2025-06-27'],
   ['TextEditor_20241022', {}, 'computer-use-2024-10-22'],
   ['TextEditor_20250124', {}, 'computer-use-2025-01-24'],
-  ['TextEditor_20250429', {}, 'computer-use-2025-01-24'],
+  ['TextEditor_20250429', { max_characters: 321 }, 'computer-use-2025-01-24'],
   ['TextEditor_20250728', { max_characters: 400 }],
   ['TextEditor_20250728', {}],
   ['Bash_20241022', {}, 'computer-use-2024-10-22'],
@@ -97,6 +97,94 @@ const all = new Tool.NameMapper([AnthropicTool.Memory_20250818({}), AnthropicToo
 assert.deepEqual(all.customNames, ['AnthropicMemory', 'AnthropicTextEditor'])
 assert.deepEqual(all.providerNames, ['memory', 'str_replace_based_edit_tool'])
 
+// SDK schemas operate on ordinary JSON. The language model independently
+// attempts the structured-output codec before falling back to plain input.
+const modelInput = (tool, stream) => {
+  const shape = tool.name === 'computer' ? action(tool.type) : command(tool.name)
+  if (!stream) return shape
+  const projected = { ...shape, ignored: 'from model' }
+  for (const key of ['coordinate', 'region', 'view_range']) {
+    if (shape[key]) projected[key] = { ...shape[key] }
+  }
+  if (shape.action === 'scroll') projected.coordinate = null
+  if (tool.type === 'bash_20241022') projected.restart = null
+  return projected
+}
+
+const settings = []
+const reference = []
+const results = [
+  [false, ''], [false, 'fixture'], [false, null], [false, 0], [false, { text: 'wrong' }],
+  [true, 'plain'], [true, {}], [true, { type: 'execution-denied', reason: 'policy' }],
+  [true, { type: 'execution-interrupted', reason: 'stopped' }],
+  [true, { type: 'execution-denied' }], [true, { type: 'execution-interrupted', reason: true }],
+  [true, { type: 'execution-failed', reason: 'unknown' }],
+  [true, { _tag: 'AiError', module: 'Toolkit', method: 'fixture.handle',
+    reason: { _tag: 'ToolParameterValidationError', toolName: 'fixture', description: 'wrong shape' } }],
+  [true, { _tag: 'AiError', reason: { _tag: 'UnknownError' } }],
+]
+const decode = schema => {
+  const read = Schema.decodeUnknownOption(Schema.toCodecJson(schema))
+  return value => read(value)
+}
+for (const [factory, config] of cases) {
+  const args = { ...config, failureMode: settings.length % 2 ? 'return' : 'error' }
+  const tool = AnthropicTool[factory](args)
+  const files = ['create','view','delete','rename','str_replace','insert','undo_edit'].map(command => ({
+    command, path: 'p', old_path: 'a', new_path: 'b', file_text: 'text', view_range: [1, -1],
+    insert_line: 2, new_str: 'legacy', insert_text: 'new', old_str: 'old', ignored: true,
+  }))
+  const values = tool.providerName === 'computer' ? examples.map(v => ({ ...v, ignored: true }))
+    : tool.providerName === 'bash' ? [{ command: 'fixture', ignored: true }, { command: '', restart: false }, { command: '', restart: null }]
+    : files
+  const params = decode(tool.parametersSchema)
+  const success = decode(tool.successSchema)
+  const failure = decode(Tool.failureResultSchema(tool))
+  const projected = values.map(value => params(value).value ?? null)
+  const accepted = results.map(([failed, value]) => (failed ? failure : success)(value)._tag === 'Some')
+  assert.ok(results.every(([, value]) => !Schema.is(tool.failureSchema)(value)))
+  settings.push({ id: tool.id, args, values: values.map(v => JSON.stringify(v)), results: results.map(([failed, value]) => ({ failed, json: JSON.stringify(value) })) })
+  reference.push([tool.id, tool.name, tool.providerName, tool.failureMode, projected, accepted])
+}
+for (const [factory, args] of [
+  ['ComputerUse_20241022', {}], ['ComputerUse_20250124', { ...display, displayNumber: null }],
+  ['ComputerUse_20250124', { ...display, displayHeightPx: 1.1 }],
+  ['ComputerUse_20251124', { ...display, enableZoom: 1 }], ['ComputerUse_20251124', { ...display, displayWidthPx: 2 ** 53 }],
+  ['TextEditor_20250429', { max_characters: '12' }], ['TextEditor_20250728', { max_characters: null }],
+]) {
+  const tool = AnthropicTool[factory](args)
+  assert.ok(!Schema.is(tool.argsSchema)(args))
+  settings.push({ id: tool.id, args })
+  reference.push(null)
+}
+
+// Check both failure modes on the real bound toolkit. No fixture accesses
+// a terminal, display or filesystem.
+const dispatch = []
+for (const failureMode of ['error', 'return']) {
+  const tool = AnthropicTool.Memory_20250818({ failureMode })
+  const kit = Toolkit.make(tool)
+  const handlers = kit.toLayer({ [tool.name]: (input, ctx) => {
+    assert.deepEqual(input, { command: 'view', path: 'p' })
+    return ctx.toolCallId === 'error'
+      ? Effect.fail(new AiError.ToolConfigurationError({ toolName: tool.name, description: 'fixture' }))
+      : Effect.succeed('fixture')
+  } })
+  for (const id of ['ok', 'invalid', 'error']) {
+    const run = Effect.gen(function* () {
+      const bound = yield* kit
+      const input = id === 'invalid' ? {} : { command: 'view', path: 'p', ignored: true }
+      return yield* Stream.runCollect(yield* bound.handle(tool.name, input, id))
+    }).pipe(Effect.provide(handlers))
+    const result = await Effect.runPromise(Effect.result(run))
+    if (result._tag === 'Failure') dispatch.push(['error', result.failure.reason._tag])
+    else {
+      const [last] = result.success
+      dispatch.push([last.failureOrigin ?? 'ok', last.isFailure ? last.encodedResult.reason._tag : last.encodedResult])
+    }
+  }
+}
+
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
@@ -110,7 +198,7 @@ const server = createServer(async (req, res) => {
   const beta = req.headers['anthropic-beta']
   const choice = tool_choice?.type === 'tool' ? tool_choice.name : tool_choice?.type ?? 'auto'
   captures[sdk].push({ model, stream, tools, choice, calls, results, beta })
-  const input = name === 'computer' ? action(tools.at(-1).type) : command(name)
+  const input = modelInput(tools.at(-1), stream)
   const stop_reason = first ? 'tool_use' : 'end_turn'
   const usage = { input_tokens: 7, output_tokens: 4 }
   const item = first ? { type: 'tool_use', id: 'tc', name, input } : { type: 'text', text: 'resumed' }
@@ -139,12 +227,15 @@ try {
   const layer = AnthropicLanguageModel.layer({ model, config: { max_tokens: 4096 } }).pipe(Layer.provide(client))
   for (const [factory, config, beta] of cases) for (const buffered of [true, false]) {
     const tool = AnthropicTool[factory](config).setNeedsApproval(true)
+      .annotate(AnthropicTool.DeferLoading, true).annotate(Tool.Strict, false)
     assert.ok(Tool.isProviderDefined(tool) && tool.requiresHandler)
     const mapper = new Tool.NameMapper([tool])
     assert.equal(mapper.getProviderName(tool.name), tool.providerName)
     assert.equal(mapper.getCustomName(tool.providerName), tool.name)
     const toolkit = Toolkit.make(tool)
     const expected = tool.providerName === 'computer' ? action(factory.replace('ComputerUse', 'computer')) : command(tool.providerName)
+    const denied = !buffered && factory === 'Bash_20241022'
+    if (denied) delete expected.restart
     let calls = 0
     const handlers = toolkit.toLayer({ [tool.name]: (input) => Effect.sync(() => {
       assert.deepEqual(input, expected)
@@ -163,16 +254,20 @@ try {
     assert.equal(captures.effect.at(-1).choice, tool.providerName)
     assert.equal(parts.find((p) => p.type === 'tool-call')?.name, tool.name)
     if (!buffered) assert.equal(parts.find((p) => p.type === 'tool-params-start')?.name, tool.name)
+    assert.deepEqual(parts.find(p => p.type === 'tool-call').params, expected)
     const approval = parts.find((p) => p.type === 'tool-approval-request')
     assert.equal(approval.toolCallId, 'tc')
     assert.equal(calls, 0)
     const restored = await run(Chat.fromJson(await run(chat.exportJson)))
-    const response = Prompt.toolApprovalResponsePart({ approvalId: approval.approvalId, approved: true })
+    const response = Prompt.toolApprovalResponsePart({ approvalId: approval.approvalId, approved: !denied, reason: 'policy' })
     const resumed = await round(restored, Prompt.fromMessages([Prompt.toolMessage({ content: [response] })]), 'auto')
     const result = resumed.find((p) => p.type === 'tool-result')
-    assert.equal(result.encodedResult, 'confirmed')
+    if (denied) {
+      assert.equal(result.isFailure, true)
+      assert.deepEqual(result.encodedResult, { type: 'execution-denied', reason: 'policy' })
+    } else assert.equal(result.encodedResult, 'confirmed')
     assert.equal(result.id, 'tc')
-    assert.equal(calls, 1)
+    assert.equal(calls, denied ? 0 : 1)
     assert.deepEqual(captures.effect.at(-1).calls, [{ id: 'tc', name: tool.providerName, input: expected }])
     assert.equal(captures.effect.at(-1).results.length, 1)
   }
@@ -191,16 +286,21 @@ try {
     ? ['miri', '--test', 'libs/ai/derp.toml', '--filter', 'effect_ai_files']
     : ['test', 'libs/ai', '--filter', 'effect_ai_files', '--sanitize', '--target-dir', target], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
-    env: { ...process.env, DERP_AI_COMPUTER: JSON.stringify(matrix), DERP_AI_FILES: origin + '/derpl', DERP_TARGET_DIR: target },
+    env: { ...process.env, DERP_AI_COMPUTER: JSON.stringify(matrix), DERP_AI_LOCAL_CLAUDE: JSON.stringify(settings), DERP_AI_FILES_TRANSPORT: miri ? 'stream' : 'multi', DERP_AI_FILES: origin + '/derpl', DERP_TARGET_DIR: target },
   })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (bytes) => { output += bytes })
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output + JSON.stringify(captures.derpl.at(-1)))
-  for (const test of ['http', 'commands', 'computer', 'bash']) assert.ok(output.includes('PASS effect_ai_files_' + test), output)
+  for (const test of ['http', 'commands', 'computer', 'bash', 'schemas', 'dispatch']) assert.ok(output.includes('PASS effect_ai_files_' + test), output)
+  const traces = output.split(/\r?\n/).filter(s => s.startsWith('[') || s === 'null').map(s => JSON.parse(s))
+  assert.deepEqual(traces.filter(row => row?.length === 2), dispatch)
+  assert.deepEqual(traces.filter(row => row?.length !== 2), reference)
   assert.equal(captures.effect.length, 49)
   assert.deepEqual(captures.derpl, captures.effect)
-  console.log('PASS 49 HTTP exchanges per SDK, 136 computer action checks, Claude memory, editors, Bash requests, approval and replay')
+  console.log('PASS 49 HTTP exchanges per SDK, 136 computer action checks,', settings.length,
+    'declarations,', settings.reduce((n, row) => n + (row.values?.length ?? 0) + (row.results?.length ?? 0), 0),
+    'parameter and result projections,', dispatch.length, 'dispatch outcomes, approval, denial and replay')
 } finally {
   server.closeAllConnections()
   server.close()

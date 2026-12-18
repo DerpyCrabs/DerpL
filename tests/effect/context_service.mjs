@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -30,7 +31,7 @@ await E.runPromise(E.provideContext(E.gen(function* () {
 }),scale.context(scale.of(3))))
 const env = { ...process.env, DERP_SERVICE:trace }
 console.log("service projection",trace)
-const native = spawnSync(process.env.DERP || 'bin/derp',['test','tests/pass/context_service.derp','--sanitize'],{
+const native = spawnSync(process.env.DERP || 'bin/derp',testArgs('tests/pass/context_service.derp'),{
   cwd:fileURLToPath(new URL('../..',import.meta.url)),encoding:'utf8',env
 })
 if (native.error) throw native.error

@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
@@ -79,7 +80,7 @@ await Effect.runPromise(Effect.gen(function* () {
     custom(({attempt}) => attempt === 3 ? {done: true, value: 44} : {value: 0})))
 }))
 assert.deepEqual(history, [1, 2, 3, 94, 20, 44])
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/schedule.derp', '--sanitize'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/schedule.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_EFFECT_SCHEDULE: trace.join('|'), DERP_EFFECT_DRIVERS: history.join('') }, encoding: 'utf8'
 })
@@ -133,7 +134,7 @@ for (const streaming of [false, true]) {
   }
 }
 assert.deepEqual(captured.slice(0, 6), captured.slice(6))
-const contextTest = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/plan_context.derp', '--sanitize'], {
+const contextTest = execFileSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/plan_context.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_CAPTURED_PLANS: captured.join('') }, encoding: 'utf8'
 })

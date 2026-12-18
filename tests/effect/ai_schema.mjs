@@ -18,7 +18,8 @@ const { FetchHttpClient } = await load('effect/http')
 
 const keys = ['IncludeEnum', 'MessageStatus', 'InputContent', 'SummaryTextContent', 'Annotation', 'ReasoningItem', 'InputItem',
   'Tool', 'ToolChoice', 'TextResponseFormatConfiguration', 'CreateResponse', 'ResponseUsage', 'PromptCacheDiagnostics',
-  'Response', 'ResponseStreamEvent']
+  'Response', 'ResponseStreamEvent', 'DecisionQuestion', 'DecisionInputContent', 'CreateDecisionsRequest',
+  'DecisionAnswer', 'CreateDecisionsResponse', 'Embedding', 'CreateEmbeddingRequest', 'CreateEmbeddingResponse']
 const cases = []
 const add = (name, ...values) => {
   const schema = keys.indexOf(name)
@@ -83,6 +84,7 @@ add('PromptCacheDiagnostics', ...['cache_hit', 'unavailable', 'comparison_respon
 const output = [...shared, { type: 'computer_call', id: 'cc' }, { type: 'mcp_call', id: 'mc', name: 'lookup', arguments: {} },
   { type: 'mcp_list_tools', id: 'list' }, { type: 'mcp_approval_request', id: 'ar', name: 'lookup', arguments: {} },
   { type: 'apply_patch_call', id: 'patch', call_id: 'p', operation: { type: 'update_file', path: 'example' } }]
+add('InputItem', ...output.filter(item => item.type.startsWith('mcp_')))
 const body = { id: 'resp', created_at: 20, model: 'gpt-4.1' }
 const full = { ...body, output, usage, prompt_cache_diagnostics: miss }
 add('Response', body, full, { ...body, output: null }, ...invalid.map(item => ({ ...body, output: [item] })),
@@ -102,30 +104,124 @@ const events = [
   { type: 'response.image_generation_call.partial_image', ...idx, partial_image_b64: 'QQ==' },
   { type: 'error', status: 400, error: { code: 'bad', message: 'detail', param: null } }
 ]
+add('ResponseStreamEvent',
+  { type: 'error', status: 401, error: { code: null, message: 'detail', param: null, ignored: true }, ignored: true },
+  { type: 'error', code: 'bad', message: 'missing param' },
+  { type: 'error', status: 401.5, error: { code: null, message: 'detail', param: null } },
+  { type: 'response.failed', response: { ...body, error: null, usage } },
+  { type: 'response.failed', response: { ...body, error: { code: 'bad', message: 'detail', param: 'removed' } } },
+  { type: 'response.failed', response: { ...body, error: { code: null, message: 'detail' } } })
 const future = { type: 'response.future', sequence_number: 'unknown', x: { y: 1 } }
 add('ResponseStreamEvent', ...events, future, ...events.map(e => ({ ...e, sequence_number: 'bad' })),
   ...events.map(e => ({ type: e.type })), { type: 'error', code: null, message: 'broken', param: null }, { type: 1 })
-const expected = cases.map(({ schema, value }) => {
-  try { Schema.decodeUnknownSync(OpenAiSchema[keys[schema]])(value); return '1' } catch { return '0' }
-})
+// Exercise both closed structs and open records at each nesting depth.
+const extra = value => ({ ...value, extra: { trace: 2 } })
+const annotated = { ...message, content: [
+  ...input.map(extra), extra({ type: 'text', text: 'plain' }), extra(summary), extra(reason.content[0]),
+  extra({ type: 'refusal', refusal: 'no' }), extra({ type: 'computer_screenshot', image_url: null, file_id: null }),
+  extra({ type: 'output_text', annotations: notes.map(extra), text: 'text', logprobs: [{ raw: true }] })
+] }
+const projected = extra({ ...full, output: [extra(annotated), ...output.slice(1).map(extra)],
+  error: extra({ code: 'code', message: 'problem' }), incomplete_details: extra({ reason: 'max_output_tokens' }),
+  prompt_cache_diagnostics: extra(miss), service_tier: 'default' })
+add('Response', projected, extra(body), { ...body, output: [{ ...message, content: [] }] },
+  { ...body, error: null, incomplete_details: null, usage: null }, { ...body, output: [requestItems.at(-1)] })
+add('InputContent', ...input.map(extra), { ...input[1], prompt_cache_breakpoint: extra({ mode: 'explicit' }) })
+add('Annotation', ...notes.map(extra))
+add('SummaryTextContent', extra(summary))
+add('ReasoningItem', extra({ ...reason, summary: [extra(summary)], content: reason.content.map(extra) }))
+add('InputItem', ...requestItems.map(extra), { ...message, content: [] }, { ...message, content: input }, annotated)
+add('Tool', ...tools.map(extra))
+add('ToolChoice', ...tools.map(extra), extra(choice))
+add('PromptCacheDiagnostics', extra(miss), { ...miss, type: 'cache_hit' })
+add('TextResponseFormatConfiguration', extra(format), { ...format, type: 'text' }, { ...format, type: 'json_object' })
+add('CreateResponse', extra({ ...create, model: 'm', input: requestItems.map(extra), tools: tools.map(extra),
+  text: extra({ format: extra(format) }), reasoning: extra(create.reasoning), prompt_cache_options: extra(create.prompt_cache_options),
+  user: 'user', service_tier: 'auto', top_p: 1, prompt_cache_key: 'key', instructions: 'test', background: true, store: false,
+  previous_response_id: 'p', safety_identifier: 'id', max_tool_calls: 2, max_output_tokens: 4, top_logprobs: 2,
+  truncation: 'disabled', conversation: 'chat' }))
+add('ResponseUsage', extra(usage), { ...usage, input_tokens_details: null, output_tokens_details: [1, {}] })
+add('ResponseStreamEvent', ...events.map(e => extra({ ...e, sequence_number: -1 })),
+  { ...events[1], response: projected }, { ...events[7], annotation: extra(notes[2]) },
+  { ...events[8], part: extra(summary) }, { ...events.at(-1), message: false },
+  { ...events.at(-1), message: 'outer', code: 'outer', param: null }, { type: '', item: null }, { type: null }, {})
+const questions = [extra({ type: 'predicate', name: 'ok', instructions: 'ok?' }),
+  extra({ type: 'choice', name: 'class', instructions: 'select', choices: [extra({ value: 'A', description: 'first' })] }),
+  extra({ type: 'score', name: 'rank', instructions: 'rate', levels: [extra({ label: 'L', description: 'low' })] })]
+const decisionContent = [extra({ type: 'input_text', text: 'sample' }), extra({ type: 'input_image', image_url: 'data:image/png;base64,QQ==' })]
+const decision = extra({ model: 'gpt-6-luna', input: [extra({ role: 'user', content: decisionContent })], questions })
+const answers = [extra({ type: 'predicate', name: 'ok', probability: 1.25 }), extra({ type: 'refusal', name: 'ok' }),
+  extra({ type: 'choice', name: 'class', choice: 'A', probabilities: [extra({ value: 'A', probability: 0.99 })], confidence: 0.9 }),
+  extra({ type: 'score', name: 'rank', score: 0.5, probabilities: [extra({ value: 0, label: 'L', probability: 1 })], confidence: 0.75 })]
+const reply = extra({ answers, usage: extra({ input_tokens: 3, output_tokens: 1 }) })
+const badAnswer = { ...answers[3], probabilities: [{ value: 0.5, label: 'L', probability: 1 }] }
+add('DecisionQuestion', ...questions, ...questions.map(q => ({ ...q, instructions: null })), { ...questions[1], choices: [] },
+  { ...questions[1], choices: [{ value: 'A' }] }, { ...questions[2], levels: questions[1].choices }, { ...questions[0], type: 'locate' })
+add('DecisionInputContent', ...decisionContent, { type: 'input_image', file_id: 'file' }, { type: 'input_text', text: 0 }, input[2])
+add('CreateDecisionsRequest', decision, { ...decision, input: 'text', model: 'other' }, { ...decision, input: [], questions: [] },
+  { ...decision, model: null }, { ...decision, input: [{ role: 'assistant', content: [] }] },
+  { ...decision, input: [{ role: 'user', content: 'text' }] }, { ...decision, questions: [{}] })
+add('DecisionAnswer', ...answers, ...answers.map(a => ({ ...a, name: null })), badAnswer,
+  { ...answers[0], probability: null }, { ...answers[2], probabilities: answers[3].probabilities },
+  { ...answers[2], confidence: null }, { ...answers[3], probabilities: [{ value: Number.MAX_SAFE_INTEGER + 1, label: 'x', probability: 1 }] })
+add('CreateDecisionsResponse', reply, { answers: [] }, { answers, usage: {} }, { answers, usage: { output_tokens: -1 } },
+  { answers, usage: null }, { answers, usage: { input_tokens: 0.25 } }, { answers: [...answers, badAnswer] }, { answers: {} })
+const vector = { index: -1, embedding: [1, -2.5], object: 'embedding', extra: 1 }
+const usageTokens = { prompt_tokens: -1, total_tokens: 4, extra: 1 }
+const payload = { data: [vector], usage: usageTokens, model: 'm', object: 'list', extra: 1 }
+add('Embedding', vector, { index: 0, embedding: 'AA==' }, { index: 1, embedding: [] },
+  ...[null, {}, false, ['2'], [[2]], [null]].map(embedding => ({ ...vector, embedding })),
+  ...[0, 0.1, null, false, '1', 2 ** 53, Number.MAX_SAFE_INTEGER].map(index => ({ ...vector, index })),
+  { ...vector, object: null }, { embedding: [] }, { index: 1 }, null)
+add('CreateEmbeddingRequest', ...['x', '', [], ['a', ''], [-1, 0, 2], [[], [2]], [[]],
+  null, [null], ['a', 1], [[1], 2], [['1']], [2 ** 53], [1.25]].map(input => ({ input, model: 'm', extra: true })),
+  ...['float', 'base64', 'other', null, 2].map(encoding_format => ({ input: 'a', model: 'm', encoding_format })),
+  ...[-1, 0, 1.5, '1', null].map(dimensions => ({ input: 'a', model: 'm', user: '', dimensions })),
+  { input: 'a' }, { model: 'm' }, { model: 'm', input: [], user: null })
+add('CreateEmbeddingResponse', payload, { data: [], model: '' },
+  ...[null, {}, { ...usageTokens, total_tokens: 1.25 }, { prompt_tokens: 2 }].map(usage => ({ ...payload, usage })),
+  ...[null, {}, [vector, vector], [[vector]], [{ ...vector, embedding: 'base64' }], [{ ...vector, index: 1.5 }]].map(data => ({ ...payload, data })),
+  { ...payload, model: null }, { ...payload, object: 'invalid' }, { ...payload, object: null })
+const expected = [Schema.decodeUnknownSync, Schema.encodeUnknownSync].flatMap(codec => cases.map(({ schema, value }) => {
+  const convert = codec(OpenAiSchema[keys[schema]])
+  try { return { value: JSON.parse(JSON.stringify(convert(value))) } } catch (e) {
+    if (e._tag !== 'SchemaError') throw e
+    return {}
+  }
+}))
 
+const calls = ['body', 'stream', 'failed', 'incomplete', 'done', 'eof', 'bad-body', 'bad-stream']
+const decisions = [decision, { ...decision, input: 'empty' }, { ...decision, input: 'bad' }]
 const captures = { effect: [], derpl: [] }
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const payload = JSON.parse(Buffer.concat(chunks))
   const [, sdk, path] = req.url.split('/')
+  assert.equal(req.method, 'POST')
+  assert.equal(req.headers.authorization, 'Bearer fixture')
+  assert.equal(req.headers.accept, 'application/json')
+  captures[sdk].push({ path, payload })
+  if (path === 'decisions') {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    return res.end(JSON.stringify(payload.input === 'bad' ? { answers: [...answers, badAnswer] } :
+      payload.input === 'empty' ? { answers: [] } : reply))
+  }
   assert.equal(path, 'responses')
-  captures[sdk].push(payload)
   const bad = payload.input.startsWith('bad')
   if (!payload.stream) {
     res.writeHead(200, { 'content-type': 'application/json' })
-    return res.end(JSON.stringify(bad ? { ...body, output: [invalid[1]] } : full))
+    return res.end(JSON.stringify(bad ? { ...body, output: [invalid[1]] } : projected))
   }
   res.writeHead(200, { 'content-type': 'text/event-stream' })
-  const stream = bad ? [{ ...events[7], annotation: { type: 'file_path' } }] : [events[0], future, ...events.slice(4), events[2]]
+  const stream = bad ? [{ ...events[7], annotation: { type: 'file_path' } }] :
+    payload.input === 'failed' ? [events[1]] : payload.input === 'incomplete' ? [events[3]] :
+    payload.input === 'eof' || payload.input === 'done' ? [future] :
+    [extra(events[0]), future, ...events.slice(4).map(extra), extra(events[2])]
   for (const event of stream) res.write('data: ' + JSON.stringify(event) + '\n\n')
-  res.end('data: [DONE]\n\n')
+  if (payload.input === 'eof') return res.end()
+  if (payload.input === 'done') res.write('data: [DONE]\n\n')
+  res.end('data: {"type":"ignored"}\n\n')
 })
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
@@ -133,7 +229,7 @@ const origin = 'http://127.0.0.1:' + server.address().port
 try {
   const client = OpenAiClient.layer({ apiUrl: origin + '/effect', apiKey: Redacted.make('fixture') })
   const frames = []
-  for (const input of ['body', 'stream', 'bad-body', 'bad-stream']) {
+  for (const input of calls) {
     const call = Effect.gen(function*() {
       const c = yield* OpenAiClient.OpenAiClient
       const request = { input, model: body.model }
@@ -145,28 +241,39 @@ try {
     if (bad) assert.equal(result.reason._tag, 'InvalidResponseError')
     else frames.push(...result)
   }
+  for (const request of decisions) {
+    const call = Effect.flatMap(OpenAiClient.OpenAiClient, c => c.createDecisions(request))
+    const bad = request.input === 'bad'
+    const result = await Effect.runPromise((bad ? Effect.flip(call) : call).pipe(Effect.provide(client), Effect.provide(FetchHttpClient.layer)))
+    if (bad) assert.equal(result.reason._tag, 'InvalidResponseError')
+    else frames.push(result)
+  }
   const miri = args.includes('--miri')
   const target = miri ? 'target/ai-schema-miri' : 'target/ai-schema-asan'
   const child = spawn(process.env.DERP || 'bin/derp', miri
     ? ['miri', '--test', 'libs/ai/derp.toml', '--filter', 'effect_ai_schema_']
     : ['test', 'libs/ai', '--filter', 'effect_ai_schema_', '--sanitize', '--target-dir', target], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
-    env: { ...process.env, DERP_AI_SCHEMA_BASE: origin + '/derpl', DERP_AI_SCHEMA: JSON.stringify(cases), DERP_TARGET_DIR: target },
+    env: { ...process.env, DERP_AI_SCHEMA_BASE: origin + '/derpl', DERP_AI_SCHEMA: JSON.stringify(cases),
+      DERP_AI_DECISIONS: JSON.stringify(decisions.map(d => JSON.stringify(d))), DERP_TARGET_DIR: target },
   })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', bytes => { output += bytes })
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output)
   for (const test of ['http', 'values']) assert.ok(output.includes('PASS effect_ai_schema_' + test), output)
-  const verdicts = output.match(/Checked:([01]+)/)?.[1]
-  assert.equal(verdicts?.length, cases.length, output)
-  for (const [index, {schema, value}] of cases.entries()) assert.equal(verdicts[index], expected[index], keys[schema] + ': ' + JSON.stringify(value))
-  assert.equal(captures.effect.length, 4)
+  const results = output.split('\n').filter(line => line.startsWith('Codec:')).map(line => JSON.parse(line.slice(6)))
+  assert.equal(results.length, expected.length)
+  for (const [i, result] of results.entries()) {
+    const {schema, value} = cases[i % cases.length]
+    assert.deepEqual(result, expected[i], (i < cases.length ? 'decode ' : 'encode ') + keys[schema] + ' ' + JSON.stringify(value))
+  }
+  assert.equal(captures.effect.length, calls.length + decisions.length)
   assert.deepEqual(captures.derpl, captures.effect)
   const actual = output.split('\n').filter(line => line.startsWith('{"frame"')).map(line => JSON.parse(line).frame)
   assert.deepEqual(actual, JSON.parse(JSON.stringify(frames)))
-  console.log('PASS', cases.length, 'schema decodes across', keys.length, 'schemas,', events.length, 'known stream variants,',
-    frames.length, 'decoded envelopes and 4 HTTP exchanges per SDK')
+  console.log('PASS', expected.length, 'schema conversions across', keys.length, 'schemas,', events.length, 'known stream variants,',
+    frames.length, 'decoded envelopes and', captures.effect.length, 'HTTP exchanges per SDK')
 } finally {
   server.closeAllConnections()
   server.close()

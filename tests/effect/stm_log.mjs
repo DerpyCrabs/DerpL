@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -131,7 +132,7 @@ const ends = run(function* () {
 })
 compare('ENDS',ends,'3245')
 
-const output = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stm_log.derp', '--sanitize'], {
+const output = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stm_log.derp'), {
   cwd: fileURLToPath(new URL('../..',import.meta.url)), env, encoding:'utf8'
 })
 if (output.error) throw output.error

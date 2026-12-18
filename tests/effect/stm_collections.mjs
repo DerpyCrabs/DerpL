@@ -206,7 +206,8 @@ await run(null, function* () {
   assert.equal(yield* R.get(probe), 3)
 })
 
-const result = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stm_collections.derp', '--sanitize'], {
+const result = execFileSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri')
+  ? ['miri','--test','tests/pass/stm_collections.derp'] : ['test', 'tests/pass/stm_collections.derp', '--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, ...traces }
 })

@@ -12,8 +12,9 @@ const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/no
 const { Effect } = await import(req.resolve('effect'))
 const { Redis } = await import(req.resolve('effect/persistence'))
 
-export async function exchangeRedis(test, run) {
-  const implementation = ['redis', 'valkey'].find(prefix =>
+export async function exchangeRedis(test, run, runDerp) {
+  const local = fileURLToPath(new URL('../../target/effects-check/persistence-next/redis/usr/bin/valkey', import.meta.url))
+  const implementation = ['redis', 'valkey', local].find(prefix =>
     ['-server','-cli'].every(suffix => spawnSync(prefix+suffix,['--version']).status === 0))
   assert.ok(implementation, 'Install redis-server and redis-cli (or Valkey) on PATH')
   const probe = createServer()
@@ -47,7 +48,7 @@ export async function exchangeRedis(test, run) {
     }
     await exchange(true)
     const args = process.argv.includes('--miri') ? ['miri','--test','libs/persistence'] : ['test','libs/persistence','--sanitize']
-    const output = execFileSync(process.env.DERP || 'bin/derp', [...args,'--filter',test], {
+    const output = runDerp ? await runDerp(port, command) : execFileSync(process.env.DERP || 'bin/derp', [...args,'--filter',test], {
       cwd: fileURLToPath(new URL('../..',import.meta.url)), encoding: 'utf8',
       env: { ...process.env, DERP_EFFECT_REDIS_PORT: port }
     })

@@ -4,8 +4,9 @@ import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const req = createRequire(resolve(process.argv[2] ?? 'node_modules', '../package.json'))
-const { Effect, Stream, ExecutionPlan, Context, Scope, Cause, Schedule, Layer, Deferred, Fiber, Queue } =
+const modules = process.argv.slice(2).find(arg => !arg.startsWith('--')) ?? 'target/effect-reference/node_modules'
+const req = createRequire(resolve(modules, '../package.json'))
+const { Effect, Stream, ExecutionPlan, Context, Channel, Scope, Cause, Schedule, Layer, Deferred, Fiber, Queue } =
   await import(req.resolve('effect'))
 const f = Cause.makeFailReason(1)
 const g = Cause.makeFailReason(2)
@@ -103,10 +104,87 @@ for (const mode of ['sink', 'close', 'source', 'acquire', 'offer']) {
   interrupts.push(events.join('') + '=' + format(exit.cause) + '|')
 }
 console.log('Stream interruption', interrupts)
-const result = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_exit.derp', '--sanitize'], {
-  cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
-  env: { ...process.env, DERP_STREAM_EXIT: scenarios.join(''), DERP_STREAM_INTERRUPT: interrupts.join('') }
+const key = Context.Service('retained-provider')
+const site = Context.Service('provider-site')
+let trace = ''
+const metadata = tag => Effect.gen(function* () {
+  const info = yield* ExecutionPlan.CurrentMetadata
+  const step = yield* Schedule.CurrentMetadata
+  trace += tag + info.attempt + '/' + step.attempt
 })
+const provider = Layer.fromBuildMemo((memo, scope) => Effect.gen(function* () {
+  yield* metadata('P')
+  yield* Scope.addFinalizer(scope, metadata('p'))
+  return Context.make(key, yield* site)
+}))
+const plan = ExecutionPlan.make(
+  { provide: Layer.provide(provider, Layer.succeed(site, 0)), attempts: 2 },
+  { provide: provider }
+)
+for (let mode = 0; mode < 8; mode++) {
+  const source = Stream.fromChannel(Channel.fromTransform((_, scope) => Effect.gen(function* () {
+    yield* metadata('S')
+    const value = yield* key
+    yield* Scope.addFinalizer(scope, Effect.andThen(metadata('s'), mode === 4 ? Effect.die(3) : Effect.void))
+    let reads = 0
+    return Effect.andThen(metadata('R'), Effect.suspend(() =>
+      ++reads === 1 ? Effect.succeed([value, 2]) : value === 1 ? Cause.done() : Effect.fail(7)))
+  })))
+  const cancelAt = ['AttemptStart', 'AttemptFailure', 'AttemptSuccess'][mode - 5]
+  const planned = Stream.withExecutionPlan(Stream.map(source, n => n + 10), plan, {
+    preventFallbackOnPartialStream: mode === 1,
+    onEvent: e => Effect.gen(function* () {
+      yield* metadata(({ AttemptStart: '>', AttemptFailure: '-', AttemptSuccess: '+' })[e._tag])
+      if (e._tag === cancelAt) yield* Effect.withFiber(fiber => {
+        fiber.interruptUnsafe(90)
+        return Effect.void
+      })
+    })
+  })
+  const exit = await Effect.runPromiseExit(Stream.runForEach(mode === 2 ? Stream.take(planned, 1) : planned, n => {
+    trace += 'x' + n
+    return mode === 3 ? Effect.fail(5) : Effect.void
+  }).pipe(Effect.provideService(site, 1)))
+  if (cancelAt) {
+    assert.equal(exit.cause.reasons.length, 1)
+    assert.ok(Cause.isInterruptReason(exit.cause.reasons[0]))
+    trace += '=' + exit.cause.reasons[0].fiberId
+  } else trace += '=' + (exit.cause ? Cause.squash(exit.cause) : 0)
+}
+console.log('Retained stream attempts', trace)
+const field = Context.Service('stream-annotation')
+const annotate = (cause, value) => Cause.annotate(cause, Context.make(field, value))
+const marked = (cause) => cause.reasons.map(r => r._tag[0] + (r.error ?? r.defect ?? r.fiberId) +
+  ':' + (Context.getOrUndefined(Cause.reasonAnnotations(r), field) ?? 0)).join('')
+let annotated = ''
+for (const mode of ['retry', 'fatal', 'interrupt', 'sink', 'combined', 'replace']) {
+  const sink = mode === 'sink' || mode === 'combined'
+  const provide = Layer.fromBuildMemo((memo, scope) => Effect.gen(function* () {
+    yield* Scope.addFinalizerExit(scope, exit => Effect.suspend(() => {
+      annotated += ']' + marked(exit.cause)
+      return mode === 'combined' || mode === 'replace' ? Effect.failCause(annotate(Cause.die(8), 3)) : Effect.void
+    }))
+    return Context.empty()
+  }))
+  const cause = mode === 'interrupt' ? annotate(Cause.interrupt(7), 2)
+    : Cause.combine(annotate(Cause.fail(1), 1), annotate(mode === 'fatal' ? Cause.die(3) : Cause.fail(2), 2))
+  const source = sink ? Stream.make(1) : Stream.failCause(cause)
+  const planned = Stream.withExecutionPlan(source, ExecutionPlan.make({ provide, attempts: 2 }), {
+    onEvent: e => Effect.sync(() => { if (e.cause) annotated += '!' + marked(e.cause) })
+  })
+  const exit = await Effect.runPromiseExit(Stream.runForEach(planned, () => Effect.failCause(cause)))
+  annotated += '=' + marked(exit.cause) + '|'
+}
+console.log('Annotated stream causes', annotated)
+
+const args = process.argv.includes('--miri') ? ['miri','--test','tests/pass/stream_exit.derp']
+  : ['test', 'tests/pass/stream_exit.derp', '--sanitize']
+const result = execFileSync(process.env.DERP || 'bin/derp', args, {
+  cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
+  env: { ...process.env, DERP_ANNOTATED_STREAM: annotated, DERP_RETAINED_ATTEMPTS: trace, DERP_STREAM_EXIT: scenarios.join(''), DERP_STREAM_INTERRUPT: interrupts.join('') }
+})
+assert.match(result, /^PASS annotated_stream_causes$/m)
+assert.match(result, /^PASS retained_stream_attempts$/m)
 assert.match(result, /^PASS scoped_stream_causes$/m)
 assert.match(result, /^PASS interrupt_stream_worker$/m)
 console.log('Stream exit comparisons', scenarios.length)

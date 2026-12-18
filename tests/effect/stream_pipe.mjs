@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -48,7 +49,7 @@ const traces = { recovery, suffix, switch: switched, hooks, result }
 console.log('Stream channel, sink suffix and cause transitions', traces)
 const env = { ...process.env }
 for (const [k, values] of Object.entries(traces)) env['DERP_PIPE_' + k.toUpperCase()] = values.join('/')
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_pipe.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_pipe.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env
 })
 if (native.error) throw native.error

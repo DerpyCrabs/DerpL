@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -108,7 +109,7 @@ const outcome = await Effect.runPromiseExit(Effect.scoped(Effect.gen(function* (
 })))
 assert.equal(Option.getOrThrow(Exit.findErrorOption(outcome)), 77)
 assert.deepEqual(closed.sort(), [1, 2, 3, 3, 4, 7, 9])
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/cache_scope.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/cache_scope.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_CACHE_SCOPE_TRACE: trace, DERP_CACHE_SCOPE_CLOSED: String(closed.length) },
   encoding: 'utf8'

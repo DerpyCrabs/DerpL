@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -52,7 +53,7 @@ const trace = await run(E.gen(function* () {
 }))
 assert.equal(trace, '12')
 console.log('Effect scoped endpoints, taker release, rendezvous and leftovers', trace)
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/queue_endpoints.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/queue_endpoints.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_RELEASE_TRACE: trace }
 })
@@ -60,6 +61,6 @@ if (native.error) throw native.error
 process.stdout.write(native.stdout)
 process.stderr.write(native.stderr)
 assert.equal(native.status, 0)
-for (const name of ['release_pass', 'batch_error_and_rendezvous', 'batch_leftovers']) {
+for (const name of ['release_pass', 'batch_error_and_rendezvous', 'batch_leftovers', 'capabilities']) {
   assert.match(native.stdout + native.stderr, new RegExp('^PASS queue_' + name + '$', 'm'))
 }

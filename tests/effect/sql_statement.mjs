@@ -12,6 +12,14 @@ const req = createRequire(resolve(process.argv[2] ?? 'node_modules', '../package
 const { Effect } = await import(req.resolve('effect'))
 const { Statement } = await import(req.resolve('effect/sql'))
 
+const inheritedRow = Object.assign(Object.create({ inherited: 1 }), { own: 2 })
+const nestedRows = Statement.defaultTransforms(key => key.toUpperCase())
+const flatRows = Statement.defaultTransforms(key => key.toUpperCase(), false)
+assert.deepEqual(nestedRows.object(inheritedRow), { OWN: 2 })
+assert.deepEqual(nestedRows.array([inheritedRow]), [{ OWN: 2 }])
+assert.deepEqual(nestedRows.array([[inheritedRow]]), [[{ OWN: 2 }]])
+assert.deepEqual(flatRows.array([inheritedRow]), [{ OWN: 2 }])
+
 function statements(sql) {
   const name = sql('items"q')
   const rows = [

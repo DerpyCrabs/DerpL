@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -25,7 +26,7 @@ for (const cleanup of [false,true]) {
 }
 console.log("merged completions and finalizer causes",trace)
 const env = { ...process.env, DERP_MERGE_PAIR:trace }
-const native = spawnSync(process.env.DERP || 'bin/derp',['test','tests/pass/channel_pair.derp','--sanitize'],{
+const native = spawnSync(process.env.DERP || 'bin/derp',testArgs('tests/pass/channel_pair.derp'),{
   cwd:fileURLToPath(new URL('../..',import.meta.url)),encoding:'utf8',env
 })
 if (native.error) throw native.error

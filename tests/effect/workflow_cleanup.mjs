@@ -1,5 +1,6 @@
 // A parent interrupts its linked child and exits before the worker can finish
 // the refund. The child's scope owns the receipt and reverse cleanup order.
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -104,7 +105,7 @@ const interruptPaused = Effect.gen(function* () {
 const failure = await Effect.runPromise(interruptPaused.pipe(
   Effect.provide(restart.pipe(Layer.provideMerge(WorkflowEngine.layerMemory))), Effect.timeout(5000)
 ))
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'libs/workflow', '--sanitize', '--filter', 'registered_cleanup'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', testArgs('libs/workflow', '--filter', 'registered_cleanup'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_CLEANUP: expected, DERP_EFFECT_RECEIPT: key, DERP_EFFECT_PAUSED: failure }
 })

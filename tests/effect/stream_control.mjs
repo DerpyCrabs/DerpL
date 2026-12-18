@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -35,7 +36,7 @@ const traces = { fiber, combine, chunks }
 console.log('Stream control boundaries and custom combinations', traces)
 const env = { ...process.env }
 for (const [k, value] of Object.entries(traces)) env['DERP_CONTROL_' + k.toUpperCase()] = value
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_control.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_control.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env
 })
 if (native.error) throw native.error

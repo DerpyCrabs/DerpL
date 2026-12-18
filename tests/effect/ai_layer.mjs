@@ -1,3 +1,4 @@
+import { layerReply } from './ai_layer_reply.mjs'
 // Dependency capture, provider and model identities, scoped request overrides.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -26,21 +27,11 @@ const server = createServer(async (req, res) => {
   const first = (data.input ?? data.messages ?? data.contents)[0]
   const prompt = first.parts?.[0].text ?? first.content?.[0]?.text ?? first.content
   const config = data.generationConfig ?? data
-  captures[sdk].push({ path: path.join('/'), provider, model: data.model ?? model, prompt, temperature: config.temperature,
+  const auth = req.headers.authorization ?? req.headers['x-api-key'] ?? req.headers['x-goog-api-key']
+  assert.equal(auth, provider === 'openai' ? 'Bearer fixture' : 'fixture')
+  captures[sdk].push({ base: req.headers['x-client'], scope: req.headers['x-scope'], path: path.join('/'), provider, model: data.model ?? model, prompt, temperature: config.temperature,
     seed: config.seed, topP: config.top_p ?? config.topP, limit: config.max_tokens ?? config.max_output_tokens ?? config.maxOutputTokens })
-  const usage = { input_tokens: 7, output_tokens: 4 }
-  res.writeHead(200, { 'content-type': 'application/json' })
-  if (provider === 'openai') return res.end(JSON.stringify({
-    object: 'response', status: 'completed', created_at: 1700000000, id: 'resp_1', model,
-    output: [{ type: 'message', id: 'msg_0', role: 'assistant', status: 'completed',
-      content: [{ type: 'output_text', annotations: [], text: 'ok' }] }],
-    usage: { ...usage, total_tokens: 11, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }
-  }))
-  if (provider === 'google') return res.end(JSON.stringify({ modelVersion: model,
-    candidates: [{ index: 0, content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
-    usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 4, totalTokenCount: 11 } }))
-  res.end(JSON.stringify({ id: 'msg_1', role: 'assistant', type: 'message', content: [{ type: 'text', text: 'ok' }], model, usage,
-    stop_reason: 'end_turn', stop_sequence: null }))
+  return layerReply(res, provider, model, prompt, data, path)
 })
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
@@ -49,9 +40,9 @@ try {
   for (const [provider, prefix] of [['openai', 'OpenAi'], ['anthropic', 'Anthropic'], ['google', 'Google']]) {
     const google = provider === 'google'
     const load = google ? v3 : v4
-    const { Effect, Layer, Redacted } = await load('effect')
+    const { Effect, Config, Layer, Redacted, Stream } = await load('effect')
     const { Model, LanguageModel } = await load(google ? '@effect/ai' : 'effect/ai')
-    const { FetchHttpClient } = await load(google ? '@effect/platform' : 'effect/http')
+    const { FetchHttpClient, HttpClient, HttpClientRequest } = await load(google ? '@effect/platform' : 'effect/http')
     const sdk = await load('@effect/ai-' + provider)
     const Client = sdk[prefix + 'Client']
     const Adapter = sdk[prefix + 'LanguageModel']
@@ -76,7 +67,7 @@ try {
         if (google) assert.equal((yield* Adapter.Config.getOrUndefined).generationConfig.temperature, 0.5)
         yield* ask('outer')
         const nested = ask('nested')
-        yield* (google ? Effect.provideService(nested, Adapter.Config, generation(0.5, 8))
+        yield* (google ? Effect.provideService(nested, Adapter.Config, { generationConfig: { temperature: 0.5, maxOutputTokens: 8 } })
           : Adapter.withConfigOverride(nested, { [key]: 8 }))
         yield* ask('restored')
       })
@@ -93,7 +84,46 @@ try {
     })
     await Effect.runPromise(program.pipe(Effect.provide(client)))
     assert.deepEqual(captures.effect.slice(-6).map(s => [s.temperature, s.topP, s.limit]),
-      [[0.25, 0.75, 32], [0.5, 0.75, 32], [0.5, 0.75, 8], [0.5, 0.75, 32], [0.25, 0.75, 32], [0.25, 0.75, 32]])
+      [[0.25, 0.75, 32], [0.5, 0.75, 32], [0.5, google ? undefined : 0.75, 8], [0.5, 0.75, 32], [0.25, 0.75, 32], [0.25, 0.75, 32]])
+    const Settings = sdk[prefix + 'Config']
+    const current = Settings[prefix + 'Config'].getOrUndefined
+    const header = (key, value) => (http) => HttpClient.mapRequest(http, HttpClientRequest.setHeader(key, value))
+    const base = Client.layerConfig({ apiUrl: Config.succeed(origin + '/effect/' + provider),
+      apiKey: Config.succeed(Redacted.make('fixture')), transformClient: header('x-client', 'base') })
+    const outer = header('x-scope', 'outer')
+    const inner = header('x-scope', 'inner')
+    const layer = Adapter.layer({ model: name, config })
+    const ask = prompt => Effect.gen(function* () {
+      const result = yield* LanguageModel.generateText({ prompt })
+      assert.equal(result.text, 'ok')
+    })
+    const scoped = Effect.gen(function* () {
+      assert.equal((yield* current).transformClient, outer)
+      yield* ask('scoped')
+      const fail = Effect.gen(function* () {
+        assert.equal((yield* current).transformClient, inner)
+        yield* ask('inner')
+        return yield* Effect.fail('stop')
+      })
+      assert.equal(yield* Effect.flip(Settings.withClientTransform(fail, inner)), 'stop')
+      assert.equal((yield* current).transformClient, outer)
+      yield* ask('resume')
+      const parts = Array.from(yield* Stream.runCollect(LanguageModel.streamText({ prompt: 'stream' })))
+      assert.equal(parts.filter(p => p.type === 'text-delta').map(p => p.delta).join(''), 'ok')
+    })
+    const use = Effect.gen(function* () {
+      assert.equal(yield* current, undefined)
+      yield* Effect.provide(scoped.pipe(Settings.withClientTransform(outer)), layer)
+      assert.equal(yield* current, undefined)
+      const bound = yield* (google ? model : model.captureRequirements)
+      yield* Effect.provide(ask('layer'), bound)
+      yield* Effect.provide(ask('layer'), bound)
+    })
+    await Effect.runPromise(use.pipe(Effect.provide(base), Effect.provide(FetchHttpClient.layer)))
+    const rows = captures.effect.slice(-6)
+    assert.ok(rows.every(row => row.base === 'base'))
+    assert.deepEqual(rows.map(row => row.scope),
+      ['outer', 'inner', 'outer', provider === 'openai' ? 'outer' : undefined, undefined, undefined])
   }
   const miri = args.includes('--miri')
   const target = miri ? 'target/ai-layer-miri' : 'target/ai-layer-asan'
@@ -108,9 +138,9 @@ try {
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output + JSON.stringify(captures.derpl.at(-1)))
   for (const test of ['http']) assert.ok(output.includes('PASS effect_ai_layer_' + test), output)
-  assert.equal(captures.effect.length, 18)
+  assert.equal(captures.effect.length, 36)
   assert.deepEqual(captures.derpl, captures.effect)
-  console.log('PASS 18 HTTP exchanges per SDK, captured requirements, model identities and nested config restoration')
+  console.log('PASS 36 HTTP exchanges per SDK, model layers, buffered and SSE routing, nested client and model configuration')
 } finally {
   server.closeAllConnections()
   server.close()

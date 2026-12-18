@@ -24,7 +24,18 @@ const { toCodecOpenAI } = await load('effect/ai/OpenAiStructuredOutput')
 const { toCodecAnthropic } = await load('effect/ai/AnthropicStructuredOutput')
 const choice = Schema.Union([Schema.Literal('Idle'), Schema.Struct({ Pair: Schema.Tuple([Schema.Boolean, Schema.Boolean]) })])
 const schema = Schema.Struct({ reply: choice, maybe: Schema.optionalKey(Schema.Boolean), maximum: Schema.optionalKey(Schema.Boolean) })
-const answer = prompt => ({
+const filtered = Schema.Struct({
+  value: Schema.String.check(Schema.makeFilter(s => s.startsWith('a') && s.length >= 2, {
+    representation: { id: 'ai/structured/filter', payload: null, schemas: [Schema.Finite.ast] },
+    toJsonSchema: ({ type, schemas }) => {
+      assert.equal(type, 'string')
+      assert.deepEqual(schemas.map(dep => dep.type), ['number'])
+      return { pattern: '^a', minLength: 2 }
+    }
+  }))
+})
+const isFilter = prompt => prompt === 'filter' || prompt === 'short'
+const answer = prompt => isFilter(prompt) ? { value: prompt === 'short' ? 'a' : 'apple' } : ({
   reply: prompt === 'idle' ? 'Idle' : { Pair: prompt === 'bad' ? { 0: true } : { 0: true, 1: false } },
   maximum: null, maybe: null
 })
@@ -37,6 +48,17 @@ for (const compile of [toCodecOpenAI, toCodecAnthropic]) {
   assert.deepEqual(Schema.encodeSync(codec)(decoded), answer('pair'))
   assert.throws(() => Schema.decodeUnknownSync(codec)(answer('bad')))
 }
+const unchanged = Schema.Struct({ value: Schema.String })
+assert.strictEqual(toCodecOpenAI(unchanged).codec, unchanged)
+assert.strictEqual(toCodecAnthropic(Schema.String).codec, Schema.String)
+class Opaque { _tag = 'Opaque' }
+const declaration = Schema.declare(input => input instanceof Opaque, { expected: 'Opaque' })
+const fallback = toCodecOpenAI(Schema.Struct({ value: declaration }))
+assert.deepEqual(fallback.jsonSchema.properties.value, { description: 'JSON value' })
+for (const value of [{}, { _tag: 'Opaque' }, { id: 7 }]) {
+  assert.throws(() => Schema.decodeUnknownSync(fallback.codec)({ value }), /Expected Opaque/)
+}
+assert.throws(() => Schema.decodeUnknownSync(fallback.codec)({ value: new Opaque() }), /Expected JSON value/)
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
@@ -69,18 +91,19 @@ try {
     const client = sdk[name + 'Client'].layer({ apiUrl: origin + '/effect/' + provider, apiKey: Redacted.make('fixture') })
       .pipe(Layer.provide(FetchHttpClient.layer))
     const layer = sdk[name + 'LanguageModel'].layer({ model, config }).pipe(Layer.provide(client))
-    for (const prompt of ['pair', 'idle', 'bad']) {
-      const job = LanguageModel.generateObject({ prompt, schema, objectName: 'Decision' })
+    for (const prompt of ['filter', 'short', 'pair', 'idle', 'bad']) {
+      const output = isFilter(prompt) ? filtered : schema
+      const job = LanguageModel.generateObject({ prompt, schema: output, objectName: 'Decision' })
       const run = effect => Effect.runPromise(effect.pipe(Effect.provide(layer)))
-      if (prompt === 'bad') {
+      if (prompt === 'bad' || prompt === 'short') {
         const error = await run(Effect.flip(job))
         assert.equal(error.reason._tag, 'StructuredOutputError')
       } else {
         const result = await run(job)
-        assert.deepEqual(result.value, { reply: prompt === 'idle' ? 'Idle' : { Pair: [true, false] } })
+        assert.deepEqual(result.value, isFilter(prompt) ? { value: 'apple' } : { reply: prompt === 'idle' ? 'Idle' : { Pair: [true, false] } })
         assert.equal(result.usage.outputTokens.total, 4)
       }
-      const reference = (provider === 'openai' ? toCodecOpenAI : toCodecAnthropic)(schema).jsonSchema
+      const reference = (provider === 'openai' ? toCodecOpenAI : toCodecAnthropic)(output).jsonSchema
       assert.deepEqual(captures.effect.at(-1).format, reference)
     }
   }
@@ -98,9 +121,9 @@ try {
   assert.equal(status, 0, output + JSON.stringify(captures.derpl.at(-1)))
   assert.ok(output.includes('PASS effect_ai_structure_http'), output)
   assert.ok(output.includes('PASS effect_ai_structure_codec'), output)
-  assert.equal(captures.effect.length, 9)
+  assert.equal(captures.effect.length, 15)
   assert.deepEqual(captures.derpl, captures.effect)
-  console.log('PASS 9 HTTP exchanges per SDK, paired tuple codecs, typed object decoding and legacy forced tool')
+  console.log('PASS 15 HTTP exchanges per SDK, filter compilers, paired tuple codecs, typed object decoding and legacy forced tool')
 } finally {
   server.closeAllConnections()
   server.close()

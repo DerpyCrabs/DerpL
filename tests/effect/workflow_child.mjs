@@ -1,5 +1,6 @@
 // A root waits for a branch, whose leaf sleeps durably and then awaits a
 // callback. Effect uses its test clock. DerpL journals all three executions.
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
@@ -117,7 +118,7 @@ const interrupted = Effect.gen(function* () {
 const linkTrace = await Effect.runPromise(interrupted.pipe(
   Effect.provide(links.pipe(Layer.provideMerge(WorkflowEngine.layerMemory))), Effect.timeout(5000)
 ))
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'libs/workflow', '--sanitize', '--filter', 'child_recovery'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', testArgs('libs/workflow', '--filter', 'child_recovery'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_CHILD: trace, DERP_EFFECT_LINKS: linkTrace }
 })

@@ -45,7 +45,9 @@ await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
 })).pipe(Effect.timeout(3000)))
 assert.deepEqual(released, [1, 3])
 assert.equal(n, 5)
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/resource.derp', '--sanitize'], {
+const path = 'tests/pass/resource.derp'
+const args = process.argv.includes('--miri') ? ['miri','--test',path] : ['test',path,'--sanitize']
+const output = execFileSync(process.env.DERP || 'bin/derp', args, {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_EFFECT_RESOURCE: trace.slice(0, 5).join('') + ':' + freed.join(''), DERP_EFFECT_LIVE: String(trace[5]) },
   encoding: 'utf8'

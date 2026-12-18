@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/node_modules', '../package.json'))
-const { Effect:E, Scope:S, Exit, Queue:Q } = await import(req.resolve('effect'))
+const { Effect:E, Scope:S, Exit, Queue:Q, Cause } = await import(req.resolve('effect'))
 const run = effect => E.runPromise(effect.pipe(E.timeout('5 seconds')))
 const env = { ...process.env }
 const tag = exit => Exit.isSuccess(exit) ? '+' + exit.value : '-' + exit.cause.reasons[0].error
@@ -55,6 +55,35 @@ env.DERP_SCOPE_PARALLEL = await run(E.gen(function* () {
   const exit = yield* E.exit(S.close(parent,Exit.succeed(9)))
   return exit.cause.reasons.map(r => r.defect).join('')
 }))
+const defects = exit => exit.cause.reasons.map(r => r.defect).join('')
+env.DERP_SCOPE_BRANCHES = await run(E.gen(function* () {
+  const parent = yield* S.make('parallel')
+  const child = yield* S.fork(parent)
+  const left = yield* Q.bounded(1)
+  const right = yield* Q.bounded(1)
+  const handshake = (signal, wait, id) => E.gen(function* () {
+    yield* Q.offer(signal, id)
+    assert.equal(yield* Q.take(wait), 3-id)
+    yield* E.die(id)
+  })
+  yield* S.addFinalizer(child,handshake(left,right,1))
+  yield* S.addFinalizer(child,E.die(3))
+  yield* S.addFinalizer(parent,handshake(right,left,2))
+  return defects(yield* E.exit(S.close(parent,Exit.succeed(9))))
+}))
+env.DERP_SCOPE_OWNED = await run(E.gen(function* () {
+  const parent = yield* S.make()
+  const child = yield* S.fork(parent)
+  const token = yield* S.use(E.succeed({ id: 8 }),child)
+  const compound = id => exit => E.failCause(Cause.fromReasons([
+    Cause.makeDieReason(id),Cause.makeDieReason(exit.value.id)
+  ]))
+  yield* S.addFinalizerExit(parent,compound(1))
+  yield* S.addFinalizerExit(parent,compound(2))
+  const closed = yield* E.exit(S.use(E.succeed({ id: 7 }),parent))
+  const late = yield* E.exit(S.addFinalizerExit(child,compound(3)))
+  return token.id + defects(closed) + defects(late)
+}))
 const used = await E.runPromiseExit(E.gen(function* () {
   const root = yield* S.make()
   const child = yield* S.fork(root,'parallel')
@@ -69,14 +98,14 @@ env.DERP_SCOPE_ORDER = used.cause.reasons.map(r => r.defect).join('')
 assert.equal(env.DERP_SCOPE_DETACH,'c-7f+4e+4d+4b-7a-7')
 assert.equal(env.DERP_SCOPE_PARALLEL,'21')
 assert.equal(env.DERP_SCOPE_ORDER,'7132')
-console.log('Scope receipts, concurrent finalizers and use',env.DERP_SCOPE_DETACH,env.DERP_SCOPE_PARALLEL,env.DERP_SCOPE_ORDER)
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/scope_tree.derp', '--sanitize'], {
+console.log('Scope receipts, concurrent finalizers and use',env.DERP_SCOPE_DETACH,env.DERP_SCOPE_PARALLEL,env.DERP_SCOPE_ORDER,env.DERP_SCOPE_BRANCHES,env.DERP_SCOPE_OWNED)
+const native = spawnSync(process.env.DERP || 'bin/derp', ['miri', '--test', 'tests/pass/scope_tree.derp'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env
 })
 if (native.error) throw native.error
 process.stdout.write(native.stdout)
 process.stderr.write(native.stderr)
 assert.equal(native.status, 0)
-for (const name of ['tree_order','tree_detached','tree_parallel','tree_exit_to_queue','tree_late_release']) {
+for (const name of ['tree_order','tree_detached','tree_parallel','tree_exit_to_queue','tree_late_release','tree_independent_branches','tree_owned_exit']) {
   assert.match(native.stdout + native.stderr, new RegExp('^PASS ' + name + '$', 'm'))
 }

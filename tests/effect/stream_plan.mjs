@@ -3,7 +3,10 @@ import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
-const req = createRequire(resolve(process.argv[2] ?? 'node_modules', '../package.json'))
+const args = process.argv.slice(2)
+const req = createRequire(resolve(args.find(a => !a.startsWith('--')) ?? 'target/effect-reference/node_modules', '../package.json'))
+const miri = args.includes('--miri')
+const ai = name => [...(miri ? ['miri','--test','libs/ai/derp.toml'] : ['test','libs/ai','--sanitize']), '--filter', name]
 const { Effect, Exit, Stream, Schedule, Context, ExecutionPlan, Layer, Scope, Schema } = await import(req.resolve('effect'))
 
 const provider = Context.Service('provider')
@@ -108,7 +111,7 @@ for (const reset of [true, false]) {
   resets.push(events.join(''))
 }
 console.log('Stream.retry and Stream.withExecutionPlan', resets)
-const portable = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_plan.derp', '--sanitize'], {
+const portable = execFileSync(process.env.DERP || 'bin/derp', miri ? ['miri','--test','tests/pass/stream_plan.derp'] : ['test','tests/pass/stream_plan.derp','--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_CORE_PLAN: traces.join('|'), DERP_EFFECT_PLAN_LAYER: lifetimes.join('|'),
     DERP_EFFECT_PLAN_RESET: resets.join('|') }
@@ -116,7 +119,7 @@ const portable = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pa
 assert.match(portable, /^PASS effect_stream_plan$/m)
 assert.match(portable, /^PASS planned_layers$/m)
 assert.match(portable, /^PASS retry_resets_after_output$/m)
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'libs/ai', '--sanitize', '--filter', 'planned_stream'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', ai('planned_stream'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_PLANNED: [...traces.slice(0, 3), traces[6]].join('|') }
 })
@@ -145,7 +148,7 @@ for (const invalid of [false, true]) {
   assert.equal(Exit.isFailure(object), invalid)
   if (!invalid) assert.deepEqual(object.value.value, { x: 12 })
 }
-const decoded = execFileSync(process.env.DERP || 'bin/derp', ['test', 'libs/ai', '--sanitize', '--filter', 'discard_failed_generation'], {
+const decoded = execFileSync(process.env.DERP || 'bin/derp', ai('discard_failed_generation'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8'
 })
 assert.match(decoded, /^PASS discard_failed_generation$/m)

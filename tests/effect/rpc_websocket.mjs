@@ -51,6 +51,21 @@ async function multiplex(base) {
   } finally {socket.close()}
 }
 
+async function overLimit(base, chunks) {
+  const socket = new WebSocket(base + '/limited')
+  const replies = []
+  socket.addEventListener('message', event => replies.push(event.data))
+  try {
+    await once(socket, 'open')
+    const closed = once(socket, 'close')
+    for (const chunk of chunks) socket.send(chunk)
+    const [event] = await closed
+    assert.equal(event.code, 1009)
+    assert.equal(event.reason, String(new R.MaxBufferSizeExceeded({maxBufferSize:4})))
+    assert.deepEqual(replies, [])
+  } finally { socket.close() }
+}
+
 async function fragments(port) {
   // One fragmented text message, a ping between continuations and two
   // records split at a non-JSON boundary across complete WebSocket messages.
@@ -108,6 +123,8 @@ const peer=createServer(async tcp=>{
     }
     await multiplex(base)
     await fragments(Number(data.toString()))
+    await overLimit(base, ['12', '34', '5', '{"_tag":"Ping"}\n'])
+    await overLimit(base, ['12345'])
     tcp.end(Buffer.of(1))
   } catch(e) {failure=e;tcp.destroy()}
 })

@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
@@ -37,7 +38,7 @@ await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
 })))
 assert.deepEqual(released.sort(), [1, 2, 3, 4, 5])
 assert.deepEqual(orders, [135, 357, 573, 573, 53])
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/scoped_cache.derp', '--sanitize'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/scoped_cache.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   stdio: ['ignore', 'pipe', 'pipe']
 })

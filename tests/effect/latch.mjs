@@ -46,14 +46,47 @@ const trace = await E.runPromise(E.gen(function* () {
   assert(!L.isOpen(reentrant))
   return values.join('')
 }))
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/latch.derp', '--sanitize'], {
+const turns = E.runSync(E.gen(function* () {
+  const values = []
+  const ready = fiber => values.push(Number(fiber.pollUnsafe() !== undefined))
+  const dispatcher = yield* E.withFiber(fiber => E.succeed(fiber.currentDispatcher))
+  const gate = L.makeUnsafe()
+  assert(yield* gate.release)
+  const a = yield* start(gate.await)
+  assert(yield* gate.release)
+  const b = yield* start(gate.await)
+  const cancelled = yield* start(gate.await)
+  assert(yield* gate.open)
+  yield* Fiber.interrupt(cancelled)
+  assert(!L.openUnsafe(gate))
+  values.push(Number(gate.isOpen()))
+  ready(a)
+  ready(b)
+  assert(gate.closeUnsafe())
+  const c = yield* start(gate.await)
+  assert(gate.openUnsafe())
+  ready(a)
+  ready(b)
+  ready(c)
+  assert(gate.closeUnsafe())
+  const d = yield* start(gate.await)
+  assert(yield* gate.release)
+  const e = yield* start(gate.await)
+  dispatcher.flush()
+  ready(d)
+  ready(e)
+  assert(L.openUnsafe(gate))
+  return values.join('')
+}))
+const result = spawnSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri')
+  ? ['miri', '--test', 'tests/pass/latch.derp'] : ['test', 'tests/pass/latch.derp', '--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
-  env: { ...process.env, DERP_LATCH: trace }, encoding: 'utf8'
+  env: { ...process.env, DERP_LATCH: trace, DERP_LATCH_TURNS: turns }, encoding: 'utf8'
 })
 if (result.error) throw result.error
 process.stdout.write(result.stdout)
 process.stderr.write(result.stderr)
 assert.equal(result.status, 0)
-for (const test of ['latch_generations', 'latch_concurrent', 'latch_lifetime']) {
+for (const test of ['latch_generations', 'latch_concurrent', 'latch_lifetime', 'latch_scheduled', 'latch_reentrant_close', 'latch_interrupted_flush', 'latch_release_twice']) {
   assert.match(result.stdout + result.stderr, new RegExp('^PASS ' + test + '$', 'm'))
 }

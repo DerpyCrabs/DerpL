@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/node_modules','../package.json'))
-const { Effect:E, RcMap:R, Option:O, Exit, RcRef, Deferred, Fiber } = await import(req.resolve('effect'))
+const { Effect:E, RcMap:R, Option:O, Exit, Cause, RcRef, Deferred, Fiber } = await import(req.resolve('effect'))
 const trace = []
 let calls=0, released=0, attempts=0
 await E.runPromise(E.scoped(E.gen(function* () {
@@ -15,7 +15,8 @@ await E.runPromise(E.scoped(E.gen(function* () {
   yield* E.scoped(E.gen(function* () {
     const prior=yield* R.get(map,1)
     trace.push(prior,O.getOrThrow(yield* R.getOption(map,1)))
-    assert.ok(Exit.isFailure(yield* E.exit(R.get(map,3))))
+    assert.deepEqual(yield* E.exit(R.get(map,3)),
+      Exit.fail(new Cause.ExceededCapacityError('RcMap attempted to exceed capacity of 2')))
     assert.ok(yield* R.has(map,2))
     yield* R.invalidate(map,1)
     trace.push(yield* E.scoped(R.get(map,1)),prior)

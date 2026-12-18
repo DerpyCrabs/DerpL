@@ -17,15 +17,20 @@ const tags = await Effect.runPromise(Effect.gen(function* () {
   const write = Request.tagged('Write')
   const parent = spanId => Tracer.externalSpan({ traceId: '1'.repeat(32), spanId, sampled: true })
   const parents = [parent('1'.repeat(16)), parent('2'.repeat(16))]
+  const started = yield* Deferred.make()
+  const delivered = yield* Deferred.make()
   let span
   let groups = 0
   const resolver = R.fromEffectTagged()({
     Read: entries => Effect.gen(function* () {
       span = yield* Effect.currentSpan
+      yield* Deferred.succeed(started, undefined)
+      yield* Deferred.await(delivered)
       groups++
       return entries.map(e => e.request.id * 2)
     }),
     Write: entries => Effect.gen(function* () {
+      yield* Deferred.await(started)
       assert.equal(entries.length, 2)
       groups++
       return yield* Effect.fail(77)
@@ -34,7 +39,7 @@ const tags = await Effect.runPromise(Effect.gen(function* () {
   const answers = yield* wave([11,22,11,23], id => {
     const group = id > 20 ? 1 : 0
     return Effect.request(group === 0 ? read({id}) : write({id}), resolver)
-      .pipe(Effect.withParentSpan(parents[group]), Effect.catch(n => Effect.succeed(n)))
+      .pipe(Effect.withParentSpan(parents[group]), Effect.catch(n => Effect.as(Deferred.succeed(delivered, undefined), n)))
   })
   assert.deepEqual(answers, [22,77,22,77])
   assert.equal(span.name, 'requests')
@@ -45,6 +50,92 @@ const tags = await Effect.runPromise(Effect.gen(function* () {
 }).pipe(Effect.timeout(4000)))
 console.log('Effect tagged batches', tags)
 assert.equal(tags, '2/44/2/2')
+
+await Effect.runPromise(Effect.gen(function* () {
+  const started = yield* Deferred.make()
+  const finished = yield* Deferred.make()
+  const release = yield* Deferred.make()
+  let active = 0
+  let completed = 0
+  const block = () => Effect.gen(function* () {
+    if (++active === 2) yield* Deferred.succeed(started, undefined)
+    yield* Deferred.await(release)
+    if (++completed === 2) yield* Deferred.succeed(finished, undefined)
+    return [1]
+  })
+  const resolver = R.fromEffectTagged()({ Read: block, Write: block })
+    .pipe(R.setDelayEffect(Effect.never), R.batchN(2))
+  const pending = yield* start(wave(['Read', 'Write'], name => Effect.request(Request.tagged(name)({}), resolver)))
+  yield* Deferred.await(started)
+  yield* Fiber.interrupt(pending)
+  yield* Deferred.succeed(release, undefined)
+  yield* Deferred.await(finished)
+  assert.equal(completed, 2)
+}).pipe(Effect.timeout(4000)))
+
+const cardinality = await Effect.runPromise(Effect.gen(function* () {
+  const started = yield* Deferred.make()
+  const delivered = yield* Deferred.make()
+  let stopped = false
+  let siblingDone = false
+  const resolver = R.fromEffectTagged()({
+    Read: entries => Effect.gen(function* () {
+      const ids = entries.map(e => e.request.id)
+      if (ids[0] < 100) return ids.slice(0, 1)
+      if (ids[0] < 200) {
+        yield* Deferred.await(started)
+        ids.push('surplus')
+      }
+      return ids
+    }),
+    Write: entries => Effect.gen(function* () {
+      const id = entries[0].request.id
+      if (id < 100) {
+        yield* Deferred.await(delivered)
+        siblingDone = true
+      } else if (id < 200) {
+        yield* Deferred.succeed(started, undefined)
+        yield* Effect.never
+      }
+      return [id]
+    }).pipe(Effect.onInterrupt(() => Effect.sync(() => { stopped = true })))
+  }).pipe(R.setDelayEffect(Effect.never), R.batchN(3))
+  const results = []
+  for (const base of [0, 100, 200]) {
+    const row = yield* wave([11, 21, 12], n => Effect.gen(function* () {
+      const id = n + base
+      const request = Request.tagged(n === 21 ? 'Write' : 'Read')({id})
+      const exit = yield* Effect.exit(Effect.request(request, resolver))
+      if (Exit.isSuccess(exit)) {
+        if (id === 11) yield* Deferred.succeed(delivered, undefined)
+        return exit.value
+      }
+      const [reason] = exit.cause.reasons
+      assert.equal(reason._tag, 'Die')
+      if (id === 12) {
+        assert.equal(siblingDone, true)
+        assert.equal(reason.defect.cause, request)
+        assert.match(reason.defect.message, /did not complete request/)
+        return 'missing'
+      }
+      assert.equal(stopped, true)
+      assert.ok(reason.defect instanceof TypeError)
+      return 'overflow'
+    }))
+    results.push(row)
+  }
+  return results
+}).pipe(Effect.timeout(4000)))
+assert.deepEqual(cardinality, [[11,21,'missing'], [111,'overflow',112], [211,221,212]])
+console.log('Effect tagged cardinality', cardinality)
+
+const root = fileURLToPath(new URL('../..', import.meta.url))
+const cmd = process.argv.includes('--miri') ? ['miri','--test'] : ['test', '--sanitize']
+if (process.argv.includes('--tags')) {
+  execFileSync(process.env.DERP ?? 'bin/derp', [...cmd, 'tests/pass/worker_resolver.derp', '--filter', 'request_resolver_tags'],
+    { cwd: root, stdio: 'inherit' })
+  process.exit(0)
+}
 
 await Effect.runPromise(Effect.gen(function* () {
   class Lookup extends Request.Class {}
@@ -128,6 +219,9 @@ const race = await Effect.runPromise(Effect.gen(function* () {
   }))
   const winner = yield* Effect.request(new Lookup({ id: 11 }), R.race(slow, fast))
   assert.equal(yield* Deferred.await(interrupted), true)
+  const timed = yield* Effect.exit(Effect.timeout(Effect.request(new Lookup({ id: 11 }), R.never), 10))
+  assert.equal(Exit.isFailure(timed), true)
+  assert.equal(timed.cause.reasons[0].error._tag, 'TimeoutError')
   const other = yield* Effect.request(new Lookup({ id: 12 }), R.race(R.never, fast))
   return [winner, other]
 }).pipe(Effect.timeout(4000)))
@@ -166,8 +260,6 @@ const writes = await withSqlite(sql => Effect.gen(function* () {
 }))
 console.log('Effect automatic writes', writes)
 assert.equal(writes, '6/3/1/2/2/4/5/3/4')
-const root = fileURLToPath(new URL('../..', import.meta.url))
-const cmd = process.argv.includes('--miri') ? ['miri','--test'] : ['test', '--sanitize']
 for (const [file, name] of [['tests/pass/worker_resolver.derp','request_resolver'], ['libs/sql','repository_write']]) {
   execFileSync(process.env.DERP ?? 'bin/derp', [...cmd, file, '--filter', name], {
     cwd: root, env: { ...process.env, DERP_EFFECT_WRITES: writes }, stdio: 'inherit'

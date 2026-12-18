@@ -20,7 +20,7 @@ const { Effect, Layer, Redacted, Stream } = await v3('effect')
 const { LanguageModel, Toolkit } = await v3('@effect/ai')
 const { FetchHttpClient } = await v3('@effect/platform')
 const { GoogleClient, GoogleLanguageModel, GoogleTool } = await v3('@effect/ai-google')
-const { Response } = await v4('effect/ai')
+const { Prompt, Response } = await v4('effect/ai')
 const { Schema } = await v4('effect')
 const captures = { effect: [], derpl: [] }
 const code = [
@@ -29,6 +29,14 @@ const code = [
   { executableCode: { language: 'PYTHON', code: 'print(5)' } },
   { codeExecutionResult: { outcome: 'OUTCOME_DEADLINE_EXCEEDED' } },
 ]
+const replies = {
+  hosted: [...code, { text: 'done' }],
+  legacy: [{ text: 'done' }],
+  orphan: [code[1]],
+  unanswered: [code[0]],
+  adjacent: [code[2], code[0], code[1]],
+  excess: [code[2], code[0], code[1], code[3]],
+}
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
@@ -41,7 +49,7 @@ const server = createServer(async (req, res) => {
   assert.equal(generationConfig.maxOutputTokens, 4096)
   const declared = sdk === 'effect' ? tools : Object.assign({}, ...tools)
   captures[sdk].push({ prompt, path: path.join('/'), declared })
-  const parts = prompt === 'legacy' ? [{ text: 'done' }] : prompt === 'orphan' ? [code[1]] : [...code, { text: 'done' }]
+  const parts = replies[prompt]
   const metadata = prompt === 'legacy'
     ? { groundingMetadata: { groundingChunks: [{ web: { uri: 'https://example.test/a', title: 'Source' } }] } }
     : { urlContextMetadata: { urlMetadata: [{ retrievedUrl: 'https://example.test/a', urlRetrievalStatus: 'URL_RETRIEVAL_STATUS_SUCCESS' }] } }
@@ -57,10 +65,10 @@ const server = createServer(async (req, res) => {
   res.end()
 })
 
-function checkPairs(parts) {
+function checkPairs(parts, prompt) {
   const ids = new Set()
   let previous
-  return parts.filter((p) => p.type === 'tool-call' || p.type === 'tool-result').map((p) => {
+  const pairs = parts.filter((p) => p.type === 'tool-call' || p.type === 'tool-result').map((p) => {
     assert.equal(p.name, 'GoogleCodeExecution')
     assert.equal(p.providerExecuted, true)
     if (p.type === 'tool-call') {
@@ -68,12 +76,16 @@ function checkPairs(parts) {
       previous = p.id
       ids.add(p.id)
     } else {
+      assert.ok(previous)
       assert.equal(p.id, previous)
       assert.equal(p.isFailure, false)
       previous = undefined
     }
     return [p.type, p.name, { ...(p.params ?? p.result) }]
   })
+  assert.equal(previous !== undefined, prompt === 'unanswered')
+  assert.equal(pairs.length, replies[prompt].filter((part) => !part.text).length)
+  return pairs
 }
 
 server.listen(0, '127.0.0.1')
@@ -83,7 +95,7 @@ try {
   const expected = []
   const client = GoogleClient.layer({ apiUrl: origin + '/effect', apiKey: Redacted.make('fixture') })
     .pipe(Layer.provide(FetchHttpClient.layer))
-  for (const buffered of [true, false]) for (const prompt of ['hosted', 'legacy', 'orphan']) {
+  for (const buffered of [true, false]) for (const prompt of Object.keys(replies)) {
     const legacy = prompt === 'legacy'
     const model = legacy ? 'gemini-1.5-flash' : 'gemini-2.5-flash'
     const layer = GoogleLanguageModel.layer({ model, config: { generationConfig: { maxOutputTokens: 4096 } } })
@@ -93,15 +105,15 @@ try {
     const run = (effect) => Effect.runPromise(effect.pipe(Effect.provide(layer), Effect.provide(toolkit.toLayer({}))))
     const opts = { prompt, toolkit, disableToolCallResolution: true }
     const job = buffered ? LanguageModel.generateText(opts) : Stream.runCollect(LanguageModel.streamText(opts))
-    if (prompt === 'orphan') {
+    if (prompt === 'orphan' || prompt === 'excess') {
       const error = await run(Effect.flip(job))
       assert.equal(error._tag, 'MalformedOutput')
       continue
     }
     const output = await run(job)
-    const parts = checkPairs(buffered ? output.content : Array.from(output))
-    assert.equal(parts.length, legacy ? 0 : 4)
-    expected.push([prompt, buffered, parts])
+    const parts = buffered ? output.content : Array.from(output)
+    assert.equal(parts.find((p) => p.type === 'finish')?.reason, 'stop')
+    expected.push([prompt, buffered, checkPairs(parts, prompt)])
   }
   const older = GoogleLanguageModel.layer({ model: 'gemini-1.5-flash' }).pipe(Layer.provide(client))
   for (const tool of [GoogleTool.CodeExecution({}), GoogleTool.UrlContext({})]) {
@@ -122,17 +134,27 @@ try {
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (bytes) => { output += bytes })
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output + JSON.stringify(captures.derpl.at(-1)))
-  for (const name of ['http', 'validation', 'prompt']) assert.ok(output.includes('PASS effect_ai_google_tools_' + name), output)
-  assert.equal(captures.effect.length, 6)
+  for (const name of ['http', 'validation', 'interrupted', 'prompt']) assert.ok(output.includes('PASS effect_ai_google_tools_' + name), output)
+  assert.equal(captures.effect.length, 12)
   assert.deepEqual(captures.derpl, captures.effect)
   const actual = output.split('\n').filter((s) => s.startsWith('{"google"')).map((line) => {
     const row = JSON.parse(line)
     const decoded = row.parts.map((part) => Schema.decodeUnknownSync(Response.Part())(part))
-    if (row.google === 'hosted') assert.deepEqual(row.replay.contents[1].parts, [...code, { text: 'done' }])
-    return [row.google, row.buffered, checkPairs(decoded)]
+    assert.deepEqual(row.replay.contents[1].parts, replies[row.google])
+    if (row.google !== 'legacy') assert.deepEqual(row.folded.contents.at(-1).parts, replies[row.google].filter((part) => !part.text))
+    return [row.google, row.buffered, checkPairs(decoded, row.google)]
   })
   assert.deepEqual(actual, expected)
-  console.log('PASS 6 HTTP exchanges per SDK, Google 0.16 native tools, 4.2.1 part codec, correlated replay and orphan rejection')
+  const partial = output.split('\n').filter((s) => s.startsWith('{"interrupted"')).map((line) => JSON.parse(line))
+  assert.equal(partial.length, 1)
+  const [{ interrupted, restored }] = partial
+  const calls = interrupted.map(Schema.decodeUnknownSync(Response.Part()))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].type, 'tool-call')
+  assert.equal(calls[0].name, 'GoogleCodeExecution')
+  assert.equal(calls[0].providerExecuted, true)
+  assert.deepEqual(restored, Schema.encodeSync(Prompt.Prompt)(Prompt.fromResponseParts(calls)))
+  console.log('PASS 12 HTTP exchanges per SDK, Google 0.16 native tools, 4.2.1 part codec, completed and interrupted call recovery, latest-call replay and orphan rejection')
 } finally {
   server.closeAllConnections()
   server.close()

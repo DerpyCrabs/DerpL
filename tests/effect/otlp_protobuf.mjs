@@ -43,6 +43,10 @@ try {
   for(const signal of ['traces','logs','metrics']) {
     const data = pending.get(signal)
     const actual = binary.get(signal)
+    const group = Object.values(data)[0][0]
+    const scope = (group.scopeSpans ?? group.scopeLogs ?? group.scopeMetrics)[0]
+    assert.equal(group.schemaUrl, signal === 'traces' ? 'https://example.test/resource' : undefined)
+    assert.equal(scope.schemaUrl, signal === 'traces' ? 'https://example.test/scope' : undefined)
     const resource = Object.values(data)[0][0].resource
     const bytes = resource.attributes.find(entry=>entry.key==='payload').value
     bytes.bytesValue = Uint8Array.from(Buffer.from(bytes.bytesValue,'base64'))

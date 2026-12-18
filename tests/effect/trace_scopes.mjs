@@ -22,6 +22,16 @@ const program = Effect.gen(function* () {
       assert.equal(child.parent.value,outer)
       yield* Effect.useSpan('skip',span=>Effect.sync(()=>assert.equal(span.sampled,false))).pipe(
         Effect.withTracerEnabled(false))
+      const skipped = yield* Effect.exit(Effect.gen(function* () {
+        const noop = yield* Effect.currentSpan
+        assert.equal(noop.spanId, 'noop')
+        assert.equal(noop.parent.value, child)
+        yield* Effect.annotateCurrentSpan('x', 4)
+        assert.equal(noop.attributes.size, 0)
+        yield* Effect.fail(8)
+      }).pipe(Effect.withSpan('inert'), Effect.withTracerEnabled(false)))
+      assert.ok(Exit.isFailure(skipped))
+      assert.equal(yield* Effect.currentSpan, child)
       yield* Effect.fail(7)
     }).pipe(Effect.withSpan('child',{attributes:{x:4},links:[{span:sibling,attributes:{}}]}))
   }).pipe(Effect.withParentSpan(outer),Effect.withTracerTiming(false),

@@ -58,7 +58,7 @@ await compare('BUFFER', 'n,_,5,1,1,2,345,_,34,-,12,_,+,45', function* (record) {
     const limited = yield* make(2)
     yield* record(Queue.offerAll(limited, [1, 2, 3, 4]))
     yield* record(Queue.offer(limited, 5))
-    yield* record(Queue.clear(limited))
+    yield* record(Queue.takeAll(limited))
   }
 })
 
@@ -212,9 +212,34 @@ await compare('ELIGIBLE', '+,1,_,23', function* (record) {
   yield* record(Fiber.join(pair))
 })
 
-const result = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/async_queue.derp', '--sanitize'], {
+await compare('SEALED', '1,+,+,-,234,F7,F7,1,+,+,-,34,F7,F7', function* (record) {
+  for (const capacity of [0, 1]) {
+    const q = yield* Queue.bounded(capacity)
+    const writer = yield* blocked(q, 'offers', Queue.offerAll(q, [1, 2, 3, 4]))
+    yield* record(Queue.take(q))
+    yield* record(Queue.fail(q, 7))
+    const done = yield* blocked(q, 'awaiters', Queue.await(q))
+    yield* record(Queue.shutdown(q))
+    yield* record(Queue.shutdown(q))
+    assert.equal(Queue.sizeUnsafe(q), 0)
+    yield* record(Fiber.join(writer))
+    yield* record(Fiber.join(done))
+    yield* record(Queue.clear(q))
+  }
+})
+
+const result = execFileSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri')
+  ? ['miri', '--test', 'tests/pass/async_queue.derp'] : ['test', 'tests/pass/async_queue.derp', '--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, ...traces }
 })
-assert.match(result, /^PASS effect_queue$/m)
+for (const name of [
+  'effect_queue', 'queue_reuse', 'queue_batch_storage', 'queue_batch_pressure', 'queue_partial_batches',
+  'queue_registration', 'queue_producer_take', 'queue_producer_reentry', 'queue_cancel_producers',
+  'queue_cancel_reader', 'queue_cancel_buffered', 'queue_cancel_rendezvous', 'queue_await_terminal',
+  'queue_interrupt_drain', 'queue_shutdown_results', 'queue_clear_defect', 'queue_end_take',
+  'queue_stream_end', 'queue_fail_drain', 'queue_zero_drain'
+]) {
+  assert.match(result, new RegExp('^PASS ' + name + '$', 'm'))
+}
 console.log('Queue comparisons', Object.keys(traces).length)

@@ -19,10 +19,15 @@ assert.equal(decoded.extra.n, 17)
 assert.equal(decoded.token, 7)
 assert.equal(decoded.payload.flag, true)
 const data = [{ db_n: 2, n: 4, db_x: { db_y: true }, db_a: [{ db_k: 1 }, null], db_b: [1, { db_k: 2 }] }]
+const special = { db_a: 1, db_2: 2, 2: 20, constructor: false, db_10: 10,
+  db_x: { constructor: null, db_y: 3 }, db_child: { db_z: 4 }, db___proto__: 5 }
 const trace = [decoded.payload.items[0].n + decoded.payload.items[1].n,
   ...[deep.array(data), shallow.array(data), deep.value([1, { db_n: 6 }]),
-    deep.array([[{ db_n: 6 }]])].map(value => JSON.stringify(value))].join('|')
-const mode = process.argv.includes('--miri') ? ['miri', '--test', 'libs/sql'] : ['test', 'libs/sql', '--sanitize']
+    deep.array([[{ db_n: 6 }]]), shallow.object(special),
+    deep.value({ constructor: null, db_x: 1 }),
+    deep.value([{ constructor: 1, db_a: 2 }, { db_b: 3 }]),
+    deep.array([{ db_11: 1, db_00: 2, db_0: 3, db_4294967295: 4, db_4294967294: 5 }])].map(value => JSON.stringify(value))].join('|')
+const mode = process.argv.includes('--miri') ? ['miri','--test','libs/sql/tests/statements.derp','-I','libs/sql','-I','libs/postgres','-I','libs/sqlite','-lpq','-lsqlite3'] : ['test', 'libs/sql', '--sanitize']
 const output = execFileSync(process.env.DERP || 'bin/derp', [...mode, '--filter', 'statement_json'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_SQL_JSON: trace }

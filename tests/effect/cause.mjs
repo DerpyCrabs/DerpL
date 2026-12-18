@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -89,7 +90,7 @@ for (const reasons of [[i, f, g], [f, d, i], [d, i], [i], [], [f, g]]) {
   recovery.push(trace(exit.cause))
 }
 console.log('Mixed causes', recovery.join(''))
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/cause.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/cause.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_EFFECT_CAUSE: actual, DERP_MIXED_RECOVERY: recovery.join('') },
   encoding: 'utf8'

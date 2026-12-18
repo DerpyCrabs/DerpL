@@ -1,5 +1,6 @@
 // The SQLite driver exposes native value arrays, including duplicate labels.
 // Effect selects the driver operation and closes a reserved stream on take.
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
@@ -84,7 +85,7 @@ try {
 } finally {
   db.close()
 }
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'libs/sql', '--sanitize', '--filter', 'statement_cursor'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', testArgs('libs/sql', '--filter', 'statement_cursor'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_CURSOR: trace }
 })

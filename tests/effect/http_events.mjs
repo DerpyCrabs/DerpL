@@ -13,7 +13,8 @@ const api=HttpApi.make('Test').add(HttpApiGroup.make('api').add(endpoint))
 const frames=[
   'event: reading\ndata: 1 watts\n\nid: a\nevent: reading\ndata: 2 watts\n\nid: \nevent: reading\ndata: 3 watts\n\nretry: 25\n\n',
   'event: idle\n\nid: a\nretry: 15\nid: b\nretry: -8\nevent: reading\ndata: 5 watts\n\n',
-  'event: reading\ndata: x watts\n\n'
+  'event: reading\ndata: x watts\n\n',
+  'id: 0\nevent: reading\ndata: 7 watts\n\nid: 1\nevent: reading\ndata: 8 watts\n\n'
 ]
 const traces=await E.runPromise(E.scoped(E.gen(function*(){
   const client=yield* HttpApiClient.make(api,{baseUrl:'http://localhost'})
@@ -32,7 +33,13 @@ const traces=await E.runPromise(E.scoped(E.gen(function*(){
       result.push(trace+'retry '+Duration.toMillis(error.duration)+'/'+(error.lastEventId??'-'))
     }
   }
-  return result
+  const stream=yield* client.api.meter({params:{id:4}})
+  let sequence=''
+  yield* Stream.runForEach(stream,item=>E.sync(()=>{
+    assert.equal(item.event,'reading')
+    sequence+=Number(item.data.split(' ')[0])+'/'+item.id+' '
+  }))
+  return [sequence+'end', ...result]
 })).pipe(E.provide(FetchHttpClient.layer),E.provideService(FetchHttpClient.Fetch,async url=>
   new Response(frames[Number(url.toString().at(-1))-1],{headers:{'Content-Type':'text/event-stream'}}))))
 const args=process.argv.includes('--miri')?['miri','--test','libs/http_api']:['test','libs/http_api','--sanitize']

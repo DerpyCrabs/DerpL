@@ -10,6 +10,8 @@ const Factor = Context.Service('Factor')
 const lowLevel = await E.runPromise(E.gen(function* () {
   const values = []
   const read = Q.of()
+  assert(Q.isRequest(read({id: 1})) && !Q.isRequest({id: 1}))
+  assert(Q.isRequest(Q.tagged('Read')({id: 1})))
   const gate = yield* Deferred.make()
   const resolver = R.makeWith({
     batchKey: () => 0, delay: E.never, collectWhile: entries => entries.size < 2,
@@ -37,6 +39,19 @@ const lowLevel = await E.runPromise(E.gen(function* () {
   return values
 }).pipe(E.timeout('5 seconds')))
 assert.deepEqual(lowLevel,[8,9])
+await E.runPromise(E.gen(function* () {
+  const request = Q.of()
+  const resolver = R.make(entries => E.gen(function* () {
+    yield* Q.completeEffect(entries[0],E.succeed(entries[0].request.id))
+    yield* Q.completeEffect(entries[1],E.failCause(Cause.combine(Cause.fail(17),Cause.die(9))))
+  })).pipe(R.setDelayEffect(E.never),R.batchN(3))
+  const results = yield* E.forEach([1,2,3],id=>E.exit(E.request(request({id}),resolver)),{concurrency:'unbounded'})
+  assert.deepEqual(results[0],Exit.succeed(1))
+  for (const result of results.slice(1)) {
+    assert(result.cause.reasons.every(Cause.isDieReason))
+    assert.deepEqual(result.cause.reasons.map(r=>r.defect),[17,9])
+  }
+}).pipe(E.timeout(5000)))
 const trace = await E.runPromise(E.gen(function* () {
   const request = Q.tagged('Read')
   const resolver = R.make(entries => E.gen(function* () {
@@ -99,7 +114,7 @@ const calls = await E.runPromise(E.gen(function* () {
 }).pipe(E.timeout('5 seconds')))
 assert.equal(calls,5)
 console.log('Request contexts, typed failures, compound cause, protected joins and cache', trace, calls)
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/typed_request.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri') ? ['miri','--test','tests/pass/typed_request.derp'] : ['test', 'tests/pass/typed_request.derp', '--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_REQUEST_CONTEXT: trace.join('/') }
 })
@@ -107,6 +122,6 @@ if (result.error) throw result.error
 process.stdout.write(result.stdout)
 process.stderr.write(result.stderr)
 assert.equal(result.status, 0)
-for (const name of ['typed_request_routing','typed_request_cache','typed_request_cutoff','typed_request_reactor']) {
+for (const name of ['typed_request_failure_boundary','typed_request_contract','typed_request_routing','typed_request_cache','typed_request_cutoff','typed_request_reactor']) {
   assert.match(result.stdout + result.stderr, new RegExp('^PASS ' + name + '$', 'm'))
 }

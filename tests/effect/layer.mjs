@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
@@ -50,7 +51,7 @@ await Effect.runPromise(Effect.gen(function* () {
 }))
 assert.deepEqual(created, [1, 2, 3, 2, 8])
 assert.equal(trace.join(''), '+3+6+7!4-5-2-1')
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/layer.derp', '--sanitize'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/layer.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_EFFECT_LAYER: trace.join('') }, encoding: 'utf8'
 })

@@ -150,7 +150,8 @@ try {
       } else if (prompt === 'partial') {
         const parts = Array.from(await run(program))
         assert.deepEqual(parts.filter((p) => p.type === 'text-delta').map((p) => p.delta), ['visible'])
-        expected.push({ streamError: parts.find((p) => p.type === 'error').error.code })
+        assert.deepEqual(parts.map(p => p.type), ['text-start', 'text-delta', 'error', 'finish'])
+        expected.push({ streamError: parts[2].error, reason: parts[3].reason })
       } else {
         const error = await run(Effect.flip(program))
         if (prompt === 'network') assert.equal(error.reason.reason, 'TransportError')

@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -50,7 +51,7 @@ const actual = await Effect.runPromise(Effect.gen(function* () {
   return trace.join(' ')
 }).pipe(Effect.timeout(5000)))
 assert.equal(actual, '12 21 102 1112 2122 3132 4 3 17 3 17')
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_concurrent.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_concurrent.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_EFFECT_STREAM: actual },
   encoding: 'utf8'

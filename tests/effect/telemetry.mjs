@@ -9,7 +9,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const req = createRequire(resolve(process.argv[2] ?? 'node_modules', '../package.json'))
-const { Effect, Layer, Metric, Tracer, Duration, References } = await import(req.resolve('effect'))
+const { Cause, Effect, Exit, Layer, Metric, Tracer, Duration, References } = await import(req.resolve('effect'))
 const { FetchHttpClient } = await import(req.resolve('effect/http'))
 const { Otlp } = await import(req.resolve('effect/observability'))
 const parent = { traceId: '4bf92f3577b34da6a3ce929d0e0e4736', spanId: '00f067aa0ba902b7' }
@@ -40,7 +40,17 @@ try {
     const current = yield* Effect.currentSpan
     current.attribute('attempt', 3)
     current.event('stage', current.status.startTime + 1n, { step: 'open' })
-    yield* Effect.fail(new Error('unavailable')).pipe(Effect.withSpan('lookup', { kind: 'client', links: [{ span: Tracer.externalSpan(parent), attributes: {} }] }), Effect.ignore)
+    const errors = Cause.combine(Cause.fail(new Error('unavailable')), Cause.die(new Error('fallback')))
+    const failed = yield* Effect.exit(Effect.failCause(errors).pipe(Effect.withSpan('lookup', {
+      kind: 'client', links: [{ span: Tracer.externalSpan(parent), attributes: {} }]
+    })))
+    assert.ok(Exit.isFailure(failed) && failed.cause.reasons.length === 2)
+    yield* Effect.exit(Effect.gen(function* () {
+      const cancel = yield* Effect.currentSpan
+      const link = { span: Tracer.externalSpan(parent), attributes: { step: 'open' } }
+      cancel.addLinks([link, link])
+      yield* Effect.interrupt
+    }).pipe(Effect.withSpan('cancel')))
     beforeLog = Date.now()
     yield* Effect.logWarning('retry').pipe(Effect.annotateLogs({ target: 'chat', cached: false }))
     afterLog = Date.now()
@@ -73,7 +83,8 @@ try {
     Effect.withSpan('request', { kind: 'server', attributes: { route: '/chat', cached: false, attempt: 2, price: 2.5 } }),
     Effect.withParentSpan(Tracer.externalSpan(parent)), Effect.provide(layer))
   await Effect.runPromise(work)
-  const child = spawn(process.env.DERP || 'bin/derp', ['test', 'libs/opentelemetry', '--sanitize', '--filter', 'effect_otlp'], {
+  const cmd = process.argv.includes('--miri') ? ['miri', '--test'] : ['test', '--sanitize']
+  const child = spawn(process.env.DERP || 'bin/derp', [...cmd, 'libs/opentelemetry', '--filter', 'effect_otlp'], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
     env: { ...process.env, DERP_EFFECT_OTLP: origin + '/derpl' }
   })
@@ -93,8 +104,7 @@ try {
 }
 
 // IDs and timestamps vary by execution. Check their shape and relationships
-// before projecting SDK-independent fields. Effect emits UNSET on success,
-// DerpL carries an explicit OK. Both distinguish errors with status code 2.
+// before projecting SDK-independent fields.
 function normalize(sdk) {
   // ProtoJSON int64 may arrive as a JSON string or as a safe JSON number.
   const attrs = item => Object.fromEntries(item.attributes.map(({ key, value }) =>
@@ -117,8 +127,8 @@ function normalize(sdk) {
     return resource['scope' + kind][0][key]
   }
   const spans = group('traces', 'Spans', 'spans')
-  assert.equal(spans.length, 2)
-  const [lookup, request] = spans
+  assert.equal(spans.length, 3)
+  const [lookup, cancel, request] = spans
   for (const span of spans) {
     assert.equal(span.traceId, parent.traceId)
     assert.match(span.spanId, /^[0-9a-f]{16}$/)
@@ -129,8 +139,17 @@ function normalize(sdk) {
   assert.notEqual(request.spanId, lookup.spanId)
   assert.equal(request.parentSpanId, parent.spanId)
   assert.equal(lookup.parentSpanId, request.spanId)
-  assert.equal(request.status.code, sdk === 'effect' ? 0 : 1)
-  assert.equal(lookup.status.code, 2)
+  assert.equal(request.status.code, 0)
+  assert.equal(cancel.name, 'cancel')
+  assert.equal(cancel.parentSpanId, request.spanId)
+  assert.deepEqual(cancel.status, { code: 0 })
+  assert.deepEqual(attrs(cancel), { 'effect.fiber.interrupted': { boolValue: true } })
+  assert.deepEqual(cancel.events, [])
+  assert.deepEqual(cancel.links.map(l => [l.traceId, l.spanId, attrs(l)]),
+    Array(2).fill([parent.traceId, parent.spanId, { step: { stringValue: 'open' } }]))
+  assert.deepEqual(lookup.status, { code: 2, message: 'unavailable' })
+  assert.deepEqual(lookup.events.map(event => attrs(event)['exception.message'].stringValue),
+    ['unavailable', 'fallback'])
   const logs = group('logs', 'Logs', 'logRecords')
   assert.equal(logs.length, 3)
   const [log] = logs

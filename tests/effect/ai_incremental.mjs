@@ -12,6 +12,11 @@ const args = process.argv.slice(2)
 const dir = args.find((s) => s !== '--miri') ?? 'target/effect-reference/node_modules'
 const req = createRequire(resolve(dir, '../package.json'))
 const load = (name) => import(req.resolve(name))
+import { identityTrace, providerTrace } from './ai_tracker.mjs'
+const core = await load('effect')
+const ai = await load('effect/ai')
+const identities = await identityTrace(core,ai)
+const providerHooks = await providerTrace(core,ai)
 const { Effect, Layer, Redacted, Stream, Schema } = await load('effect')
 const { Chat, Tool, Toolkit, ResponseIdTracker } = await load('effect/ai')
 const { FetchHttpClient } = await load('effect/http')
@@ -33,11 +38,83 @@ const previous = {
   'tool-answer': 'tool', repeat: 'tool-answer', auth: 'tool-answer',
   pre: 'clear', latest: 'pre', post: 'latest', cancel: 'foreign',
 }
+const eventRequests = { effect: [], derpl: [] }
+const scenarios = ['begin', 'before', 'after', 'failure', 'absent', 'cancelled', 'malformed', 'continue']
+function streamEvents(sdk, input, id, res) {
+  const suffix = input.map(text)
+  const prompt = suffix.at(-1)
+  eventRequests[sdk].push([prompt, id, suffix])
+  if (prompt === 'expired') {
+    assert.equal(id, 'resp_remote')
+    res.writeHead(400, { 'content-type': 'application/json' })
+    return res.end(JSON.stringify({ error: { code: 'previous_response_not_found', type: 'invalid_request_error',
+      param: 'previous_response_id', message: 'Unknown response' } }))
+  }
+  const response = { id: 'resp_' + prompt, model, created_at: 1700000000, output: [] }
+  const item = { type: 'message', id: 'msg_' + prompt, status: 'completed', role: 'assistant', content: [] }
+  const error = { code: 'invalid_request_error', message: 'in-band', param: null, extra: 'discard' }
+  const usage = { input_tokens: 7, output_tokens: 4, total_tokens: 11,
+    input_tokens_details: { cached_tokens: 2 }, output_tokens_details: { reasoning_tokens: 1 } }
+  const events = [{ type: 'response.created', response }]
+  if (prompt === 'remote') {
+    const call = { type: 'mcp_call', id: 'call', name: 'read', arguments: '{}', server_label: 'docs', output: 'yes' }
+    events.push({ type: 'response.output_item.added', output_index: 0, item: call },
+      { type: 'response.output_item.done', output_index: 0, item: call },
+      { type: 'response.completed', response: { ...response, output: [call] } })
+  } else {
+    if (!['before', 'absent', 'malformed'].includes(prompt)) {
+      events.push({ type: 'response.output_item.added', output_index: 0, item },
+        { type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'ok' })
+    }
+    if (['before', 'after'].includes(prompt)) events.push({ type: 'error', ...error })
+    if (['failure', 'absent', 'cancelled'].includes(prompt)) {
+      events.push({ type: 'response.failed', response: { ...response, usage, service_tier: 'priority',
+        error: prompt === 'absent' ? null : error } })
+    }
+    if (prompt === 'malformed') events.push({ type: 'error', code: null, message: 'missing param' })
+    if (prompt === 'continue') events.push({ type: 'error', status: 400, error, extra: true })
+    if (['begin', 'continue'].includes(prompt)) events.push({ type: 'response.output_item.done', output_index: 0, item },
+      { type: 'response.completed', response: { ...response, usage } })
+  }
+  res.writeHead(200, { 'content-type': 'text/event-stream' })
+  res.end(events.map((e, sequence_number) => 'data: ' + JSON.stringify({ ...e, sequence_number }) + '\n\n').join('') +
+    (prompt === 'after' ? 'data: [DONE]\n\n' : ''))
+}
+
+function project({ type, id, delta, error, reason, usage, response, metadata }) {
+  return { type, id, delta, error, reason, usage, status: response?.status, tier: metadata?.openai?.serviceTier }
+}
+async function errorParts(run) {
+  const chat = await run(Chat.empty)
+  const expected = []
+  for (const prompt of scenarios) {
+    const events = []
+    const result = await run(Stream.runForEach(chat.streamText({ prompt }), part => {
+      events.push(project(part))
+      return prompt === 'cancelled' && part.type === 'error' ? Effect.fail('cancelled') : Effect.void
+    }).pipe(Effect.result))
+    const failure = result._tag === 'Failure' ? result.failure.reason?._tag ?? result.failure : undefined
+    assert.equal(failure, prompt === 'malformed' ? 'InvalidResponseError' : prompt === 'cancelled' ? prompt : undefined)
+    expected.push({ prompt, events, failure })
+  }
+  const history = (await run(chat.export)).content.map(m => [m.role, text(m)])
+  const remote = await run(Chat.empty)
+  const toolkit = Toolkit.make(OpenAiTool.Mcp({ server_label: 'docs', server_url: 'https://docs.invalid/mcp' }))
+  const ask = prompt => remote.streamText({ prompt, toolkit, disableToolCallResolution: true }).pipe(Stream.runDrain)
+  await run(ask('remote'))
+  const rejection = await run(Effect.flip(ask('expired')))
+  assert.equal(rejection.method, 'prepareMessages')
+  assert.equal(rejection.reason._tag, 'InvalidRequestError')
+  assert.match(rejection.reason.description, /OpenAiMcp/)
+  return { expected, history }
+}
+
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const { model: requested, input, previous_response_id: id, store, stream } = JSON.parse(Buffer.concat(chunks))
   const [, sdk, path] = req.url.split('/')
+  if (path === 'events') return streamEvents(sdk, input, id, res)
   assert.equal(path, 'responses')
   assert.equal(requested, model)
   assert.equal(store, true)
@@ -167,19 +244,34 @@ try {
   await assert.rejects(() => generate('repeat'), (error) => error.reason._tag === 'InvalidRequestError')
   await assert.rejects(() => generate('auth'), (error) => error.reason._tag === 'AuthenticationError')
 
+  const eventsClient = OpenAiClient.layer({ apiUrl: origin + '/effect/events', apiKey: Redacted.make('fixture') })
+    .pipe(Layer.provide(FetchHttpClient.layer))
+  const eventsLayer = OpenAiLanguageModel.layer({ model, config: { store: true } }).pipe(Layer.provide(eventsClient))
+  const { expected, history } = await errorParts(effect => Effect.runPromise(effect.pipe(Effect.provide(eventsLayer),
+    Effect.provideService(ResponseIdTracker.ResponseIdTracker, tracker))))
+  assert.equal(eventRequests.effect.length, scenarios.length + 2)
   const miri = args.includes('--miri')
   const target = miri ? 'target/ai-incremental-miri' : 'target/ai-incremental-asan'
   const child = spawn(process.env.DERP || 'bin/derp', miri
     ? ['miri', '--test', 'libs/ai/derp.toml', '--filter', 'effect_ai_incremental']
     : ['test', 'libs/ai', '--filter', 'effect_ai_incremental', '--sanitize', '--target-dir', target], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
-    env: { ...process.env, DERP_AI_INCREMENTAL: origin + '/derpl/responses', DERP_TARGET_DIR: target },
+    env: { ...process.env, DERP_AI_EVENTS: origin + '/derpl/events/responses', DERP_AI_INCREMENTAL: origin + '/derpl/responses', DERP_TARGET_DIR: target },
   })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (bytes) => { output += bytes })
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output)
-  for (const test of ['http', 'replay']) assert.ok(output.includes('PASS effect_ai_incremental_' + test), output)
+  for (const test of ['http', 'replay', 'identity', 'parts', 'errors']) assert.ok(output.includes('PASS effect_ai_incremental_' + test), output)
+  const report = JSON.parse(output.split('\n').find(line => line.startsWith('{"streams":')))
+  const actual = report.streams.map(row => ({ ...row, events: row.events.map(project) }))
+  assert.deepEqual(JSON.parse(JSON.stringify(actual)), JSON.parse(JSON.stringify(expected)))
+  assert.deepEqual(eventRequests.derpl, eventRequests.effect)
+  assert.deepEqual(report.history.content.map(m => [m.role, text(m)]), history)
+  console.log('PASS 10 requests per SDK, error parts, failed finish, history, cancellation, schema and MCP fallback')
+  const trace = output.split(/\r?\n/).filter((line) => /^(id-|tracker-|suffix-)/.test(line))
+  assert.deepEqual(trace, [...identities, ...providerHooks])
+  console.log('PASS prompt identity and custom provider traces', identities.length, providerHooks.length)
   assert.equal(captures.effect.length, 15)
   assert.deepEqual(captures.derpl.slice(0, 10), captures.effect.slice(0, 10))
   assert.deepEqual(captures.derpl.slice(10, 18).map((r) => r.prompt),

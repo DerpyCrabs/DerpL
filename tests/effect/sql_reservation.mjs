@@ -61,6 +61,7 @@ const main = Effect.gen(function* () {
   assert(!db.isTransaction)
   assert.deepEqual(controls.slice(-3), ['BEGIN IMMEDIATE','COMMIT','ROLLBACK'])
   const before = yield* read
+  controls.length = 0
   rejections = 2
   assert(Exit.isFailure(yield* Effect.exit(failed)))
   assert(db.isTransaction)
@@ -86,4 +87,7 @@ const output = execFileSync(process.env.DERP || 'bin/derp', [...args,'--filter',
   env: { ...process.env, DERP_SQL_RESERVE: trace }
 })
 assert.match(output,/^PASS sql_reservation$/m)
+assert.match(output,/^PASS sql_reservation_driver$/m)
+const attempted = output.split(/\r?\n/).filter(s=>s.startsWith("plain ")).map(s=>s.slice(6))
+assert.deepEqual(attempted,controls)
 process.stdout.write(output)

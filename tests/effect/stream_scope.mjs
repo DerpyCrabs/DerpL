@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -53,7 +54,7 @@ const traces = { lifetime: lifetime.join(''), provided: provided.join('') }
 console.log('Stream scopes, service overrides, taps and finalizer timing', traces)
 const env = { ...process.env }
 for (const [k, value] of Object.entries(traces)) env['DERP_SCOPE_' + k.toUpperCase()] = value
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_scope.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_scope.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env
 })
 if (native.error) throw native.error

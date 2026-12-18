@@ -58,6 +58,18 @@ register([{ type: 'file', data: 'AQID', mediaType: 'image/png', metadata: { goog
 register([{ ...call('s', 'OpenAiImageGeneration'), providerExecuted: true, params: {} },
   result('s', { name: 'OpenAiImageGeneration', providerExecuted: true, result: { result: 'AA==' } })])
 register([result('old', { isFailure: true, result: { type: 'execution-denied', reason: 'unsafe' } })])
+// Exercise the fold directly, before Response.AllParts has supplied defaults.
+const rawParts = [
+  { type: 'file', data: 'A\nB==', mediaType: 'audio/raw' },
+  call('file'),
+  result('file', { modelOutput: [
+    { type: 'text', text: 'answer', extra: 1 },
+    { type: 'file', mediaType: 'image/png', data: { _tag: 'Uint8Array', base64: 'AEJ=' } },
+    { type: 'file', mediaType: 'video/webm', data: { _tag: 'URL', href: 'HTTPS://Sample.Test:443' } }
+  ] })
+]
+foldCases.push({ wire: JSON.stringify(rawParts), approval: false,
+  expected: encodePrompt(Prompt.fromResponseParts(rawParts.map(decodePart))) })
 const incoming = {}
 const captures = { effect: [], derpl: [] }
 const specs = [
@@ -167,7 +179,7 @@ try {
   assert.deepEqual(folded, foldCases.map(({ expected }) => expected))
   assert.equal(captures.effect.length, 6)
   assert.deepEqual(captures.derpl, captures.effect)
-  console.log('PASS 6 HTTP exchanges per SDK, 10 Effect response folds, OpenAI and Anthropic text parts, model metadata, interleaved streams and restored history')
+  console.log('PASS 6 HTTP exchanges per SDK, 11 Effect response folds, OpenAI and Anthropic text parts, model metadata, interleaved streams and restored history')
 } finally {
   server.closeAllConnections()
   server.close()

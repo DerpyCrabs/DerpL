@@ -126,7 +126,8 @@ const env = await withSqlite(() => Effect.gen(function* () {
   assert.equal(schedules[0], schedules[1])
   return { DERP_QUEUE_POLICY: schedules[0], DERP_EXIT_CAUSE: wires[0] }
 }))
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'libs/persistence', '--sanitize', '--filter', 'persistence_'], {
+const runner = process.argv.includes('--miri') ? ['miri','--test','libs/persistence'] : ['test','libs/persistence','--sanitize']
+const output = execFileSync(process.env.DERP || 'bin/derp', [...runner,'--filter','persistence_'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env: { ...process.env, ...env }
 })
 for (const name of ['persistence_exit', 'persistence_schedule', 'persistence_negative_cache']) assert.match(output, new RegExp('^PASS ' + name + '$', 'm'))

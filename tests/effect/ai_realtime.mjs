@@ -16,7 +16,7 @@ const load = (name) => import(req.resolve(name))
 const { WebSocket, WebSocketServer } = createRequire(resolve(wdir, '../package.json'))('ws')
 const { Duration, Effect, Redacted, Stream, Schedule } = await load('effect')
 const { Socket } = await load('effect/socket')
-const { TranscriptionModel } = await load('effect/ai')
+const { Model, TranscriptionModel } = await load('effect/ai')
 const { FetchHttpClient } = await load('effect/http')
 const { OpenAiClient, OpenAiTranscriptionModel } = await load('@effect/ai-openai')
 const captures = { derpl: [], effect: [], 'derpl-buffered': [], 'effect-buffered': [] }
@@ -106,21 +106,24 @@ try {
       apiUrl: 'https://' + origin + '/effect', apiKey: Redacted.make('fixture'),
       organizationId: Redacted.make('org'), projectId: Redacted.make('team'),
     })
-    const adapter = yield* OpenAiTranscriptionModel.makeRealtime({ model }).pipe(
+    const named = OpenAiTranscriptionModel.modelRealtime(model, { language: 'de', prompt: 'Names' })
+    const layer = OpenAiTranscriptionModel.layerRealtime({ model, config: { language: 'de', prompt: 'Names' } })
+    const provide = (effect, service) => effect.pipe(Effect.provide(service),
       Effect.provideService(OpenAiClient.OpenAiClient, client),
       Effect.provideService(Socket.WebSocketConstructor, (url, opts) =>
         new WebSocket(url, { headers: opts.headers, ca: cert })))
-    const run = (format, realtime) => TranscriptionModel.transcribeLive({
+    assert.deepEqual(yield* provide(Effect.all([Model.ProviderName, Model.ModelName]), named), ['openai', model])
+    const run = (format, realtime) => provide(TranscriptionModel.transcribeLive({
       audio: Stream.make(Uint8Array.of(0, 255, 1), Uint8Array.of(129, 2, 3)),
       format, language: 'en',
-    }).pipe(Stream.runCollect, Effect.provideService(TranscriptionModel.TranscriptionModel, adapter),
-      OpenAiTranscriptionModel.withConfigOverride({ prompt: 'Names', realtime }))
+    }).pipe(Stream.runCollect), format.encoding === 'alaw' ? layer : named).pipe(
+      OpenAiTranscriptionModel.withConfigOverride({ realtime }))
     const invalid = yield* Effect.flip(run({ sampleRate: 16000, encoding: 'pcm16', channels: 1 }, {}))
     assert.equal(invalid.reason._tag, 'InvalidUserInputError')
     for (let i = 0; i < 5; i++) {
       const encoding = i === 1 ? 'mulaw' : i === 2 ? 'alaw' : 'pcm16'
       const config = i === 0 ? { noise_reduction: { type: 'near_field' }, include: ['item.input_audio_transcription.logprobs'],
-        turn_detection: { type: 'server_vad', threshold: 0.5, prefix_padding_ms: 300, silence_duration_ms: 900 } }
+        turn_detection: { type: 'server_vad', threshold: 0.5, prefix_padding_ms: -300, silence_duration_ms: 4294967297 } }
         : i === 1 ? { noise_reduction: null, turn_detection: { type: 'semantic_vad', eagerness: 'high' } } : {}
       const call = run({ sampleRate: encoding === 'pcm16' ? 24000 : 8000, encoding, channels: 1 },
         { ...config, flushTimeout: i === 4 ? '150 millis' : '3 seconds' })
@@ -162,8 +165,8 @@ try {
     ? ['miri', '--test', 'libs/ai/derp.toml', '--filter', 'effect_ai_realtime']
     : ['test', 'libs/ai', '--filter', 'effect_ai_realtime', '--sanitize', '--target-dir', target], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
-    env: { ...process.env, SSL_CERT_FILE: certPath, DERP_EFFECT_AI_REALTIME: 'wss://' + origin + '/derpl/realtime?intent=transcription',
-      DERP_EFFECT_AI_BUFFERED: 'wss://' + origin + '/derpl-buffered/realtime?intent=transcription', DERP_TARGET_DIR: target },
+    env: { ...process.env, SSL_CERT_FILE: certPath, DERP_EFFECT_AI_REALTIME: 'https://' + origin + '/derpl',
+      DERP_EFFECT_AI_BUFFERED: 'https://' + origin + '/derpl-buffered', DERP_TARGET_DIR: target },
   })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (bytes) => { output += bytes })

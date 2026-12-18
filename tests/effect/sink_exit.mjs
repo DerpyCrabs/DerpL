@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -97,7 +98,7 @@ const [recovery, composition, summary, constructors] = await E.runPromise(E.gen(
   return [recovery, composition.join(','), summary.join(','), constructors]
 }).pipe(E.timeout(5000)))
 
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/sink_exit.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/sink_exit.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_SINK_RECOVERY: recovery, DERP_SINK_COMPOSITION: composition,
     DERP_SINK_SUMMARY: summary, DERP_SINK_CONSTRUCTORS: constructors },

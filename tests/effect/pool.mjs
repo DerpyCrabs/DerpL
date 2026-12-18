@@ -54,7 +54,7 @@ await E.runPromise(E.scoped(E.gen(function* () {
 trace.push(closed.length)
 assert.deepEqual(closed, [1, 2])
 console.log('Pool acquire, reserve, retire, retry and dispose', trace.join('/'))
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/resource_pool.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri') ? ['miri','--test','tests/pass/resource_pool.derp'] : ['test', 'tests/pass/resource_pool.derp', '--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_POOL_TRACE: trace.join('/') }
 })

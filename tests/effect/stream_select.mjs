@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -47,7 +48,7 @@ for (const size of [1, 2]) {
 }
 await collect(Stream.takeWhileEffect(input, x => x === 4 ? Effect.fail('stop') : Effect.succeed(true)))
 await collect(Stream.dropUntilEffect(input, x => Effect.succeed(x === 3)))
-const result = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_select.derp', '--sanitize'], {
+const result = execFileSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_select.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_SELECT: traces.join('') }
 })

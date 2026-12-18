@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url'
 
 const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/node_modules', '../package.json'))
 const { Effect, Exit, Cause, Deferred, Schema, Option } = await import(req.resolve('effect'))
-const { Activity, DurableDeferred, Workflow, WorkflowEngine } = await import(req.resolve('effect/workflow'))
+const { TestClock } = await import(req.resolve('effect/testing'))
+const { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } = await import(req.resolve('effect/workflow'))
 const types = { success: Schema.Int, error: Schema.Int }
 const flow = Workflow.make('race/v1', { payload: { key: Schema.String }, idempotencyKey: p => p.key, ...types })
 const left = DurableDeferred.make('left', types)
@@ -37,7 +38,7 @@ const scenario = Effect.gen(function* () {
   const start = yield* Deferred.make()
   let cancelled = 0
   let calls = 0
-  let resumed = 0
+  const winners = []
   const loser = Activity.make({ name: 'loser', ...types, execute: Effect.gen(function* () {
     calls++
     yield* Deferred.succeed(start, true)
@@ -58,7 +59,7 @@ const scenario = Effect.gen(function* () {
     if (key === 'cause') return yield* DurableDeferred.await(left)
     if (key === 'failed' || key === 'mixed') return yield* race
     const n = yield* race
-    resumed++
+    winners.push(n)
     yield* DurableDeferred.await(finish)
     return n
   }))
@@ -82,11 +83,19 @@ const scenario = Effect.gen(function* () {
     const id = yield* submit('deferred')
     yield* wait(id, 'Suspended', () => true)
     yield* succeed(right, 'deferred', 17)
-    yield* wait(id, 'Suspended', () => resumed === 1)
+    // Let publication of raceAll/pick replay the continuation before
+    // delivering the loser, so its independent wake cannot be coalesced.
+    yield* wait(id, 'Suspended', () => winners.length === 2)
+    assert.deepEqual(winners, [17, 17])
     yield* succeed(left, 'deferred', 99)
+    yield* wait(id, 'Suspended', () => winners.length === 3)
+    assert.deepEqual(winners, [17, 17, 17])
+    yield* succeed(left, 'deferred', 100)
+    assert.equal((yield* flow.poll(id)).value._tag, 'Suspended')
     yield* succeed(finish, 'deferred', 1)
     const result = yield* flow.execute({ key: 'deferred' })
     assert.equal(result, 17)
+    assert.deepEqual(winners, [17, 17, 17, 17])
     const active = yield* submit('activity')
     yield* wait(active, 'Suspended', () => cancelled === 1)
     yield* succeed(finish, 'activity', 1)
@@ -94,12 +103,80 @@ const scenario = Effect.gen(function* () {
     assert.deepEqual([done, calls, cancelled], [42, 2, 1])
     return {
       DERP_RACE_TOKEN: token,
-      DERP_RACE_TRACE: [...failure.cause.reasons.map(r => r.error), ...reasons, mixed.cause.reasons[0].error, result, done, calls, cancelled].join(',')
+      DERP_RACE_TRACE: [...failure.cause.reasons.map(r => r.error), ...reasons, mixed.cause.reasons[0].error, ...winners, done, calls, cancelled].join(',')
     }
   }).pipe(Effect.provide(handler))
 })
 const env = await Effect.runPromise(scenario.pipe(Effect.provide(WorkflowEngine.layerMemory), Effect.timeout(5000)))
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'libs/workflow', '--sanitize', '--filter', 'workflow_race'], {
+// Early replay reads the first deferred and reschedules only the second clock.
+// The first alarm wins the race and the second releases its continuation.
+const timers = Effect.gen(function* () {
+  const instance = yield* WorkflowEngine.WorkflowEngine
+  const alarm = DurableClock.make({ name: 'alarm', duration: 20 })
+  const finish = DurableClock.make({ name: 'finish', duration: 35 })
+  let turns = 0
+  let calls = 0
+  let winner = 0
+  const pending = Activity.make({ name: 'park', ...types, execute: DurableDeferred.await(left) })
+  const delayed = Activity.make({ name: 'delay', ...types, execute: Effect.gen(function* () {
+    calls++
+    assert.equal(yield* Activity.CurrentAttempt, 1)
+    yield* DurableDeferred.await(alarm.deferred)
+    return 40
+  }) })
+  const reject = Activity.make({ name: 'reject', ...types, execute: Effect.fail(19) })
+  const repaired = flow.annotate(Workflow.SuspendOnFailure, true)
+  let fixed = false
+  const service = (owner) => owner.toLayer(Effect.fnUntraced(function* ({ key }, executionId) {
+    if (key !== 'timers') {
+      const job = fixed ? Activity.make({ name: 'reject', ...types, execute: Effect.succeed(17) }) : reject
+      return yield* Activity.raceAll('mixed', [pending, job])
+    }
+    if (++turns === 1) {
+      yield* instance.scheduleClock(owner, { executionId, clock: alarm })
+      yield* instance.scheduleClock(owner, { executionId, clock: finish })
+    }
+    if (turns === 2) yield* instance.scheduleClock(owner, { executionId, clock: finish })
+    winner = yield* Activity.raceAll('timed', [pending, delayed])
+    yield* DurableDeferred.await(finish.deferred)
+    return winner + 2
+  }))
+  const values = yield* Effect.gen(function* () {
+    const id = yield* flow.execute({ key: 'timers' }, { discard: true })
+    yield* wait(id, 'Suspended', () => turns === 1)
+    yield* TestClock.adjust(5)
+    yield* flow.resume(id)
+    yield* wait(id, 'Suspended', () => turns === 2)
+    yield* TestClock.adjust(14)
+    assert.equal(winner, 0)
+    yield* TestClock.adjust(1)
+    yield* wait(id, 'Suspended', () => winner === 40 && turns === 4)
+    yield* TestClock.adjust(14)
+    assert.equal((yield* flow.poll(id)).value._tag, 'Suspended')
+    yield* TestClock.adjust(1)
+    const result = yield* flow.execute({ key: 'timers' })
+    const failure = yield* Effect.exit(flow.execute({ key: 'mixed' }))
+    assert(Exit.isFailure(failure))
+    assert.deepEqual(failure.cause.reasons.map(r => r.error), [19])
+    return [turns, calls, winner, result, failure.cause.reasons[0].error]
+  }).pipe(Effect.provide(service(flow)))
+  const recovered = yield* Effect.gen(function* () {
+    const id = yield* repaired.execute({ key: 'repair' }, { discard: true })
+    const paused = yield* wait(id, 'Suspended', () => true)
+    assert.equal(paused.failed, undefined)
+    fixed = true
+    yield* repaired.resume(id)
+    return yield* repaired.execute({ key: 'repair' })
+  }).pipe(Effect.provide(service(repaired)))
+  return [...values, recovered]
+})
+const trace = await Effect.runPromise(timers.pipe(
+  Effect.provide(WorkflowEngine.layerMemory), Effect.provide(TestClock.layer()), Effect.timeout(5000)
+))
+assert.deepEqual(trace, [5, 3, 40, 42, 19, 17])
+env.DERP_PARKED_RACE = trace.join(',')
+const args = process.argv.includes('--miri') ? ['miri','--test','libs/workflow'] : ['test','libs/workflow','--sanitize']
+const output = execFileSync(process.env.DERP || 'bin/derp', [...args, '--filter', 'workflow_race'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env: { ...process.env, ...env }
 })
 assert.match(output, /^PASS workflow_race$/m)

@@ -19,7 +19,7 @@ const trace = await run(E.gen(function* () {
   const b = yield* waiter(sub)
   const c = yield* waiter(sub)
   assert.equal(sub.pollers.length, 3)
-  yield* Fiber.interrupt(b)
+  b.interruptUnsafe()
   assert.equal(sub.pollers.length, 2)
   assert(yield* P.publishAll(topic, [1, 2, 3]))
   assert.equal(yield* P.remaining(sub), 1)
@@ -60,11 +60,36 @@ const trace = await run(E.gen(function* () {
   const late = yield* P.subscribe(bus)
   assert.ok(yield* P.publish(bus, 7))
   assert.equal(yield* P.take(late), 7)
+  for (const local of [true, false]) {
+    const subject = yield* P.bounded(1)
+    const group = yield* Scope.make()
+    const subscription = yield* Scope.provide(group)(P.subscribe(subject))
+    const waiters = [yield* waiter(subscription), yield* waiter(subscription)]
+    assert.equal(subscription.pollers.length, 2)
+    if (local) yield* Scope.close(group, Exit.void)
+    assert(P.endUnsafe(subject, 7))
+    assert.equal(subscription.pollers.length, 0)
+    yield* P.shutdown(subject)
+    for (const fiber of waiters) {
+      if (local) assert(Exit.hasInterrupts(yield* Fiber.await(fiber)))
+      else assert.equal(yield* Fiber.join(fiber), 7)
+    }
+  }
+  const handoff = yield* P.bounded(1)
+  const cursor = yield* P.subscribe(handoff)
+  const writer = yield* E.forkChild(P.publishAll(handoff, [4, 5, 6]), { startImmediately: true })
+  assert.equal(handoff.strategy.publishers.length, 2)
+  writer.interruptUnsafe()
+  assert.equal(handoff.strategy.publishers.length, 0)
+  assert.equal(yield* P.take(cursor), 4)
+  assert.equal(yield* P.remaining(cursor), 0)
+  assert(Exit.hasInterrupts(yield* Fiber.await(writer)))
   return events.join('')
 }))
 assert.equal(trace, '192')
 console.log('Effect shared subscription, cancelled middle reader and overflow', trace)
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/pubsub_readers.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri')
+  ? ['miri', '--test', 'tests/pass/pubsub_readers.derp'] : ['test', 'tests/pass/pubsub_readers.derp', '--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_POLLER_TRACE: trace }
 })
@@ -72,6 +97,6 @@ if (native.error) throw native.error
 process.stdout.write(native.stdout)
 process.stderr.write(native.stderr)
 assert.equal(native.status, 0)
-for (const name of ['readers_fifo', 'readers_strategy', 'readers_shutdown', 'runtime_capacity']) {
+for (const name of ['readers_fifo', 'interrupted_writer', 'readers_strategy', 'readers_shutdown', 'runtime_capacity', 'detach_and_end']) {
   assert.match(native.stdout + native.stderr, new RegExp('^PASS pubsub_' + name + '$', 'm'))
 }

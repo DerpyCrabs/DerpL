@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -105,7 +106,7 @@ const adapter = await E.runPromise(E.scoped(E.gen(function* () {
 })))
 
 console.log('service context', context, 'scoped selection', selection, 'recovery', fallback, 'adapter', adapter)
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/layer_context.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/layer_context.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_SERVICE_ADAPTER: adapter.join(',') + ',', DERP_SERVICE_FALLBACK: fallback, DERP_SERVICE_CONTEXT: context.join(',') + ',', DERP_SERVICE_SELECTION: selection.join(',') + ',' }
 })

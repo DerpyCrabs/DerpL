@@ -8,6 +8,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const req = createRequire(resolve(process.argv[2] ?? 'node_modules','../package.json'))
+assert.equal(req('effect/package.json').version, '4.2.1')
 const { Cause, Context, Effect, Exit, Layer, Option, Schedule, Schema, Scope } = await import(req.resolve('effect'))
 const { Activity, Workflow, WorkflowEngine } = await import(req.resolve('effect/workflow'))
 
@@ -18,10 +19,11 @@ const flow = Workflow.make('registry-' + randomUUID(), {
   success: Schema.String, error: Schema.Int
 }).annotate(worker,9)
 const flows = new Map([[flow._tag,flow]])
+const labelService = Context.Service('Label')
 const calls = [0,0,0]
 const jobs = [
   Activity.make({ name: 'label', success: Schema.String, error: Schema.Int,
-    execute: Effect.sync(() => { calls[0]++; return 'ready' }) }).annotate(kind,3),
+    execute: Effect.map(labelService,text=>{ calls[0]++; return text }) }).annotate(kind,3),
   Activity.make({ name: 'reject', success: Schema.Int, error: Schema.Boolean,
     execute: Effect.suspend(() => { calls[1]++; return Effect.fail(true) }) }),
   Activity.make({ name: 'retry', success: Schema.Int, error: Schema.Boolean,
@@ -56,17 +58,18 @@ const { trace,id } = await Effect.runPromise(Effect.gen(function* () {
   assert.equal(yield* Effect.flip(run(catalog.get('reject').executeEncoded)),true)
   yield* Scope.close(instance.scope,Exit.void)
   return { trace: exits.join('|'), id }
-}).pipe(Effect.provide(WorkflowEngine.layerMemory),Effect.timeout(5000)))
+}).pipe(Effect.provideService(labelService,"ready"),Effect.provide(WorkflowEngine.layerMemory),Effect.timeout(5000)))
 
 const review = Workflow.make('review', {
-  payload: { key: Schema.Int }, idempotencyKey: p => String(p.key),
+  payload: { key: Schema.Int, action: Schema.Int }, idempotencyKey: p => String(p.key),
   success: Schema.Int, error: Schema.String
 })
 const schema = Schema.toCodecJson(Workflow.Result({ success: Schema.Int, error: Schema.String }))
 const encode = value => JSON.stringify(Schema.encodeSync(schema)(value))
-const attempts = [0,0,0,0]
-const program = review.toLayer(({ key }) => Effect.suspend(() => {
-  if (++attempts[key] === 1 && key !== 2 || key === 1) {
+const attempts = [0,0,0,0,0]
+const program = review.toLayer(({ key, action }) => Effect.suspend(() => {
+  assert.equal(action, key)
+  if (++attempts[key] === 1 && key !== 2 || key === 1 || key === 4) {
     return Effect.flatMap(WorkflowEngine.WorkflowInstance,Workflow.suspend)
   }
   return key === 2 ? Effect.die('declined') : Effect.fail('declined')
@@ -81,15 +84,24 @@ const wait = Effect.fnUntraced(function* (id, tag) {
 const control = await Effect.runPromise(Effect.gen(function* () {
   const events = []
   const engine = yield* WorkflowEngine.WorkflowEngine
-  for (const key of [0,1,2,3]) {
-    const id = yield* review.execute({ key }, { discard:true })
+  for (const key of [0,1,2,3,4]) {
+    const id = yield* review.execute({ key, action: key }, { discard:true })
     if (key !== 2) {
       yield* wait(id,'Suspended')
+      assert.equal(yield* review.execute({ key, action: 2 }, { discard: true }), id)
+      assert.equal(Option.getOrThrow(yield* review.poll(id))._tag, 'Suspended')
+      assert.equal(attempts[key], 1)
       if (key === 0) yield* review.resume(id)
+      else if (key === 4) yield* review.interrupt(id)
       else yield* engine.interruptUnsafe(review,id)
     }
     const result = yield* wait(id,'Complete')
     assert(Exit.isFailure(result.exit))
+    const count = attempts[key]
+    const payload = review.payloadSchema.make({ key, action: 99 })
+    const joined = yield* Effect.exit(engine.execute(review, { executionId: id, payload }))
+    assert.deepEqual(joined, result.exit)
+    assert.equal(attempts[key], count)
     // The local fiber id is a process detail. The SQL journal has no
     // process-local owner after a hard interruption.
     if (key === 3) {
@@ -98,7 +110,7 @@ const control = await Effect.runPromise(Effect.gen(function* () {
       // SQL revokes the old lease without rerunning that handler.
       assert.deepEqual(result.exit,Exit.fail('declined'))
       assert.equal(attempts[key],2)
-    } else if (key === 1) {
+    } else if (key === 1 || key === 4) {
       assert(Cause.hasInterruptsOnly(result.exit.cause))
       events.push(encode(new Workflow.Complete({ exit: Exit.interrupt() })))
     } else events.push(encode(result))

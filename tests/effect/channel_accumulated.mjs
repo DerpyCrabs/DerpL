@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -27,7 +28,7 @@ for (const mode of ["done","source","transition","cut","cutHalt"]) {
 console.log("channel completion and buffered final output",trace)
 assert.equal(trace,"1136069/113606!/11?/1/11360/")
 const env = { ...process.env, DERP_ACCUMULATED:trace }
-const native = spawnSync(process.env.DERP || 'bin/derp',['test','tests/pass/channel_accumulated.derp','--sanitize'],{
+const native = spawnSync(process.env.DERP || 'bin/derp',testArgs('tests/pass/channel_accumulated.derp'),{
   cwd:fileURLToPath(new URL('../..',import.meta.url)),encoding:'utf8',env
 })
 if (native.error) throw native.error

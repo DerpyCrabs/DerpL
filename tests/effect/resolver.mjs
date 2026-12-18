@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
@@ -89,7 +90,7 @@ await Effect.runPromise(Effect.gen(function* () {
 }).pipe(Effect.timeout(3000)))
 assert.deepEqual(checked, [8,8,3,6,2])
 assert.deepEqual(sizes, [3,9,11])
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/request_resolver.derp', '--sanitize'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/request_resolver.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding:'utf8'
 })
 for (const name of ['grouped','executor_exit','eviction','single_flight','interrupted','admission'])

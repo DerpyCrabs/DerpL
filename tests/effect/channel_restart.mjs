@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -61,7 +62,7 @@ const outcome = await run(E.exit(E.timeout(C.runDrain(C.retry(blocked,S.spaced('
 assert(Exit.isFailure(outcome))
 compare('STOP',trace,'>0/_!')
 
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/channel_restart.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/channel_restart.derp'), {
   cwd: fileURLToPath(new URL('../..',import.meta.url)), env, encoding:'utf8'
 })
 if (result.error) throw result.error

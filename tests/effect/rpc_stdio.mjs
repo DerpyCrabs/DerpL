@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { openSync, closeSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -29,12 +32,15 @@ await E.runPromise(E.scoped(E.gen(function* () {
   stdout:()=>Sink.forEach(chunk=>E.sync(()=>sent.push(JSON.parse(typeof chunk==='string'?chunk:new TextDecoder().decode(chunk)))))
 })),E.timeout('3 seconds')))
 assert.deepEqual(messages,['Request','Request','Eof'])
-const run=(mode,bytes)=>{
-  const args=process.argv.includes('--miri')?['miri','--test','libs/http_api','--filter','rpc_stdio']:
+const args=process.argv.includes('--miri')?['miri','--test','-I','libs/http_api','-I','libs/http_client','-I','libs/http_server','libs/http_api/tests/rpc_transport.derp','--filter','rpc_stdio']:
     ['test','libs/http_api','--sanitize','--filter','rpc_stdio']
+const options=mode=>({
+  cwd:fileURLToPath(new URL('../..',import.meta.url)),encoding:'utf8',
+  env:{...process.env,DERP_RPC_STDIO:mode},timeout:120000
+})
+const run=(mode,bytes)=>{
   const output=execFileSync(process.env.DERP||'bin/derp',args,{
-    cwd:fileURLToPath(new URL('../..',import.meta.url)),input:bytes,encoding:'utf8',
-    env:{...process.env,DERP_RPC_STDIO:mode},timeout:120000})
+    ...options(mode),input:bytes})
   assert.match(output,/^PASS rpc_stdio$/m)
   return output.split('\n').filter(line=>/^[{[]/.test(line)).map(line=>JSON.parse(line))
 }
@@ -43,7 +49,57 @@ const successful=responses=>responses.filter(msg=>msg._tag==='Exit')
 assert.deepEqual(successful(reply),successful(sent))
 assert.equal(reply.filter(msg=>msg._tag==='Defect').length,1)
 assert.equal(sent.filter(msg=>msg._tag==='Defect').length,1)
-assert.deepEqual(run('interrupt',JSON.stringify({...request('3',99),tag:'Numbers'})+'\n'),[])
+for (const mode of ['empty','idle']) assert.deepEqual(run(mode,''),[])
+const answered = [{_tag:'Exit',requestId:'1',exit:{_tag:'Success',value:{n:4}}}]
+// Keep stdin open until the complete reply has actually left the process.
+const child = spawn(process.env.DERP||'bin/derp',args,options('one'))
+const closed = once(child,'close')
+let text = ''
+child.stderr.pipe(process.stderr)
+child.stdout.on('data',bytes=>{
+  text+=bytes
+  if (/^\{.*\}\r?\n/m.test(text) && !child.stdin.writableEnded) child.stdin.end()
+})
+child.stdin.write(input[0])
+assert.deepEqual(await closed,[0,null])
+assert.match(text,/^PASS rpc_stdio$/m)
+assert.deepEqual(text.split('\n').filter(line=>line.startsWith('{')).map(line=>JSON.parse(line)),answered)
+
+// Leave stdout unread until its actual nonblocking descriptor is saturated.
+const blocked = spawn(process.env.DERP||'bin/derp',args,options('blocked'))
+const ended = once(blocked,'close')
+blocked.stdout.pause()
+let drained = ''
+blocked.stdin.end('{"_tag":"Ping"}\n'.repeat(10))
+const [marker] = await Promise.race([once(blocked.stderr,'data'),ended.then(()=>['early shutdown'])])
+assert.match(marker.toString(),/stdout full/)
+await delay(60)
+assert.equal(blocked.exitCode,null)
+// Attach the consumer only after the backpressure check. A paused stream
+// with a data listener can still prefetch a buffer from the descriptor.
+blocked.stdout.on('data',bytes=>{ drained+=bytes })
+blocked.stdout.resume()
+assert.deepEqual(await ended,[0,null])
+assert.match(drained,/^PASS rpc_stdio$/m)
+assert.deepEqual(drained.trimStart().split('\n').filter(line=>line.startsWith('{')).map(JSON.parse),
+  Array.from({length:10},()=>({_tag:'Pong'})))
+
+const full = openSync('/dev/full','w')
+try {
+  const writeError = spawnSync(process.env.DERP||'bin/derp',args,{
+    ...options('empty'),input:'{"_tag":"Ping"}\n',stdio:['pipe',full,'pipe']
+  })
+  assert.ifError(writeError.error)
+  assert.equal(writeError.signal,null)
+  assert.notEqual(writeError.status,0)
+  assert.match(writeError.stderr,/serve/)
+} finally { closeSync(full) }
+assert.deepEqual(run('interrupt',input[0]+JSON.stringify({...request('3',99),tag:'Numbers'})+'\n'),answered)
+const invalid = {jsonrpc:'2.0',id:null,error:{code:-32600,message:'Invalid Request'}}
+const line = JSON.stringify({jsonrpc:'2.0',method:'Add',params:{x:2},id:1})
+assert.deepEqual(run('lines',' \t\n42\n{"id":5}\n[]\n'+line+'\n'),[
+  invalid,invalid,invalid,{jsonrpc:'2.0',id:1,result:{n:4}}
+])
 const batch=[{jsonrpc:'2.0',method:'Add',id:1,params:{x:2}},null,{jsonrpc:'2.0',id:2,method:'Add',params:{x:3}}]
 const payload=JSON.stringify(batch)+'\n'
 const errors=[]

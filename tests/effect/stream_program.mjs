@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -33,7 +34,7 @@ console.log('Stream.flattenEffect ordering and causes, Channel.mapEffect complet
 assert.deepEqual(reasons,[['Die',21],['Die',22]])
 assert.equal(pair,'12/21')
 assert.equal(channel,'135/9')
-const result = spawnSync(process.env.DERP || 'bin/derp',['test','tests/pass/stream_program.derp','--sanitize'],{
+const result = spawnSync(process.env.DERP || 'bin/derp',testArgs('tests/pass/stream_program.derp'),{
   cwd:fileURLToPath(new URL('../..',import.meta.url)), encoding:'utf8',
   env:{...process.env,DERP_PROGRAM_ORDER:pair,DERP_PROGRAM_CHANNEL:channel}
 })

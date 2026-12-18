@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -32,7 +33,7 @@ const traces = { debounce, fallback, enforce, groups, schedule, repeat }
 console.log('Stream timing and finite schedules', traces)
 const env = { ...process.env }
 for (const [k, values] of Object.entries(traces)) env['DERP_TIMED_' + k.toUpperCase()] = values.join('/')
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_time.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_time.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env
 })
 if (result.error) throw result.error

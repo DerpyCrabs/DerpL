@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -52,7 +53,7 @@ const traces = { refs: refs.join('') }
 console.log('Stream share acquisition, replay, last release, idle expiry and sticky failure', traces)
 const env = { ...process.env }
 for (const [k, value] of Object.entries(traces)) env['DERP_SHARE_' + k.toUpperCase()] = value
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_share.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_share.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env
 })
 if (native.error) throw native.error

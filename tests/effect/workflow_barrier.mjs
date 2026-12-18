@@ -13,6 +13,7 @@ const flow = Workflow.make('batch/v1', {
   payload: { key: Schema.String }, idempotencyKey: p => p.key,
   success: Schema.Int, error: Schema.Int
 })
+const width = process.argv.includes('--miri') ? 4 : 65
 const scenario = Effect.gen(function* () {
   const started = yield* Deferred.make()
   const release = yield* Deferred.make()
@@ -34,7 +35,29 @@ const scenario = Effect.gen(function* () {
     calls[2]++
     return yield* Effect.fail(9)
   }))
-  const service = flow.toLayer(Effect.fnUntraced(function* () {
+  const service = flow.toLayer(Effect.fnUntraced(function* ({ key }) {
+    if (key !== 'barrier') {
+      let entered = 0
+      let interrupted = 0
+      const gate = yield* Deferred.make()
+      const jobs = Array.from({ length: width }, (_, index) =>
+        op(String(index), Effect.gen(function* () {
+          if (++entered === width) yield* Deferred.succeed(gate, undefined)
+          if (key === 'race' && index !== width - 1) {
+            return yield* Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => { interrupted++ })))
+          }
+          yield* Deferred.await(gate)
+          return String(index)
+        })))
+      if (key === 'race') {
+        const winner = yield* Activity.raceAll('wide', jobs)
+        assert.equal(interrupted, width - 1)
+        return Number(winner)
+      }
+      const values = yield* Effect.all(jobs, { concurrency: 'unbounded' })
+      assert.deepEqual(values, jobs.map((_, i) => String(i)))
+      return Number(values.at(-1))
+    }
     turn = yield* WorkflowEngine.WorkflowInstance
     const values = yield* Effect.all([paused, slow, Effect.match(third, { onFailure: e => e, onSuccess: () => 0 })],
       { concurrency: 'unbounded' })
@@ -42,6 +65,7 @@ const scenario = Effect.gen(function* () {
     return Number(values[0] + values[1])
   }))
   return yield* Effect.gen(function* () {
+    for (const key of ['all', 'race']) assert.equal(yield* flow.execute({ key }), width - 1)
     const id = yield* flow.execute({ key: 'barrier' }, { discard: true })
     yield* Deferred.await(started)
     while (!calls[0] || !calls[2] || turn.activityState.count !== 1) yield* Effect.yieldNow
@@ -63,7 +87,7 @@ const trace = await Effect.runPromise(scenario.pipe(Effect.timeout(5000)))
 const args = process.argv.includes('--miri') ? ['miri','--test','libs/workflow'] : ['test','libs/workflow','--sanitize']
 const output = execFileSync(process.env.DERP || 'bin/derp', [...args,'--filter','activity_barrier'], {
   cwd: fileURLToPath(new URL('../..',import.meta.url)), encoding: 'utf8',
-  env: { ...process.env, DERP_ACTIVITY_BARRIER: trace }
+  env: { ...process.env, DERP_ACTIVITY_WIDTH: String(width), DERP_ACTIVITY_BARRIER: trace }
 })
 assert.match(output,/^PASS activity_barrier$/m)
 process.stdout.write(output)

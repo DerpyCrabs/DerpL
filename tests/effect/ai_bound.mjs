@@ -62,9 +62,13 @@ try {
     success: Schema.Int, failure: record, failureMode: 'return',
   }).annotate(Tool.Readonly, true).annotate(Tool.Destructive, true)
   const toolkit = Toolkit.merge(Toolkit.make(Tool.make('lookup')), Toolkit.make(lookup, runtime))
+  let waitForSecond
   const handlers = toolkit.of({
     lookup: ({ x }, context) => Effect.gen(function*() {
       assert.equal(context.toolCallId, 'one')
+      yield* context.preliminary({ x: 1 })
+      yield* context.preliminary({ x: 2 })
+      if (waitForSecond) yield* Effect.promise(() => waitForSecond)
       const { bias } = yield* service
       return { x: x + bias }
     }),
@@ -97,24 +101,32 @@ try {
   for (const call of calls) {
     const handle = Effect.gen(function*() {
       const handled = yield* bound.handle(call.name, { x: 3 }, call.id)
-      const [item] = Array.from(yield* Stream.runCollect(handled))
+      const items = Array.from(yield* Stream.runCollect(handled))
       const span = yield* Effect.currentSpan
       traces.push(Object.fromEntries([...span.attributes].filter(([key]) => key.startsWith('gen_ai.tool.'))))
-      direct.push(result(call, item))
+      for (const item of items) direct.push(result(call, item))
     }).pipe(Effect.withSpan('direct'))
     await run(call.name === 'runtime' ? handle.pipe(Effect.provideService(Toolkit.RecordToolArguments, true)) : handle)
   }
   assert.equal(traces[0]['gen_ai.tool.call.arguments'], undefined)
   assert.equal(traces[1]['gen_ai.tool.call.arguments'], '{"x":3}')
   const chat = await run(Chat.empty)
-  const stream = chat.streamText({ prompt: 'go', toolkit, maxSteps: 2 })
-  const parts = Array.from(await run(Stream.runCollect(stream)))
-  const events = parts.filter((p) => p.type === 'tool-result').map((p) => result(p, p))
+  const stream = chat.streamText({ prompt: 'go', toolkit, maxSteps: 2, concurrency: 2 })
+  let release
+  waitForSecond = new Promise(resolve => { release = resolve })
+  const observed = Stream.tap(stream, p => Effect.sync(() => {
+    if (p.type === 'tool-result' && p.id === 'two' && !p.preliminary) release()
+  }))
+  const parts = Array.from(await run(Stream.runCollect(observed).pipe(Effect.timeout('5 seconds'))))
+  const progress = parts.filter(p => p.type === 'tool-result' && p.preliminary)
+  assert.deepEqual(progress.map(p => [p.id, p.encodedResult]), [['one', { x: 1 }], ['one', { x: 2 }]])
+  const events = parts.filter((p) => p.type === 'tool-result' && !p.preliminary).map((p) => result(p, p))
   const saved = await run(Chat.fromJson(await run(chat.exportJson)))
   const history = JSON.parse(await run(saved.exportJson)).content.filter((m) => m.role === 'tool')
     .flatMap((m) => m.content.map((p) => result(p, { ...p, encodedResult: p.result })))
-  assert.deepEqual(events, direct)
-  assert.deepEqual(history, direct)
+  assert.deepEqual(direct.slice(0, 2), progress.map(p => result(p, p)))
+  assert.deepEqual(events, direct.slice(2).reverse())
+  assert.deepEqual(history, events)
   const miri = args.includes('--miri')
   const target = miri ? 'target/ai-bound-miri' : 'target/ai-bound-asan'
   const child = spawn(process.env.DERP || 'bin/derp', miri
@@ -131,7 +143,13 @@ try {
   const actual = output.split('\n').filter((s) => s.startsWith('{"tools"')).map((s) => JSON.parse(s))
   assert.deepEqual(actual, [{ tools, direct, events, history }])
   const records = output.split('\n').filter((s) => s.startsWith('{"traces"')).map((s) => JSON.parse(s))
-  const agentFields = events.map(({ name, id }) => ({ 'gen_ai.tool.name': name, 'gen_ai.tool.call.id': id }))
+  const agentFields = direct.slice(2).map(({ name, id }) => ({ 'gen_ai.tool.name': name, 'gen_ai.tool.call.id': id }))
+  // Span start order is independent of the forced completion order above.
+  for (const record of records) {
+    const workers = record.traces.splice(2)
+    workers.sort((a, b) => a['gen_ai.tool.call.id'].localeCompare(b['gen_ai.tool.call.id']))
+    record.traces.push(...workers)
+  }
   assert.deepEqual(records, [{ traces: [...traces, ...agentFields] }])
   assert.equal(captures.effect.length, 2)
   assert.deepEqual(captures.derpl, captures.effect)

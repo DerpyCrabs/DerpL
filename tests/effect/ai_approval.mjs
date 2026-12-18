@@ -76,6 +76,15 @@ try {
   assert.match(invalid.message, /must not be part/)
   const ids = await Effect.runPromise(IdGenerator.make({ alphabet: 'a', prefix: '', separator: '::', size: 130 }))
   assert.equal(await Effect.runPromise(ids.generateId()), '::' + 'a'.repeat(130))
+  const samples = []
+  for (const options of [
+    { alphabet: '', prefix: 'empty' }, { size: 0, prefix: 'zero' },
+    { alphabet: 'Z'.repeat(300), size: 5 }, { alphabet: '🪶', size: 1 },
+    { alphabet: '語', size: 4, separator: '::', prefix: '' },
+  ]) {
+    const service = await Effect.runPromise(IdGenerator.make(options))
+    samples.push((await Effect.runPromise(service.generateId())).toWellFormed())
+  }
   const expected = []
   for (const scenario of cases) {
     const approved = scenario === 'allow'
@@ -139,6 +148,8 @@ try {
   assert.match(output, /^PASS effect_ai_approval_http$/m)
   assert.match(output, /^PASS effect_ai_approval_dynamic$/m)
   for (const test of ['ids', 'parallel', 'manual', 'invalid']) assert.ok(output.includes('PASS effect_ai_approval_' + test), output)
+  assert.match(output, /^PASS effect_ai_approval_options$/m)
+  assert.ok(output.includes(samples.join('\n')), output)
   const actual = output.split('\n').filter((s) => s.startsWith('{"scenario"')).map((s) => JSON.parse(s))
   assert.deepEqual(actual, expected)
   assert.equal(captures.effect.length, 9)

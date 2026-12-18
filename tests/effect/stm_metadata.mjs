@@ -63,6 +63,61 @@ const floats = [NaN, 0, true].map((x, i) => {
   E.runSync(E.tx(T.set(item, [NaN, -0, true][i])))
   return version(item)
 })
+const bits = new DataView(new ArrayBuffer(8))
+bits.setBigUint64(0,0x7ff8000000000001n)
+const nan = T.makeUnsafe(bits.getFloat64(0))
+bits.setBigUint64(0,0x7ff8000000000003n)
+E.runSync(T.set(nan,bits.getFloat64(0)))
+bits.setFloat64(0,nan.value)
+assert.equal(bits.getBigUint64(0),0x7ff8000000000001n)
+
+const objects = E.runSync(E.gen(function* () {
+  const first = { count: 4 }
+  const other = { ...first }
+  const ref = yield* T.make(first)
+  const initial = yield* E.tx(E.gen(function* () {
+    const tx = yield* E.Transaction
+    assert.equal(ref.value,first)
+    assert.equal(tx.journal.size,0)
+    yield* T.set(ref,other)
+    assert.equal(ref.value,first)
+    assert.equal(yield* T.get(ref),other)
+    yield* T.update(ref,() => first)
+    assert(tx.journal.get(ref).written)
+    return ref.version
+  }))
+  const attempts = yield* E.tx(E.gen(function* () {
+    const tx = yield* E.Transaction
+    yield* T.get(ref)
+    E.runSync(T.update(ref,() => other))
+    return tx.attempt
+  }))
+  const previous = ref.version
+  assert.equal(yield* T.modify(ref,v => [v.count,first]),4)
+  assert.equal(ref.value,first)
+  return [initial,attempts,previous,ref.version]
+}))
+const pending = await E.runPromise(E.gen(function* () {
+  const a = yield* T.make(1)
+  const b = yield* T.make(2)
+  const child = yield* E.forkChild(E.tx(E.gen(function* () {
+    const tx = yield* E.Transaction
+    yield* T.get(a)
+    yield* T.get(b)
+    yield* T.get(a)
+    if (tx.attempt === 1) return yield* E.txRetry
+    assert.equal(tx.retryReason,'retry')
+    return tx.attempt
+  })),{ startImmediately: true })
+  assert.equal(a.pending.size,1)
+  assert.equal(b.pending.size,1)
+  const [[key,resume]] = a.pending
+  assert.equal(b.pending.get(key),resume)
+  resume()
+  assert(!b.pending.has(key))
+  yield* T.set(b,3)
+  return [yield* Fiber.join(child),a.pending.size,b.pending.size,a.version]
+}).pipe(E.timeout(3000)))
 const path = 'tests/pass/stm_metadata.derp'
 const proc = spawnSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri')
   ? ['miri', '--test', path] : ['test', path, '--sanitize'], {
@@ -71,8 +126,8 @@ const proc = spawnSync(process.env.DERP || 'bin/derp', process.argv.includes('--
 if (proc.error) throw proc.error
 assert.equal(proc.status, 0, proc.stdout + proc.stderr)
 const lines = proc.stdout.split('\n').filter(line => /^[0-9,]+$/.test(line))
-assert.deepEqual(lines, [conflict, retry, floats].map(t => t.join(',')))
-for (const name of ['journal_conflict', 'optimistic_abort', 'metadata_retry', 'metadata_numbers']) {
+assert.deepEqual(lines, [conflict, retry, floats, objects, pending].map(t => t.join(',')))
+for (const name of ['journal_conflict', 'optimistic_abort', 'metadata_retry', 'metadata_numbers', 'object_versions', 'pending_keys']) {
   assert.match(proc.stdout + proc.stderr, new RegExp('^PASS ' + name + '$', 'm'))
 }
 console.log('PASS transaction conflict, retry, timing, same-value writes and cancellation', ...lines)

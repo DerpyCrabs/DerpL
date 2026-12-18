@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -38,7 +39,7 @@ const traces = await E.runPromise(E.gen(function* () {
   return { DERP_CHUNKS: chunks, DERP_TAIL_BATCHES: tails, DERP_PREFIXES: snapshots.map(xs => xs.join('')).join('.') }
 }))
 console.log('Stream chunk comparisons', traces)
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_batches.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_batches.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), env: { ...process.env, ...traces }, encoding: 'utf8'
 })
 if (result.error) throw result.error

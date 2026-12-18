@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { exchangeRedis } from './redis.mjs'
 
 const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/node_modules', '../package.json'))
-const { Layer, Schema } = await import(req.resolve('effect'))
+const { Layer, Schema, Schedule, Exit, Cause } = await import(req.resolve('effect'))
 const { PersistedQueue, Redis } = await import(req.resolve('effect/persistence'))
 const prefix = 'jobs:'
 const storage = PersistedQueue.layerStoreRedis({ prefix, pollInterval: 5, lockRefreshInterval: 100, lockExpiration: 1000 })
@@ -17,6 +17,21 @@ await exchangeRedis('queue_redis', function* (Effect, redis, command, before) {
     const incoming = yield* make('incoming')
     const sent = yield* make('sent')
     if (before) {
+      const managed = yield* make('managed')
+      yield* managed.offer(21, { id: 'terminal' })
+      const control = yield* PersistedQueue.make({ name: 'control', schema: Schema.Int, maxAttempts: 2, retrySchedule: Schedule.spaced(10) })
+      yield* control.offer(21, { id: 'terminal' })
+      const attempts = []
+      const step = result => control.take((item, meta) => {
+        attempts.push(meta.attempts)
+        assert.equal(item, 21)
+        return result
+      }).pipe(Effect.timeout(5000))
+      const stopped = yield* Effect.exit(step(Effect.interrupt))
+      assert.ok(Exit.isFailure(stopped) && Cause.hasInterruptsOnly(stopped.cause))
+      assert.equal(yield* Effect.flip(step(Effect.fail(502))), 502)
+      assert.equal(yield* Effect.flip(step(Effect.fail(503))), 503)
+      assert.deepEqual(attempts, [1, 1, 2])
       const bad = yield* PersistedQueue.make({ name:'incoming', schema:Schema.Boolean })
       yield* bad.offer(true,{ id:'bad' })
       yield* incoming.offer(3,{ id })
@@ -28,6 +43,14 @@ await exchangeRedis('queue_redis', function* (Effect, redis, command, before) {
       const lease = yield* make('stale')
       yield* lease.offer(8,{ id:'task' })
     } else {
+      const terminal = JSON.parse(command('LINDEX','jobs:managed:failed','0'))
+      const control = JSON.parse(command('LINDEX','jobs:control:failed','0'))
+      for (const key of ['id', 'element', 'attempts']) assert.equal(terminal[key], control[key])
+      assert.match(control.lastFailure, /503/)
+      assert.equal(terminal.lastFailure, '503')
+      assert.equal(terminal.failedAt, 1010)
+      assert.equal(Number(command('ZSCORE','jobs:managed:ids','done')), 1010)
+      for (const key of ['owners','pending','attempts']) assert.equal(command('HLEN','jobs:managed:'+key), 0)
       const failures = command('LRANGE','jobs:incoming:failed','0','-1').map(row => JSON.parse(row))
       assert.deepEqual(failures,[
         { id:'bad', element:true, attempts:1, lastFailure:'Invalid payload', failedAt:1000 },

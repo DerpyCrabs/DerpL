@@ -71,6 +71,16 @@ try {
   assert.ok(Tool.isEmptyParamsRecord(tool.parametersSchema.ast.indexSignatures[0]))
   assert.deepEqual(Tool.getJsonSchemaFromSchema(tool.parametersSchema), { type: 'object', additionalProperties: false })
   for (const invalid of [{ extra: 1 }, null, [], false]) assert.throws(() => Schema.decodeUnknownSync(tool.parametersSchema)(invalid))
+  assert.throws(() => Schema.decodeUnknownSync(tool.parametersSchema)({ extra: 1 }, { onExcessProperty: 'ignore' }))
+  const ping = Tool.providerDefined({ id: 'acme.ping', customName: 'Ping', providerName: 'ping', requiresHandler: true })()
+  const registry = Toolkit.make(ping)
+  const [empty] = await Effect.runPromise(Effect.gen(function* () {
+    const bound = yield* registry
+    return yield* Stream.runCollect(yield* bound.handle('Ping', null))
+  }).pipe(Effect.provide(registry.toLayer({ Ping: () => Effect.void }))))
+  assert.equal(empty.result, undefined)
+  assert.equal(empty.encodedResult, null)
+  const defaults = { local: Tool.getJsonSchema(tool), Ping: Tool.getJsonSchema(ping), result: empty.encodedResult }
   const codec = Response.ToolResultPart(tool.name, tool.successSchema, Tool.failureResultSchema(tool))
   const decode = Schema.decodeUnknownSync(codec)
   const make = (result, isFailure = true) => ({ type: 'tool-result', id: 'test', name: tool.name, result, isFailure })
@@ -135,8 +145,9 @@ try {
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (bytes) => { output += bytes })
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output)
-  for (const name of ['union', 'http']) assert.ok(output.includes('PASS effect_ai_tool_codec_' + name), output)
+  for (const name of ['union', 'http', 'defaults']) assert.ok(output.includes('PASS effect_ai_tool_codec_' + name), output)
   const actual = output.split('\n').filter((s) => s.startsWith('{"union"')).map((s) => JSON.parse(s))
+  assert.deepEqual(JSON.parse(output.split('\n').find(line => line.startsWith('{"local"'))), defaults)
   assert.deepEqual(actual, [{ union, events, native: portable, portable }])
   assert.equal(captures.effect.length, 2)
   assert.deepEqual(captures.derpl, captures.effect)

@@ -6,20 +6,25 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { createRequire } from 'node:module'
+import { testArgs } from './backend.mjs'
 
 const req = createRequire(resolve(process.argv[2] ?? 'node_modules', '../package.json'))
 const { Effect, Exit, Option, Schema, Stream } = await import(req.resolve('effect'))
 const { SqlClient, SqlError, Statement, Migrator, SqlResolver, SqlSchema } = await import(req.resolve('effect/sql'))
 const { Reactivity } = await import(req.resolve('effect/reactivity'))
 
-export async function withSqlite(scenario, filename = ':memory:', spanAttributes = []) {
+export async function withSqlite(scenario, filename = ':memory:', spanAttributes = [], timeoutMs = 8000) {
   const db = new DatabaseSync(filename)
   const run = (sql, params, transformRows) => Effect.try({
     try() {
       const rows = db.prepare(sql).all(...params)
       return transformRows ? transformRows(rows) : rows
     },
-    catch: cause => new SqlError.SqlError({ reason: SqlError.classifySqliteError(cause, { operation: sql }) })
+    catch: cause => {
+      // node:sqlite calls the extended SQLite error code errcode.
+      if (typeof cause.errcode === 'number') cause.errno = cause.errcode
+      return new SqlError.SqlError({ reason: SqlError.classifySqliteError(cause, { operation: sql }) })
+    }
   })
   const values = (sql, params) => Effect.map(run(sql, params), rows => rows.map(Object.values))
   const connection = {
@@ -35,18 +40,25 @@ export async function withSqlite(scenario, filename = ':memory:', spanAttributes
     return yield* scenario(sql).pipe(Effect.provideService(SqlClient.SqlClient, sql))
   })
   try {
-    return await Effect.runPromise(main.pipe(Effect.scoped, Effect.provide(Reactivity.layer), Effect.timeout(8000)))
+    return await Effect.runPromise(main.pipe(Effect.scoped, Effect.provide(Reactivity.layer), Effect.timeout(timeoutMs)))
   } finally {
     db.close()
   }
 }
 
 export function checkedPackage(name, tests, reference = {}) {
-  const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'libs/' + name, '--sanitize'], {
-    cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env: { ...process.env, ...reference }
-  })
-  for (const test of tests) assert.match(output, new RegExp('^PASS ' + test + '$', 'm'))
-  process.stdout.write(output)
+  const run = (expected, ...options) => {
+    const output = execFileSync(process.env.DERP || 'bin/derp', testArgs('libs/' + name, ...options), {
+      cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env: { ...process.env, ...reference }
+    })
+    for (const test of expected) assert.match(output, new RegExp('^PASS ' + test + '$', 'm'))
+    process.stdout.write(output)
+  }
+  if (process.argv.includes('--miri')) {
+    for (const test of tests) run([test], '--filter', test)
+  } else {
+    run(tests)
+  }
 }
 
 if (resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

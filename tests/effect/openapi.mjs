@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { once } from 'node:events'
@@ -414,7 +415,7 @@ try {
   }))
   assert.equal(unsupported.status, 415)
   assert.equal(await unsupported.text(), 'Unsupported content-type: text/plain')
-  const child = spawn(process.env.DERP || 'bin/derp', ['test', 'libs/http_api', '--sanitize', '--filter', 'openapi'], {
+  const child = spawn(process.env.DERP || 'bin/derp', testArgs('libs/http_api', '--filter', 'openapi'), {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
     env: { ...process.env, DERP_OPENAPI_TRACE: '1', DERP_EFFECT_HTTP_API: base }
   })

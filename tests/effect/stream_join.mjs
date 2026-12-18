@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -24,7 +25,7 @@ const traces = { latest, race, zip, cross, switch: switched }
 console.log('Stream joins, first success and switch', traces)
 const env = { ...process.env }
 for (const [k, values] of Object.entries(traces)) env['DERP_JOIN_' + k.toUpperCase()] = values.join('/')
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_join.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_join.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env
 })
 if (native.error) throw native.error

@@ -38,6 +38,8 @@ const sockets = new WebSocketServer({ server })
 const captures = { derpl: [], effect: [] }
 const connections = { derpl: 0, effect: 0 }
 const model = 'gpt-4.1'
+const reasoning = { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'thinking' }],
+  encrypted_content: 'encrypted-reasoning' }
 sockets.on('connection', (ws, req) => {
   const [, sdk, path] = req.url.split('/')
   assert.equal(path, 'responses')
@@ -49,15 +51,19 @@ sockets.on('connection', (ws, req) => {
   ws.on('message', (frame) => {
     const { type, model: requested, input, previous_response_id: previous, stream, store } = JSON.parse(frame)
     assert.equal(type, 'response.create')
-    assert.equal(requested, model)
     assert.equal(stream, undefined)
     const raw = typeof input === 'string'
     const prompt = raw ? input : typeof input.at(-1).content === 'string' ? input.at(-1).content : input.at(-1).content[0].text
-    const history = raw ? [] : input.map((item) => item.type === 'item_reference' ? item : [item.role, typeof item.content === 'string' ? item.content : item.content[0].text])
+    const recovery = prompt === 'think' || prompt === 'continue'
+    assert.equal(requested, recovery ? 'o3-mini' : model)
+    if (prompt === 'think') assert.deepEqual(JSON.parse(frame).include, ['reasoning.encrypted_content'])
+    if (prompt === 'continue' && !previous) assert.deepEqual(input.find(item => item.type === 'reasoning'), reasoning)
+    const history = raw ? [] : input
     captures[sdk].push({ prompt, history, previous, store, connection })
     const send = (payload, binary = false) => ws.send(JSON.stringify(payload), { binary })
     const missing = { type: 'error', status: 404, error: { code: 'previous_response_not_found', message: 'Expired' } }
     if (previous && prompt === 'missing') return send(missing)
+    if (previous && prompt === 'continue') return send({ error: { type: 'api_error', message: 'gRPC error: Response with id=resp_1 not found' } })
     if (previous && prompt === 'legacy') return send({ error: { type: 'api_error', message: 'gRPC error: Response with id=resp_missing not found' } })
     if (prompt === 'rate') return send({ type: 'error', status: 429, error: { code: 'rate_limit_exceeded' } })
     if (prompt === 'quota') return send({ error: { type: 'insufficient_quota_error' } })
@@ -71,10 +77,16 @@ sockets.on('connection', (ws, req) => {
     }
     const item = { type: 'message', id: 'msg_' + prompt, status: 'completed', role: 'assistant',
       content: [{ type: 'output_text', text: 'ok', annotations: [] }] }
-    const response = { object: 'response', status: 'completed', id: 'resp_' + prompt, created_at: 1700000000,
-      model, output: [item], usage: { input_tokens: 7, output_tokens: 4, total_tokens: 11,
+    const response = { object: 'response', status: 'completed', id: prompt === 'think' ? 'resp_1' : 'resp_' + prompt, created_at: 1700000000,
+      model: requested, output: [item], usage: { input_tokens: 7, output_tokens: 4, total_tokens: 11,
         input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } }
     send({ type: 'response.created', response: { ...response, output: [], status: 'in_progress' }, sequence_number: 0 })
+    if (prompt === 'think') {
+      send({ type: 'response.output_item.added', output_index: 0, item: { ...reasoning, summary: [], encrypted_content: null } })
+      send({ type: 'response.reasoning_summary_text.delta', item_id: reasoning.id, output_index: 0, summary_index: 0, delta: 'thinking' })
+      send({ type: 'response.output_item.done', output_index: 0, item: reasoning })
+      return send({ type: 'response.completed', response: { ...response, output: [reasoning] } })
+    }
     if (prompt === 'cancel') return
     send({ type: 'response.output_item.added', item: { ...item, content: [], status: 'in_progress' }, output_index: 0, sequence_number: 1 })
     send({ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'ok', sequence_number: 2 }, true)
@@ -129,6 +141,14 @@ try {
     Effect.provideService(OpenAiClient.OpenAiClient, client),
     Effect.provideService(Socket.WebSocketConstructor, (url, opts) => new WebSocket(url, { headers: opts.headers, ca: cert })),
     Effect.timeout('10 seconds')))
+  await Effect.runPromise(Effect.gen(function* () {
+    const chat = yield* Chat.empty
+    yield* Stream.runDrain(chat.streamText({ prompt: 'think' }))
+    yield* Stream.runDrain(chat.streamText({ prompt: 'continue' }))
+  }).pipe(OpenAiClient.withWebSocketMode, Effect.provide(OpenAiLanguageModel.model('o3-mini', { store: true })),
+    Effect.provideService(OpenAiClient.OpenAiClient, client),
+    Effect.provideService(Socket.WebSocketConstructor, (url, opts) => new WebSocket(url, { headers: opts.headers, ca: cert })),
+    Effect.timeout('10 seconds')))
   const miri = args.includes('--miri')
   const target = miri ? 'target/ai-socket-miri' : 'target/ai-socket-asan'
   const child = spawn(process.env.DERP || 'bin/derp', miri
@@ -143,13 +163,22 @@ try {
   assert.equal(status, 0, output + JSON.stringify(captures.derpl.at(-1)))
   for (const test of ['wss', 'validation']) assert.ok(output.includes('PASS effect_ai_socket_' + test), output)
   assert.equal(buffered, 1)
-  assert.equal(captures.effect.length, 15)
-  assert.deepEqual(captures.derpl.slice(0, 15), captures.effect)
-  assert.deepEqual(captures.derpl.slice(15).map((r) => r.prompt), ['late', 'stalled', 'malformed', 'last'])
+  assert.equal(captures.effect.length, 18)
+  assert.deepEqual(captures.derpl.slice(0, 18), captures.effect)
+  assert.deepEqual(captures.derpl.slice(18).map((r) => r.prompt), ['late', 'stalled', 'malformed', 'last'])
   assert.deepEqual(captures.derpl.slice(0, 7).map((r) => r.previous),
     [undefined, 'resp_seed', 'resp_follow', undefined, 'resp_missing', undefined, 'resp_legacy'])
+  const user = text => ({ role: 'user', content: [{ type: 'input_text', text }] })
+  const assistant = prompt => ({ type: 'message', id: 'msg_' + prompt, status: 'completed', role: 'assistant',
+    content: [{ type: 'output_text', text: 'ok', annotations: [], logprobs: [] }] })
+  assert.deepEqual(captures.derpl.slice(4, 7).map(r => r.history), [
+    [user('legacy')],
+    [user('seed'), assistant('seed'), user('follow'), assistant('follow'), user('missing'), assistant('missing'), user('legacy')],
+    [user('after')]
+  ])
   assert.equal(captures.derpl[13].previous, undefined)
-  console.log('PASS 15 WSS turns per SDK, response ID reuse and recovery, error statuses, cancellation and reconnection, plus 4 DerpL edge cases')
+  assert.deepEqual(captures.derpl.slice(15, 18).map(r => r.previous), [undefined, 'resp_1', undefined])
+  console.log('PASS 18 WSS turns per SDK, encrypted reasoning replay, response ID reuse and recovery, error statuses, cancellation and reconnection, plus 4 DerpL edge cases')
 } finally {
   for (const socket of sockets.clients) socket.terminate()
   sockets.close()

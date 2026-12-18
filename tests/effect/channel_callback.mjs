@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -45,7 +46,7 @@ const traces = await E.runPromise(E.scoped(E.gen(function* () {
   return { DERP_CHANNEL_CB: callback, DERP_RAW_TOPIC: topic }
 })).pipe(E.timeout('5 seconds')))
 console.log('Channel callbacks and raw topics', traces)
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/channel_callback.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/channel_callback.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), env: { ...process.env, ...traces }, encoding: 'utf8'
 })
 if (result.error) throw result.error

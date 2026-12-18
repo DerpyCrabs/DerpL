@@ -52,9 +52,14 @@ await run(E.gen(function* () {
   yield* S.awaitEmpty(group)
   assert.equal(yield* E.flip(S.join(group)), 7)
   const single = yield* H.make()
+  assert(H.isFiberHandle(single) && !H.isFiberHandle(group))
   const one = yield* H.run(single, E.never, { propagateInterruption: true })
+  yield* H.set(single, one)
+  interrupted(yield* Fiber.await(yield* H.run(single,E.never,{onlyIfMissing:true})))
+  const observing = yield* E.forkChild(H.awaitEmpty(single), {startImmediately:true})
   const two = yield* H.run(single, E.never, { propagateInterruption: true })
   interrupted(yield* Fiber.await(one))
+  yield* Fiber.join(observing).pipe(E.timeout(1500))
   assert.equal(Option.getOrThrow(H.getUnsafe(single)), two)
   two.interruptUnsafe(41)
   const joined = yield* E.exit(H.join(single))
@@ -65,7 +70,7 @@ await run(E.gen(function* () {
   yield* H.clear(single)
 }))
 console.log('Effect registry sizes', sizes, 'first failure 7, interruptor 41')
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/fiber_map.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri') ? ['miri','--test','tests/pass/fiber_map.derp','--filter','fiber_handle'] : ['test', 'tests/pass/fiber_map.derp', '--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_FIBER_SIZES: sizes }
 })
@@ -73,6 +78,8 @@ if (native.error) throw native.error
 process.stdout.write(native.stdout)
 process.stderr.write(native.stderr)
 assert.equal(native.status, 0)
-for (const name of ['replace', 'failure_channel', 'unit_handle', 'external_member', 'shutdown_waits_for_retired']) {
+assert.match(native.stdout + native.stderr, /^PASS fiber_handle_scope$/m)
+assert.match(native.stdout + native.stderr, /^PASS fiber_handle_slot$/m)
+if (!process.argv.includes('--miri')) for (const name of ['replace', 'failure_channel', 'external_member', 'shutdown_waits_for_retired']) {
   assert.match(native.stdout + native.stderr, new RegExp('^PASS fiber_map_' + name + '$', 'm'))
 }

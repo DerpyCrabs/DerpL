@@ -125,6 +125,43 @@ const trace = await reference(false)
 calls.length = cancelled.length = runs.length = attempts = 0
 assert.equal(await reference(true), trace)
 
+// DurableQueue delegates claims to PersistedQueue. Use its SQL store directly
+// to observe attempt numbers and interrupt a take before acknowledgement.
+await withSqlite(sql => Effect.gen(function* () {
+  const seen = []
+  const worker = (maxAttempts, run) => Effect.gen(function* () {
+    const queue = yield* PersistedQueue.make({
+      name: 'DurableQueue/mail', schema: Schema.String, maxAttempts, retrySchedule: Schedule.spaced(0)
+    })
+    yield* run(queue, result => queue.take((payload, meta) => {
+      assert.equal(payload, 'letter')
+      assert.equal(meta.id, 'receipt')
+      seen.push(meta.attempts)
+      return result
+    }))
+  }).pipe(Effect.provide(PersistedQueue.layer.pipe(Layer.provide(PersistedQueue.layerStoreSql({ pollInterval: 2 })))))
+  yield* worker(2, (queue, take) => Effect.gen(function* () {
+    yield* queue.offer('letter', { id: 'receipt' })
+    assert.equal(yield* Effect.flip(take(Effect.fail(500))), 500)
+    assert.equal(yield* Effect.flip(take(Effect.fail(503))), 503)
+  }))
+  // Effect has no requeue_dead. Restore eligibility without resetting attempts,
+  // then start a new SQL consumer with the expanded limit.
+  const rows = yield* sql`UPDATE effect_queue SET state='pending'
+    WHERE id='receipt' AND state='failed' AND attempts=2 RETURNING id`
+  assert.equal(rows.length, 1)
+  yield* worker(4, (_, take) => Effect.gen(function* () {
+    assert.equal(yield* Effect.flip(take(Effect.fail(502))), 502)
+    assert.ok(Exit.hasInterrupts(yield* Effect.exit(take(Effect.interrupt))))
+    const [row] = yield* sql`SELECT state, attempts, last_failure FROM effect_queue WHERE id='receipt'`
+    assert.equal(row.state, 'pending')
+    assert.equal(row.attempts, 3)
+    assert.match(row.last_failure, /502/)
+    assert.equal(yield* take(Effect.succeed('sent')), 'sent')
+  }))
+  assert.deepEqual(seen, [1, 2, 3, 4, 4])
+}))
+
 // DerpL uses the live id and deferred token for both jobs, then compares
 // handler inputs, terminal values and the stored compensation after replay.
 const runner = process.argv.includes('--miri') ? ['miri', '--test', 'libs/workflow'] : ['test', 'libs/workflow', '--sanitize']

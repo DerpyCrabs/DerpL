@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -32,7 +33,7 @@ for (const interrupt of [false,true]) {
 }
 console.log("numeric chunks and boundaries",counts,prefixes)
 const env = { ...process.env, DERP_COUNTS:counts, DERP_PREFIXES:prefixes }
-const native = spawnSync(process.env.DERP || 'bin/derp',['test','tests/pass/stream_numeric.derp','--sanitize'],{
+const native = spawnSync(process.env.DERP || 'bin/derp',testArgs('tests/pass/stream_numeric.derp'),{
   cwd:fileURLToPath(new URL('../..',import.meta.url)),encoding:'utf8',env
 })
 if (native.error) throw native.error

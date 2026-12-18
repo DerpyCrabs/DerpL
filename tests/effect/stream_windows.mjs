@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -109,7 +110,7 @@ const sinkTrace = await Effect.runPromise(Effect.gen(function* () {
   }
   return out
 }))
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stream_windows.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/stream_windows.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_WINDOW_TRACE: windows.join(''), DERP_WINDOW_SINK: sinkTrace, DERP_INTERLEAVE_TRACE: interleave.join(''), DERP_MAP_ACCUM_TRACE: traces.join('') }
 })

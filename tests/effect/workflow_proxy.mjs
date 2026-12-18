@@ -9,9 +9,10 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/node_modules', '../package.json'))
+assert.equal(req('effect/package.json').version, '4.2.1')
 const { Effect, Schema, Layer, Cause, Exit, Context } = await import(req.resolve('effect'))
 const { Workflow, WorkflowEngine, WorkflowProxy, WorkflowProxyServer } = await import(req.resolve('effect/workflow'))
-const { HttpRouter, HttpServer, FetchHttpClient } = await import(req.resolve('effect/http'))
+const { HttpRouter, HttpServer, FetchHttpClient, HttpClient, HttpClientRequest } = await import(req.resolve('effect/http'))
 const { HttpApi, HttpApiBuilder } = await import(req.resolve('effect/http-api'))
 const { RpcClient, RpcServer, RpcSerialization } = await import(req.resolve('effect/rpc'))
 const label = Context.Reference('summary', { defaultValue: () => undefined })
@@ -35,12 +36,19 @@ const calls = []
 const engine = Layer.merge(
   flow.toLayer(({ id, n }) => Effect.suspend(() => {
     calls.push(id)
+    if (n === -5) return Effect.failCause(Cause.fromReasons([43,12,43].map(n => Cause.makeFailReason(n))))
+    if (n === -3 || n === -4) {
+      const first = Cause.makeDieReason(43)
+      const second = n === -3 ? Cause.makeFailReason(12) : Cause.makeDieReason(9)
+      return Effect.failCause(Cause.fromReasons([first, second, n === -3 ? second : first]))
+    }
     if (n === -2) return Effect.die(71)
     return n < 0 ? Effect.fail(13) : Effect.succeed(n + 1)
   })),
   stock.toLayer(() => Effect.succeed(true))
 ).pipe(Layer.provideMerge(WorkflowEngine.layerMemory))
-const routes = Layer.merge(HttpApiBuilder.layer(api),
+const routes = Layer.mergeAll(HttpApiBuilder.layer(api),
+  RpcServer.layerHttp({ group, path: '/exits', protocol: 'http', disableFatalDefects: true }),
   RpcServer.layerHttp({ group, path: '/rpc', protocol: 'http' })).pipe(
   Layer.provide([
     WorkflowProxyServer.layerHttpApi(api, 'orders', workflows),
@@ -50,7 +58,7 @@ const routes = Layer.merge(HttpApiBuilder.layer(api),
   Layer.provide(engine))
 const app = HttpRouter.toWebHandler(routes, { disableLogger: true })
 
-async function probe(url) {
+async function probe(url, fullPath) {
   const post = (path, payload) => Effect.promise(async () => {
     const response = await fetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload), signal: AbortSignal.timeout(3500) })
@@ -61,6 +69,11 @@ async function probe(url) {
   const b = { id: 'b', n: -1 }
   const protocol = RpcClient.layerProtocolHttp({ url: url + '/rpc' }).pipe(
     Layer.provide([FetchHttpClient.layer, RpcSerialization.layerNdjson]))
+  const full = RpcClient.layerProtocolHttp({
+    url: url + fullPath,
+    transformClient: client => HttpClient.mapRequest(client, HttpClientRequest.setHeader('x-test-exits', 'true'))
+  }).pipe(
+    Layer.provide([FetchHttpClient.layer, RpcSerialization.layerNdjson]))
   const script = Effect.gen(function* () {
     const client = yield* RpcClient.make(group)
     const [code, executionId] = yield* post('/chargecard/discard', a)
@@ -68,14 +81,39 @@ async function probe(url) {
     assert.match(executionId, /^[0-9a-f]{32}$/)
     const resume = yield* post('/chargecard/resume', { executionId })
     const result = yield* client['orders.ChargeCard'](a)
-    const id = yield* client['orders.ChargeCardDiscard'](a)
+    const changed = { ...a, n: -1 }
+    const id = yield* client['orders.ChargeCardDiscard'](changed)
+    assert.equal(yield* client['orders.ChargeCard'](changed), result)
+    assert.deepEqual(yield* post('/chargecard', changed), [200, result])
+    assert.deepEqual(yield* post('/chargecard/discard', changed), [200, executionId])
     assert.equal(id, executionId)
     const rejected = yield* client['orders.ChargeCardDiscard'](b)
     yield* client['orders.ChargeCardResume']({ executionId: rejected })
     const failure = yield* Effect.flip(client['orders.ChargeCard'](b))
+    const retry = { ...b, n: 41 }
+    assert.equal(yield* Effect.flip(client['orders.ChargeCard'](retry)), failure)
+    assert.deepEqual(yield* post('/chargecard', retry), [500, failure])
     const defect = yield* Effect.exit(client['orders.ChargeCard']({ id: 'defect', n: -2 }))
     assert(Exit.isFailure(defect) && Cause.hasDies(defect.cause))
     assert.equal(Cause.squash(defect.cause),71)
+    const perRequest = yield* RpcClient.make(group).pipe(Effect.provide(full))
+    for (const [id,n,expected] of [
+      ['mixed', -3, [['Die',43],['Fail',12],['Fail',12]]],
+      ['defects', -4, [['Die',43],['Die',9],['Die',43]]]
+    ]) {
+      const fatal = yield* Effect.exit(client['orders.ChargeCard']({ id,n }))
+      assert(Exit.isFailure(fatal))
+      assert.deepEqual(fatal.cause.reasons.map(r => [r._tag,r.defect]),[['Die',n === -3 ? 12 : 43]])
+      const exit = yield* Effect.exit(perRequest['orders.ChargeCard']({ id,n }))
+      assert(Exit.isFailure(exit))
+      assert.deepEqual(exit.cause.reasons.map(r => [r._tag,r.error ?? r.defect]),expected)
+      if (n === -3) assert.deepEqual(yield* post('/chargecard',{ id,n }),[500,null])
+    }
+    const errors = { id: 'errors', n: -5 }
+    const failedMany = yield* Effect.exit(client['orders.ChargeCard'](errors))
+    assert(Exit.isFailure(failedMany))
+    assert.deepEqual(failedMany.cause.reasons.map(r => r.error),[43,12,43])
+    assert.deepEqual(yield* post('/chargecard',errors),[500,43])
     const ok = yield* post('/chargecard', a)
     const failed = yield* post('/chargecard', b)
     const inventoryId = yield* client['orders.InventoryDiscard']({ id: 33 })
@@ -97,7 +135,7 @@ const server = createServer(async (request, response) => {
     const body = Buffer.concat(chunks).toString()
     if (request.url === '/peer') {
       assert.match(body, /^[1-9][0-9]{0,4}$/)
-      assert.deepEqual(await probe('http://127.0.0.1:' + body), expected)
+      assert.deepEqual(await probe('http://127.0.0.1:' + body, '/rpc'), expected)
       checked = true
       response.end('ok')
       return
@@ -117,8 +155,8 @@ server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 origin = 'http://127.0.0.1:' + server.address().port
 try {
-  expected = await probe(origin)
-  assert.deepEqual(calls, ['a', 'b', 'defect'])
+  expected = await probe(origin, "/exits")
+  assert.deepEqual(calls, ['a', 'b', 'defect', 'mixed', 'defects', 'errors'])
   const args = process.argv.includes('--miri') ? ['miri', '--test', 'libs/workflow_proxy'] : ['test', 'libs/workflow_proxy', '--sanitize']
   const child = spawn(process.env.DERP || 'bin/derp', [...args, '--filter', 'workflow_proxy'], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),

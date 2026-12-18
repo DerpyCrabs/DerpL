@@ -1,5 +1,6 @@
 // Run the upstream engine so changes to the persisted identifiers or replay
 // protocol are visible independently of DerpL's implementation.
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -8,6 +9,14 @@ import { createRequire } from 'node:module'
 const req = createRequire(resolve(process.argv[2] ?? 'node_modules', '../package.json'))
 const { Effect, Schema, Layer, Option, Schedule, Exit, Cause } = await import(req.resolve('effect'))
 const { Workflow, WorkflowEngine, Activity, DurableClock, DurableDeferred } = await import(req.resolve('effect/workflow'))
+
+class ClassWorkflow extends Workflow.make('WorkflowEngine/ClassWorkflow', {
+  payload: { value: Schema.Number }, success: Schema.Number, idempotencyKey: p => String(p.value)
+}) {}
+const incrementLayer = ClassWorkflow.toLayer(({ value }) => Effect.succeed(value + 1))
+  .pipe(Layer.provideMerge(WorkflowEngine.layerMemory))
+assert.equal(await Effect.runPromise(ClassWorkflow.execute({ value: 1 }).pipe(Effect.provide(incrementLayer))), 2)
+assert.equal(ClassWorkflow._tag, 'WorkflowEngine/ClassWorkflow')
 
 const flow = Workflow.make('café📦:v1', {
   payload: { key: Schema.String }, idempotencyKey: p => p.key,
@@ -191,7 +200,8 @@ const safe = Effect.gen(function* () {
 await Effect.runPromise(safe.pipe(Effect.provide(stopping), Effect.timeout(5000)))
 assert.deepEqual(safeTrace, ['finish', 'finish'])
 
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'libs/workflow', '--sanitize'], {
+const cases = ['effect_replay', 'deferred_replay', 'compensation', 'durable_retry', 'active_lease']
+const options = {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: {
     ...process.env,
@@ -200,12 +210,14 @@ const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'libs/workflow
     DERP_EFFECT_WORKFLOW: [actual.executionId, actual.empty, ...actual.keys, actual.token].join(' ')
   },
   encoding: 'utf8'
-})
-if (result.error) throw result.error
-process.stdout.write(result.stdout)
-process.stderr.write(result.stderr)
-assert.equal(result.status, 0)
-assert.match(result.stdout + result.stderr, /^PASS effect_replay$/m)
-for (const name of ['deferred_replay', 'compensation', 'durable_retry', 'active_lease']) {
-  assert.match(result.stdout + result.stderr, new RegExp('^PASS ' + name + '$', 'm'))
+}
+const groups = process.argv.includes('--miri') ? cases.map(name => [name]) : [cases]
+for (const group of groups) {
+  const filter = group.length === 1 ? ['--filter', group[0]] : []
+  const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('libs/workflow', ...filter), options)
+  if (result.error) throw result.error
+  process.stdout.write(result.stdout)
+  process.stderr.write(result.stderr)
+  assert.equal(result.status, 0)
+  for (const name of group) assert.match(result.stdout + result.stderr, new RegExp('^PASS ' + name + '$', 'm'))
 }

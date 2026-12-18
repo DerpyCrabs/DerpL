@@ -24,7 +24,7 @@ const pair = (id, name, params, result, isFailure = false) => [
 const history = (content) => Prompt.fromMessages([
   ...Prompt.make('start').content, Prompt.makeMessage('assistant', { content }), ...Prompt.make('again').content,
 ])
-const openai = history([
+const hosted = history([
   ...pair('ws', 'OpenAiWebSearch', { action: { type: 'search', query: 'example' } },
     { status: 'completed', action: { type: 'search', query: 'example' } }),
   ...pair('prev', 'OpenAiWebSearchPreview', {}, { status: 'failed' }, true),
@@ -33,8 +33,48 @@ const openai = history([
     { status: 'completed', outputs: [{ type: 'logs', logs: '3' }] }),
   ...pair('im', 'OpenAiImageGeneration', {}, { result: 'YQ==' }),
 ])
+const breakpoint = { mode: 'explicit' }
+const metadata = { 'third-party': { nested: [1, null, { ok: true }] }, unused: null }
+const failures = [
+  Prompt.makeMessage('assistant', { content: ['mask', 'hide'].map((id) =>
+    Prompt.toolCallPart({ id, name: 'lookup', params: {}, providerExecuted: false })) }),
+  ...['mask', 'hide'].map((id) => Prompt.makeMessage('tool', { options: { trace: { id } }, content: [
+    Prompt.toolResultPart({ id, name: 'lookup', result: { privateMessage: 'hidden' }, isFailure: true,
+      providerExecuted: false, modelOutput: id === 'mask' ? [Prompt.textPart({ text: 'failed' })] : [] }),
+  ] })),
+]
+const openai = Prompt.fromMessages([
+  Prompt.makeMessage('system', { content: 'rules', options: { openai: { promptCacheBreakpoint: breakpoint } } }),
+  ...hosted.content,
+  Prompt.makeMessage('user', { content: [], options: metadata }),
+  Prompt.makeMessage('assistant', { content: [], options: metadata }),
+  Prompt.makeMessage('tool', { content: [], options: metadata }),
+  Prompt.makeMessage('user', { options: metadata, content: [
+    Prompt.textPart({ text: 'inspect', options: { openai: { promptCacheBreakpoint: breakpoint } } }),
+    Prompt.filePart({ mediaType: 'image/png', data: new Uint8Array([97]), options: {
+      ...metadata, openai: { imageDetail: 'high', promptCacheBreakpoint: breakpoint },
+    } }),
+  ] }),
+  Prompt.makeMessage('assistant', { options: metadata, content: [
+    Prompt.reasoningPart({ text: '', options: { openai: { itemId: 'rs_7' }, anthropic: null } }),
+    Prompt.reasoningPart({ text: 'thinking', options: { openai: { itemId: 'rs_7', encryptedContent: 'sealed' } } }),
+    Prompt.textPart({ text: 'checking', options: { openai: { itemId: 'msg_7', status: 'incomplete' }, ...metadata } }),
+    Prompt.reasoningPart({ text: 'next', options: { openai: { itemId: 'rs_7', encryptedContent: 'last' } } }),
+    Prompt.textPart({ text: 'without id', options: { openai: null } }),
+    Prompt.toolCallPart({ id: 'tc', name: 'lookup', params: { x: 7 }, providerExecuted: false,
+      options: { openai: { itemId: 'fc_7', status: 'completed' }, ...metadata } }),
+  ] }),
+  Prompt.makeMessage('tool', { options: metadata, content: [
+    Prompt.toolResultPart({ id: 'tc', name: 'lookup', result: 77, isFailure: false, providerExecuted: false,
+      options: { openai: { status: 'in_progress' }, ...metadata }, modelOutput: [
+        Prompt.textPart({ text: 'found', options: { openai: { promptCacheBreakpoint: breakpoint } } }),
+        Prompt.filePart({ mediaType: 'image/png', data: new Uint8Array([98]), options: { openai: { imageDetail: 'low' } } }),
+      ] }),
+  ] }),
+  ...failures,
+])
 const success = { return_code: 0, stdout: '1', stderr: '', content: [] }
-const anthropic = history([
+const anthroHosted = history([
   ...pair('s', 'AnthropicWebSearch', { query: 'q' },
     [{ type: 'web_search_result', title: 'Search', url: 'https://example.org/', encrypted_content: 'sealed', page_age: null }]),
   ...pair('f', 'AnthropicWebFetch', { url: 'https://example.org/' }, { type: 'web_fetch_tool_result_error', error_code: 'unavailable' }, true),
@@ -45,19 +85,20 @@ const anthropic = history([
   ...pair('e', 'AnthropicCodeExecution', { type: 'text_editor_code_execution', command: 'create', path: 'report', file_text: 'text' },
     { type: 'text_editor_code_execution_create_result', is_file_update: false }),
 ])
+const anthropic = Prompt.fromMessages([...anthroHosted.content, ...failures])
 const typed = Prompt.fromMessages([
   Prompt.makeMessage('system', { content: 'instructions' }),
   Prompt.makeMessage('user', { options: { test: { seed: 2 } }, content: [
-    Prompt.makePart('text', { text: 'read' }),
-    Prompt.makePart('file', { mediaType: 'image/png', fileName: 'image.png', data: new Uint8Array([97, 98, 99]) }),
+    Prompt.makePart('text', { text: 'read', options: { example: { focus: true } } }),
+    Prompt.makePart('file', { mediaType: 'image/png', fileName: 'image.png', options: { openai: { imageDetail: 'low' } }, data: new Uint8Array([97, 98, 99]) }),
   ] }),
   Prompt.makeMessage('assistant', { content: [
-    Prompt.makePart('reasoning', { text: 'plan', options: { anthropic: { info: { type: 'thinking', signature: 'signature' } } } }),
+    Prompt.makePart('reasoning', { text: 'plan', options: { anthropic: { extra: 3, info: { type: 'thinking', signature: 'signature' } } } }),
     Prompt.makePart('tool-call', { id: 'c', name: 'lookup', params: { x: 3 }, providerExecuted: false }),
-    Prompt.makePart('tool-approval-request', { approvalId: 'a', toolCallId: 'c' }),
+    Prompt.makePart('tool-approval-request', { approvalId: 'a', toolCallId: 'c', options: metadata }),
   ] }),
   Prompt.makeMessage('tool', { content: [
-    Prompt.makePart('tool-approval-response', { approvalId: 'a', approved: true, reason: 'approved' }),
+    Prompt.makePart('tool-approval-response', { approvalId: 'a', approved: true, reason: 'approved', options: metadata }),
     Prompt.makePart('tool-result', { id: 'c', name: 'lookup', result: 4, isFailure: false, providerExecuted: false }),
   ] }),
 ])
@@ -86,7 +127,7 @@ function frames(provider, model) {
 const server = createServer(async (req, res) => {
   const buffers = []
   for await (const chunk of req) buffers.push(chunk)
-  const { model, input, system, messages, stream } = JSON.parse(Buffer.concat(buffers))
+  const { model, input, system, messages, stream, include, top_logprobs, conversation } = JSON.parse(Buffer.concat(buffers))
   const [, sdk, provider] = req.url.split('/')
   assert.equal(stream, true)
   // Normalize only the two wire spellings of plain user text.
@@ -94,6 +135,7 @@ const server = createServer(async (req, res) => {
     if (typeof msg.content === 'string') msg.content = [{ type: 'input_text', text: msg.content }]
   }
   const capture = { provider, model, input, system, messages }
+  if (captures[sdk].length >= 2) Object.assign(capture, { include, top_logprobs, conversation })
   captures[sdk].push(capture)
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   for (const event of frames(provider, model)) {
@@ -109,6 +151,12 @@ try {
   for (const [provider, name, model, config] of [
     ['openai', 'OpenAi', 'gpt-4.1', { store: true, useItemReferences: false, max_output_tokens: 4096 }],
     ['anthropic', 'Anthropic', 'claude-sonnet-4-6', { max_tokens: 4096 }],
+    ['openai', 'OpenAi', 'ft:gpt-5.3-chat-latest', { store: true, top_logprobs: 0 }],
+    ['openai', 'OpenAi', 'gpt-5.2', { store: true, useItemReferences: false, top_logprobs: 4,
+      include: ['message.input_image.image_url', 'message.input_image.image_url'] }],
+    ['openai', 'OpenAi', 'gpt-4.1', { store: true, reasoningModel: true, conversation: 'conv_9' }],
+    ['openai', 'OpenAi', 'other', { store: true, reasoningModel: false }],
+    ['openai', 'OpenAi', 'o3', { store: true, conversation: 'conv_8' }],
   ]) {
     const sdk = await load('@effect/ai-' + provider)
     const client = sdk[name + 'Client'].layer({ apiUrl: origin + '/effect/' + provider, apiKey: Redacted.make('fixture') })
@@ -125,9 +173,10 @@ try {
   }
   const miri = args.includes('--miri')
   const target = miri ? 'target/ai-portable-miri' : 'target/ai-portable-asan'
-  const child = spawn(process.env.DERP || 'bin/derp', miri
-    ? ['miri', '--test', 'libs/ai/derp.toml', '--filter', 'effect_ai_portable']
-    : ['test', 'libs/ai', '--filter', 'effect_ai_portable', '--sanitize', '--target-dir', target], {
+  const command = miri ? ['miri', '--test'] : ['test', '--sanitize', '--target-dir', target]
+  const child = spawn(process.env.DERP || 'bin/derp', [
+    ...command, 'libs/ai/tests/prompts.derp', '-I', 'libs/ai', '--filter', 'effect_ai_portable_',
+  ], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
     env: { ...process.env, ...exported, DERP_AI_PORTABLE_HTTP: origin + '/derpl', DERP_TARGET_DIR: target },
   })
@@ -135,18 +184,21 @@ try {
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (bytes) => { output += bytes })
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output)
-  for (const name of ['make', 'hosted', 'http', 'preview']) assert.ok(output.includes('PASS effect_ai_portable_' + name), output)
-  const actual = output.split('\n').filter((s) => s.startsWith('{"content"'))
+  const lines = output.split('\n')
+  assert.deepEqual(lines.filter((s) => s.startsWith('PASS ')),
+    ['make', 'hosted', 'http', 'preview', 'options'].map((name) => 'PASS effect_ai_portable_' + name))
+  const actual = lines.filter((s) => s.startsWith('{"content"'))
   assert.equal(actual.length, 5, output)
   for (const [index, expected] of [Prompt.make("simple"), typed, image, openai, anthropic].entries()) {
     const chat = await Effect.runPromise(Chat.fromJson(actual[index]))
     assert.deepEqual(JSON.parse(await Effect.runPromise(chat.exportJson)), encode(expected))
   }
-  assert.equal(captures.effect.length, 2)
-  assert.equal(captures.effect[0].input.filter((item) => item.type?.endsWith('_call')).length, 5)
+  assert.equal(captures.effect.length, 7)
+  assert.equal(captures.effect[0].input.filter((item) => item.type?.endsWith('_call')).length, 8)
   assert.equal(captures.effect[1].messages[1].content.length, 14)
+  assert.ok(!JSON.stringify(captures.derpl).includes('privateMessage'))
   assert.deepEqual(captures.derpl, captures.effect)
-  console.log('PASS Effect typed Prompt constructors, 12 hosted pairs, 5 chat imports and 2 HTTP adapters')
+  console.log('PASS Effect typed Prompt constructors, 12 hosted pairs, 5 chat imports and 7 HTTP requests per SDK')
 } finally {
   server.closeAllConnections()
   server.close()

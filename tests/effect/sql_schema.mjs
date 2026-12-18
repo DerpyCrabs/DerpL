@@ -1,5 +1,6 @@
 // Compare the real 4.2.1 schema codecs, resolver batching and transaction
 // service on node:sqlite with the DerpL SQLite and PostgreSQL drivers.
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -126,7 +127,7 @@ const reference = await withSqlite(sql => Effect.gen(function* () {
   return trace
 }))
 
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'libs/sql', '--sanitize', '--filter', 'schema_resolver'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', testArgs('libs/sql', '--filter', 'schema_resolver'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_SQL_SCHEMA: reference }
 })

@@ -14,8 +14,9 @@ const args = process.argv.slice(2)
 const dir = args.find((s) => s !== '--miri') ?? 'target/effect-reference/node_modules'
 const req = createRequire(resolve(dir, '../package.json'))
 const load = (name) => import(req.resolve(name))
-const { Effect, Layer, Redacted, Stream, Schema } = await load('effect')
-const { Chat } = await load('effect/ai')
+const { Deferred, Effect, Fiber, Layer, Redacted, Ref, Stream, Schema } = await load('effect')
+const { Chat, LanguageModel, Prompt, Tool, Toolkit } = await load('effect/ai')
+const { TestClock } = await load('effect/testing')
 const { Persistence } = await load('effect/persistence')
 const { FetchHttpClient } = await load('effect/http')
 const { OpenAiClient, OpenAiLanguageModel } = await load('@effect/ai-openai')
@@ -24,6 +25,102 @@ const turns = [
   ['first', 'hello'], ['invalid', '{"key":42}'], ['object', '{"key":"typed"}'],
   ['interrupted', 'partial'], ['again', 'done'],
 ]
+function correlations(messages) {
+  const ids = new Map()
+  return messages.map(m => {
+    const id = m.options?.[Chat.Persistence.key]?.messageId
+    assert.ok(typeof id === 'string' && id.length > 0, JSON.stringify(m))
+    if (!ids.has(id)) ids.set(id, ids.size)
+    return [m.role, ids.get(id)]
+  })
+}
+const seed = await Effect.runPromise(Effect.gen(function* () {
+  const sessions = yield* Chat.Persistence
+  const raw = yield* (yield* Persistence.BackingPersistence).make('portable')
+  yield* raw.set('bad', {})
+  assert.ok((yield* Effect.flip(sessions.getOrCreate('bad'))) instanceof Persistence.PersistenceError)
+  assert.deepEqual(yield* raw.get('bad'), {})
+  const chat = yield* sessions.getOrCreate('shared', { timeToLive: 100 })
+  yield* Ref.set(chat.history, Prompt.make('saved'))
+  yield* TestClock.adjust(90)
+  yield* chat.save
+  yield* TestClock.adjust(99)
+  assert.equal((yield* (yield* sessions.getOrCreate('shared')).export).content.length, 1)
+  yield* TestClock.adjust(1)
+  assert.ok((yield* Effect.flip(sessions.get('shared'))) instanceof Chat.ChatNotFoundError)
+  yield* chat.save
+  yield* (yield* sessions.get('shared', { timeToLive: 0 })).save
+  assert.ok((yield* Effect.flip(sessions.get('shared'))) instanceof Chat.ChatNotFoundError)
+  const imported = yield* sessions.getOrCreate('seed')
+  yield* Ref.set(imported.history, Prompt.fromMessages([Prompt.userMessage({
+    options: { app: { custom: true } }, content: [Prompt.textPart({ text: 'initial', options: { app: { n: 1 } } })],
+  })]))
+  yield* imported.save
+  return yield* raw.get('seed')
+}).pipe(Effect.provide(Chat.layerPersisted({ storeId: 'portable' })), Effect.provide(Persistence.layerBackingMemory),
+  Effect.provide(TestClock.layer())))
+
+function recoveryParts(prompt) {
+  return [correlations(prompt.content), prompt.content.map(({ content }) =>
+    (typeof content === 'string' ? [{ type: 'text', text: content }] : content).map(p => {
+      if (p.type === 'tool-call') return [p.type, p.id, p.name, p.params]
+      if (p.type === 'tool-approval-request') {
+        assert.ok(p.approvalId)
+        return [p.type, p.toolCallId]
+      }
+      return [p.type, p.text]
+    }))]
+}
+
+async function recovery(key) {
+  const finish = { type: 'finish', reason: 'stop', usage: { inputTokens: {}, outputTokens: { total: 9 } } }
+  const start = id => ({ type: 'text-start', id })
+  const delta = (id, value) => ({ type: 'text-delta', id, delta: value })
+  const end = id => ({ type: 'text-end', id })
+  const thought = [{ type: 'reasoning-start', id: 'r' }, { type: 'reasoning-delta', id: 'r', delta: 'done' },
+    { type: 'reasoning-end', id: 'r' }]
+  const tools = ['arguments', 'client', 'approval'].includes(key)
+  const parts = key === 'prefix' ? [...thought, start('empty'), end('empty'), start('empty'), start('a'),
+    start('b'), delta('b', 'second'), end('b'), delta('a', 'first')]
+    : key === 'reasoning' ? [thought[0], { ...thought[1], delta: 'unfinished' }]
+    : key === 'arguments' ? [{ type: 'tool-params-start', id: 'c', name: 'ping' },
+      { type: 'tool-params-delta', id: 'c', delta: '{' }]
+    : tools ? [{ type: 'tool-call', name: 'ping', id: 'c', params: {} }, { ...finish, reason: 'tool-calls' }]
+    : [start('answer'), delta('answer', 'complete'), end('answer'), finish]
+  const model = Layer.effect(LanguageModel.LanguageModel, LanguageModel.make({
+    generateText: () => Effect.die('unexpected generateText'),
+    streamText: () => Stream.fromIterable(parts).pipe(Stream.rechunk(1),
+      Stream.concat(parts.at(-1).type === 'finish' ? Stream.empty : Stream.never)),
+  }))
+  const toolkit = Toolkit.make(Tool.make('ping', { description: 'Ping', success: Schema.Int,
+    needsApproval: key === 'approval', execution: key === 'approval' ? 'server' : 'client' }))
+  const handlers = toolkit.toLayer(key === 'approval' ? { ping: () => Effect.succeed(42) } : {})
+  return Effect.runPromise(Effect.gen(function* () {
+    const sessions = yield* Chat.makePersisted({ storeId: 'recover' })
+    const session = yield* sessions.getOrCreate(key)
+    const source = session.streamText({ prompt: key, ...(tools ? { toolkit } : {}) })
+    if (key === 'prefix') {
+      const ready = yield* Deferred.make()
+      const fiber = yield* Effect.forkChild(Stream.runForEach(source, p => p.delta === 'first'
+        ? Deferred.succeed(ready, true) : Effect.void))
+      yield* Deferred.await(ready)
+      yield* Fiber.interrupt(fiber)
+    } else {
+      const until = { reasoning: 'reasoning-delta', arguments: 'tool-params-delta', client: 'tool-call',
+        approval: 'tool-approval-request', finish: 'finish' }[key]
+      const seen = Array.from(yield* Stream.runCollect(source.pipe(Stream.takeUntil(p => p.type === until))))
+      assert.equal(seen.at(-1).type, until)
+    }
+    const restored = yield* sessions.get(key)
+    const history = yield* restored.export
+    assert.deepEqual(JSON.parse(yield* restored.exportJson), history)
+    return recoveryParts(history)
+  }).pipe(Effect.provide(model), Effect.provide(handlers), Effect.provide(Persistence.layerBackingMemory), Effect.timeout(5000)))
+}
+const cuts = []
+for (const key of ['prefix', 'reasoning', 'arguments', 'client', 'approval', 'finish']) cuts.push(await recovery(key))
+
+let labels
 const captures = { effect: [], derpl: [] }
 const server = createServer(async (req, res) => {
   const chunks = []
@@ -33,7 +130,7 @@ const server = createServer(async (req, res) => {
   assert.equal(path, 'responses')
   assert.equal(req.method, 'POST')
   assert.equal(requested, model)
-  const index = captures[sdk].length
+  const index = captures[sdk].length % turns.length
   const [prompt, answer] = turns[index]
   const records = input.map((item) => {
     assert.ok(item.role === 'assistant' || item.role === 'user', JSON.stringify(item))
@@ -100,6 +197,7 @@ try {
     yield* Stream.runDrain(last.streamText({ prompt: 'again' }))
     yield* last.save
     const saved = yield* (yield* sessions.get(id)).export
+    labels = correlations(saved.content)
     assert.deepEqual(saved.content.at(-1).content.map((p) => p.text), ['done'])
     yield* sessions.getOrCreate('expires', { timeToLive: 0 })
     assert.ok((yield* Effect.flip(sessions.get('expires'))) instanceof Chat.ChatNotFoundError)
@@ -119,21 +217,43 @@ try {
     : ['test', 'libs/ai', '--filter', 'effect_ai_chat', '--sanitize', '--target-dir', target], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
     env: { ...process.env, DERP_EFFECT_AI_CHAT: origin + '/derpl/responses',
-      DERP_EFFECT_AI_DIR: root, DERP_TARGET_DIR: target },
+      DERP_EFFECT_AI_DIR: root, DERP_TARGET_DIR: target, DERP_AI_CHAT_SEED: JSON.stringify(seed) },
   })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (bytes) => { output += bytes })
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output)
-  for (const test of ['storage', 'http', 'agent', 'rollback']) assert.ok(output.includes('PASS effect_ai_chat_' + test), output)
-  assert.deepEqual(captures.derpl, captures.effect)
+  for (const test of ['storage', 'memory', 'writers', 'ids', 'http', 'agent', 'rollback', 'backing', 'recovery']) assert.ok(output.includes('PASS effect_ai_chat_' + test), output)
+  assert.deepEqual(captures.derpl, [...captures.effect, ...captures.effect, ...captures.effect])
+  const restored = output.split('\n').filter(line => line.startsWith('{"content":'))
+  assert.equal(restored.length, 3, output)
+  for (const json of restored) assert.deepEqual(correlations(JSON.parse(json).content), labels)
+  for (const m of JSON.parse(restored[1]).content) assert.equal(m.options[Chat.Persistence.key].messageId, 'conversation')
+  const rows = prefix => output.split('\n').filter(line => line.startsWith(prefix)).map(line => JSON.parse(line.slice(prefix.length)))
+  assert.deepEqual(rows('cut ').map(recoveryParts), [...cuts, ...cuts])
+  const [backing] = rows('backing ')
+  assert.deepEqual(correlations(backing.content), labels)
+  const [appended] = rows('seed ')
+  await Effect.runPromise(Effect.gen(function* () {
+    const raw = yield* (yield* Persistence.BackingPersistence).make('exchange')
+    const sessions = yield* Chat.makePersisted({ storeId: 'exchange' })
+    yield* raw.set('shared', backing)
+    yield* raw.set('seed', appended)
+    assert.deepEqual(correlations((yield* (yield* sessions.get('shared')).export).content), labels)
+    const saved = (yield* (yield* sessions.get('seed')).export).content
+    assert.deepEqual(saved.slice(0, -1), seed.content)
+    assert.equal(saved.at(-1).role, 'user')
+    assert.equal(saved.at(-1).content, 'appended')
+  }).pipe(Effect.provide(Persistence.layerBackingMemory)))
   const files = await readdir(root, { recursive: true })
+  assert.ok(files.some(name => name.endsWith('/.retired')))
+  assert.ok(!files.some(name => name.endsWith('/' + Buffer.from('expires').toString('base64url') + '.chat')))
   assert.ok(files.some((name) => name.endsWith('.chat')))
   for (const file of files) {
     const entry = await stat(join(root, file))
     assert.equal(entry.mode & 0o777, entry.isDirectory() ? 0o700 : 0o600)
   }
-  console.log('PASS 5 HTTP exchanges per SDK, persisted chat, typed generation, schema rollback, interrupted stream, TTL and stale writer')
+  console.log('PASS 5 HTTP exchanges per backend (file, memory, BackingPersistence), bidirectional prompt rows, 6 stream cuts, TTL and stale writers')
 } finally {
   server.closeAllConnections()
   server.close()

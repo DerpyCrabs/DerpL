@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -58,7 +59,7 @@ for (const bad of ['* * * *', '60 * * * *', '*/0 * * * *', '0 9-7 * * *', '0 0 *
   assert.ok(Result.isFailure(Cron.parse(bad, 'UTC')))
 }
 console.log('Effect schedule transformations', parts, 'calendar occurrences', calendar.length)
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/schedule_steps.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/schedule_steps.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_SCHEDULE_STEPS: parts.join(',') + ',', DERP_SCHEDULE_CALENDAR: calendar.join(',') + ',' }
 })

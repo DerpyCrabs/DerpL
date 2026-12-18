@@ -55,6 +55,13 @@ const derp = await Effect.runPromise(Effect.gen(function* () {
   assert.match(String(Cause.squash(exhausted.value.exit.cause)),/interrupted and retry attempts exhausted/)
   assert.equal(attempts,2)
   parts.push(attempts)
+  for (const second of [Cause.makeDieReason(43),Cause.makeFailReason(43)]) {
+    const reasons = Cause.fromReasons([Cause.makeFailReason(12),second])
+    const activity = Activity.make({ name: 'elect', ...types, execute: Effect.failCause(reasons) })
+    const recorded = yield* observe(live,'elect',activity.executeEncoded)
+    assert(Exit.isSuccess(recorded))
+    parts.push(encode(recorded.value))
+  }
   return parts.join('|')
 }).pipe(Effect.timeout(3000)))
 

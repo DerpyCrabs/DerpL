@@ -21,7 +21,7 @@ env.DERP_TX_LOCK = await run(E.gen(function* () {
       trace.push(yield* L.readLock(lock), yield* L.writeLock(lock), yield* L.writeLock(lock))
       return yield* E.fail('inner')
     })))
-    assert(Exit.isFailure(inner))
+    assert(Exit.hasFails(inner) && !Exit.hasDies(inner))
     assert.equal(yield* L.locked(lock), false)
     trace.push('-', yield* S.available(semaphore))
     return yield* E.fail('outer')
@@ -50,7 +50,8 @@ env.DERP_TX_SUBSCRIBE = await run(E.gen(function* () {
 assert.equal(env.DERP_TX_LOCK, '1112-13')
 assert.equal(env.DERP_TX_SUBSCRIBE, '384495')
 console.log('Scoped STM leases and subscriptions', env.DERP_TX_LOCK, env.DERP_TX_SUBSCRIBE)
-const native = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stm_scope.derp', '--sanitize'], {
+const native = spawnSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri')
+  ? ['miri','--test','tests/pass/stm_scope.derp'] : ['test', 'tests/pass/stm_scope.derp', '--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env
 })
 if (native.error) throw native.error

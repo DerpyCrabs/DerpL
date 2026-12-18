@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -72,7 +73,7 @@ for (const other of [S.fail(7),S.die(7),S.empty]) {
 const election = elections.join('/')
 assert.deepEqual([winner,election],['78/17','f7f7/d7d7/f7'])
 console.log('Stream.raceAll winner and compound failures',winner,election)
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/channel_parallel.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/channel_parallel.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_CHANNEL_DONE: [done,sum(collected),sum(closed)].join("/"), DERP_CHANNEL_SWITCH: switched, DERP_CHANNEL_CLOSE: failure, DERP_CHANNEL_WINNER: winner, DERP_CHANNEL_ELECTION: election }
 })

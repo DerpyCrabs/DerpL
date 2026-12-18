@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -149,7 +150,7 @@ const rollback = await run(function* () {
 })
 compare('ROLLBACK', rollback, '11')
 
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/layer_merge.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/layer_merge.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env
 })
 if (result.error) throw result.error

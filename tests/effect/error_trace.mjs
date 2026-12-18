@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -67,7 +68,7 @@ const traced = failed(nested(E.failCause(C.combine(C.fail(7), send))))
 const kept = failed(E.provideService(E.failCause(traced), References.CurrentStackFrame, sender))
 assert.equal(Context.get(C.reasonAnnotations(kept.reasons[0]), C.StackTrace), inner)
 const stack = C.pretty(kept) + '|' + C.pretty(C.fromReasons([kept.reasons[1]]))
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/error_trace.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/error_trace.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
   env: { ...process.env, DERP_ERROR_STACK: stack, DERP_ERROR_PULL: completions, DERP_ERROR_TAGS: tags },
   encoding: 'utf8'

@@ -13,21 +13,23 @@ const dir = args.find((s) => s !== '--miri') ?? 'target/effect-reference/node_mo
 const req = createRequire(resolve(dir, '../package.json'))
 const load = (name) => import(req.resolve(name))
 const { Effect, Layer, Redacted, Schema, Stream, String: Strings } = await load('effect')
-const { LanguageModel, Telemetry } = await load('effect/ai')
+const { LanguageModel, Telemetry, Tool, Toolkit, ResponseIdTracker, Prompt } = await load('effect/ai')
 const { FetchHttpClient } = await load('effect/http')
 const expected = new Map()
 const requests = { effect: [], derpl: [] }
 const traces = []
 const extension = Telemetry.addSpanAttributes('custom', Strings.camelToSnake)
+const fieldsOf = span => Object.fromEntries([...span.attributes].filter(([key]) =>
+  /^(gen_ai|effect\.ai|openai|custom)\./.test(key)))
 function capture({ span, response }) {
   if (span.name === 'LanguageModel.generateObject') {
-    expected.set('object', Object.fromEntries([...span.attributes].filter(([key]) => key.startsWith('gen_ai.') || key.startsWith('openai.') || key === 'effect.ai.object_name')))
+    expected.set('object', fieldsOf(span))
     return
   }
   const size = response.filter((part) => part.type === 'text-delta').reduce((n, part) => n + part.delta.length, 0)
-  extension(span, { textBytes: size, ignored: null })
-  const fields = Object.fromEntries([...span.attributes].filter(([key]) => key.startsWith('gen_ai.') || key.startsWith('openai.') || key.startsWith('custom.')))
-  assert.equal(fields['custom.text_bytes'], 5)
+  assert.equal(size, 5)
+  if (span.attributes.get('gen_ai.provider.name') === 'openai') extension(span, { textBytes: size, ignored: null })
+  const fields = fieldsOf(span)
   expected.set(fields['gen_ai.provider.name'], fields)
 }
 
@@ -112,13 +114,13 @@ function attrs(span) {
 }
 try {
   for (const [provider, name, model, config] of [
-    ['openai', 'OpenAi', 'gpt-4.1', { store: false, service_tier: 'auto', max_output_tokens: 512, top_p: 0.5 }],
+    ['openai', 'OpenAi', 'gpt-4.1', { store: false, service_tier: 'auto', max_output_tokens: 512, temperature: 0 }],
     ['anthropic', 'Anthropic', 'claude-sonnet-4-6', { max_tokens: 512, top_k: 12, stop_sequences: ['halt', 'end'] }],
   ]) {
     const sdk = await load('@effect/ai-' + provider)
     const client = sdk[name + 'Client'].layer({ apiUrl: origin + '/effect/' + provider, apiKey: Redacted.make('fixture') })
       .pipe(Layer.provide(FetchHttpClient.layer))
-    const layer = sdk[name + 'LanguageModel'].layer({ model, config: { ...config, temperature: 0 } })
+    const layer = sdk[name + 'LanguageModel'].layer({ model, config })
       .pipe(Layer.provide(client))
     await Effect.runPromise(Stream.runCollect(LanguageModel.streamText({ prompt: 'sensitive' })).pipe(
       Effect.provide(layer), Effect.provideService(Telemetry.CurrentSpanTransformer, capture)))
@@ -136,19 +138,21 @@ try {
           sdk.OpenAiTelemetry.addGenAIAnnotations(span, { openai: { response: { systemFingerprint: 'fp-local' } } })
         } else {
           sdk.AnthropicTelemetry.addGenAIAnnotations(span, { anthropic: {
-            request: { extendedThinking: true, thinkingBudgetTokens: thinking.budget_tokens },
             response: { stopReason: 'stop_sequence' },
           } })
         }
-        expected.set(provider + '-buffered', Object.fromEntries([...span.attributes]
-          .filter(([key]) => key.startsWith('gen_ai.') || key.startsWith('openai.'))))
+        expected.set(provider + '-buffered', fieldsOf(span))
       })))
   }
   assert.equal(expected.size, 5)
+  const manual = await manualFields()
+  const native = await nativeTrace()
   const miri = args.includes('--miri')
   const target = miri ? 'target/ai-telemetry-miri' : 'target/ai-telemetry-asan'
   const test = ['tests/effect/ai_telemetry.derp', '-I', 'libs/ai', '-I', 'libs/http_client', '-I', 'libs/websocket',
-    '-I', 'libs/tls', '-I', 'libs/compress', '-I', 'libs/opentelemetry', '-lcurl', '-lssl', '-lcrypto', '-lz', '-ldeflate']
+    '-I', 'libs/tls', '-I', 'libs/compress', '-I', 'libs/opentelemetry',
+    ...['persistence', 'sql', 'postgres', 'sqlite'].flatMap(name => ['-I', 'libs/' + name]),
+    '-lpq', '-lsqlite3', '-lcurl', '-lssl', '-lcrypto', '-lz', '-ldeflate']
   const child = spawn(process.env.DERP || 'bin/derp', miri ? ['miri', '--test', ...test]
     : ['test', ...test, '--sanitize', '--target-dir', target], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
@@ -160,7 +164,7 @@ try {
   assert.equal(status, 0, output)
   assert.match(output, /^PASS effect_ai_telemetry_http$/m)
   assert.deepEqual(requests.derpl, [requests.effect[0], requests.effect[0], requests.effect[0], ...requests.effect.slice(1)])
-  assert.equal(traces.length, 8)
+  assert.equal(traces.length, 30)
   const [openai, generated, cancelled, object, short, anthropic, thinking, embeddings] = traces
   assert.deepEqual(attrs(short), expected.get('openai-buffered'))
   assert.deepEqual(attrs(thinking), expected.get('anthropic-buffered'))
@@ -187,8 +191,111 @@ try {
   })
   assert.equal(embeddings.name, 'EmbeddingModel.embedMany')
   assert.deepEqual(attrs(embeddings), embedding)
-  console.log('PASS provider GenAI attributes, OTLP arrays, transforms, cancellation, embeddings', output.match(/sizes: .+/)?.[0])
+  assert.deepEqual(traces.slice(8, 11).map(attrs), manual)
+  assert.deepEqual(traces.slice(11, 14).map(span => [span.name, attrs(span)]), native)
+  const names = ['anthropic', 'aws.bedrock', 'azure.ai.inference', 'azure.ai.openai', 'cohere',
+    'deepseek', 'gcp.gemini', 'gcp.gen_ai', 'gcp.vertex_ai', 'groq', 'ibm.watsonx.ai',
+    'mistral_ai', 'moonshot_ai', 'openai', 'perplexity', 'x_ai']
+  const formats = ['text', 'json', 'image', 'speech']
+  assert.deepEqual(traces.slice(14).map(attrs), names.map((name, i) => {
+    const values = {}
+    Telemetry.addGenAIAnnotations({ attribute: (key, value) => { values[key] = value } },
+      { provider: { name }, output: { type: formats[i % formats.length] } })
+    return values
+  }))
+  console.log('PASS 30 AI spans, provider and native request options, incremental transforms, OTLP extensions, cancellation, embeddings', output.match(/sizes: .+/)?.[0])
 } finally {
   server.closeAllConnections()
   server.close()
+}
+
+async function manualFields() {
+  const request = {}
+  const extra = {}
+  const write = target => ({ attribute: (name, value) => { target[name] = value } })
+  Telemetry.addGenAIAnnotations({
+    provider: { name: 'custom' }, operation: { name: 'text_completion' }, output: { type: 'speech' },
+    request: { model: 'request-model', temperature: 0, topK: 0, topP: 0.5, maxTokens: 0,
+      frequencyPenalty: -1, presencePenalty: 0, seed: 0, stopSequences: ['', 'END'], encodingFormats: [] },
+    response: { id: 'id', model: 'actual', finishReasons: ['stop', 'length'] },
+  })(write(request))
+  const span = write(extra)
+  const { AnthropicTelemetry } = await load('@effect/ai-anthropic')
+  AnthropicTelemetry.addGenAIAnnotations(span, {
+    usage: { inputTokens: 0, outputTokens: 0 },
+    anthropic: { request: { extendedThinking: true, thinkingBudgetTokens: 1024 } },
+  })
+  const custom = Telemetry.addSpanAttributes('extra', key => 'raw_' + key)
+  custom(span, { flagValue: false, absent: null, empty: '', count: 9 })
+  custom(span, { count: 0, skipped: undefined })
+  Telemetry.addSpanAttributes('extra', Strings.camelToSnake)(span, { phaseID: 4 })
+  Telemetry.addSpanAttributes('', Strings.camelToSnake)(span, { '': false })
+  const empty = {}
+  const target = write(empty)
+  Telemetry.addGenAIAnnotations(target, { response: { id: 'initial' }, provider: { name: 'before' } })
+  const { OpenAiTelemetry } = await load('@effect/ai-openai')
+  OpenAiTelemetry.addGenAIAnnotations({
+    provider: { name: '' }, operation: { name: '' }, output: { type: '' },
+    request: { model: '' }, response: { id: null, model: '' },
+    openai: { request: { serviceTier: '' }, response: { serviceTier: 'future', systemFingerprint: '' } }
+  })(target)
+  AnthropicTelemetry.addGenAIAnnotations(target, { anthropic: {
+    request: { extendedThinking: false, thinkingBudgetTokens: 0 }, response: { stopReason: 'vendor_stop' }
+  } })
+  return [request, extra, empty]
+}
+
+async function nativeTrace() {
+  const rows = []
+  const meta = { type: 'response-metadata', id: 'original', modelId: 'native' }
+  const finish = { type: 'finish', reason: 'stop', usage: { inputTokens: { total: 1 }, outputTokens: { total: 2 } } }
+  function open({ span, responseFormat }) {
+    assert.equal(span.attributes.get('gen_ai.output.type'), responseFormat.type)
+    span.attribute('custom.open', true)
+    Telemetry.addGenAIAnnotations(span, {
+      response: { id: meta.id, model: meta.modelId, finishReasons: [finish.reason] },
+      usage: { inputTokens: 1, outputTokens: 2 },
+    })
+  }
+  const model = await Effect.runPromise(LanguageModel.make({
+    generateText: request => {
+      open(request)
+      const text = request.responseFormat.type === 'json' ? '{"x":4}' : 'answer'
+      return Effect.succeed([meta, { type: 'text', text }, finish])
+    },
+    streamText: request => {
+      open(request)
+      return Stream.make(meta, { type: 'text-start', id: 'a' }, { type: 'text-delta', id: 'a', delta: 'answer' },
+        { type: 'text-end', id: 'a' }, finish)
+    },
+  }))
+  const tracker = await Effect.runPromise(ResponseIdTracker.make)
+  const capture = ({ span, toolChoice, tools, incrementalPrompt, previousResponseId }) => {
+    span.attribute('custom.active', span.status._tag === 'Started')
+    span.attribute('custom.disabled', toolChoice === 'none')
+    span.attribute('custom.tools', tools.length)
+    if (incrementalPrompt) {
+      span.attribute('custom.suffix', incrementalPrompt.content.length)
+      span.attribute('custom.previous', previousResponseId === meta.id)
+    }
+    Telemetry.addGenAIAnnotations(span, { response: { id: 'overwritten' } })
+    rows.push([span.name, fieldsOf(span)])
+  }
+  const run = task => Effect.runPromise(task.pipe(
+    Effect.provideService(ResponseIdTracker.ResponseIdTracker, tracker),
+    Effect.provideService(Telemetry.CurrentSpanTransformer, capture)))
+  const seed = Prompt.make('start')
+  await run(model.generateText({ prompt: seed }))
+  const prompt = Prompt.fromMessages([...seed.content, Prompt.makeMessage('assistant', {
+    content: [Prompt.makePart('text', { text: 'answer' })],
+  }), ...Prompt.make('follow').content])
+  const toolkit = Toolkit.make(Tool.make('ping'), Tool.make('hidden'))
+  const handlers = toolkit.toLayer({ ping: () => Effect.void, hidden: () => Effect.void })
+  await run(Stream.runDrain(model.streamText({ prompt, toolkit, toolChoice: { mode: 'auto', oneOf: ['ping'] },
+    disableToolCallResolution: true, concurrency: 2 })).pipe(Effect.provide(handlers)))
+  await run(model.generateObject({ prompt, objectName: 'result', toolChoice: 'none', schema: Schema.Struct({ x: Schema.Int }) }))
+  assert.equal(rows[1][1]['custom.tools'], 1)
+  assert.equal(rows[1][1]['custom.suffix'], 1)
+  assert.equal(rows[2][1]['custom.previous'], true)
+  return rows
 }

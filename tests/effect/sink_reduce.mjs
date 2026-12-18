@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -31,7 +32,7 @@ for (const input of [Stream.empty, Stream.range(1, 6, 3)]) {
 const first = Sink.flatMap(Sink.head(), () =>
   Sink.reduceWhileArray(() => 0, a => a === 0, (a, ns) => digits(ns)))
 trace.push(await Effect.runPromise(Stream.run(Stream.range(1, 6, 3), first)))
-const result = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/sink_reduce.derp', '--sanitize'], {
+const result = execFileSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/sink_reduce.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_EFFECT_REDUCE: trace.join(' ') }
 })

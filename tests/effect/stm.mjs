@@ -107,7 +107,8 @@ const run = Effect.gen(function* () {
   assert.equal(yield* Lock.writeLocks(lock),0)
 })
 await Effect.runPromise(run.pipe(Effect.scoped, Effect.timeout(5000)))
-const output = execFileSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/stm.derp','--sanitize'], {
+const output = execFileSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri')
+  ? ['miri','--test','tests/pass/stm.derp'] : ['test', 'tests/pass/stm.derp','--sanitize'], {
   cwd: fileURLToPath(new URL('../..',import.meta.url)), encoding:'utf8'
 })
 for (const name of ['retry_only_on_touched_cells','queue_permits_and_result_commit_together','terminal_queue_exits',

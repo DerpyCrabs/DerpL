@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -29,7 +30,7 @@ assert.ok(Exit.isFailure(failure))
 const code = String(failure.cause.reasons[0].error)
 assert.deepEqual([rendezvous,early,code],['123/6','1234/1','42'])
 console.log('Stream.tapSink rendezvous, early observer completion and failure at EOF', rendezvous, early, code)
-const result = spawnSync(process.env.DERP || 'bin/derp',['test','tests/pass/stream_tap.derp','--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp',testArgs('tests/pass/stream_tap.derp'), {
   cwd: fileURLToPath(new URL('../..',import.meta.url)), encoding:'utf8',
   env:{ ...process.env, DERP_TAP_RENDEZVOUS:rendezvous, DERP_TAP_EARLY:early, DERP_TAP_FAILURE:code }
 })

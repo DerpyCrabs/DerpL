@@ -1,3 +1,4 @@
+import { testArgs } from './backend.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -119,7 +120,7 @@ const trace = await E.runPromise(E.scoped(E.gen(function* () {
 })).pipe(E.timeout(5000)))
 
 console.log(trace)
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/sink_io.derp', '--sanitize'], {
+const result = spawnSync(process.env.DERP || 'bin/derp', testArgs('tests/pass/sink_io.derp'), {
   cwd: fileURLToPath(new URL('../..', import.meta.url)), env: { ...process.env, ...trace }, encoding: 'utf8'
 })
 if (result.error) throw result.error

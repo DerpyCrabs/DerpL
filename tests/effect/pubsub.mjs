@@ -7,7 +7,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/node_modules', '../package.json'))
-const { Effect, Exit, Fiber, PubSub, Scope } = await import(req.resolve('effect'))
+const { Deferred, Effect, Exit, Fiber, MutableList, PubSub, Scope } = await import(req.resolve('effect'))
 const reference = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
   const values = []
   const record = xs => values.push(xs.join(','))
@@ -65,8 +65,14 @@ const reference = await Effect.runPromise(Effect.scoped(Effect.gen(function* () 
   assert(yield* PubSub.publish(bounded, 1))
   const stale = yield* Effect.forkChild(PubSub.publish(bounded, 2), { startImmediately: true })
   const waiting = yield* Effect.forkChild(PubSub.publishAll(bounded, [3, 4]), { startImmediately: true })
+  const queued = () => MutableList.toArray(bounded.strategy.publishers).map(([v, _, last]) => [v, last])
+  assert.deepEqual(queued(), [[2, true], [3, false], [4, true]])
   yield* Fiber.interrupt(stale)
-  record(yield* PubSub.takeBetween(sub, 3, 3))
+  assert.deepEqual(queued(), [[3, false], [4, true]])
+  const first = yield* PubSub.take(sub)
+  assert.deepEqual(queued(), [[4, true]])
+  record([first, ...yield* PubSub.takeBetween(sub, 2, 2)])
+  assert.deepEqual(queued(), [])
   assert(yield* Fiber.join(waiting))
   assert(yield* PubSub.publish(bounded, 5))
   const detached = yield* Effect.forkChild(PubSub.publish(bounded, 6), { startImmediately: true })
@@ -104,9 +110,111 @@ const reference = await Effect.runPromise(Effect.scoped(Effect.gen(function* () 
   return values.join('/')
 })).pipe(Effect.timeout(5000)))
 
-const result = spawnSync(process.env.DERP || 'bin/derp', ['test', 'tests/pass/pubsub.derp', '--sanitize'], {
+const refill = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+  class Strategy extends PubSub.BackPressureStrategy {
+    handleSurplus(atomic, subscribers, suffix, ...args) {
+      const delegate = atomic.isFull() && suffix[0] === 2 ? new PubSub.DroppingStrategy()
+        : suffix[0] === 3 ? new PubSub.SlidingStrategy() : undefined
+      if (delegate) return delegate.handleSurplus(atomic, subscribers, suffix, ...args)
+      return super.handleSurplus(atomic, subscribers, suffix, ...args)
+    }
+  }
+  const bus = yield* PubSub.make({
+    atomicPubSub: () => PubSub.makeAtomicBounded({ capacity: 1, replay: 2 }),
+    strategy: () => new Strategy()
+  })
+  const scope = yield* Scope.make()
+  const fast = yield* PubSub.subscribe(bus)
+  yield* Scope.provide(scope)(PubSub.subscribe(bus))
+  assert.equal(yield* PubSub.publishAll(bus, [1, 2]), false)
+  assert.equal(PubSub.publishUnsafe(bus, 3), false)
+  assert(yield* PubSub.publishAll(bus, [3, 4]))
+  const events = [yield* PubSub.take(fast)]
+  const writer = yield* Effect.forkChild(PubSub.publishAll(bus, [5, 6]), { startImmediately: true })
+  const handoff = yield* Effect.forkChild(PubSub.take(fast), { startImmediately: true })
+  assert.equal(bus.strategy.publishers.length, 2)
+  assert.equal(fast.pollers.length, 1)
+  yield* Scope.close(scope, Exit.void)
+  assert.equal(bus.strategy.publishers.length, 0)
+  assert.equal(fast.pollers.length, 0)
+  assert.equal(PubSub.sizeUnsafe(bus), 1)
+  assert(PubSub.endUnsafe(bus, 9))
+  assert(yield* Fiber.join(writer))
+  events.push(yield* Fiber.join(handoff), yield* PubSub.takeBetween(fast, 2, 2))
+  const late = yield* PubSub.subscribe(bus)
+  events.push(yield* PubSub.takeAll(late))
+
+  const cancel = yield* PubSub.bounded({ capacity: 1, replay: 4 })
+  const reader = yield* PubSub.subscribe(cancel)
+  const batch = yield* Effect.forkChild(PubSub.publishAll(cancel, [1, 2, 3]), { startImmediately: true })
+  assert.equal(yield* PubSub.take(reader), 1)
+  assert.equal(cancel.strategy.publishers.length, 1)
+  assert.equal(PubSub.sizeUnsafe(cancel), 1)
+  yield* Fiber.interrupt(batch)
+  assert.deepEqual(yield* PubSub.takeUpTo(reader, 3), [2])
+  assert.deepEqual(yield* PubSub.takeAll(yield* PubSub.subscribe(cancel)), [1, 2])
+  return events.join('/')
+})).pipe(Effect.timeout(5000)))
+
+const lifecycle = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+  const topic = yield* PubSub.sliding({ capacity: 2, replay: 3 })
+  yield* PubSub.publishAll(topic, [1, 2, 3])
+  const sub = yield* PubSub.subscribe(topic)
+  const scope = yield* Scope.make()
+  const peer = yield* Scope.provide(scope)(PubSub.subscribe(topic))
+  const trace = [sub.replayWindow.take()]
+  yield* PubSub.publishAll(topic, [4, 5, 6])
+  trace.push(...sub.replayWindow.takeN(8))
+  assert.equal(sub.replayWindow.remaining, 0)
+  assert.equal(peer.replayWindow.remaining, 3)
+  peer.replayWindow.close()
+  assert.equal(peer.replayWindow.remaining, 0)
+  trace.push(yield* PubSub.take(peer))
+  yield* Scope.close(scope, Exit.void)
+  assert(peer.shutdownFlag.current && !topic.shutdownFlag.current)
+  assert(PubSub.endUnsafe(topic, 9))
+  trace.push(topic.ended.current.value, peer.ended.current.value)
+  trace.push(...yield* PubSub.takeAll(sub))
+  yield* PubSub.shutdown(topic)
+  assert(sub.shutdownFlag.current && topic.shutdownFlag.current && topic.shutdownHook.isOpen())
+  trace.push(sub.ended.current.value, topic.ended.current.value)
+  return trace.join('')
+})))
+
+const settled = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+  class CutShort extends PubSub.BackPressureStrategy {
+    completeSubscribersUnsafe(atomic, subscribers) {
+      const head = MutableList.toArray(this.publishers)[0]
+      if (head && head[0] === 3 && head[2]) {
+        this.removeUnsafe(head[1])
+        assert(Deferred.doneUnsafe(head[1], Exit.succeed(false)))
+      }
+      super.completeSubscribersUnsafe(atomic, subscribers)
+    }
+  }
+  const topic = yield* PubSub.make({
+    atomicPubSub: () => PubSub.makeAtomicBounded({ capacity: 1, replay: 3 }),
+    strategy: () => new CutShort()
+  })
+  const sub = yield* PubSub.subscribe(topic)
+  const batch = yield* Effect.forkChild(PubSub.publishAll(topic, [1, 2, 3]), { startImmediately: true })
+  const next = yield* Effect.forkChild(PubSub.publish(topic, 4), { startImmediately: true })
+  const values = [yield* PubSub.take(sub)]
+  assert.equal(topic.strategy.publishers.length, 1)
+  values.push(yield* PubSub.take(sub))
+  assert.equal(topic.strategy.publishers.length, 0)
+  values.push(yield* PubSub.take(sub))
+  assert.equal(yield* Fiber.join(batch), false)
+  assert(yield* Fiber.join(next))
+  values.push(yield* PubSub.takeAll(yield* PubSub.subscribe(topic)))
+  yield* PubSub.shutdown(topic)
+  return values.join('/')
+})).pipe(Effect.timeout(5000)))
+
+const result = spawnSync(process.env.DERP || 'bin/derp', process.argv.includes('--miri')
+  ? ['miri', '--test', 'tests/pass/pubsub.derp'] : ['test', 'tests/pass/pubsub.derp', '--sanitize'], {
   cwd: fileURLToPath(new URL('../..', import.meta.url)),
-  env: { ...process.env, DERP_PUBSUB_TRACE: reference },
+  env: { ...process.env, DERP_PUBSUB_TRACE: reference, DERP_PUBSUB_REFILL: refill, DERP_PUBSUB_LIFECYCLE: lifecycle, DERP_PUBSUB_SETTLE: settled },
   encoding: 'utf8'
 })
 if (result.error) throw result.error
@@ -114,3 +222,7 @@ process.stdout.write(result.stdout)
 process.stderr.write(result.stderr)
 assert.equal(result.status, 0)
 assert.match(result.stdout + result.stderr, /^PASS pubsub_reference$/m)
+assert.match(result.stdout + result.stderr, /^PASS pubsub_strategy_refill$/m)
+assert.match(result.stdout + result.stderr, /^PASS pubsub_refill_prefix$/m)
+assert.match(result.stdout + result.stderr, /^PASS pubsub_lifecycle$/m)
+assert.match(result.stdout + result.stderr, /^PASS pubsub_settle_during_refill$/m)

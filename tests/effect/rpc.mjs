@@ -9,13 +9,23 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const req = createRequire(resolve(process.argv[2] ?? 'target/effect-reference/node_modules', '../package.json'))
-const { Effect, Schema, Stream, Layer, Context } = await import(req.resolve('effect'))
-const { Rpc, RpcClient, RpcGroup, RpcMiddleware, RpcServer, RpcSerialization } = await import(req.resolve('effect/rpc'))
+const { Effect, Schema, Stream, Layer, Context, Fiber } = await import(req.resolve('effect'))
+const { Rpc, RpcSchema, RpcClient, RpcGroup, RpcMiddleware, RpcServer, RpcSerialization } = await import(req.resolve('effect/rpc'))
 const { HttpRouter, FetchHttpClient, HttpServer, Headers } = await import(req.resolve('effect/http'))
 const contract = {
   payload: { x: Schema.Number }, success: Schema.Struct({ n: Schema.Number }),
   error: Schema.Union([Schema.Literal('Zero'), Schema.Struct({ Limit: Schema.Number })])
 }
+const checkStream = Rpc.make('Source', { ...contract, stream: true })
+assert(Rpc.isRpc(checkStream) && !Rpc.isRpc(contract))
+assert(RpcSchema.isStreamSchema(checkStream.successSchema))
+const id = '~effect/rpc/RpcSchema/StreamSchema'
+assert.equal(checkStream.successSchema[id], id)
+const source = Stream.make({ n: 1 })
+assert.equal(checkStream.successSchema.make(source),source)
+assert.throws(()=>checkStream.successSchema.make(2))
+for (const value of [undefined,null,{}]) assert.equal(checkStream.defectSchema.make(value),value)
+assert.throws(()=>Schema.NumberFromString.make(undefined))
 const Guard = RpcMiddleware.Service()("Guard", { error: contract.error, requiredForClient: true })
 const Audit = RpcMiddleware.Service()("Audit")
 const ServerOnly = RpcMiddleware.Service()("ServerOnly",{requiredForClient:false})
@@ -46,6 +56,7 @@ const serviceGuard = Layer.succeed(Guard, (handler, context) => wrap(serverSteps
   )
 }))
 const clientGuard = RpcMiddleware.layerClient(Guard, ({ next, request }) => wrap(clientSteps,2,3,()=>{
+  assert.equal(request.headers["x-offset"],"1")
   if (request.payload.x === 5) return Effect.fail("local")
   const headers = Headers.set(Headers.remove(request.headers, "x-removed"), "x-offset", "2")
   return next({ ...request, headers })
@@ -82,6 +93,11 @@ async function peer(url) {
   const protocol = RpcClient.layerProtocolHttp({ url }).pipe(
     Layer.provide([FetchHttpClient.layer, RpcSerialization.layerNdjson]))
   const test = Effect.gen(function* () {
+    const child = yield* Effect.forkChild(RpcClient.withHeaders(RpcClient.CurrentHeaders,{"X-OFFSET":"child"}))
+    const inherited = yield* Fiber.join(child)
+    assert.equal(inherited["x-example"],"demo")
+    assert.equal(inherited["x-offset"],"child")
+    assert.equal((yield* RpcClient.CurrentHeaders)["x-offset"],"0")
     const client = yield* RpcClient.make(group)
     assert.equal(yield* client.Ping(), undefined)
     assert.equal(yield* client.Both([true, true]), true)
@@ -98,14 +114,14 @@ async function peer(url) {
     const failure = yield* Effect.flip(Stream.runForEach(client.Numbers({ x: 4 }), v => Effect.sync(() => partial.push(v.n))))
     assert.deepEqual(partial, [1, 2])
     assert.deepEqual(failure, { Limit: 2 })
-    assert.deepEqual(Array.from(yield* Stream.runCollect(client.Scoped({ x: 3 }))), [{ n: 2 }, { n: 3 }, { n: 4 }])
-    assert.deepEqual(yield* Effect.flip(Stream.runCollect(client.Scoped({ x: 0 }))), { Limit: 0 })
+    assert.deepEqual(Array.from(yield* Stream.runCollect(client.Scoped({ x: 3 }, { headers: { "X-oFFSet": "1" } }))), [{ n: 2 }, { n: 3 }, { n: 4 }])
+    assert.deepEqual(yield* Effect.flip(Stream.runCollect(client.Scoped({ x: 0 }, { headers: { "X-oFFSet": "1" } }))), { Limit: 0 })
     const scoped = []
-    assert.deepEqual(yield* Effect.flip(Stream.runForEach(client.Scoped({ x: 4 }), v => Effect.sync(() => scoped.push(v.n)))), { Limit: 2 })
+    assert.deepEqual(yield* Effect.flip(Stream.runForEach(client.Scoped({ x: 4 }, { headers: { "X-oFFSet": "1" } }), v => Effect.sync(() => scoped.push(v.n)))), { Limit: 2 })
     assert.deepEqual(scoped, [2, 3])
-    assert.equal(yield* Effect.flip(Stream.runCollect(client.Scoped({ x: 5 }))), 'local')
+    assert.equal(yield* Effect.flip(Stream.runCollect(client.Scoped({ x: 5 }, { headers: { "X-oFFSet": "1" } }))), 'local')
   })
-  await Effect.runPromise(test.pipe(RpcClient.withHeaders({ 'x-example': 'demo', 'x-removed': 'old', 'x-offset': '1' }), Effect.scoped, Effect.provide([protocol, clientGuard, clientAudit]), Effect.timeout(5000)))
+  await Effect.runPromise(test.pipe(RpcClient.withHeaders({ 'x-example': 'demo', 'x-removed': 'old', 'x-offset': '0' }), Effect.scoped, Effect.provide([protocol, clientGuard, clientAudit]), Effect.timeout(5000)))
   peerChecked = true
 }
 let base

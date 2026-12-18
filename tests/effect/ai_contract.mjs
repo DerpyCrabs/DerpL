@@ -57,6 +57,14 @@ try {
     .pipe(Layer.provide(FetchHttpClient.layer))
   const modelLayer = AnthropicLanguageModel.layer({ model, config: { max_tokens: 4096 } }).pipe(Layer.provide(client))
   const service = Context.Service('LookupService')
+  const raw = Tool.dynamic('lookup', { parameters: { example: true }, success: Schema.Boolean, failure: Schema.String })
+  const derived = raw.setParameters(Tool.EmptyParams).setSuccess(Schema.Void).setFailure(Schema.Boolean)
+  const schemas = {
+    original: Tool.getJsonSchema(raw), params: Tool.getJsonSchema(derived),
+    before: Tool.getJsonSchemaFromSchema(raw.successSchema), after: Tool.getJsonSchemaFromSchema(derived.successSchema),
+    failure: Tool.getJsonSchemaFromSchema(raw.failureSchema), replacement: Tool.getJsonSchemaFromSchema(derived.failureSchema),
+    standalone: Tool.getJsonSchemaFromSchema(Schema.Boolean),
+  }
   const record = Schema.Struct({ x: Schema.Int })
   const local = Tool.make('lookup', {
     description: 'Lookup', success: record, failure: Schema.Int, failureMode: 'return',
@@ -108,7 +116,8 @@ try {
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (bytes) => { output += bytes })
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output)
-  for (const tag of ['install', 'http']) assert.ok(output.includes('PASS effect_ai_contract_' + tag), output)
+  for (const tag of ['install', 'http', 'schemas']) assert.ok(output.includes('PASS effect_ai_contract_' + tag), output)
+  assert.deepEqual(JSON.parse(output.split('\n').find(line => line.startsWith('{"original"'))), schemas)
   const actual = output.split('\n').filter((s) => s.startsWith('{"requests"')).map((s) => JSON.parse(s))
   assert.deepEqual(actual, [{ requests }])
   assert.equal(captures.effect.length, 4)
