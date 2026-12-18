@@ -59,10 +59,9 @@ assert(Cause.hasInterruptsOnly(exit.cause))
 assert.equal(completed, 2)
 expected.push(['sleep', yields, completed, ...Cause.interruptors(exit.cause)].join(' '))
 
-const output = execFileSync(process.env.DERP || 'bin/derp', ['miri', '--test', 'tests/pass/clock.derp'],
-  { cwd: root, encoding: 'utf8', timeout: 30000 })
-for (const name of ['clock_readings', 'clock_wall_jump', 'clock_wait_requests', 'clock_sleep_interruption']) {
-  assert(output.split('\n').includes('PASS ' + name), output)
-}
-assert.deepEqual(output.split('\n').filter(line => /^(time|deadline|sleep) /.test(line)), expected)
+const derp = process.env.DERP || 'bin/derp'
+execFileSync(derp, ['test', 'tests/effect/clock_contract.derp', '-I', 'libs/testing'], {
+  cwd: root, timeout: 60000, stdio: 'inherit',
+  env: { ...process.env, DERP: derp, DERP_CLOCK_ORACLE: expected.join('\n') + '\n' },
+})
 console.log('PASS Clock', expected.join(' / '))
