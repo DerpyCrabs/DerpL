@@ -1,0 +1,664 @@
+import sampling.{Sampler, AggregationTemporality};
+import std.alloc.str.{StrBuf};
+import std.core.text.{SmallStr, is_valid_utf8, slice_eq, parse_u64, slice_strip_suffix, slice_contains};
+import std.codec.json_dom.{JsonDoc, JsonErr, JSON_OBJECT};
+import std.linux.time.{deadline_after_ms, wall_clock, monotonic};
+import std.core.time.{Instant};
+import retry_after.{retry_after_ms};
+import std.linux.reactor.{Cancellation, Selector, Selection, WaitError};
+import http_client.{HttpPool, StreamingResponse, HttpClientErr, Request, Header, HttpFailure, RetryPolicy, is_retryable_status, is_retryable_error};
+import std.codec.url.{percent_decode, PercentMode};
+import std.core.text.{trim_unicode, parse_i64};
+import std.linux.proc.{getenv_str,getenv_slice};
+import std.core.bytes.{ByteReader};
+import std.protocol.url.{parse_url};
+import std.protocol.http1.{valid_header_name, valid_header_value, find_header, next_header};
+import std.core.text.{slice_eq_ascii_ci, slice_find_byte};
+import compress.{gzip_compress};
+
+pub const SDK_VERSION: Slice[u8] = "0.1.0";
+
+pub enum Encoding {
+    Json, Protobuf,
+    Custom(fn(Signal,JsonDoc) -> Result[SerializedBody,ExportError] can(Alloc)),
+}
+
+pub linear struct SerializedBody { media: SmallStr[128], bytes: StrBuf }
+
+impl SerializedBody {
+    pub fn new(media: Slice[u8], own bytes: StrBuf) -> Result[SerializedBody,ExportError] can(Alloc) {
+        if bytes.failed() { (move bytes).dispose(); return Err(ExportError.Allocation); }
+        if media.is_empty() || !valid_header_value(media) {
+            (move bytes).dispose();
+            return Err(ExportError.InvalidConfig);
+        }
+        let value = bounded::[128](media) ?? { (move bytes).dispose(); return Err(ExportError.InvalidConfig); };
+        return Ok(SerializedBody { media: value, bytes: move bytes });
+    }
+
+    pub fn content_type(self) -> Slice[u8] { return self.media.as_slice(); }
+    pub fn as_slice(self) -> Slice[u8] { return self.bytes.as_slice(); }
+
+    pub fn dispose(own self) can(Alloc) {
+        let SerializedBody { media, bytes } = move self;
+        (move bytes).dispose();
+    }
+
+    pub fn send(self, signal: Signal, pool: HttpPool, config: Collector, stop: Cancellation)
+        -> Result[(),ExportError] can(Alloc,Block,Ffi) {
+        return signal.submit(pool,config,stop,self.content_type(),self.as_slice());
+    }
+}
+pub enum Signal { Traces, Logs, Metrics }
+pub enum ExportError {
+    InvalidConfig, InvalidSetting(SmallStr[64]), System(i32), Allocation, Busy, Transport(Signal, HttpClientErr),
+    Status(Signal, u16), InvalidResponse(Signal), Partial(Signal, u64),
+}
+
+pub fn bounded[const N: usize](text: Slice[u8]) -> Option[SmallStr[N]] {
+    if text.len() > N || !is_valid_utf8(text) { return None; }
+    return SmallStr::[N].from_slice(text);
+}
+
+pub enum Routing { Export, Proxy }
+
+/// Each endpoint owns its URL and decoded headers. No captured environment
+/// pointer or HTTP request view survives configuration.
+pub struct Destination {
+    url: SmallStr[2048],
+    headers: SmallStr[4096],
+    pub gzip: bool,
+    pub timeout_ms: Option[u64],
+}
+
+pub struct Destinations { slots: [Option[Destination];3] }
+
+impl Signal {
+    pub fn slot(self) -> usize {
+        return match self { Signal.Traces => 0usize, Signal.Logs => 1usize, Signal.Metrics => 2usize };
+    }
+}
+
+impl Destination {
+    pub fn url(self) -> Slice[u8] { return self.url.as_slice(); }
+    pub fn headers(self) -> Slice[u8] { return self.headers.as_slice(); }
+
+    fn header(inout self, name: Slice[u8], value: Slice[u8]) -> Result[(),ExportError] {
+        let invalid = ExportError.InvalidConfig;
+        ensure(valid_header_name(name) && valid_header_value(value),invalid);
+        ensure(!slice_eq_ascii_ci(name,"Content-Length") && !slice_eq_ascii_ci(name,"Transfer-Encoding")
+            && !slice_eq_ascii_ci(name,"Host") && !slice_eq_ascii_ci(name,"Connection"),invalid);
+        // HTTP names compare case-insensitively. A later value replaces
+        // the earlier one even when the two spellings differ.
+        if find_header(self.headers(),name) != None {
+            let previous = self.headers;
+            self.headers.clear();
+            var pos = 0usize;
+            while pos < previous.as_slice().len() {
+                let field = try next_header(previous.as_slice()[pos..]) else |e| return Err(invalid);
+                if !slice_eq_ascii_ci(field.name,name) {
+                    ensure(self.headers.push_slice(field.raw) && self.headers.push_slice("\r\n"),invalid);
+                }
+                pos += field.consumed;
+            }
+        }
+        ensure(self.headers.push_slice(name) && self.headers.push_slice(": ") &&
+            self.headers.push_slice(value) && self.headers.push_slice("\r\n"),invalid);
+        return Ok(());
+    }
+
+    pub fn new(url: Slice[u8], headers: Slice[Header]) -> Result[Destination,ExportError] {
+        let invalid = ExportError.InvalidConfig;
+        let parts = parse_url(url) ?? return Err(invalid);
+        ensure(parts.host_len > 0usize && (slice_eq_ascii_ci(parts.scheme(url),"http") ||
+            slice_eq_ascii_ci(parts.scheme(url),"https")) && !slice_contains(url,"#"),invalid);
+        let text = bounded::[2048](url) ?? return Err(invalid);
+        var target = Destination { url: text, headers: SmallStr::[4096].new(),gzip: false,timeout_ms: None };
+        for h in headers { try target.header(h.name,h.value); }
+        return Ok(target);
+    }
+
+    pub fn under(base: Slice[u8], signal: Signal, headers: Slice[Header]) -> Result[Destination,ExportError] {
+        let pos = slice_find_byte(base,'?') ?? base.len();
+        var url = SmallStr::[2048].new();
+        ensure(url.push_slice(slice_strip_suffix(base[..pos],"/")) && url.push_slice(signal.path()) &&
+            url.push_slice(base[pos..]),ExportError.InvalidConfig);
+        return Destination.new(url.as_slice(),headers);
+    }
+
+    fn decoded(inout self, raw: Slice[u8]) -> Result[(),ExportError] can(Alloc) {
+        var index = 0usize;
+        while index < raw.len() {
+            let tail = raw[index..];
+            let end = slice_find_byte(tail,',') ?? tail.len();
+            let item = tail[..end];
+            index += end+1usize;
+            let split = slice_find_byte(item,'=') ?? continue;
+            let key = trim_unicode(item[..split]);
+            let encoded = trim_unicode(item[(split+1usize)..]);
+            if key.is_empty() || encoded.is_empty() { continue; }
+            var value = StrBuf.new();
+            defer (move value).dispose();
+            try percent_decode(encoded,PercentMode.Strict,inout value) else |e| return Err(ExportError.InvalidConfig);
+            ensure(is_valid_utf8(value.as_slice()),ExportError.InvalidConfig);
+            try self.header(key,value.as_slice());
+        }
+        return Ok(());
+    }
+}
+
+fn setting(name: *u8) -> Result[Option[SmallStr[4096]],ExportError] can(Alloc,Ffi) {
+    let source = try getenv_str(name) else |e| return Err(ExportError.Allocation);
+    let text = move source ?? return Ok(None);
+    defer (move text).dispose();
+    return Ok(Some(bounded::[4096](text.as_slice()) ?? return Err(ExportError.InvalidConfig)));
+}
+
+fn exporter_selected(list: Slice[u8]) -> bool {
+    var offset = 0usize;
+    while offset < list.len() {
+        let rest = list[offset..];
+        let end = slice_find_byte(rest,',') ?? rest.len();
+        if slice_eq_ascii_ci(trim_unicode(rest[..end]),"otlp") { return true; }
+        offset += end+1usize;
+    }
+    return false;
+}
+
+impl ExportError {
+    pub fn invalid_setting(key: Slice[u8]) -> ExportError {
+        return ExportError.InvalidSetting(SmallStr::[64].from_slice(key) ?? return ExportError.InvalidConfig);
+    }
+}
+
+fn gzip_setting(key: Slice[u8], fallback: bool) -> Result[bool,ExportError] can(Alloc,Ffi) {
+    var value = StrBuf.new();
+    defer (move value).dispose();
+    let present = try getenv_slice(key,inout value) else |e| return Err(ExportError.System(e));
+    if !present { return Ok(fallback); }
+    if slice_eq(value.as_slice(),"gzip") { return Ok(true); }
+    if slice_eq(value.as_slice(),"none") { return Ok(false); }
+    return Err(ExportError.invalid_setting(key));
+}
+
+impl Destinations {
+    pub fn empty() -> Destinations { return Destinations { slots: [None;3] }; }
+
+    pub fn under(base: Slice[u8], headers: Slice[Header]) -> Result[Destinations,ExportError] {
+        var routes = Destinations.empty();
+        for signal in [Signal.Traces, Signal.Logs, Signal.Metrics] {
+            routes.set(signal,Some(try Destination.under(base,signal,headers)));
+        }
+        return Ok(routes);
+    }
+
+    pub fn set(inout self, signal: Signal, destination: Option[Destination]) {
+        self.slots[signal.slot()] = destination;
+    }
+
+    pub fn get(self, signal: Signal) -> Option[Destination] { return self.slots[signal.slot()]; }
+
+    pub fn from_env(mode: Routing) -> Result[Destinations,ExportError] can(Alloc,Ffi) {
+        return Destinations.selected(mode,None,None);
+    }
+
+    /// A single-signal layer must not parse settings for unrelated exporters.
+    pub fn selected(mode: Routing, only: Option[Signal], explicit: Option[Slice[Header]]) -> Result[Destinations,ExportError] can(Alloc,Ffi) {
+        var targets = Destinations.empty();
+        if mode == Routing.Export {
+            if let Some(disabled) = try setting(c_literal("OTEL_SDK_DISABLED")) {
+                let v = trim_unicode(disabled.as_slice());
+                if slice_eq_ascii_ci(v,"true") || slice_eq(v,"1") || slice_eq_ascii_ci(v,"yes") { return Ok(targets); }
+                ensure(slice_eq_ascii_ci(v,"false") || slice_eq(v,"0") || slice_eq_ascii_ci(v,"no"),ExportError.InvalidConfig);
+            }
+        }
+        let base = try setting(c_literal("OTEL_EXPORTER_OTLP_ENDPOINT"));
+        for signal in [Signal.Traces,Signal.Logs,Signal.Metrics] {
+            if only != None && only != Some(signal) { continue; }
+            if mode == Routing.Export {
+                let list = (try setting(match signal {
+                    Signal.Traces => c_literal("OTEL_TRACES_EXPORTER"),
+                    Signal.Logs => c_literal("OTEL_LOGS_EXPORTER"),
+                    Signal.Metrics => c_literal("OTEL_METRICS_EXPORTER"),
+                })) ?? continue;
+                if !exporter_selected(list.as_slice()) { continue; }
+            }
+            let override_url = try setting(match signal {
+                Signal.Traces => c_literal("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+                Signal.Logs => c_literal("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
+                Signal.Metrics => c_literal("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
+            });
+            var route = if let Some(url) = override_url { try Destination.new(url.as_slice(),[]) }
+                else if let Some(url) = base { try Destination.under(url.as_slice(),signal,[]) }
+                else { continue };
+            if let Some(fields) = explicit {
+                for h in fields { try route.header(h.name,h.value); }
+            } else {
+                let specific = try setting(match signal {
+                    Signal.Traces => c_literal("OTEL_EXPORTER_OTLP_TRACES_HEADERS"),
+                    Signal.Logs => c_literal("OTEL_EXPORTER_OTLP_LOGS_HEADERS"),
+                    Signal.Metrics => c_literal("OTEL_EXPORTER_OTLP_METRICS_HEADERS"),
+                });
+                if let Some(h) = specific { try route.decoded(h.as_slice()); }
+                else if let Some(h) = try setting(c_literal("OTEL_EXPORTER_OTLP_HEADERS")) {
+                    try route.decoded(h.as_slice());
+                }
+            }
+            if mode == Routing.Export {
+                let shared = try gzip_setting("OTEL_EXPORTER_OTLP_COMPRESSION",false);
+                route.gzip = try gzip_setting(match signal {
+                    Signal.Traces => "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+                    Signal.Logs => "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION",
+                    Signal.Metrics => "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION",
+                },shared);
+                let timeout = try setting(match signal {
+                    Signal.Traces => c_literal("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"),
+                    Signal.Logs => c_literal("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT"),
+                    Signal.Metrics => c_literal("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT"),
+                });
+                let common = try setting(c_literal("OTEL_EXPORTER_OTLP_TIMEOUT"));
+                let limit = match timeout { Some(v) => Some(v), None => common };
+                if let Some(v) = limit {
+                    let ms = parse_u64(v.as_slice()) ?? return Err(ExportError.InvalidConfig);
+                    ensure(ms > 0u64,ExportError.InvalidConfig);
+                    route.timeout_ms = Some(ms);
+                }
+            }
+            targets.set(signal,Some(route));
+        }
+        return Ok(targets);
+    }
+}
+
+pub struct RecorderOptions {
+    pub exclude_log_spans: bool = false,
+    pub sampler: Option[Sampler] = None,
+    pub temporality: AggregationTemporality,
+}
+
+impl RecorderOptions {
+    /// Read policy only for enabled export routes, never for proxy traffic.
+    pub fn from_env(targets: Destinations) -> Result[RecorderOptions,ExportError] can(Alloc,Ffi) {
+        var options = RecorderOptions { temporality: AggregationTemporality.Cumulative, ..default };
+        if targets.get(Signal.Traces) != None {
+            if let Some(name) = try setting(c_literal("OTEL_TRACES_SAMPLER")) {
+                let arg = try setting(c_literal("OTEL_TRACES_SAMPLER_ARG"));
+                let sampler = if let Some(value) = arg { Sampler.parse(name.as_slice(),Some(value.as_slice())) }
+                    else { Sampler.parse(name.as_slice(),None) };
+                options.sampler = Some(sampler ?? {
+                    let key = if Sampler.parse(name.as_slice(),None) == None { "OTEL_TRACES_SAMPLER" }
+                        else { "OTEL_TRACES_SAMPLER_ARG" };
+                    return Err(ExportError.invalid_setting(key));
+                });
+            }
+        }
+        if targets.get(Signal.Metrics) != None {
+            if let Some(mode) = try setting(c_literal("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE")) {
+                if slice_eq(mode.as_slice(),"delta") { options.temporality = AggregationTemporality.Delta; }
+                else { ensure(slice_eq(mode.as_slice(),"cumulative"),ExportError.InvalidConfig); }
+            }
+        }
+        return Ok(options);
+    }
+}
+
+/// A status filter transfers the live response to the exporter. This keeps
+/// its headers and body available for the same drain as an ordinary reply.
+pub enum ClientError { Transport(HttpClientErr), Status(StreamingResponse) }
+
+pub struct Collector {
+    pub client: Option[fn(HttpPool,Request,Cancellation) -> Result[StreamingResponse,ClientError] can(Alloc,Block,Ffi)] = None,
+    pub encoding: Encoding,
+    pub targets: Destinations,
+    pub timeout_ms: u64 = 10000u64,
+    pub retry: Option[RetryPolicy] = None,
+    pub status_only: bool = false,
+    pub label: Option[SmallStr[128]] = None,
+    /// Terminal worker failures after retries. Direct sends return their errors.
+    pub on_error: Option[fn(Signal,ExportError)] = None,
+}
+
+/// The three intervals run independently. Shutdown starts a single
+/// deadline for final snapshots and any outstanding transport waits.
+pub struct ExportSchedule {
+    pub traces_ms: u64 = 5000u64,
+    pub logs_ms: u64 = 1000u64,
+    pub metrics_ms: u64 = 10000u64,
+    pub shutdown_ms: u64 = 3000u64,
+    pub traces_batch: usize = 1000usize,
+    pub logs_batch: usize = 1000usize,
+    pub traces_queue: Option[usize] = None,
+    pub logs_queue: Option[usize] = None,
+    pub on_drop: Option[fn(usize)] = None,
+}
+
+fn count_setting(name: *u8) -> Result[Option[usize], ExportError] can(Alloc, Ffi) {
+    let raw = (try setting(name)) ?? return Ok(None);
+    let count = parse_i64(raw.as_slice()) ?? return Err(ExportError.InvalidConfig);
+    return Ok(Some(max(0i64, count) as usize));
+}
+
+impl ExportSchedule {
+    pub fn limit(self, signal: Signal) -> usize {
+        return max(1usize, if signal == Signal.Traces { self.traces_batch } else { self.logs_batch });
+    }
+
+    pub fn capacity(self, signal: Signal) -> usize {
+        let bound = if signal == Signal.Traces { self.traces_queue } else { self.logs_queue };
+        return bound ?? max(2048usize, self.limit(signal));
+    }
+
+    pub fn interval(self, signal: Signal) -> u64 {
+        return match signal {
+            Signal.Traces => self.traces_ms, Signal.Logs => self.logs_ms, Signal.Metrics => self.metrics_ms,
+        };
+    }
+
+    pub fn from_env(targets: Destinations) -> Result[ExportSchedule, ExportError] can(Alloc, Ffi) {
+        var schedule = ExportSchedule { ..default };
+        if targets.get(Signal.Traces) != None {
+            schedule.traces_batch = max(1usize, (try count_setting(c_literal("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"))) ?? schedule.traces_batch);
+            schedule.traces_queue = try count_setting(c_literal("OTEL_BSP_MAX_QUEUE_SIZE"));
+        }
+        if targets.get(Signal.Logs) != None {
+            schedule.logs_batch = max(1usize, (try count_setting(c_literal("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE"))) ?? schedule.logs_batch);
+            schedule.logs_queue = try count_setting(c_literal("OTEL_BLRP_MAX_QUEUE_SIZE"));
+        }
+        for signal in [Signal.Traces, Signal.Logs, Signal.Metrics] {
+            if targets.get(signal) == None { continue; }
+            let value = (try setting(match signal {
+                Signal.Traces => c_literal("OTEL_BSP_SCHEDULE_DELAY"),
+                Signal.Logs => c_literal("OTEL_BLRP_SCHEDULE_DELAY"),
+                Signal.Metrics => c_literal("OTEL_METRIC_EXPORT_INTERVAL"),
+            })) ?? continue;
+            let ms = parse_u64(value.as_slice()) ?? return Err(ExportError.InvalidConfig);
+            ensure(ms > 0u64, ExportError.InvalidConfig);
+            match signal {
+                Signal.Traces => { schedule.traces_ms = ms; }
+                Signal.Logs => { schedule.logs_ms = ms; }
+                Signal.Metrics => { schedule.metrics_ms = ms; }
+            }
+        }
+        return Ok(schedule);
+    }
+
+    pub fn layer_timeout(self, signal: Signal, route: Destination) -> Result[u64,ExportError] can(Alloc,Ffi) {
+        if let Some(ms) = route.timeout_ms { return Ok(ms); }
+        let raw = (try setting(match signal {
+            Signal.Traces => c_literal("OTEL_BSP_EXPORT_TIMEOUT"),
+            Signal.Logs => c_literal("OTEL_BLRP_EXPORT_TIMEOUT"),
+            Signal.Metrics => c_literal("OTEL_METRIC_EXPORT_TIMEOUT"),
+        })) ?? return Ok(self.shutdown_ms);
+        return Ok(parse_u64(raw.as_slice()) ?? return Err(ExportError.InvalidConfig));
+    }
+
+    pub fn validate(self) -> Result[(), ExportError] can(Ffi) {
+        for ms in [self.traces_ms, self.logs_ms, self.metrics_ms, self.shutdown_ms] {
+            ensure(ms > 0u64, ExportError.InvalidConfig);
+            let _ = try deadline_after_ms(ms) else |e| return Err(ExportError.InvalidConfig);
+        }
+        return Ok(());
+    }
+}
+
+impl Collector {
+    /// Layer workers follow HttpClient.filterStatusOk. Manual sends keep
+    /// checking the OTLP acknowledgement, including partial rejection.
+    pub fn for_layer(self) -> Collector {
+        var config = self;
+        config.status_only = true;
+        return config;
+    }
+
+    fn policy(self) -> RetryPolicy {
+        return self.retry ?? RetryPolicy { max_attempts: 4u32, initial_delay_ms: 1000u64, factor: 1u32, ..default };
+    }
+
+    pub fn validate(self) -> Result[(), ExportError] {
+        ensure(self.timeout_ms > 0u64 && self.policy().max_attempts > 0u32,ExportError.InvalidConfig);
+        if let Some(label) = self.label { ensure(valid_header_value(label.as_slice()),ExportError.InvalidConfig); }
+        for signal in [Signal.Traces,Signal.Logs,Signal.Metrics] {
+            if let Some(target) = self.targets.get(signal) {
+                ensure(target.timeout_ms != Some(0u64),ExportError.InvalidConfig);
+            }
+        }
+        return Ok(());
+    }
+}
+
+impl Signal {
+    /// An empty Export*ServiceResponse is a successful protobuf message.
+    /// Unknown fields are skipped using their declared wire type.
+    fn check_binary(self, body: Slice[u8], partial: bool) -> Result[(), ExportError] {
+        let invalid = ExportError.InvalidResponse(self);
+        var input = ByteReader.new(body);
+        var rejected = 0u64;
+        var message = false;
+        while input.remaining().len() > 0usize {
+            let tag = try input.read_varint_u64() else |e| return Err(invalid);
+            let field = tag >> 3u64;
+            let kind = tag & 7u64;
+            ensure(field > 0u64 && field < 536870912u64,invalid);
+            if field == 1u64 { ensure(kind == (if partial { 0u64 } else { 2u64 }),invalid); }
+            if partial && field == 2u64 { ensure(kind == 2u64,invalid); }
+            if kind == 0u64 {
+                let value = try input.read_varint_u64() else |e| return Err(invalid);
+                if partial && field == 1u64 {
+                    ensure(value <= i64.MAX as u64,invalid);
+                    rejected = value;
+                }
+            } else if kind == 1u64 || kind == 5u64 {
+                try input.skip(if kind == 1u64 { 8usize } else { 4usize }) else |e| return Err(invalid);
+            } else if kind == 2u64 {
+                let len = try input.read_varint_u64() else |e| return Err(invalid);
+                ensure(len <= input.remaining().len() as u64,invalid);
+                let bytes = try input.read_bytes(len as usize) else |e| return Err(invalid);
+                if field == 1u64 && !partial { try self.check_binary(bytes,true); }
+                if field == 2u64 && partial {
+                    ensure(is_valid_utf8(bytes),invalid);
+                    message = !bytes.is_empty();
+                }
+            } else { return Err(invalid); }
+        }
+        if rejected != 0u64 || message { return Err(ExportError.Partial(self,rejected)); }
+        return Ok(());
+    }
+
+    pub fn acknowledgement(self, encoding: Encoding, body: Slice[u8]) -> Result[(),ExportError] can(Alloc) {
+        return match encoding { Encoding.Json => self.check(body), Encoding.Protobuf => self.check_binary(body,false),
+            Encoding.Custom(_) => Err(ExportError.InvalidConfig) };
+    }
+}
+
+impl Signal {
+    pub fn path(self) -> Slice[u8] {
+        return match self { Signal.Traces => "/v1/traces", Signal.Logs => "/v1/logs", Signal.Metrics => "/v1/metrics" };
+    }
+
+    fn check(self, body: Slice[u8]) -> Result[(), ExportError] can(Alloc) {
+        let invalid = ExportError.InvalidResponse(self);
+        let doc = try JsonDoc.parse(body) else |e| return Err(if e == JsonErr.OutOfMemory { ExportError.Allocation } else { invalid });
+        defer (move doc).dispose();
+        ensure(doc.kind(doc.root()) == JSON_OBJECT, invalid);
+        let partial = doc.obj_get(doc.root(), "partialSuccess") ?? return Ok(());
+        ensure(doc.kind(partial) == JSON_OBJECT, invalid);
+        let key = match self {
+            Signal.Traces => "rejectedSpans", Signal.Logs => "rejectedLogRecords", Signal.Metrics => "rejectedDataPoints",
+        };
+        var count = 0u64;
+        if let Some(_) = doc.obj_get(partial, key) {
+            count = if let Some(s) = doc.obj_get_str(partial, key) {
+                parse_u64(s) ?? return Err(invalid)
+            } else {
+                doc.obj_get_u64(partial, key) ?? return Err(invalid)
+            };
+            ensure(count <= i64.MAX as u64, invalid);
+        }
+        if count > 0u64 || doc.obj_get_str_slice(partial, "errorMessage").len() > 0usize {
+            return Err(ExportError.Partial(self, count));
+        }
+        return Ok(());
+    }
+
+    // Let the encoded body select its own media type. Keep a configured
+    // user agent as a prefix and identify the actual SDK and signal.
+    fn request_headers(self, target: Destination, config: Collector) -> Result[StrBuf,ExportError] can(Alloc) {
+        var headers = StrBuf.new();
+        errdefer (move headers).dispose();
+        var pos = 0usize;
+        while pos < target.headers().len() {
+            let h = try next_header(target.headers()[pos..]) else |e| return Err(ExportError.InvalidConfig);
+            pos += h.consumed;
+            if slice_eq_ascii_ci(h.name,"Content-Type") || slice_eq_ascii_ci(h.name,"User-Agent") { continue; }
+            headers.append(h.raw);
+            headers.append("\r\n");
+        }
+        headers.append("User-Agent: ");
+        if let Some(agent) = find_header(target.headers(),"User-Agent") {
+            if !agent.is_empty() { headers.append(agent); headers.append(" "); }
+        }
+        headers.append("OTel-OTLP-Exporter-DerpL-");
+        if let Some(label) = config.label {
+            headers.append(label.as_slice());
+        } else {
+            headers.append(match self { Signal.Traces => "OtlpTracer", Signal.Logs => "OtlpLogger", Signal.Metrics => "OtlpMetrics" });
+        }
+        headers.append("/");
+        headers.append(SDK_VERSION);
+        headers.append("\r\n");
+        ensure(!headers.failed(),ExportError.Allocation);
+        return Ok(move headers);
+    }
+
+    fn attempt(self, pool: HttpPool, config: Collector, stop: Cancellation, media: Slice[u8], body: Slice[u8], gzip: bool, headers: Slice[u8], inout delay: u64)
+        -> Result[(), ExportError] can(Alloc, Block, Ffi) {
+        let target = config.targets.get(self) ?? return Err(ExportError.InvalidConfig);
+        let timeout = target.timeout_ms ?? config.timeout_ms;
+        let encoding = [Header { name: "Content-Encoding",value: "gzip" }];
+        let req = Request { method: "POST", url: target.url(), body: body,
+            media,
+            timeout_ms: timeout, default_headers: false, header_block: headers,
+            extra_headers: if gzip { Some(encoding[..]) } else { None }, ..default };
+        var cause = HttpFailure.new();
+        var filtered = false;
+        var response = if let Some(execute) = config.client {
+            match execute(pool,req,stop) {
+                Ok(reply) => move reply,
+                Err(ClientError.Status(reply)) => { filtered = true; move reply }
+                Err(ClientError.Transport(e)) => return Err(ExportError.Transport(self,e)),
+            }
+        } else {
+            try pool.stream(req,stop,inout cause) else |e| return Err(ExportError.Transport(self,e))
+        };
+        defer pool.recycle(move response);
+        var acknowledgement = StrBuf.new();
+        defer (move acknowledgement).dispose();
+        if config.status_only {
+            // Once the status is available, a broken body cannot invalidate
+            // acceptance or erase Retry-After. Recycle only complete streams.
+            loop {
+                match response.read_chunk(stop,timeout) {
+                    Ok(0usize) => break,
+                    Ok(_) => continue,
+                    Err(HttpClientErr.Cancelled) => return Err(ExportError.Transport(self,HttpClientErr.Cancelled)),
+                    Err(_) => break,
+                }
+            }
+        } else {
+            try response.collect_body(stop,timeout,65536usize,inout cause,inout acknowledgement)
+                else |e| return Err(ExportError.Transport(self,e));
+        }
+        if transient_status(response.status) {
+            let now = try wall_clock() else |e| return Err(ExportError.System(e));
+            let hint = retry_after_ms(response.header("Retry-After") ?? "", now.unix_ms() ?? 0i64);
+            if let Some(ms) = hint {
+                delay = if response.status == 429u16 { ms } else { max(delay, ms) };
+                if let Some(policy) = config.retry { delay = min(policy.max_delay_ms, delay); }
+            } else if response.status == 429u16 && config.retry == None {
+                delay = 5000u64;
+            }
+        }
+        ensure(!filtered,ExportError.Status(self,response.status));
+        if config.status_only {
+            ensure(response.status >= 200u16 && response.status < 300u16, ExportError.Status(self,response.status));
+            return Ok(());
+        }
+        ensure(response.status == 200u16, ExportError.Status(self, response.status));
+        let reply = if slice_eq_ascii_ci(media,"application/x-protobuf") { Encoding.Protobuf } else { Encoding.Json };
+        return self.acknowledgement(reply,acknowledgement.as_slice());
+    }
+
+    /// Reuse routing, compression, retry and acknowledgement for encoded batches.
+    pub fn export_body(self, pool: HttpPool, config: Collector, stop: Cancellation, body: Slice[u8])
+        -> Result[(), ExportError] can(Alloc, Block, Ffi) {
+        let media = match config.encoding {
+            Encoding.Json => "application/json", Encoding.Protobuf => "application/x-protobuf",
+            Encoding.Custom(_) => return Err(ExportError.InvalidConfig),
+        };
+        return self.submit(pool,config,stop,media,body);
+    }
+
+    fn submit(self, pool: HttpPool, config: Collector, stop: Cancellation, media: Slice[u8], body: Slice[u8])
+        -> Result[(), ExportError] can(Alloc, Block, Ffi) {
+        let target = config.targets.get(self) ?? return Err(ExportError.InvalidConfig);
+        try config.validate();
+        if target.gzip && body.len() >= 1024usize && find_header(target.headers(), "content-encoding") == None {
+            let zipped = try gzip_compress(body, 6i32) else |e| return Err(ExportError.Allocation);
+            defer (move zipped).dispose();
+            return self.send(pool, config, stop, media, zipped.as_slice(), true);
+        }
+        return self.send(pool, config, stop, media, body, false);
+    }
+
+    fn send(self, pool: HttpPool, config: Collector, stop: Cancellation, media: Slice[u8], body: Slice[u8], gzip: bool)
+        -> Result[(), ExportError] can(Alloc, Block, Ffi) {
+        let target = config.targets.get(self) ?? return Err(ExportError.InvalidConfig);
+        let headers = try self.request_headers(target,config);
+        defer (move headers).dispose();
+        var attempts = 0u32;
+        var backoff = min(config.policy().initial_delay_ms, config.policy().max_delay_ms);
+        var selector = Selector::[1].new();
+        loop {
+            try stop.check() else |e| return Err(match e {
+                WaitError.System(code) => ExportError.System(code),
+                _ => ExportError.Transport(self, HttpClientErr.Cancelled),
+            });
+            attempts += 1u32;
+            var delay = backoff;
+            let failure = match self.attempt(pool, config, stop, media, body, gzip, headers.as_slice(), inout delay) {
+                Ok(_) => return Ok(()), Err(e) => e,
+            };
+            if attempts >= config.policy().max_attempts || !failure.retryable() { return Err(failure); }
+            // Even a hint beyond the monotonic clock range remains cancellable.
+            let now = try monotonic() else |e| return Err(ExportError.System(e));
+            let deadline = Instant.at_ns(saturating_add(now.as_ns(), checked_mul(delay, 1000000u64) ?? u64.MAX));
+            let wake = try selector.wait([], Some(deadline), stop) else |e| return Err(ExportError.System(e));
+            if wake == Selection.Cancelled { return Err(ExportError.Transport(self, HttpClientErr.Cancelled)); }
+            backoff = min(config.policy().max_delay_ms, checked_mul(backoff, config.policy().factor as u64) ?? u64.MAX);
+        }
+    }
+}
+
+fn transient_status(status: u16) -> bool {
+    return status == 408u16 || status == 500u16 || is_retryable_status(status);
+}
+
+impl ExportError {
+    fn retryable(self) -> bool {
+        return match self {
+            ExportError.Status(_, status) => transient_status(status),
+            ExportError.Transport(_, error) => is_retryable_error(error),
+            _ => false,
+        };
+    }
+
+    // The collector may already have accepted some data. In particular OTLP
+    // explicitly forbids retrying partial success.
+    pub fn consume(self) -> bool {
+        return match self {
+            ExportError.Status(_, status) => !transient_status(status),
+            ExportError.Partial(_, _) | ExportError.InvalidResponse(_) => true,
+            _ => false,
+        };
+    }
+}

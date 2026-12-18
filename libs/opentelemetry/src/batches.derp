@@ -1,0 +1,809 @@
+// The queue owns encoded records. Slots own disjoint prefixes while the
+// transport runs. A flush observes offsets, never worker completion order.
+import std.alloc.arc.{Arc,Weak};
+import std.alloc.deque.{Deque};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec,LinearVec};
+import std.core.identity.{OwnerKey};
+import std.core.float.{is_nan,is_infinite};
+import std.core.storage.{Unstored, replace};
+import std.core.time.{Instant, Duration};
+import std.linux.coordination.{Latch, LatchTicket};
+import std.linux.mutex.{Mutex, Condvar, OnceLock};
+import std.linux.posix.{Rejected, ENOMEM, EINVAL};
+import std.linux.reactor.{CancelToken, Cancellation, WaitError};
+import std.linux.thread.{ThreadPool,spawn,scoped};
+import std.linux.time.{monotonic};
+
+import std.core.log.{Level};
+import std.core.telemetry.{Value,SpanValue,SpanError};
+import std.core.cause.{Cause,Reason};
+import std.core.fmt.{FixedWriter};
+import transport.{ExportError};
+import std.core.text.{SmallStr};
+import std.linux.log.{LogRecord,LogError,LogTarget,LogScope,LogMessage};
+
+import std.linux.log_layer.{CurrentLoggers,LogLayer};
+
+interface WarningSinks {
+    fn write(self,record: LogRecord) -> Result[(),LogError] can(Alloc,Block,Ffi);
+}
+
+struct Inherited[S: Send + Sync,const N: usize] { sinks: LogLayer[S,N] }
+
+impl[S: Send + Sync,const N: usize] WarningSinks for Inherited[S,N] {
+    fn write(self,record: LogRecord) -> Result[(),LogError] can(Alloc,Block,Ffi) {
+        with CurrentLoggers = self.sinks;
+        for i in 0usize..CurrentLoggers.len() { try CurrentLoggers.write_at(i,record); }
+        return Ok(());
+    }
+}
+
+pub struct BatchOptions {
+    pub max_batch: Option[usize],
+    pub max_queue: Option[usize] = None,
+    pub concurrency: usize = 4usize,
+    pub interval: Option[Duration] = None,
+    pub shutdown_ms: u64 = 5000u64,
+    pub export_empty: bool = false,
+    pub on_drop: Option[fn(usize)] = None,
+    pub on_disable: Option[fn()] = None,
+    pub label: Option[SmallStr[128]] = None,
+    pub warning: Option[fn(LogRecord,ExportError) -> Result[(),LogError] can(Alloc,Block,Ffi)] = None,
+    // Use a supplied time source for the disable window only. Blocking
+    // waits, timer ticks and finalization always use OS deadlines.
+    pub cooldown_clock: Option[fn() -> Instant] = None,
+}
+
+pub enum Admission { Accepted, Full, Disabled, Closed }
+
+fn count(value: f64) -> usize {
+    if is_nan(value) || value <= 0.0 { return 0usize; }
+    if value >= usize.MAX as f64 { return usize.MAX; }
+    return value as usize;
+}
+
+impl BatchOptions {
+    /// Normalize dynamic numeric input once, before queue arithmetic.
+    /// None disables batching. An infinite numeric batch still excludes
+    /// snapshots, but uses the same default queue bound as disabled batching.
+    pub fn from_numbers(batch: Option[f64],queue: Option[f64],concurrency: Option[f64]) -> BatchOptions {
+        var options = BatchOptions { max_batch: None,..default };
+        if let Some(n) = batch {
+            options.max_batch = Some(max(1usize,count(n)));
+            if is_infinite(n) && n > 0.0 { options.max_queue = Some(2048usize); }
+        }
+        if let Some(n) = queue { if !is_nan(n) { options.max_queue = Some(count(n)); } }
+        if let Some(n) = concurrency { if !is_nan(n) { options.concurrency = max(1usize,count(n)); } }
+        return options;
+    }
+
+    // Called after releasing the queue lock, exactly once per transition.
+    fn disabled(self, index: usize, failure: ExportError, sinks: Option[Arc[Box[dyn WarningSinks]]]) can(Alloc,Block,Ffi) {
+        if let Some(report) = self.on_disable { report(); }
+        let package = SmallStr::[128].from_slice("@effect/opentelemetry") ?? return;
+        let label = self.label ?? SmallStr::[128].from_slice("OtlpExporter") ?? return;
+        var scope = LogScope::[2].new((index as u64) + 1u64,Level.Info);
+        let _ = scope.annotate("package",Value.Text(package));
+        let _ = scope.annotate("module",Value.Text(label));
+        let name: Slice[u8] = match failure {
+            ExportError.Status(_,_) => "HttpClientError", ExportError.Transport(_,_) => "HttpClientError",
+            _ => "ExportError",
+        };
+        var detail = FixedWriter::[128].new();
+        let rendered = match failure {
+            ExportError.Status(_,status) => {
+                let code: u16 = status;
+                fmt_into(inout detail,"HTTP {}",code)
+            }
+            ExportError.System(n) => {
+                let code: i32 = n;
+                fmt_into(inout detail,"System error {}",code)
+            }
+            ExportError.Partial(_,n) => {
+                let count: u64 = n;
+                fmt_into(inout detail,"Rejected {} records",count)
+            }
+            ExportError.Transport(_,_) => detail.write_slice("Transport failure"),
+            ExportError.InvalidConfig => detail.write_slice("Invalid configuration"),
+            ExportError.InvalidSetting(key) => detail.write_slice(key.as_slice()),
+            ExportError.InvalidResponse(_) => detail.write_slice("Invalid response"),
+            ExportError.Busy => detail.write_slice("Exporter busy"),
+            ExportError.Allocation => detail.write_slice("Allocation failed"),
+        };
+        if let Err(_) = rendered { return; }
+        let error = SpanError.new(name,detail.bytes[..detail.len]) ?? return;
+        var stack = FixedWriter::[256].new();
+        let message: Slice[u8] = error.message.as_slice();
+        if let Err(_) = fmt_into(inout stack,"{}: {}",name,message) { return; }
+        let result = scope.log::[Result[(),LogError]](Level.Warn,[LogMessage.Text("Disabling exporter for 60 seconds")],
+            Some(stack.bytes[..stack.len]),|event| {
+                var record = event;
+                record.first_error = Some(error);
+                record.failure = Some(Cause::[SpanValue,SpanValue,4].one(Reason::[SpanValue,SpanValue].Fail(SpanValue.Error(error))));
+                if let Some(emit) = self.warning { return emit(record,failure); }
+                if let Some(inherited) = sinks {
+                    return inherited.with::[Result[(),LogError]](|loggers| loggers.write(record));
+                }
+                return record.write_default(LogTarget.Stderr);
+            });
+        if let Err(_) = result { return; }
+    }
+
+    fn cooldown_now(self, now: Instant) -> Instant {
+        if let Some(read) = self.cooldown_clock { return read(); }
+        return now;
+    }
+
+    fn limit(self) -> usize { return max(1usize, self.max_batch ?? usize.MAX); }
+    fn capacity(self) -> usize { return self.max_queue ?? max(2048usize, self.max_batch ?? 0usize); }
+    fn snapshots(self) -> bool { return self.export_empty && self.max_batch == None; }
+}
+
+linear struct Pending {
+    items: Deque[StrBuf],
+    offsets: Vec[Option[u64]],
+    pub active: usize = 0usize,
+    started: u64 = 0u64,
+    requested: u64 = 0u64,
+    disabled_until: Option[Instant] = None,
+    armed: Option[Instant] = None,
+    closing: bool = false,
+    closed: bool = false,
+}
+
+impl Pending {
+    pub fn deadline(self, interval: Duration) -> Option[Instant] {
+        let start = self.armed ?? return None;
+        return start.after(interval);
+    }
+
+    fn disabled(inout self, now: Instant) -> bool {
+        if let Some(end) = self.disabled_until {
+            if now.before(end) { return true; }
+            self.disabled_until = None;
+        }
+        return false;
+    }
+
+    fn can_start(self, options: BatchOptions) -> bool {
+        return self.disabled_until == None && self.active < options.concurrency &&
+            (self.requested > self.started || self.items.len() >= options.limit());
+    }
+
+    fn request(inout self, options: BatchOptions, now: Instant) -> u64 {
+        if self.closed || self.disabled(now) { return self.started; }
+        let count = if options.snapshots() { 1u64 } else { self.items.len() as u64 };
+        let target = saturating_add(self.started, count);
+        self.requested = max(self.requested, target);
+        return target;
+    }
+
+    fn settled(self, target: u64) -> bool {
+        if self.closed { return true; }
+        if self.started < target { return false; }
+        for offset in self.offsets.as_slice() {
+            if let Some(start) = offset {
+                if start < target { return false; }
+            }
+        }
+        return true;
+    }
+
+    fn fail(inout self, now: Instant) -> bool can(Alloc) {
+        (replace(inout self.items, Deque::[StrBuf].new())).dispose();
+        self.started = max(self.started, self.requested);
+        self.requested = self.started;
+        if self.disabled(now) { return false; }
+        self.disabled_until = Some(Instant.at_ns(saturating_add(now.as_ns(),60000000000u64)));
+        return true;
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Pending { items, offsets, active: _, started: _, requested: _, disabled_until: _,
+            armed: _, closing: _, closed: _ } = move self;
+        (move items).dispose();
+        (move offsets).dispose();
+    }
+}
+
+/// Registration identity belongs to the operation, not the function
+/// pointer. Two actions using the same function have independent scopes.
+pub linear struct FlushAction[linear S: Sync] {
+    key: OwnerKey,
+    service: S,
+    drain: fn(S, Cancellation) can(Alloc, Block, Ffi, LockLevel <= 65535),
+}
+
+impl[linear S: Sync] FlushAction[S] {
+    pub fn new(own service: S, drain: fn(S, Cancellation) can(Alloc, Block, Ffi, LockLevel <= 65535))
+        -> Result[FlushAction[S], S] {
+        let key = OwnerKey.fresh() ?? return Err(move service);
+        return Ok(FlushAction::[S] { key, service: move service, drain });
+    }
+
+    pub fn into_inner(own self) -> S {
+        let FlushAction { key: _, service, drain: _ } = move self;
+        return move service;
+    }
+}
+
+enum Delivery[linear S: Sync, linear P: Sync] {
+    Records(fn(S, P, Deque[StrBuf], Cancellation) -> Result[(),ExportError] can(Alloc, Block, Ffi, LockLevel <= 65535)),
+    Export(fn(S, Deque[StrBuf], Cancellation) -> Result[(),ExportError] can(Alloc, Block, Ffi, LockLevel <= 65535)),
+    Hook(OwnerKey,fn(S, Cancellation) can(Alloc, Block, Ffi, LockLevel <= 65535)),
+    Snapshot(fn(S, P, Cancellation) -> Result[(),ExportError] can(Alloc, Block, Ffi, LockLevel <= 65535)),
+}
+
+interface Launcher {
+    fn start(self) can(Alloc,Block,Ffi);
+}
+
+pub linear struct BatchExporter {
+    sinks: Option[Arc[Box[dyn WarningSinks]]],
+    launcher: OnceLock[Box[dyn Launcher]],
+    options: BatchOptions,
+    hook: Option[OwnerKey],
+    state: Mutex[Pending],
+    abort: CancelToken,
+    workers: Condvar,
+    changed: Latch,
+}
+
+impl BatchExporter {
+    fn new(options: BatchOptions, hook: Option[OwnerKey], group: Flusher) -> Result[BatchExporter, i32] can(Alloc, Block, Ffi) {
+        ensure(Duration.from_ms(options.shutdown_ms) != None, EINVAL);
+        let sinks = if let Some(loggers) = group.sinks { Some(loggers.clone() ?? return Err(ENOMEM)) } else { None };
+        errdefer { if let Some(owner) = move sinks { (move owner).dispose(); } }
+        let abort = try CancelToken.new();
+        errdefer { let _ = (move abort).close(); }
+        let workers = try Condvar.new();
+        errdefer (move workers).dispose();
+        let changed = try Latch.new(false);
+        errdefer (move changed).dispose();
+        let now = try monotonic();
+        let initial = Pending { items: Deque::[StrBuf].new(), offsets: Vec::[Option[u64]].new(),
+            armed: if options.snapshots() { Some(now) } else { None }, ..default };
+        let state = try Mutex::[Pending].new(move initial) else |lost| {
+            let Rejected { code, item } = move lost;
+            (move item).dispose();
+            return Err(code);
+        };
+        return Ok(BatchExporter { sinks: move sinks, launcher: OnceLock::[Box[dyn Launcher]].new(), abort: move abort, options: options, hook: hook, workers: move workers, changed: move changed, state: move state });
+    }
+
+    // Owned services claim work directly on push, drain or completion.
+    // The borrowed worker pool is notified while holding the queue lock.
+    fn start(self) can(Alloc,Block,Ffi) {
+        let _ = self.launcher.with_ref(|launcher| launcher.start());
+    }
+
+    /// The producer sees overflow synchronously. In-flight records do not
+    /// count against capacity and the record is consumed on every path.
+    pub fn push(self, own record: StrBuf) -> Result[Admission, i32] can(Alloc, Block, Ffi) {
+        var item = Some(move record);
+        defer { if let Some(unused) = move item { (move unused).dispose(); } }
+        let now = try monotonic();
+        let cooldown = self.options.cooldown_now(now);
+        var ready = false;
+        let result = self.state.with::[Result[Admission, i32]](|inout s| {
+            if s.closing || s.closed { return Ok(Admission.Closed); }
+            if s.disabled(cooldown) { return Ok(Admission.Disabled); }
+            if s.items.len() >= self.options.capacity() { return Ok(Admission.Full); }
+            try s.items.push_from(inout item) else |e| return Err(ENOMEM);
+            if s.can_start(self.options) { ready = true; self.workers.notify_one(); }
+            else if s.armed == None && self.options.interval != None {
+                s.armed = Some(now);
+                let _ = self.changed.release();
+            }
+            return Ok(Admission.Accepted);
+        });
+        if ready { self.start(); }
+        if result == Ok(Admission.Full) {
+            if let Some(report) = self.options.on_drop { report(1usize); }
+        }
+        return result;
+    }
+
+    fn request(self, closing: bool) -> Result[u64, i32] can(Block, Ffi, Alloc) {
+        let now = try monotonic();
+        let cooldown = self.options.cooldown_now(now);
+        let target = self.state.with::[u64](|inout s| {
+            if s.closed || s.closing { return s.requested; }
+            if closing {
+                s.closing = true;
+                let _ = self.changed.release();
+                if self.hook != None { return s.requested; }
+            }
+            let target = if self.hook != None {
+                s.requested = saturating_add(s.requested, 1u64);
+                s.requested
+            } else { s.request(self.options,cooldown) };
+            if s.can_start(self.options) { self.workers.notify_all(); }
+            return target;
+        });
+        self.start();
+        return Ok(target);
+    }
+
+    fn await_target(self, target: u64, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(), WaitError] can(Alloc, Block, Ffi) {
+        loop {
+            let next = self.state.with::[Option[Result[LatchTicket, i32]]](|inout s| {
+                if s.settled(target) { return None; }
+                return Some(self.changed.arrive());
+            }) ?? return Ok(());
+            let ticket = try move next else |e| return Err(WaitError.System(e));
+            defer (move ticket).dispose();
+            try ticket.wait(deadline, stop);
+        }
+    }
+
+    // Claim a disjoint prefix before starting delivery. In-flight slots
+    // are reused after settlement and grow only with actual parallelism.
+    fn claim(self,inout batch: Deque[StrBuf]) -> Option[usize] can(Alloc,Block,Ffi) {
+        loop {
+            let slot = self.state.wait_while::[Option[Result[usize,bool]]](self.workers,
+                |inout s| !self.launcher.is_initialized() && !s.closed && !s.can_start(self.options), |inout s| {
+                    if s.closed || !s.can_start(self.options) { return None; }
+                    var index = 0usize;
+                    while index < s.offsets.len() && s.offsets.as_slice()[index] != None { index += 1usize; }
+                    if index == s.offsets.len() {
+                        if let Err(_) = s.offsets.push(None) { return Some(Err(self.allocation_failure(inout s))); }
+                    }
+                    if let Err(_) = s.items.transfer(inout batch,self.options.limit()) {
+                        return Some(Err(self.allocation_failure(inout s)));
+                    }
+                    let _ = s.offsets.set(index,Some(s.started));
+                    s.active += 1usize;
+                    let count = if self.options.snapshots() { 1u64 } else { batch.len() as u64 };
+                    s.started = saturating_add(s.started,count);
+                    return Some(Ok(index));
+                }) ?? return None;
+            if let Ok(index) = slot { return Some(index); }
+            if slot == Err(true) { self.options.disabled(0usize,ExportError.Allocation,self.sinks); }
+        }
+        return None;
+    }
+
+    fn allocation_failure(self,inout pending: Pending) -> bool can(Alloc,Block,Ffi) {
+        let notify = pending.fail(self.options.cooldown_now(match monotonic() {
+            Ok(now) => now, Err(_) => Instant.at_ns(0u64),
+        }));
+        let _ = self.changed.release();
+        return notify;
+    }
+
+    fn settle(self,index: usize,sent: Result[(),ExportError]) can(Alloc,Block,Ffi) {
+        if let Err(error) = sent {
+            let now = self.options.cooldown_now(match monotonic() {
+                Ok(at) => at, Err(_) => Instant.at_ns(0u64),
+            });
+            let notify = self.state.with::[bool](|inout s| !s.closed && s.fail(now));
+            if notify { self.options.disabled(index,error,self.sinks); }
+        }
+        let ready = self.state.with::[bool](|inout s| {
+            let _ = s.offsets.set(index,None);
+            s.active -= 1usize;
+            if !self.options.snapshots() && s.items.len() == 0usize && s.active == 0usize { s.armed = None; }
+            let more = !s.closed && s.can_start(self.options);
+            if more { self.workers.notify_one(); }
+            let _ = self.changed.release();
+            return more;
+        });
+        if ready { self.start(); }
+    }
+
+    fn worker[linear S: Sync, linear P: Sync](self, stop: Cancellation, service: S,
+        source: P, delivery: Delivery[S,P]) can(Alloc, Block, Ffi, LockLevel <= 65535) {
+        var batch = Deque::[StrBuf].new();
+        defer (move batch).dispose();
+        while let Some(index) = self.claim(inout batch) {
+            let sent = match delivery {
+                Delivery.Records(send) => send(service,source,batch,stop),
+                Delivery.Export(send) => send(service,batch,stop),
+                Delivery.Hook(_,run) => { run(service,stop); Ok(()) }
+                Delivery.Snapshot(read) => read(service,source,stop),
+            };
+            while let Some(record) = batch.pop() { (move record).dispose(); }
+            self.settle(index,sent);
+        }
+    }
+
+    fn timer(self, interval: Duration, stop: Cancellation) can(Alloc, Block, Ffi) {
+        loop {
+            var due: Option[Instant] = None;
+            let turn = self.state.with::[Option[Result[LatchTicket, i32]]](|inout s| {
+                if s.closed || s.closing { return None; }
+                due = s.deadline(interval);
+                return Some(self.changed.arrive());
+            }) ?? return;
+            let ticket = try move turn else |e| return;
+            defer (move ticket).dispose();
+            match ticket.wait(due, stop) {
+                Ok(_) => continue,
+                Err(WaitError.Timeout) => {}
+                Err(_) => return,
+            }
+            let now = try monotonic() else |e| return;
+            let cooldown = self.options.cooldown_now(now);
+            let pending = self.state.with::[Option[u64]](|inout s| {
+                if s.closed || s.closing || s.deadline(interval) != due { return None; }
+                let target = s.request(self.options,cooldown);
+                if s.can_start(self.options) { self.workers.notify_all(); }
+                return Some(target);
+            }) ?? continue;
+            self.start();
+            try self.await_target(pending, None, stop) else |e| return;
+            let finished = try monotonic() else |e| return;
+            self.state.with::[()](|inout s| {
+                // Settlement can disarm the queue and a new push can arm
+                // its own interval before this thread wakes up.
+                if s.deadline(interval) == due { s.armed = Some(finished); }
+            });
+        }
+    }
+
+    fn close(self) can(Alloc, Block, Ffi) {
+        self.state.with::[()](|inout s| {
+            s.closed = true;
+            (replace(inout s.items, Deque::[StrBuf].new())).dispose();
+            self.workers.notify_all();
+            let _ = self.changed.release();
+        });
+        let _ = self.abort.cancel();
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let BatchExporter { sinks, launcher, abort, options: _, hook: _, state, workers, changed } = move self;
+        if let Some(owner) = move sinks { (move owner).dispose(); }
+        if let Some(owner) = (move launcher).into_inner() { (move owner).dispose(); }
+        let _ = (move abort).close();
+        (move state).dispose();
+        (move workers).dispose();
+        (move changed).dispose();
+    }
+}
+
+linear struct Drain { exporter: Arc[BatchExporter], target: u64, budget: u64 }
+
+impl Drain {
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Drain { exporter, target: _, budget: _ } = move self;
+        (move exporter).dispose();
+    }
+}
+
+/// A registry owns only live registrations. A caller waiting for a flush
+/// holds its own snapshot so registration never waits for transport I/O.
+pub interface CurrentFlusher {
+    fn flush(self, deadline: Option[Instant], stop: Cancellation) -> Result[(), WaitError];
+}
+
+pub linear struct Flusher {
+    live: Mutex[LinearVec[Arc[BatchExporter]]],
+    sinks: Option[Arc[Box[dyn WarningSinks]]],
+}
+
+impl Flusher {
+    pub fn new() -> Result[Flusher, i32] can(Alloc, Block, Ffi) {
+        return Flusher.init(None);
+    }
+
+    fn init(own sinks: Option[Arc[Box[dyn WarningSinks]]]) -> Result[Flusher,i32] can(Alloc,Block,Ffi) {
+        errdefer { if let Some(owner) = move sinks { (move owner).dispose(); } }
+        let live = try Mutex::[LinearVec[Arc[BatchExporter]]].new(LinearVec::[Arc[BatchExporter]].new())
+            else |lost| {
+                let Rejected { code, item } = move lost;
+                (move item).dispose();
+                return Err(code);
+            };
+        return Ok(Flusher { live: move live, sinks: move sinks });
+    }
+
+    /// The workers borrow the outer logger set captured at layer construction.
+    /// The newly installed OTLP logger never feeds its warning back into itself.
+    pub fn with_loggers[S: Send + Sync,const N: usize](sinks: LogLayer[S,N]) -> Result[Flusher,i32] can(Alloc,Block,Ffi) {
+        let binding = try box_dyn::[WarningSinks](Inherited::[S,N] { sinks }) else |e| return Err(ENOMEM);
+        let owner = try Arc::[Box[dyn WarningSinks]].new(move binding) else |lost| {
+            let Unstored { item,reason:_ } = move lost;
+            (move item).dispose();
+            return Err(ENOMEM);
+        };
+        return Flusher.init(Some(move owner));
+    }
+
+    fn attach(self, exporter: Arc[BatchExporter]) -> Result[(), i32] can(Alloc, Block, Ffi) {
+        return self.live.with::[Result[(), i32]](|inout list| {
+            if let Some(key) = exporter.with::[Option[OwnerKey]](|out| out.hook) {
+                for i in 0usize..list.len() {
+                    if list.with::[bool](i, |entry| entry.with::[bool](|out| out.hook == Some(key))) ?? false {
+                        return Ok(());
+                    }
+                }
+            }
+            let ref = exporter.clone() ?? return Err(ENOMEM);
+            try list.push_or_dispose(move ref) else |e| return Err(ENOMEM);
+            return Ok(());
+        });
+    }
+
+    fn unregister(self, exporter: Arc[BatchExporter]) can(Alloc, Block, Ffi) {
+        self.live.with::[()](|inout list| {
+            // Each scope deletes the operation, even if an enclosing
+            // registration already had the same identity in the set.
+            let key = exporter.with::[Option[OwnerKey]](|out| out.hook);
+            for i in 0usize..list.len() {
+                if list.with::[bool](i, |entry| {
+                    if key == None { return entry.ptr_eq(exporter); }
+                    return entry.with::[bool](|out| out.hook == key);
+                }) ?? false {
+                    if let Some(ref) = list.swap_remove(i) { (move ref).dispose(); }
+                    return;
+                }
+            }
+        });
+    }
+
+    pub fn flush(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(), WaitError] can(Alloc, Block, Ffi) {
+        var requests = try self.request_all(false);
+        defer (move requests).dispose();
+        while let Some(op) = requests.pop() {
+            defer (move op).dispose();
+            try op.exporter.with::[Result[(), WaitError]](|out| out.await_target(op.target, deadline, stop));
+        }
+        return Ok(());
+    }
+
+    // Start every final drain before waiting on any one signal. The earliest
+    // budget expires first even when a sibling is stuck in HTTP backoff.
+    pub fn shutdown(self) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        let start = try monotonic() else |e| return Err(WaitError.System(e));
+        var requests = try self.request_all(true);
+        defer (move requests).dispose();
+        while requests.len() != 0usize {
+            var next = 0usize;
+            var budget = u64.MAX;
+            for i in 0usize..requests.len() {
+                let ms = requests.with::[u64](i, |op| op.budget) ?? return Err(WaitError.Closed);
+                if ms < budget { next = i; budget = ms; }
+            }
+            let op = requests.swap_remove(next) ?? return Err(WaitError.Closed);
+            defer (move op).dispose();
+            let timeout = Duration.from_ms(budget) ?? return Err(WaitError.System(EINVAL));
+            let end = start.after(timeout) ?? return Err(WaitError.System(EINVAL));
+            op.exporter.with::[()](|out| {
+                let _ = out.await_target(op.target,Some(end),Cancellation.none());
+                out.close();
+            });
+        }
+        return Ok(());
+    }
+
+    fn request_all(self, closing: bool) -> Result[LinearVec[Drain],WaitError] can(Alloc,Block,Ffi) {
+        var requests = LinearVec::[Drain].new();
+        errdefer (move requests).dispose();
+        try self.live.with::[Result[(), WaitError]](|inout list| {
+            try requests.reserve(list.len()) else |e| return Err(WaitError.System(ENOMEM));
+            for i in 0usize..list.len() {
+                let op = list.with::[Result[(), WaitError]](i, |entry| {
+                    let target = try entry.with::[Result[u64, i32]](|out| out.request(closing))
+                        else |e| return Err(WaitError.System(e));
+                    let ref = entry.clone() ?? return Err(WaitError.System(ENOMEM));
+                    let budget = entry.with::[u64](|out| out.options.shutdown_ms);
+                    try requests.push_or_dispose(Drain { exporter: move ref, target, budget })
+                        else |e| return Err(WaitError.System(ENOMEM));
+                    return Ok(());
+                }) ?? return Err(WaitError.Closed);
+                try op;
+            }
+            return Ok(());
+        });
+        return Ok(move requests);
+    }
+
+    /// The callback owns the transport policy. Returning an error after the
+    /// final attempt discards queued records and activates a 60s cooldown.
+    pub fn scoped[linear S: Sync, cap E](self, options: BatchOptions, service: S,
+        deliver: fn(S, Deque[StrBuf], Cancellation) -> Result[(),ExportError] can(Alloc, Block, Ffi, LockLevel <= 65535),
+        body: inout scoped fn(BatchExporter) -> Result[(), i32] can(E))
+        -> Result[(), i32] can(Alloc, Block, Ffi, Panic, E) {
+        return self.run::[S,()](options,service,(),Delivery::[S,()].Export(deliver),|shared| {
+            return shared.with::[Result[(),i32]](body);
+        });
+    }
+
+    pub fn records[linear S: Sync,linear P: Sync,cap E](self, options: BatchOptions, service: S, source: P,
+        send: fn(S,P,Deque[StrBuf],Cancellation) -> Result[(),ExportError] can(Alloc,Block,Ffi,LockLevel <= 65535),
+        body: inout scoped fn(Arc[BatchExporter]) -> Result[(),i32] can(E))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,E) {
+        return self.run::[S,P](options,service,source,Delivery::[S,P].Records(send),body);
+    }
+
+    /// Register a manual drain for the lexical extent of body. Removing
+    /// the registration does not itself invoke the callback.
+    pub fn register[linear S: Sync, cap E](self, action: FlushAction[S],
+        body: inout scoped fn() -> Result[(), i32] can(E))
+        -> Result[(), i32] can(Alloc, Block, Ffi, Panic, E) {
+        let options = BatchOptions { max_batch: None, concurrency: 1usize, export_empty: true, ..default };
+        return self.run::[S,()](options,action.service,(),Delivery::[S,()].Hook(action.key,action.drain),|out| body());
+    }
+
+    /// One worker owns all interval, manual and shutdown snapshots. Concurrent
+    /// flushes may join a queued snapshot, but never a snapshot already taken.
+    pub fn snapshots[linear S: Sync, linear P: Sync, cap E](self, interval: Option[Duration], shutdown_ms: u64,
+        service: S, source: P, collect: fn(S,P,Cancellation) -> Result[(),ExportError] can(Alloc, Block, Ffi, LockLevel <= 65535),
+        body: inout scoped fn() -> Result[(),i32] can(E)) -> Result[(),i32] can(Alloc,Block,Ffi,Panic,E) {
+        let options = BatchOptions { interval, shutdown_ms, label: SmallStr::[128].from_slice("OtlpMetrics"), concurrency: 1usize, max_batch: None, export_empty: true, ..default };
+        return self.run::[S,P](options,service,source,Delivery::[S,P].Snapshot(collect),|out| body());
+    }
+
+    fn registered[cap E](self,shared: Arc[BatchExporter],
+        body: inout scoped fn(Arc[BatchExporter]) -> Result[(),i32] can(E))
+        -> Result[(),i32] can(Alloc,Block,Ffi,E) {
+        return shared.with::[Result[(),i32]](|out| {
+            try self.attach(shared);
+            let result = body(shared);
+            self.unregister(shared);
+            if out.hook != None || out.state.with::[bool](|inout s| s.closed) { return result; }
+            let now = try monotonic();
+            let deadline = now.after(Duration.from_ms(out.options.shutdown_ms) ?? return Err(EINVAL));
+            let target = try out.request(true);
+            let _ = out.await_target(target, deadline, Cancellation.none());
+            return result;
+        });
+    }
+
+    /// The delivery service and each claimed batch have independent
+    /// ownership. Shutdown cancels active calls without joining their I/O.
+    /// usize.MAX permits as many in-flight batches as resources allow.
+    pub fn owned[linear S: Send + Sync,cap E](self,supplied: BatchOptions,service: Arc[S],
+        deliver: fn(S,Deque[StrBuf],Cancellation) -> Result[(),ExportError] can(Alloc,Block,Ffi),
+        body: inout scoped fn(BatchExporter) -> Result[(),i32] can(E))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,E) {
+        var options = supplied;
+        options.concurrency = max(1usize,options.concurrency);
+        let queue = try BatchExporter.new(options,None,self);
+        let shared = try Arc::[BatchExporter].new(move queue) else |lost| {
+            let Unstored { item,reason: _ } = move lost;
+            (move item).dispose();
+            return Err(ENOMEM);
+        };
+        defer (move shared).dispose();
+        let launch = try box_dyn::[Launcher](OnDemand::[S] {
+            queue: shared.downgrade(), service: service.downgrade(), deliver
+        }) else |e| return Err(ENOMEM);
+        if let Err(unused) = shared.apply::[Box[dyn Launcher],Result[(),Box[dyn Launcher]]](move launch,
+            install_launcher) {
+            (move unused).dispose();
+            return Err(EINVAL);
+        }
+        return shared.with::[Result[(),i32]](|out| {
+            if let Some(interval) = options.interval {
+                return scoped(|| out.timer(interval,out.abort.watch()),|| {
+                    defer out.close();
+                    return self.registered(shared,|entry| entry.with::[Result[(),i32]](body));
+                });
+            }
+            defer out.close();
+            return self.registered(shared,|entry| entry.with::[Result[(),i32]](body));
+        });
+    }
+
+    fn run[linear S: Sync, linear P: Sync, cap E](self, supplied: BatchOptions, service: S,
+        source: P, delivery: Delivery[S,P],
+        body: inout scoped fn(Arc[BatchExporter]) -> Result[(), i32] can(E))
+        -> Result[(), i32] can(Alloc, Block, Ffi, Panic, E) {
+        var options = supplied;
+        options.concurrency = max(1usize,options.concurrency);
+        let hook = match delivery { Delivery.Hook(key,_) => Some(key), _ => None };
+        let queue = try BatchExporter.new(options,hook,self);
+        let shared = try Arc::[BatchExporter].new(move queue) else |lost| {
+            let Unstored { item, reason: _ } = move lost;
+            (move item).dispose();
+            return Err(ENOMEM);
+        };
+        defer (move shared).dispose();
+        ensure(options.concurrency != usize.MAX,EINVAL);
+        let count = options.concurrency + (if options.interval != None { 1usize } else { 0usize });
+        return shared.with::[Result[(), i32]](|out| {
+            return ThreadPool::[usize, 65].scoped(count, count, |own index| {
+                if index == options.concurrency {
+                    if let Some(interval) = options.interval { out.timer(interval, out.abort.watch()); }
+                } else { out.worker::[S,P](out.abort.watch(),service,source,delivery); }
+            }, |inout pool| {
+                defer out.close();
+                for i in 0usize..count { try pool.submit_unbounded(i) else |e| return Err(e.code); }
+                return self.registered(shared,body);
+            });
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Flusher { live,sinks } = move self;
+        if let Some(owner) = move sinks { (move owner).dispose(); }
+        (move live).dispose();
+    }
+}
+
+fn install_launcher(out: BatchExporter,own launcher: Box[dyn Launcher])
+    -> Result[(),Box[dyn Launcher]] can(Block) {
+    return out.launcher.set(move launcher);
+}
+
+// Weak handles avoid a cycle. The scope lends the strong owners until
+// close, and every detached delivery retains both owners independently.
+linear struct OnDemand[linear S: Send + Sync] {
+    queue: Weak[BatchExporter], service: Weak[S],
+    deliver: fn(S,Deque[StrBuf],Cancellation) -> Result[(),ExportError] can(Alloc,Block,Ffi),
+}
+
+impl[linear S: Send + Sync] OnDemand[S] {
+    pub fn dispose(own self) can(Alloc) {
+        let OnDemand { queue,service,deliver:_ } = move self;
+        (move queue).dispose();
+        (move service).dispose();
+    }
+}
+
+impl[linear S: Send + Sync] Launcher for OnDemand[S] {
+    fn start(self) can(Alloc,Block,Ffi) {
+        let queue = self.queue.upgrade() ?? return;
+        defer (move queue).dispose();
+        let service = self.service.upgrade() ?? return;
+        defer (move service).dispose();
+        queue.with::[()](|out| {
+            while launch::[S](queue,out,service,self.deliver) {}
+        });
+    }
+}
+
+linear struct Flight[linear S: Send + Sync] {
+    exporter: Arc[BatchExporter], service: Arc[S], index: usize, batch: Deque[StrBuf],
+    deliver: fn(S,Deque[StrBuf],Cancellation) -> Result[(),ExportError] can(Alloc,Block,Ffi),
+}
+
+fn transmit[linear S: Send + Sync](own flight: Flight[S]) can(Alloc,Block,Ffi,LockLevel <= 65535) {
+    let Flight { exporter: queue,service: state,index,batch,deliver } = move flight;
+    let exporter: Arc[BatchExporter] = move queue;
+    let service: Arc[S] = move state;
+    defer (move exporter).dispose();
+    let result = exporter.with::[Result[(),ExportError]](|out| {
+        let stop = out.abort.watch();
+        return service.with::[Result[(),ExportError]](|sender| deliver(sender,batch,stop));
+    });
+    (move batch).dispose();
+    (move service).dispose();
+    exporter.with::[()](|out| out.settle(index,result));
+}
+
+fn launch[linear S: Send + Sync](shared: Arc[BatchExporter],out: BatchExporter,service: Arc[S],
+    deliver: fn(S,Deque[StrBuf],Cancellation) -> Result[(),ExportError] can(Alloc,Block,Ffi))
+    -> bool can(Alloc,Block,Ffi) {
+    var batch = Deque::[StrBuf].new();
+    let index = out.claim(inout batch) ?? { (move batch).dispose(); return false; };
+    let exporter = shared.clone() ?? {
+        (move batch).dispose();
+        out.settle(index,Err(ExportError.Allocation));
+        return true;
+    };
+    let sender = service.clone() ?? {
+        (move exporter).dispose();
+        (move batch).dispose();
+        out.settle(index,Err(ExportError.Allocation));
+        return true;
+    };
+    let job = Flight::[S] { exporter: move exporter,service: move sender,index,batch: move batch,deliver };
+    let worker = try spawn::[Flight[S]](move job,transmit::[S]) else |lost| {
+        let Rejected { code,item } = move lost;
+        let Flight { exporter: queue,service: state,index: _,batch: items,deliver: _ } = move item;
+        (move queue).dispose();
+        (move state).dispose();
+        (move items).dispose();
+        out.settle(index,Err(ExportError.System(code)));
+        return true;
+    };
+    let _ = (move worker).detach();
+    return true;
+}
