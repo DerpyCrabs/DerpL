@@ -1,0 +1,1060 @@
+import composition;
+import sse_event.{SseEvent};
+import stream_routes.{MediaTypes};
+import openapi.{schema_doc, body_schema, identifier};
+import std.alloc.stream.{ChunkStream, LineError};
+import json_lines.{JsonLines};
+import std.alloc.deque.{Deque};
+import std.core.channel.{Frame};
+import std.alloc.str.{StrBuf};
+import std.core.text.{slice_eq, slice_eq_ascii_ci, is_valid_utf8, parse_u64};
+import std.codec.json.{json_dispose_value, json_emit_value};
+import std.codec.schema.{
+    decode_schema_value,SchemaErr, ValidationErrors, OpenApiBuilder, ApiOperation, ParseOptions,
+};
+import std.linux.reactor.{Cancellation, WaitError, Interest, wait_until, wait_for};
+import http_client.{LOCAL_REQUEST_ERROR,Request,StreamingResponse, HttpPool, HttpClientErr, HttpFailure};
+import http_server.{RequestView, ResponseWriter, ServerError, HttpMethod, StreamingRequestView, BodyStream};
+import std.core.stream.{Pull};
+import std.codec.json_dom.{JsonWriter,JsonDoc,json_quote_lossy};
+import std.alloc.vec.{LinearVec};
+import std.core.time.{Instant,Duration};
+import std.linux.time.{monotonic};
+import std.linux.posix.{EOVERFLOW};
+import std.protocol.http1.{HttpErr,valid_header_value};
+import registry.{HttpApp};
+import std.protocol.sse.{sse_frame, append_event, EventError, Retry};
+import endpoint.{
+    CallError, HttpServerError, Client, SlotParseOptions, Endpoint, apply_headers,
+    error_status,invalid_json,
+};
+import codec.{check_value,single_header,
+    write_error, path_matches, has_status, Encoding, explicit_fields, empty_body, media_type, custom_body, projected,
+    start_reply, status_code, valid_fields, encode_bound, operation_path, project_schema,
+};
+import replies.{
+    format_issues,reply_union, SchemaLocation, HttpApiSchemaError, PayloadLimit, HttpApiPayloadTooLarge, respond_empty,
+    write_reply, checked_reply,transform_encoding,describe_replies, InternalServerErrorProblem, declares,
+    encoding_failure, request_failure,
+};
+import rpc_transport.{RpcReason, schema_error};
+
+/// The test client and server share the original source failure locally.
+/// Confirm the server actually failed to read the body before surfacing it.
+pub fn serve_test_request[linear S,A](app: HttpApp[S,A],services: S,head: StreamingRequestView,
+    own body: BodyStream,inout w: ResponseWriter) -> Result[(),ServerError] can(Alloc,Block,Ffi) {
+    let result = app.serve_stream(services,head,move body,inout w);
+    if let Err(ServerError.Protocol(HttpErr.TruncatedBody)) = result {
+        try w.status(400u16);
+        try w.header(LOCAL_REQUEST_ERROR,"TruncatedBody");
+        return w.bytes("","");
+    }
+    return result;
+}
+
+@view
+pub struct MediaType { pub name: Slice[u8] }
+
+fn valid_media_types(content_types: Option[MediaTypes]) -> bool {
+    if let Some(types) = content_types {
+        if types.len() == 0usize { return false; }
+        for i in 0usize..types.len() {
+            let name = types.at(i);
+            if !valid_header_value(name) || media_type(name).is_empty() { return false; }
+            for j in 0usize..i {
+                if slice_eq_ascii_ci(media_type(types.at(j)), media_type(name)) { return false; }
+            }
+        }
+    }
+    return true;
+}
+pub enum StreamEncoding { Ndjson, Bytes }
+
+/// The framing is independent of the media aliases. A string element
+/// can be a JSON string or a chunk of an unframed byte stream.
+@view
+pub struct StreamBody[linear T] {
+    pub encoding: StreamEncoding,
+    pub status: Option[u16] = None,
+    pub max_bytes: Option[u64] = None,
+    pub content_types: Option[MediaTypes] = None,
+    pub max_element_bytes: usize = 1048576,
+}
+
+impl[linear T] StreamBody[T] {
+    pub fn set_element[linear V](self) -> StreamBody[V] {
+        return StreamBody::[V] { encoding: self.encoding, status: self.status, max_bytes: self.max_bytes,
+            content_types: self.content_types, max_element_bytes: self.max_element_bytes };
+    }
+
+    fn write_element(self,value: T,options: ParseOptions,inout bytes: StrBuf) -> Result[(),SchemaErr] can(Alloc) {
+        comptime if is_same_type::[T,StrBuf]() {
+            if self.encoding == StreamEncoding.Bytes {
+                try bytes.push_slice(value.as_slice()) else |e| return Err(SchemaErr.OutOfMemory);
+                return Ok(());
+            }
+        }
+        try check_value::[T](value,options);
+        try json_emit_value::[T](value,inout bytes) else |e| return Err(write_error(e));
+        try bytes.push_byte('\n') else |e| return Err(SchemaErr.OutOfMemory);
+        return Ok(());
+    }
+
+    pub fn content_type(self) -> Slice[u8] {
+        if let Some(types) = self.content_types {
+            if types.len() == 0usize { return ""; }
+            return types.at(0);
+        }
+        return self.kind().default_media();
+    }
+
+    fn kind(self) -> Encoding {
+        return if self.encoding == StreamEncoding.Bytes { Encoding.StreamBytes } else { Encoding.Ndjson };
+    }
+
+    pub fn valid(self) -> bool {
+        if self.encoding == StreamEncoding.Bytes && !is_same_type::[T,StrBuf]() { return false; }
+        if custom_body::[T]() || projected::[T]() { return false; }
+        return valid_media_types(self.content_types);
+    }
+
+    fn accepts(self, content_type: Slice[u8]) -> bool {
+        if let Some(types) = self.content_types {
+            return types.accepts(content_type);
+        }
+        return slice_eq_ascii_ci(self.content_type(), media_type(content_type));
+    }
+
+    fn describe(self, inout builder: OpenApiBuilder, inout out: JsonWriter) -> Result[(), SchemaErr] can(Alloc) {
+        out.begin_field_object("content");
+        try self.describe_media(inout builder,inout out);
+        out.end_object();
+        return Ok(());
+    }
+
+    fn describe_media(self,inout builder: OpenApiBuilder,inout out: JsonWriter) -> Result[(),SchemaErr] can(Alloc) {
+        var reference = StrBuf.new();
+        defer (move reference).dispose();
+        if self.encoding == StreamEncoding.Bytes { reference.append("{\"type\":\"string\",\"format\":\"binary\"}"); }
+        else { try body_schema::[T](inout builder,inout reference); }
+        ensure(!reference.failed(),SchemaErr.OutOfMemory);
+        let fallback = [MediaType { name: self.content_type() }];
+        let types = self.content_types ?? MediaTypes.new(fallback[..]);
+        for i in 0usize..types.len() {
+            out.begin_field_object(types.at(i));
+            out.field_raw("schema",reference.as_slice());
+            out.begin_field_object("x-effect-stream");
+            out.field_str("encoding", self.kind().stream_mode() ?? return Err(SchemaErr.Invalid));
+            out.end_object();
+            out.end_object();
+        }
+        return Ok(());
+    }
+}
+
+/// A visitor borrows the decoded headers until it accepts or declines
+/// the stream. The owning client path transfers them to StreamReply.
+pub fn visit_stream_headers[linear H,cap G](own headers: H,visit: inout scoped fn(H) -> bool can(G))
+    -> bool can(Alloc,G) {
+    defer json_dispose_value::[H](move headers);
+    return visit(headers);
+}
+
+pub fn valid_reply_headers[linear H]() -> bool {
+    return !has_status::[H]() && valid_stream_headers::[H]();
+}
+
+fn valid_stream_headers[linear H]() -> bool {
+    comptime if is_same_type::[H,()]() { return true; }
+    else { return empty_body::[H]() && valid_fields::[H]("", false, true); }
+}
+
+// A stream's outer header record can annotate the response as a whole.
+// The element schema supplies the default only when neither layer specifies it.
+fn stream_status[linear O,linear H](inner: Option[u16]) -> u16 {
+    return status_code::[H](inner ?? status_code::[O](200));
+}
+
+fn stream_media(headers: Slice[u8],fallback: Slice[u8]) -> Result[Slice[u8],ServerError] {
+    if (try single_header(headers,"content-type") else |e| return Err(error_status(e))) != None { return Ok(""); }
+    return Ok(fallback);
+}
+
+fn valid_stream_status(code: u16) -> bool {
+    return code >= 200u16 && code < 300u16 && code != 204u16 && code != 205u16;
+}
+
+pub fn describe_reply_headers[linear H](inout builder: OpenApiBuilder,inout out: JsonWriter) -> Result[(), SchemaErr] can(Alloc) {
+    comptime if !is_same_type::[H,()]() {
+        let doc = try schema_doc::[H](builder.include_annotation_key);
+        defer (move doc).dispose();
+        try project_schema::[H](inout builder,inout out, doc, "", false, true, None,"");
+    }
+    return Ok(());
+}
+
+pub fn encode_reply_headers[linear H](headers: H,options: SlotParseOptions) -> Result[StrBuf,SchemaErr] can(Alloc) {
+    var block = StrBuf.new();
+    errdefer (move block).dispose();
+    comptime if !is_same_type::[H,()]() {
+        var kind = SchemaLocation.ResponseHeaders;
+        let data = try encode_bound::[H]("", headers, false, options, inout block, inout kind);
+        (move data).dispose();
+    }
+    return Ok(move block);
+}
+
+@view
+pub struct StreamEndpoint[linear I, linear O, linear X, linear H] {
+    pub route: Endpoint[I, O, X],
+    pub body: StreamBody[O],
+}
+
+impl[linear I, linear O, linear X, linear H] StreamEndpoint[I, O, X, H] {
+    fn response_status(self) -> u16 { return stream_status::[O,H](self.body.status); }
+
+    fn valid(self) -> bool { return valid_stream_status(self.response_status()) && (!self.route.disable_codecs || explicit_fields::[H]("",false)) && valid_stream_headers::[H]() && self.route.method != HttpMethod.Head && self.route.valid() && !reply_union::[O]() && self.body.valid(); }
+
+    fn describe_stream(self,inout builder: OpenApiBuilder,inout out: JsonWriter) -> Result[(),SchemaErr] can(Alloc) {
+        try start_reply(inout out,self.response_status());
+        out.field_str("description", "Success");
+        try describe_reply_headers::[H](inout builder,inout out);
+        try self.body.describe(inout builder, inout out);
+        out.end_object();
+        return Ok(());
+    }
+
+    pub fn describe(self, inout api: OpenApiBuilder, op: ApiOperation) -> Result[(), SchemaErr] can(Alloc) {
+        if op.excluded() { return Ok(()); }
+        ensure(self.valid(), SchemaErr.Invalid);
+        let path = try operation_path::[I](self.route.path);
+        defer (move path).dispose();
+        return api.project(self.route.method.as_str(), path.as_slice(), op, |inout builder, inout out| {
+            try self.route.describe_input(inout builder, inout out);
+            out.begin_field_object("responses");
+            try self.describe_stream(inout builder,inout out);
+            try describe_replies::[X](inout builder, inout out, 500);
+            out.end_object();
+            return Ok(());
+        });
+    }
+
+    pub fn serve[cap E,cap G](self, req: RequestView, inout w: ResponseWriter,
+        head: inout scoped fn(I) -> Result[H,X] can(G),
+        next: inout scoped fn(I, u64, Cancellation) -> Result[Option[O], X] can(E))
+        -> Result[(), ServerError] can(Alloc, Block, Ffi, E, G) {
+        return self.serve_source(req,inout w,None,head,|input,index,stop| {
+            let item = try next(input,index,stop);
+            return match move item {
+                None => Ok(Pull::[O].End),
+                Some(value) => Ok(Pull::[O].Item(move value)),
+            };
+        });
+    }
+
+    pub fn serve_chunks[linear S,A,cap E,cap G,cap M](self,req: RequestView,inout w: ResponseWriter,ready: Option[Interest],
+        own source: ChunkStream[S,O,A],head: inout scoped fn(I) -> Result[H,X] can(G),
+        read: inout scoped fn(inout S,I,Cancellation) -> Frame[Deque[O],(),A] can(E),
+        failure: inout scoped fn(A) -> X can(M))
+        -> Result[(),ServerError] can(Alloc,Block,Ffi,S.dispose,O.dispose,E,G,M) {
+        var stream = move source;
+        defer (move stream).dispose();
+        return self.serve_source(req,inout w,ready,head,|input,index,stop| {
+            let item = try stream.pull(|inout state| read(inout state,input,stop)) else |e| return Err(failure(e));
+            return Ok(move item);
+        });
+    }
+
+    fn serve_source[cap E,cap G](self, req: RequestView, inout w: ResponseWriter,ready: Option[Interest],
+        head: inout scoped fn(I) -> Result[H,X] can(G),
+        next: inout scoped fn(I, u64, Cancellation) -> Result[Pull[O], X] can(E))
+        -> Result[(), ServerError] can(Alloc, Block, Ffi, E, G) {
+        ensure(self.valid(), ServerError.InvalidState);
+        return self.route.dispatch(req, inout w, |input, inout writer| {
+            let headers = try head(input) else |e| return write_reply::[X,X](inout writer,move e,500,self.route.parse);
+            return self.write_stream(inout writer,ready,move headers,|index,stop| next(input,index,stop));
+        });
+    }
+
+    fn write_stream[cap E](self,inout writer: ResponseWriter,ready: Option[Interest],own headers: H,
+        next: inout scoped fn(u64, Cancellation) -> Result[Pull[O], X] can(E))
+        -> Result[(),ServerError] can(Alloc,Block,Ffi,E) {
+        return self.write_checked(inout writer,ready,move headers,
+            |index,stop| Ok(next(index,stop)),|error,issues,inout out| None);
+    }
+
+    fn write_checked[cap E](self,inout writer: ResponseWriter,ready: Option[Interest],own headers: H,
+        next: inout scoped fn(u64, Cancellation) -> Result[Result[Pull[O], X],SchemaErr] can(E),
+        transform: inout scoped fn(HttpApiSchemaError, ValidationErrors, inout ResponseWriter) -> Option[Result[(),ServerError]] can(Alloc,Block,Ffi))
+        -> Result[(),ServerError] can(Alloc,Block,Ffi,E) {
+        let block = encode_reply_headers::[H](headers,self.route.parse.reply(false));
+        json_dispose_value::[H](move headers);
+        let metadata = try move block else |e| return transform_encoding(inout writer, declares::[X,InternalServerErrorProblem](),transform,SchemaLocation.ResponseHeaders,e);
+        defer (move metadata).dispose();
+        var sequence = 0u64;
+        var bytes = StrBuf.new();
+        defer (move bytes).dispose();
+        loop {
+            let encoded = try writer.with_downstream::[Result[Result[Pull[O], X],SchemaErr]](|stop| next(sequence, stop));
+            let fetched = try move encoded else |e| {
+                if sequence == 0 { return transform_encoding(inout writer,declares::[X,InternalServerErrorProblem](),transform,SchemaLocation.Body,e); }
+                return Err(error_status(e));
+            };
+            let step = try move fetched else |error| {
+                if sequence == 0 { return checked_reply::[X,X](inout writer,move error,500,self.route.parse,transform); }
+                json_dispose_value::[X](move error);
+                return Err(ServerError.InvalidState);
+            };
+            let item: Option[O] = match move step {
+                Pull.Pending => {
+                    let source = ready ?? return Err(ServerError.InvalidState);
+                    let waited = try writer.with_downstream::[Result[(),WaitError]](|stop| wait_for(source,stop,None));
+                    if let Err(e) = waited {
+                        if let WaitError.System(code) = e { return Err(ServerError.System(code)); }
+                        return Err(ServerError.Closed);
+                    }
+                    continue;
+                }
+                Pull.Yield => continue,
+                Pull.End => None,
+                Pull.Item(value) => Some(move value),
+            };
+            defer json_dispose_value::[Option[O]](move item);
+            if sequence == 0 {
+                try apply_headers(inout writer, metadata.as_slice());
+                try writer.status(self.response_status());
+                try writer.start_chunks(try stream_media(metadata.as_slice(),self.body.content_type()));
+            }
+            if let Some(value) = item {
+                comptime if is_same_type::[O, StrBuf]() {
+                    if self.body.encoding == StreamEncoding.Bytes {
+                        if !value.is_empty() { try writer.chunk(value.as_slice()); }
+                    } else {
+                        bytes.clear();
+                        try self.body.write_element(value,self.route.parse.reply(false).body(),inout bytes) else |e| return Err(error_status(e));
+                        try writer.chunk(bytes.as_slice());
+                    }
+                } else {
+                    bytes.clear();
+                    try self.body.write_element(value,self.route.parse.reply(false).body(),inout bytes) else |e| return Err(error_status(e));
+                    try writer.chunk(bytes.as_slice());
+                }
+            } else { break; }
+            sequence = checked_add(sequence, 1u64) ?? return Err(ServerError.InvalidState);
+        }
+        return writer.finish();
+    }
+
+    pub fn call[cap E,cap G](self, pool: HttpPool, config: Client, input: I, stop: Cancellation, inout cause: HttpFailure,
+        head: inout scoped fn(H) -> bool can(G),
+        visit: inout scoped fn(O) -> bool can(E)) -> Result[(), CallError[X]] can(Alloc, Block, Ffi, E, G) {
+        var reader = try self.open_stream(pool,config,input,stop,inout cause,head);
+        defer (move reader).close(pool);
+        comptime if is_same_type::[O,StrBuf]() {
+            if self.body.encoding == StreamEncoding.Bytes { return reader.visit_bytes(stop,inout cause,visit); }
+        }
+        loop {
+            let step = try reader.pull(stop,inout cause);
+            match move step {
+                Pull.Item(value) => {
+                    defer json_dispose_value::[O](move value);
+                    ensure(visit(value),CallError::[X].Transport(HttpClientErr.Stopped));
+                }
+                Pull.End => return Ok(()),
+                Pull.Pending | Pull.Yield => continue,
+            }
+        }
+    }
+}
+
+@view
+pub struct UploadEndpoint[linear I, linear T, linear O, linear X] {
+    pub route: Endpoint[I, O, X],
+    pub body: StreamBody[T],
+}
+
+impl[linear I, linear T, linear O, linear X] UploadEndpoint[I, T, O, X] {
+    fn valid(self) -> bool {
+        return self.body.status == None && empty_body::[I]() && !self.route.query() && self.route.valid() && self.body.valid();
+    }
+
+    pub fn matches(self, req: StreamingRequestView) -> bool can(Alloc) {
+        return self.valid() && slice_eq(req.method, self.route.method.as_str()) && path_matches::[I](self.route.path, req.path);
+    }
+
+    fn describe_input(self,inout builder: OpenApiBuilder,inout out: JsonWriter) -> Result[(),SchemaErr] can(Alloc) {
+        try self.route.describe_input(inout builder, inout out);
+        out.begin_field_object("requestBody");
+        out.field_bool("required", true);
+        try self.body.describe(inout builder, inout out);
+        out.end_object();
+        return Ok(());
+    }
+
+    pub fn describe(self, inout api: OpenApiBuilder, op: ApiOperation) -> Result[(), SchemaErr] can(Alloc) {
+        if op.excluded() { return Ok(()); }
+        ensure(self.valid(), SchemaErr.Invalid);
+        let path = try operation_path::[I](self.route.path);
+        defer (move path).dispose();
+        return api.project(self.route.method.as_str(), path.as_slice(), op, |inout builder, inout out| {
+            try self.describe_input(inout builder,inout out);
+            out.begin_field_object("responses");
+            try describe_replies::[O](inout builder, inout out, 200);
+            try describe_replies::[X](inout builder, inout out, 500);
+            out.end_object();
+            return Ok(());
+        });
+    }
+
+    pub fn call[cap E](self, pool: HttpPool, config: Client, input: I, stop: Cancellation, inout cause: HttpFailure,
+        next: inout scoped fn(u64, Cancellation) -> Result[Option[T], HttpClientErr] can(E))
+        -> Result[O, CallError[X]] can(Alloc, Block, Ffi, E) {
+        let response = try self.open(pool,config,input,stop,inout cause,next);
+        return self.route.decode_response(pool,config,move response,stop,inout cause);
+    }
+
+    pub fn open[cap E](self,pool: HttpPool, config: Client, input: I, stop: Cancellation, inout cause: HttpFailure,
+        next: inout scoped fn(u64, Cancellation) -> Result[Option[T], HttpClientErr] can(E))
+        -> Result[StreamingResponse, CallError[X]] can(Alloc, Block, Ffi, E) {
+        ensure(self.valid(), CallError::[X].InvalidRoute);
+        var failed: Option[HttpClientErr] = None;
+        let response = try self.route.send(config,input,|req| {
+            var upload = req;
+            upload.media = self.body.content_type();
+            var index = 0u64;
+            return pool.upload(upload,stop,inout cause,|inout chunk| self.encode_next(inout index,stop,next,inout failed,inout chunk));
+        }) else |error| {
+            return Err(match move error {
+                CallError.Transport(source) => if failed == Some(source) && cause.local_request == failed {
+                    CallError::[X].Defect(HttpServerError.RequestParseError(source))
+                } else { CallError::[X].Transport(source) },
+                other => move other,
+            });
+        };
+        return Ok(move response);
+    }
+
+    fn encode_next[cap E](self,inout index: u64,stop: Cancellation,
+        next: inout scoped fn(u64,Cancellation) -> Result[Option[T],HttpClientErr] can(E),
+        inout failed: Option[HttpClientErr],inout chunk: StrBuf) -> Result[bool,HttpClientErr] can(Alloc,E) {
+        let item = try next(index,stop) else |source| { failed = Some(source); return Err(source); };
+        if let Some(value) = move item {
+            defer json_dispose_value::[T](move value);
+            try self.body.write_element(value,self.route.parse.resolve().body(),inout chunk) else |e| return Err(schema_error(e));
+            index = checked_add(index,1u64) ?? return Err(HttpClientErr.Capacity);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    pub fn serve[linear S, cap E, cap F](self, req: StreamingRequestView, inout body: BodyStream, inout w: ResponseWriter, inout state: S,
+        consume: inout scoped fn(inout S, I, T) -> Result[(), X] can(E),
+        finish: inout scoped fn(inout S, I) -> Result[O, X] can(F))
+        -> Result[(), ServerError] can(Alloc, Ffi, Block, E, F) {
+        return self.dispatch::[S](req,inout body,inout w,inout state,consume,|inout acc,input,inout writer| {
+            let value = try finish(inout acc,input) else |e| return write_reply::[X,X](inout writer,move e,500,self.route.parse);
+            return write_reply::[O,X](inout writer,move value,200,self.route.parse);
+        });
+    }
+
+    fn dispatch[linear S,cap E,cap F](self,req: StreamingRequestView,inout body: BodyStream,inout w: ResponseWriter,inout state: S,
+        consume: inout scoped fn(inout S,I,T) -> Result[(),X] can(E),
+        finish: inout scoped fn(inout S,I,inout ResponseWriter) -> Result[(),ServerError] can(F))
+        -> Result[(),ServerError] can(Alloc,Block,Ffi,E,F) {
+        ensure(self.matches(req), ServerError.InvalidState);
+        let head = RequestView { method: req.method,target: req.head.target(req.raw_head),path: req.path,query: req.query,
+            headers: req.head.headers(req.raw_head),body: "",received_ns: 0u64 };
+        let actual = head.header("Content-Type") ?? "application/json";
+        if !self.body.accepts(actual) { return unsupported_media(inout w,actual); }
+        try self.check_length(head) else |e| return e.respond(inout w);
+        return self.read_upload(head,inout body,inout w,inout state,|inout acc,input| Ok(()),
+            |inout acc,input,item| Ok(consume(inout acc,input,item)),finish,|error,issues,inout out| None);
+    }
+
+    fn check_length(self,req: RequestView) -> Result[(),HttpApiPayloadTooLarge] {
+        if let Some(limit) = self.body.max_bytes {
+            if let Some(length) = req.header("Content-Length") {
+                if let Some(size) = parse_u64(length) { return PayloadLimit.MaxBytes.check(limit,0u64,size); }
+            }
+        }
+        return Ok(());
+    }
+
+    fn read_upload[linear S,cap E,cap F](self,req: RequestView,inout body: BodyStream,inout w: ResponseWriter,inout state: S,
+        begin: inout scoped fn(inout S,I) -> Result[(),SchemaErr] can(Alloc,Block,Ffi),
+        consume: inout scoped fn(inout S,I,T) -> Result[Result[(),X],HttpApiSchemaError] can(E),
+        finish: inout scoped fn(inout S,I,inout ResponseWriter) -> Result[(),ServerError] can(F),
+        transform: inout scoped fn(HttpApiSchemaError, ValidationErrors, inout ResponseWriter) -> Option[Result[(),ServerError]] can(Alloc,Block,Ffi))
+        -> Result[(),ServerError] can(Alloc,Block,Ffi,E,F) {
+        let limit = self.body.max_bytes ?? 18446744073709551615u64;
+        var received = 0u64;
+        var issues = ValidationErrors.new();
+        defer (move issues).dispose();
+        let input = try self.route.parse_input(req.path, req.query, req.headers, "", inout issues)
+            else |e| {
+                if let Some(sent) = transform(e,issues,inout w) { return sent; }
+                return request_failure::[I,X](inout w,issues,self.route.path,false,e);
+            };
+        defer json_dispose_value::[I](move input);
+        try begin(inout state,input) else |cause| {
+            let error = HttpApiSchemaError { kind: SchemaLocation.Params,cause };
+            if let Some(sent) = transform(error,issues,inout w) { return sent; }
+            return request_failure::[I,X](inout w,issues,self.route.path,false,error);
+        };
+        let options = self.route.parse.resolve().payload ?? ParseOptions { ..default };
+        var decoder = JsonLines.new(self.body.max_element_bytes);
+        defer (move decoder).dispose();
+        var chunk = StrBuf.new();
+        defer (move chunk).dispose();
+        loop {
+            let count = try body.next_chunk(inout chunk);
+            try PayloadLimit.MaxBytes.check(limit, received, count as u64) else |e| return e.respond(inout w);
+            received += count as u64;
+            comptime if is_same_type::[T, StrBuf]() {
+                if self.body.encoding == StreamEncoding.Bytes {
+                    if count == 0 { break; }
+                    if let Some(sent) = upload_error::[T,X](consume(inout state,input,chunk),issues,inout w,self.route.parse,transform) { return sent; }
+                    continue;
+                }
+            }
+            var pos = 0usize;
+            loop {
+                match decoder.pull::[T](chunk.as_slice(), inout pos, count == 0, options, inout issues) {
+                    Ok(Pull.Item(item)) => {
+                        defer json_dispose_value::[T](move item);
+                        if let Some(sent) = upload_error::[T,X](consume(inout state,input,item),issues,inout w,self.route.parse,transform) { return sent; }
+                    }
+                    Ok(Pull.End) | Ok(Pull.Pending) => break,
+                    Ok(Pull.Yield) => continue,
+                    Err(LineError.TooLong) => return HttpApiPayloadTooLarge {
+                        limit: PayloadLimit.MaxElementBytes, size: self.body.max_element_bytes as u64,
+                    }.respond(inout w),
+                    Err(LineError.Allocation) | Err(LineError.Decode(SchemaErr.OutOfMemory)) => return Err(ServerError.Allocation),
+                    Err(LineError.Decode(reason)) => {
+                        let error = HttpApiSchemaError { kind: SchemaLocation.Payload, cause: reason };
+                        if let Some(sent) = transform(error,issues,inout w) { return sent; }
+                        return request_failure::[T,X](inout w,issues,"",false,error);
+                    }
+                }
+            }
+            if count == 0 { break; }
+        }
+        return finish(inout state,input,inout w);
+    }
+}
+
+pub fn upload_error[linear T,linear X](own result: Result[Result[(),X],HttpApiSchemaError],issues: ValidationErrors,inout w: ResponseWriter,parse: SlotParseOptions,
+    transform: inout scoped fn(HttpApiSchemaError, ValidationErrors, inout ResponseWriter) -> Option[Result[(),ServerError]] can(Alloc,Block,Ffi))
+    -> Option[Result[(),ServerError]] can(Alloc,Block,Ffi) {
+    return match move result {
+        Ok(Ok(_)) => None,
+        Ok(Err(value)) => Some(checked_reply::[X,X](inout w,move value,500,parse,transform)),
+        Err(error) => {
+            if let Some(sent) = transform(error,issues,inout w) { return Some(sent); }
+            if error.kind == SchemaLocation.Body {
+                return Some(encoding_failure(inout w,declares::[X,InternalServerErrorProblem](),error.kind,error.cause));
+            }
+            Some(request_failure::[T,X](inout w,issues,"",false,error))
+        }
+    };
+}
+pub fn payload_limit(inout w: ResponseWriter) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+    return respond_empty(inout w,413);
+}
+
+pub fn unsupported_media(inout w: ResponseWriter, actual: Slice[u8]) -> Result[(), ServerError] can(Alloc, Ffi, Block) {
+    try w.status(415);
+    var reason = StrBuf.new();
+    defer (move reason).dispose();
+    reason.append("Unsupported content-type: ");
+    try reason.push_ascii_lower(media_type(actual)) else |e| return Err(ServerError.Allocation);
+    return w.text(reason.as_slice());
+}
+
+fn send_failure(inout writer: ResponseWriter,data: StrBuf) -> Result[(),ServerError] can(Alloc,Block,Ffi) {
+    ensure(!data.failed(),ServerError.Allocation);
+    let frame = try sse_frame(failure_event(),data.as_slice()) else |err| return Err(ServerError.Allocation);
+    defer (move frame).dispose();
+    try writer.chunk(frame.as_slice());
+    return writer.finish();
+}
+
+fn event_defect(inout writer: ResponseWriter,error: SchemaErr,issues: ValidationErrors) -> Result[(),ServerError] can(Alloc,Block,Ffi) {
+    ensure(error != SchemaErr.OutOfMemory,ServerError.Allocation);
+    var message = StrBuf.new();
+    defer (move message).dispose();
+    try format_issues(issues,"[0][\"data\"]",inout message) else |e| return Err(error_status(e));
+    var data = StrBuf.new();
+    defer (move data).dispose();
+    data.append("[{\"_tag\":\"Die\",\"defect\":{\"name\":\"SchemaError\",\"message\":");
+    try json_quote_lossy(message.as_slice(),inout data) else |e| return Err(ServerError.Allocation);
+    data.append("}}]");
+    return send_failure(inout writer,data);
+}
+
+pub fn failure_event() -> Slice[u8] { return "effect/http-api/stream/failure"; }
+
+pub linear struct EventFields {
+    pub name: StrBuf,
+    pub id: StrBuf,
+    pub reset_id: bool,
+    pub retry_ms: Option[u64],
+}
+@view
+pub struct EventView {
+    pub name: Slice[u8],
+    pub id: Option[Slice[u8]],
+    pub data: Slice[u8],
+}
+
+impl EventView {
+    /// Decode an events-mode wire record. An absent ID contributes no key
+    /// to the record, while an explicit empty ID remains observable.
+    pub fn decode[linear Wire](self,options: ParseOptions,inout issues: ValidationErrors) -> Result[Wire,SchemaErr] can(Alloc) {
+        var out = JsonWriter.new();
+        defer (move out).dispose();
+        out.begin_object();
+        if let Some(id) = self.id { out.field_str("id",id); }
+        out.field_str("event",self.name);
+        out.field_str("data",self.data);
+        out.end_object();
+        let bytes = try out.completed() else |e| return Err(write_error(e));
+        let doc = try JsonDoc.parse(bytes) else |e| return Err(invalid_json(e));
+        defer (move doc).dispose();
+        return decode_schema_value::[Wire](doc,doc.root(),options,inout issues);
+    }
+}
+
+pub comptime fn event_codec[linear O]() -> bool {
+    comptime if O.has_attr("http","sse_events") { return O.attr_bool("http","sse_events"); }
+    return false;
+}
+
+// A data-only schema may fix the event discriminator. Full-event
+// codecs supply their own event schema and names.
+pub fn event_name[linear O]() -> Option[Slice[u8]] {
+    comptime if O.has_attr("http","sse_event") {
+        static_assert(!event_codec::[O](),"A full SSE codec already defines its event names");
+        return Some(comptime O.attr_str("http","sse_event"));
+    }
+    return None;
+}
+
+fn valid_event_name[linear O]() -> bool {
+    let name = event_name::[O]() ?? return true;
+    if name.is_empty() || slice_eq(name,failure_event()) || !is_valid_utf8(name) { return false; }
+    for b in name { if b == '\n' || b == '\r' || b == 0u8 { return false; } }
+    return true;
+}
+
+impl EventFields {
+    pub fn dispose(own self) can(Alloc) {
+        let EventFields { name, id, reset_id: _, retry_ms: _ } = move self;
+        (move name).dispose();
+        (move id).dispose();
+    }
+}
+
+pub enum SseError[linear X, linear F] {
+    Http(CallError[X]), Failure(LinearVec[RpcReason[F]]), Retry(Retry), EventTooLarge(usize),
+}
+
+impl[linear X, linear F] SseError[X, F] {
+    pub fn dispose(own self) can(Alloc) {
+        match move self {
+            SseError.Http(error) => (move error).dispose(),
+            SseError.EventTooLarge(_) => {},
+            SseError.Retry(retry) => (move retry).dispose(),
+            SseError.Failure(reasons) => (move reasons).dispose(),
+        }
+    }
+}
+
+/// A registered event producer can park until the next keepalive by
+/// returning Pending. Both callbacks must use the same monotonic epoch.
+pub struct SseClock {
+    pub now: fn() -> Result[Instant,i32] can(Ffi),
+    pub wait: fn(Option[Instant],Cancellation) -> Result[(),WaitError] can(Ffi,Block),
+}
+
+impl SseClock {
+    fn system() -> SseClock { return SseClock { now: monotonic,wait: wait_until }; }
+
+    fn from_services[linear S](services: S) -> SseClock {
+        comptime if is_same_type::[S,SseClock]() { return services; }
+        else if is_struct::[S]() {
+            comptime for f in fields_of::[S]() {
+                comptime if is_same_type::[f.type,SseClock]() { return field(services,f); }
+            }
+        }
+        return SseClock.system();
+    }
+
+    fn next_tick(self,delay: Option[u64]) -> Result[Option[Instant],ServerError] can(Ffi) {
+        let ms = delay ?? return Ok(None);
+        let interval = Duration.from_ms(ms) ?? return Err(ServerError.System(EOVERFLOW));
+        let now = try (self.now)() else |e| return Err(ServerError.System(e));
+        return Ok(Some(now.after(interval) ?? return Err(ServerError.System(EOVERFLOW))));
+    }
+}
+
+/// Without a failure schema only defects and interruptions can terminate
+/// an SSE stream through its reserved cause event.
+pub enum NoFailure {}
+
+impl[linear I,linear O,linear X] Endpoint[I,O,X] {
+    pub fn sse(self) -> SseEndpoint[I,O,X,NoFailure,()] {
+        return SseEndpoint::[I,O,X,NoFailure,()] { route: self,..default };
+    }
+}
+
+@view
+pub struct SseEndpoint[linear I, linear O, linear X, linear F, linear H] {
+    pub route: Endpoint[I, O, X],
+    pub content_types: Option[MediaTypes] = None,
+    pub status: Option[u16] = None,
+    pub keep_alive_ms: Option[u64] = None,
+    pub max_event_size: usize = 10485760,
+    pub dispatch_empty_named_events: bool = false,
+}
+
+pub fn schema_ref(inout out: JsonWriter, field: Slice[u8], name: Slice[u8]) -> Result[(), SchemaErr] can(Alloc) {
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    path.append("#/components/schemas/");
+    path.append(name);
+    ensure(!path.failed(), SchemaErr.OutOfMemory);
+    out.begin_field_object(field);
+    out.field_str("$ref", path.as_slice());
+    out.end_object();
+    return Ok(());
+}
+
+fn sse_schema[linear O, linear X](inout builder: OpenApiBuilder, inout out: JsonWriter) -> Result[(), SchemaErr] can(Alloc) {
+    var error_schema = StrBuf.new();
+    defer (move error_schema).dispose();
+    comptime if is_enum::[X]() && variant_count::[X]() == 0usize {
+        try error_schema.push_slice("{\"not\":{}}") else |e| return Err(SchemaErr.OutOfMemory);
+    } else { try body_schema::[X](inout builder,inout error_schema); }
+    comptime if event_codec::[O]() {
+        try O.describe_event(inout builder,inout out);
+    } else {
+        var data_schema = StrBuf.new();
+        defer (move data_schema).dispose();
+        try body_schema::[O](inout builder,inout data_schema);
+        var encoded = StrBuf.new();
+        defer (move encoded).dispose();
+        encoded.append(identifier::[O]());
+        encoded.append("Encoded");
+        ensure(!encoded.failed(), SchemaErr.OutOfMemory);
+        var spec = JsonWriter.new();
+        defer (move spec).dispose();
+        spec.begin_object();
+        spec.field_str("type", "string");
+        spec.field_str("contentMediaType", "application/json");
+        spec.field_raw("contentSchema",data_schema.as_slice());
+        spec.end_object();
+        let body = try spec.completed() else |e| return Err(write_error(e));
+
+        out.begin_field_object("schema");
+        out.field_str("type", "object");
+        out.begin_field_object("properties");
+        out.field_raw("id", "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}");
+        if let Some(name) = event_name::[O]() {
+            out.begin_field_object("event");
+            out.field_str("type","string");
+            out.field_str("const",name);
+            out.end_object();
+        } else { out.field_raw("event", "{\"type\":\"string\"}"); }
+        if identifier::[O]().is_empty() { out.field_raw("data",body); }
+        else {
+            try builder.register_schema(encoded.as_slice(),body);
+            try schema_ref(inout out,"data",encoded.as_slice());
+        }
+        out.end_object();
+        out.field_raw("required", "[\"event\",\"data\"]");
+        out.field_bool("additionalProperties", false);
+        out.end_object();
+    }
+    out.begin_field_object("x-effect-stream");
+    out.field_str("encoding", "sse");
+    out.field_str("failureEvent", failure_event());
+    out.field_raw("errorSchema",error_schema.as_slice());
+    out.begin_field_object("causeSchema");
+    out.field_str("type", "array");
+    out.begin_field_object("items");
+    out.begin_field_array("anyOf");
+    for tag in ["Fail", "Die", "Interrupt"] {
+        let failed = slice_eq(tag, "Fail");
+        let fatal = slice_eq(tag, "Die");
+        let key = if failed { "error" } else if fatal { "defect" } else { "fiberId" };
+        out.begin_object();
+        out.field_str("type", "object");
+        out.begin_field_object("properties");
+        out.begin_field_object("_tag");
+        out.field_str("type", "string");
+        out.begin_field_array("enum");
+        out.elem_str(tag);
+        out.end_array();
+        out.end_object();
+        if failed { out.field_raw(key,error_schema.as_slice()); }
+        else if fatal { out.field_raw(key, "{}"); }
+        else { out.field_raw(key, "{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"null\"}]}"); }
+        out.end_object();
+        out.begin_field_array("required");
+        out.elem_str("_tag");
+        out.elem_str(key);
+        out.end_array();
+        out.field_bool("additionalProperties", false);
+        out.end_object();
+    }
+    out.end_array();
+    out.end_object();
+    out.end_object();
+    out.end_object();
+    return Ok(());
+}
+
+fn encode_id(fields: EventFields,inout frame: StrBuf) -> Result[(),ServerError] can(Alloc) {
+    ensure(!fields.id.failed(),ServerError.Allocation);
+    if fields.id.is_empty() && !fields.reset_id { return Ok(()); }
+    ensure(!fields.reset_id || fields.id.is_empty(),ServerError.InvalidState);
+    ensure(is_valid_utf8(fields.id.as_slice()),ServerError.InvalidState);
+    for b in fields.id.as_slice() { ensure(b != 0 && b != '\r' && b != '\n', ServerError.InvalidState); }
+    frame.append("id: ");
+    frame.append(fields.id.as_slice());
+    frame.append("\n");
+    ensure(!frame.failed(),ServerError.Allocation);
+    return Ok(());
+}
+
+impl[linear I, linear O, linear X, linear F, linear H] SseEndpoint[I, O, X, F, H] {
+    pub fn set_events[linear V,linear Fail](self) -> SseEndpoint[I,V,X,Fail,H] {
+        return SseEndpoint::[I,V,X,Fail,H] { route: self.route.set_success::[V](),
+            content_types: self.content_types, status: self.status, keep_alive_ms: self.keep_alive_ms,
+            max_event_size: self.max_event_size, dispatch_empty_named_events: self.dispatch_empty_named_events };
+    }
+
+    pub fn content_type(self) -> Slice[u8] {
+        if let Some(types) = self.content_types {
+            if types.len() == 0usize { return ""; }
+            return types.at(0);
+        }
+        return Encoding.Sse.default_media();
+    }
+
+    fn response_status(self) -> u16 { return stream_status::[O,H](self.status); }
+
+    fn valid(self) -> bool {
+        return valid_stream_status(self.response_status()) && (!self.route.disable_codecs || explicit_fields::[H]("",false)) && valid_stream_headers::[H]() && self.route.method != HttpMethod.Head && self.route.valid() && !reply_union::[O]() && !custom_body::[O]() && !projected::[O]() && valid_event_name::[O]() && self.keep_alive_ms != Some(0u64) &&
+            valid_media_types(self.content_types);
+    }
+
+    fn describe_stream(self,inout builder: OpenApiBuilder,inout out: JsonWriter) -> Result[(),SchemaErr] can(Alloc) {
+        try start_reply(inout out,self.response_status());
+        out.field_str("description", "Success");
+        try describe_reply_headers::[H](inout builder,inout out);
+        out.begin_field_object("content");
+        let fallback = [MediaType { name: self.content_type() }];
+        let types = self.content_types ?? MediaTypes.new(fallback[..]);
+        for i in 0usize..types.len() {
+            out.begin_field_object(types.at(i));
+            try sse_schema::[O, F](inout builder, inout out);
+            out.end_object();
+        }
+        out.end_object();
+        out.end_object();
+        return Ok(());
+    }
+
+    pub fn describe(self, inout api: OpenApiBuilder, op: ApiOperation) -> Result[(), SchemaErr] can(Alloc) {
+        if op.excluded() { return Ok(()); }
+        ensure(self.valid(), SchemaErr.Invalid);
+        let path = try operation_path::[I](self.route.path);
+        defer (move path).dispose();
+        return api.project(self.route.method.as_str(), path.as_slice(), op, |inout builder, inout out| {
+            try self.route.describe_input(inout builder, inout out);
+            out.begin_field_object("responses");
+            try self.describe_stream(inout builder,inout out);
+            try describe_replies::[X](inout builder, inout out, 500);
+            out.end_object();
+            return Ok(());
+        });
+    }
+
+    pub fn serve_chunks[linear S,A,cap E,cap G,cap M,cap V](self,req: RequestView,inout w: ResponseWriter,ready: Option[Interest],
+        own source: ChunkStream[S,O,A],head: inout scoped fn(I) -> Result[H,X] can(G),
+        read: inout scoped fn(inout S,I,Cancellation) -> Frame[Deque[O],(),A] can(E),
+        fields: inout scoped fn(O,u64,inout EventFields) can(V),
+        failure: inout scoped fn(A) -> F can(M))
+        -> Result[(),ServerError] can(Alloc,Block,Ffi,S.dispose,O.dispose,E,G,M,V) {
+        var stream = move source;
+        defer (move stream).dispose();
+        return self.serve(req,inout w,ready,head,|input,index,stop,inout meta| {
+            let item = try stream.pull(|inout state| read(inout state,input,stop)) else |e| return Err(failure(e));
+            if let Pull.Item(value) = item { fields(value,index,inout meta); }
+            return Ok(move item);
+        });
+    }
+
+    pub fn serve[cap E,cap G](self, req: RequestView, inout w: ResponseWriter, ready: Option[Interest],
+        head: inout scoped fn(I) -> Result[H,X] can(G),
+        next: inout scoped fn(I, u64, Cancellation, inout EventFields) -> Result[Pull[O], F] can(E))
+        -> Result[(), ServerError] can(Alloc, Block, Ffi, E, G) {
+        ensure(self.valid(), ServerError.InvalidState);
+        return self.route.dispatch(req, inout w, |input, inout writer| {
+            let headers = try head(input) else |e| return write_reply::[X,X](inout writer,move e,500,self.route.parse);
+            return self.write_stream(inout writer,ready,move headers,|index,stop,inout fields| next(input,index,stop,inout fields));
+        });
+    }
+
+    // A JSON producer supplies an untrusted data value. Validate it before
+    // publishing the frame and re-encode only the declared fields.
+    fn event_step[linear D](self,own step: Result[Pull[D],F],inout issues: ValidationErrors)
+        -> Result[Result[Pull[O],F],SchemaErr] can(Alloc) {
+        comptime if is_same_type::[D,O]() { return Ok(move step); }
+        else {
+            static_assert(is_same_type::[D,JsonDoc]() && !event_codec::[O](),"Expected the declared SSE type or JSON data");
+            let item = try move step else |e| return Ok(Err(move e));
+            return Ok(Ok(match move item {
+                Pull.Pending => Pull::[O].Pending,
+                Pull.Yield => Pull::[O].Yield,
+                Pull.End => Pull::[O].End,
+                Pull.Item(doc) => {
+                    defer (move doc).dispose();
+                    let value = try decode_schema_value::[O](doc,doc.root(),self.route.parse.reply(false).body(),inout issues);
+                    Pull::[O].Item(move value)
+                }
+            }));
+        }
+    }
+
+    fn write_stream[cap E](self,inout writer: ResponseWriter,ready: Option[Interest],own headers: H,
+        next: inout scoped fn(u64, Cancellation, inout EventFields) -> Result[Pull[O], F] can(E))
+        -> Result[(),ServerError] can(Alloc,Block,Ffi,E) {
+        return self.write_checked(inout writer,ready,SseClock.system(),move headers,
+            |index,stop,inout fields,inout issues| Ok(next(index,stop,inout fields)),|error,issues,inout out| None);
+    }
+
+    fn write_checked[cap E](self,inout writer: ResponseWriter,ready: Option[Interest],clock: SseClock,own headers: H,
+        next: inout scoped fn(u64, Cancellation, inout EventFields,inout ValidationErrors) -> Result[Result[Pull[O], F],SchemaErr] can(E),
+        transform: inout scoped fn(HttpApiSchemaError, ValidationErrors, inout ResponseWriter) -> Option[Result[(),ServerError]] can(Alloc,Block,Ffi))
+        -> Result[(),ServerError] can(Alloc,Block,Ffi,E) {
+        let block = encode_reply_headers::[H](headers,self.route.parse.reply(false));
+        json_dispose_value::[H](move headers);
+        let metadata = try move block else |e| return transform_encoding(inout writer, declares::[X,InternalServerErrorProblem](),transform,SchemaLocation.ResponseHeaders,e);
+        defer (move metadata).dispose();
+        try apply_headers(inout writer, metadata.as_slice());
+        try writer.status(self.response_status());
+        try writer.start_chunks(try stream_media(metadata.as_slice(),self.content_type()));
+        var issues = ValidationErrors.new();
+        defer (move issues).dispose();
+        var tick = try clock.next_tick(self.keep_alive_ms);
+        var pending = false;
+        var sequence = 0u64;
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        var fields = EventFields { name: StrBuf.new(), id: StrBuf.new(), reset_id: false, retry_ms: None };
+        defer (move fields).dispose();
+        loop {
+            if let Some(at) = tick {
+                let now = try (clock.now)() else |e| return Err(ServerError.System(e));
+                if !now.before(at) {
+                    try writer.chunk(": keepalive\n\n");
+                    tick = try clock.next_tick(self.keep_alive_ms);
+                }
+            }
+            if pending {
+                ensure(ready != None || tick != None,ServerError.InvalidState);
+                let waited = try writer.with_downstream::[Result[(), WaitError]](|stop| {
+                    if let Some(source) = ready { return wait_for(source,stop,tick); }
+                    return (clock.wait)(tick,stop);
+                });
+                if let Err(e) = waited {
+                    if e == WaitError.Timeout { continue; }
+                    if let WaitError.System(code) = e { return Err(ServerError.System(code)); }
+                    return Err(ServerError.Closed);
+                }
+                pending = false;
+                // Observe a timer wake before polling the idle producer again.
+                if ready == None { continue; }
+            }
+            data.clear();
+            fields.name.clear();
+            fields.id.clear();
+            fields.reset_id = false;
+            fields.retry_ms = None;
+            frame.clear();
+            let encoded = try writer.with_downstream::[Result[Result[Pull[O], F],SchemaErr]](|stop| next(sequence, stop, inout fields,inout issues));
+            let result = try move encoded else |e| return event_defect(inout writer,e,issues);
+            let item = try move result else |e| {
+                defer json_dispose_value::[F](move e);
+                data.append("[{\"_tag\":\"Fail\",\"error\":");
+                try check_value::[F](e,self.route.parse.reply(false).body()) else |err| return Err(error_status(err));
+                try json_emit_value::[F](e, inout data) else |err| return Err(error_status(write_error(err)));
+                data.append("}]");
+                return send_failure(inout writer,data);
+            };
+            match move item {
+                Pull.Pending => { pending = true; continue; }
+                Pull.Yield => continue,
+                Pull.End => {
+                    if let Some(delay) = fields.retry_ms {
+                        try encode_id(fields,inout frame);
+                        frame.append("retry: ");
+                        frame.write_u64(delay);
+                        frame.append("\n\n");
+                        ensure(!frame.failed(),ServerError.Allocation);
+                        try writer.chunk(frame.as_slice());
+                    }
+                    break;
+                }
+                Pull.Item(value) => {
+                    defer json_dispose_value::[O](move value);
+                    try check_value::[O](value,self.route.parse.reply(false).body()) else |e| return event_defect(inout writer,e,issues);
+                    comptime if event_codec::[O]() {
+                        try value.encode_event(inout fields,inout data) else |e| return event_defect(inout writer,e,issues);
+                        ensure(is_valid_utf8(data.as_slice()),ServerError.InvalidState);
+                    } else {
+                        try SseEvent::[O].encode_data(value,inout data) else |e| return event_defect(inout writer,e,issues);
+                    }
+                    ensure(!fields.name.failed() && !data.failed(), ServerError.Allocation);
+                    ensure(fields.retry_ms == None,ServerError.InvalidState);
+                    if let Some(expected) = event_name::[O]() {
+                        if fields.name.is_empty() { fields.name.append(expected); }
+                        ensure(!fields.name.failed(),ServerError.Allocation);
+                        if !fields.name.eq_slice(expected) { return event_defect(inout writer,SchemaErr.Invalid,issues); }
+                    }
+                    // SSE decoders supply the default name for a data-only frame.
+                    let name = if fields.name.eq_slice("message") { "" } else { fields.name.as_slice() };
+                    ensure(!slice_eq(name, failure_event()) && is_valid_utf8(name), ServerError.InvalidState);
+                    try encode_id(fields,inout frame);
+                    try append_event(inout frame,name,data.as_slice()) else |e| return Err(if e == EventError.InvalidName { ServerError.InvalidState } else { ServerError.Allocation });
+                    try writer.chunk(frame.as_slice());
+                }
+            }
+            sequence = checked_add(sequence, 1u64) ?? return Err(ServerError.InvalidState);
+        }
+        return writer.finish();
+    }
+
+    pub fn call[cap E,cap G](self, pool: HttpPool, config: Client, input: I, stop: Cancellation, inout cause: HttpFailure,
+        head: inout scoped fn(H) -> bool can(G),
+        visit: inout scoped fn(Slice[u8], Option[Slice[u8]], O) -> bool can(E)) -> Result[(), SseError[X, F]] can(Alloc, Ffi, Block, E, G) {
+        var reader = try self.open_stream(pool,config,input,stop,inout cause,head);
+        defer (move reader).close(pool);
+        loop {
+            let step = try reader.pull(stop,inout cause);
+            match move step {
+                Pull.Item(value) => {
+                    defer json_dispose_value::[O](move value);
+                    ensure(visit(reader.event_name(),reader.last_id(),value),SseError::[X,F].Http(CallError::[X].Transport(HttpClientErr.Stopped)));
+                }
+                Pull.End => return Ok(()),
+                Pull.Pending | Pull.Yield => continue,
+            }
+        }
+    }
+}

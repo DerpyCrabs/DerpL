@@ -1,0 +1,586 @@
+import rpc_stdio.{Output};
+import rpc_protocol.{RpcPacket};
+import rpc_binary_server.{packet_for};
+import std.linux.reactor.{WaitError};
+import http_client.{HttpClientErr,WebSocket,WebSocketMessage};
+import http_server.{RequestView,ResponseWriter,WebSocketPeer,PeerMessage,ServerError};
+import identity.{codec_token};
+import rpc_binary.{BinaryRpc,BinaryReply};
+import rpc_contract.{RpcDefectCodec};
+import rpc_transport.{Transport,Delivery,StdinEnd,cancelled,deadline,wait_error,peer_error};
+import std.alloc.arc.{Arc};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.core.bytes.{ByteReader};
+import std.core.float.{is_finite};
+import std.core.storage.{replace,Unstored};
+import std.core.text.{parse_u64};
+import std.core.time.{Instant};
+import std.linux.net.{TcpStream,UnixStream};
+import std.linux.reactor.{Cancellation};
+import std.protocol.rpc_binary.{BinaryParser,Envelope,Headers,RequestId,Request,BinaryError,sized};
+
+pub enum BinarySocketError { Wire(BinaryError), Transport(HttpClientErr), Closed }
+
+// A cancelled call can still receive in-flight frames up to its Exit.
+// Keep only the identity until the reader crosses that boundary.
+linear struct CallId { text: StrBuf, number: Option[f64] }
+
+impl CallId {
+    fn id(self) -> RequestId {
+        if let Some(n) = self.number { return RequestId.Number(n); }
+        return RequestId.Text(self.text.as_slice());
+    }
+
+    fn matches(self,id: RequestId) -> bool {
+        return match id {
+            RequestId.Text(s) => self.number == None && self.text.eq_slice(s),
+            RequestId.Number(n) => self.number == Some(n),
+        };
+    }
+
+    fn matches_method(self,id: Option[RequestId],fallback: u64) -> bool {
+        if let Some(key) = id { return self.matches(key); }
+        if self.number != None { return false; }
+        let s = self.text.as_slice();
+        return !s.is_empty() && (s.len() == 1usize || s[0] != '0') && parse_u64(s) == Some(fallback);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let CallId { text,number: _ } = move self;
+        (move text).dispose();
+    }
+}
+
+fn retired_index(retired: LinearVec[CallId],id: RequestId) -> Option[usize] {
+    for i in 0usize..retired.len() {
+        if retired.at[i].matches(id) { return Some(i); }
+    }
+    return None;
+}
+
+fn observe_terminal(inout retired: LinearVec[CallId],frame: Envelope) can(Alloc) {
+    if let Envelope.Exit(id,_) = frame {
+        let i = retired_index(retired,id) ?? return;
+        if let Some(old) = retired.swap_remove(i) { (move old).dispose(); }
+    }
+}
+
+/// The parser lends its envelope only until the visitor returns. Each call
+/// keeps one unacknowledged chunk and a separate terminal, in wire order.
+linear struct Pending {
+    key: CallId, tag: StrBuf, codec: usize, streaming: bool,
+    delivery: Delivery, limit: usize, fingerprint_payloads: bool, defect_codec: Option[RpcDefectCodec], depth: usize,
+    chunk: Option[StrBuf], exit: Option[StrBuf], defect: Option[Arc[StrBuf]], invalid: bool,
+}
+
+impl Pending {
+    fn make[linear I,linear O,linear X](method: BinaryRpc[I,O,X],delivery: Delivery,depth: usize)
+        -> Result[Pending,BinaryError] can(Alloc) {
+        var text = StrBuf.new();
+        errdefer (move text).dispose();
+        var number: Option[f64] = None;
+        match method.request_id {
+            Some(RequestId.Text(s)) => text.append(s),
+            Some(RequestId.Number(n)) => { ensure(is_finite(n),BinaryError.Invalid); number = Some(n); }
+            None => text.write_u64(method.rpc.id),
+        }
+        ensure(!text.failed(),BinaryError.Allocation);
+        let tag = try StrBuf.from_slice(method.rpc.tag) else |e| return Err(BinaryError.Allocation);
+        return Ok(Pending { key: CallId { text: move text,number },tag: move tag,codec: codec_token::[BinaryRpc[I,O,X]](),
+            streaming: method.rpc.streaming,delivery,limit: method.limit,fingerprint_payloads: method.fingerprint_payloads,defect_codec: method.rpc.defect,depth,
+            chunk: None,exit: None,defect: None,invalid: false });
+    }
+
+    fn terminal(self) -> bool {
+        if let Some(_) = self.exit { return true; }
+        if let Some(_) = self.defect { return true; }
+        return false;
+    }
+
+    fn ready(self) -> bool {
+        if let Some(_) = self.chunk { return true; }
+        return self.invalid || self.terminal();
+    }
+
+    fn offer(inout self,chunk: bool,bytes: Slice[u8]) -> Result[(),BinaryError] can(Alloc) {
+        if self.terminal() { return Ok(()); }
+        if chunk && (self.ready() || !self.streaming || self.delivery != Delivery.Call) {
+            self.invalid = true;
+            return Ok(());
+        }
+        let copy = try StrBuf.from_slice(bytes) else |e| return Err(BinaryError.Allocation);
+        if chunk {
+            if let Some(old) = replace(inout self.chunk,Some(move copy)) { (move old).dispose(); }
+        } else {
+            if let Some(old) = replace(inout self.exit,Some(move copy)) { (move old).dispose(); }
+        }
+        return Ok(());
+    }
+
+    fn decode[linear I,linear O,linear X](inout self,method: BinaryRpc[I,O,X])
+        -> Result[BinaryReply[O,X],BinaryError] can(Alloc) {
+        ensure(!self.invalid,BinaryError.Invalid);
+        var bound = method;
+        bound.limit = self.limit;
+        bound.fingerprint_payloads = self.fingerprint_payloads;
+        bound.rpc.defect = self.defect_codec;
+        if let Some(bytes) = replace(inout self.chunk,None) {
+            defer (move bytes).dispose();
+            return bound.reply(Envelope.Chunk(self.key.id(),bytes.as_slice()),self.delivery);
+        }
+        if let Some(bytes) = self.exit {
+            return bound.reply(Envelope.Exit(self.key.id(),bytes.as_slice()),self.delivery);
+        }
+        if let Some(shared) = self.defect {
+            return shared.with::[Result[BinaryReply[O,X],BinaryError]](|bytes|
+                bound.reply(Envelope.Defect(bytes.as_slice()),self.delivery));
+        }
+        return Err(BinaryError.Invalid);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Pending { key,tag,codec: _,streaming: _,delivery: _,limit: _,fingerprint_payloads: _,defect_codec: _,depth: _,
+            chunk,exit,defect,invalid: _ } = move self;
+        (move key).dispose();
+        (move tag).dispose();
+        if let Some(bytes) = move chunk { (move bytes).dispose(); }
+        if let Some(bytes) = move exit { (move bytes).dispose(); }
+        if let Some(shared) = move defect { (move shared).dispose(); }
+    }
+}
+
+fn lookup(calls: LinearVec[Pending],id: RequestId) -> Option[usize] {
+    for i in 0usize..calls.len() {
+        if calls.at[i].key.matches(id) { return Some(i); }
+    }
+    return None;
+}
+
+enum PeerFrame { Ping, Skip, Eof }
+
+fn route(inout calls: LinearVec[Pending],frame: Envelope) -> Result[PeerFrame,BinaryError] can(Alloc) {
+    match frame {
+        Envelope.Ping => return Ok(PeerFrame.Ping),
+        Envelope.Pong | Envelope.Request(_) => return Ok(PeerFrame.Skip),
+        Envelope.Eof => return Ok(PeerFrame.Eof),
+        Envelope.Chunk(id,bytes) => {
+            if let Some(i) = lookup(calls,id) { try calls.at[i].offer(true,bytes); }
+        }
+        Envelope.Exit(id,bytes) => {
+            if let Some(i) = lookup(calls,id) { try calls.at[i].offer(false,bytes); }
+        }
+        Envelope.Defect(bytes) => {
+            let copy = try StrBuf.from_slice(bytes) else |e| return Err(BinaryError.Allocation);
+            let shared = try Arc::[StrBuf].new(move copy) else |e| {
+                let Unstored { item,reason: _ } = move e;
+                (move item).dispose();
+                return Err(BinaryError.Allocation);
+            };
+            defer (move shared).dispose();
+            for i in 0usize..calls.len() {
+                if calls.at[i].terminal() { continue; }
+                let pin = shared.clone() ?? return Err(BinaryError.Allocation);
+                if let Some(old) = replace(inout calls.at[i].defect,Some(move pin)) { (move old).dispose(); }
+            }
+        }
+        _ => return Err(BinaryError.Invalid),
+    }
+    return Ok(PeerFrame.Skip);
+}
+
+linear struct Peer {
+    stream: Transport, parser: BinaryParser, incoming: [u8;4096],
+    pos: usize, used: usize, idle_ms: u64, limit: usize, failure: Option[BinarySocketError],
+}
+
+impl Peer {
+    fn dispose(own self) can(Alloc,Ffi,Block) {
+        let Peer { stream,parser,incoming: _,pos: _,used: _,idle_ms: _,limit: _,failure: _ } = move self;
+        (move parser).dispose();
+        (move stream).dispose();
+    }
+
+    fn send_bytes(inout self,bytes: Slice[u8],stop: Cancellation,end: Instant)
+        -> Result[(),BinarySocketError] can(Alloc,Ffi,Block) {
+        if let Some(e) = self.failure { return Err(e); }
+        try cancelled(stop) else |e| return Err(BinarySocketError.Transport(e));
+        // A short write can leave a frame prefix on the peer. Never retry
+        // another frame on this connection after a transfer failure.
+        try self.stream.transfer(bytes,true,stop,end) else |e| {
+            self.failure = Some(BinarySocketError.Transport(e));
+            return Err(BinarySocketError.Transport(e));
+        };
+        return Ok(());
+    }
+
+    fn send(inout self,frame: Envelope,stop: Cancellation) -> Result[(),BinarySocketError] can(Alloc,Ffi,Block) {
+        var encoded = StrBuf.new();
+        defer (move encoded).dispose();
+        try frame.encode(inout encoded,self.limit) else |e| return Err(BinarySocketError.Wire(e));
+        let end = try deadline(self.idle_ms) else |e| return Err(BinarySocketError.Transport(e));
+        return self.send_bytes(encoded.as_slice(),stop,end);
+    }
+
+    fn refill(inout self,stop: Cancellation,end: Instant) -> Result[bool,HttpClientErr] can(Alloc,Ffi,Block) {
+        loop {
+            try cancelled(stop);
+            if let Transport.WebClient(ws) = inout self.stream {
+                match try ws.receive(true,stop,Some(end)) {
+                    WebSocketMessage.Close(_) => return Ok(false),
+                    WebSocketMessage.Pending => continue,
+                    WebSocketMessage.Text => return Err(HttpClientErr.InvalidResponse),
+                    WebSocketMessage.Binary => { self.pos = 0usize; return Ok(true); }
+                }
+            }
+            if let Transport.WebServer(peer) = inout self.stream {
+                match try peer.poll(stop) else |e| return Err(peer_error(e)) {
+                    PeerMessage.Close(_) => return Ok(false),
+                    PeerMessage.Pending => {},
+                    PeerMessage.Text => return Err(HttpClientErr.InvalidResponse),
+                    PeerMessage.Binary => { self.pos = 0usize; return Ok(true); }
+                }
+            } else {
+                if let Some(size) = try self.stream.receive_bytes((inout self.incoming).as_mut_slice()) {
+                    self.used = size;
+                    self.pos = 0usize;
+                    return Ok(size > 0usize);
+                }
+            }
+            try self.stream.wait(false,stop,end) else |e| return Err(wait_error(e));
+        }
+    }
+
+    fn read[linear R,cap F](inout self,stop: Cancellation,visit: inout scoped fn(Envelope) -> R can(F))
+        -> Result[R,BinarySocketError] can(Alloc,Ffi,Block,F) {
+        if let Some(e) = self.failure { return Err(e); }
+        let end = try deadline(self.idle_ms) else |e| return Err(BinarySocketError.Transport(e));
+        loop {
+            try cancelled(stop) else |e| return Err(BinarySocketError.Transport(e));
+            let parsed = match self.stream {
+                Transport.WebClient(ws) => self.parser.pull_map::[R](ws.payload(),inout self.pos,visit),
+                Transport.WebServer(ws) => self.parser.pull_map::[R](ws.payload(),inout self.pos,visit),
+                _ => self.parser.pull_map::[R](self.incoming[..][..self.used],inout self.pos,visit),
+            };
+            let next = try move parsed else |e| {
+                self.failure = Some(BinarySocketError.Wire(e));
+                return Err(BinarySocketError.Wire(e));
+            };
+            if let Some(result) = move next { return Ok(move result); }
+            let more = try self.refill(stop,end) else |e| return Err(BinarySocketError.Transport(e));
+            if !more {
+                let failure = match self.parser.finish() {
+                    Ok(_) => BinarySocketError.Closed,
+                    Err(e) => BinarySocketError.Wire(e),
+                };
+                self.failure = Some(failure);
+                return Err(failure);
+            }
+        }
+    }
+
+    fn read_tracked[linear R,cap F](inout self,inout retired: LinearVec[CallId],stop: Cancellation,
+        visit: inout scoped fn(Envelope) -> R can(F)) -> Result[R,BinarySocketError] can(Alloc,Ffi,Block,F) {
+        return self.read::[R](stop,|frame| {
+            observe_terminal(inout retired,frame);
+            return visit(frame);
+        });
+    }
+
+    fn pump(inout self,inout calls: LinearVec[Pending],inout retired: LinearVec[CallId],stop: Cancellation)
+        -> Result[(),BinarySocketError] can(Alloc,Ffi,Block) {
+        let result = try self.read_tracked::[Result[PeerFrame,BinaryError]](inout retired,stop,|frame| route(inout calls,frame)) else |e| {
+            if let BinarySocketError.Transport(HttpClientErr.Cancelled) = e { return Err(e); }
+            self.failure = Some(e);
+            return Err(e);
+        };
+        match try result else |e| { self.failure = Some(BinarySocketError.Wire(e)); return Err(BinarySocketError.Wire(e)); } {
+            PeerFrame.Ping => return self.send(Envelope.Pong,stop),
+            PeerFrame.Eof => { self.failure = Some(BinarySocketError.Closed); return Err(BinarySocketError.Closed); }
+            PeerFrame.Skip => return Ok(()),
+        }
+    }
+}
+
+/// One reader drives all outstanding calls on this connection.
+pub linear struct BinarySocket { peer: Peer, calls: LinearVec[Pending], retired: LinearVec[CallId], depth: usize }
+
+impl BinarySocket {
+    fn open(own stream: Transport,limit: usize,idle_ms: u64) -> BinarySocket {
+        let peer = Peer { stream: move stream,parser: BinaryParser.new(limit),incoming: [0u8;4096],
+            pos: 0usize,used: 0usize,idle_ms,limit,failure: None };
+        return BinarySocket { peer: move peer,calls: LinearVec::[Pending].new(),retired: LinearVec::[CallId].new(),depth: 0usize };
+    }
+
+    pub fn tcp(own stream: TcpStream,limit: usize,idle_ms: u64) -> BinarySocket {
+        return BinarySocket.open(Transport.Tcp(move stream),limit,idle_ms);
+    }
+
+    pub fn worker(own stream: UnixStream,limit: usize,idle_ms: u64) -> BinarySocket {
+        return BinarySocket.open(Transport.Worker(move stream),limit,idle_ms);
+    }
+
+    pub fn stdio(limit: usize,idle_ms: u64) -> Result[BinarySocket,HttpClientErr] can(Ffi,Block) {
+        return Ok(BinarySocket.open(try Transport.stdio(StdinEnd.Drain),limit,idle_ms));
+    }
+
+    pub fn websocket(own ws: WebSocket,limit: usize,idle_ms: u64) -> BinarySocket {
+        return BinarySocket.open(Transport.WebClient(move ws),limit,idle_ms);
+    }
+
+    pub fn upgrade(req: RequestView,inout writer: ResponseWriter,limit: usize,idle_ms: u64)
+        -> Result[BinarySocket,ServerError] can(Alloc,Ffi,Block) {
+        ensure(limit <= usize.MAX-10usize,ServerError.Capacity);
+        let peer = try WebSocketPeer.accept(req,inout writer,limit+10usize);
+        return Ok(BinarySocket.open(Transport.WebServer(move peer),limit,idle_ms));
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        var socket = move self;
+        let _ = socket.cleanup();
+        let BinarySocket { peer,calls,retired,depth: _ } = move socket;
+        (move retired).dispose();
+        (move calls).dispose();
+        (move peer).dispose();
+    }
+
+    pub fn send(inout self,frame: Envelope,stop: Cancellation) -> Result[(),BinarySocketError] can(Alloc,Ffi,Block) {
+        return self.peer.send(frame,stop);
+    }
+
+    pub fn read[linear R,cap F](inout self,stop: Cancellation,visit: inout scoped fn(Envelope) -> R can(F))
+        -> Result[R,BinarySocketError] can(Alloc,Ffi,Block,F) {
+        ensure(self.calls.is_empty(),BinarySocketError.Wire(BinaryError.Invalid));
+        return self.peer.read_tracked::[R](inout self.retired,stop,visit);
+    }
+
+    /// The handler owns its session state. It may emit a chunk, wait for
+    /// its Ack, and resume the same request on a later iteration.
+    pub fn serve_next[cap F](inout self,stop: Cancellation,
+        handle: inout scoped fn(Envelope,inout StrBuf) -> Result[(),BinaryError] can(F))
+        -> Result[bool,BinarySocketError] can(Alloc,Ffi,Block,F) {
+        var out = StrBuf.new();
+        defer (move out).dispose();
+        let limit = self.peer.limit;
+        let result = try self.read::[Result[bool,BinaryError]](stop,|frame| {
+            match frame {
+                Envelope.Ping => { try Envelope.Pong.encode(inout out,limit); }
+                Envelope.Pong => {},
+                Envelope.Eof => return Ok(false),
+                _ => { try handle(frame,inout out); }
+            }
+            return Ok(true);
+        }) else |e| {
+            if let BinarySocketError.Closed = e { return Ok(false); }
+            return Err(e);
+        };
+        let more = try result else |e| return Err(BinarySocketError.Wire(e));
+        if !more { self.peer.failure = Some(BinarySocketError.Closed); return Ok(false); }
+        ensure(!out.failed(),BinarySocketError.Wire(BinaryError.Allocation));
+        if out.len() != 0usize {
+            // Validate every length before sending a handler's combined output.
+            var cursor = ByteReader.new(out.as_slice());
+            while cursor.remaining().len() > 0usize {
+                let frame = try sized(inout cursor) else |e| return Err(BinarySocketError.Wire(e));
+                ensure(frame.len() <= limit,BinarySocketError.Wire(BinaryError.Limit(limit)));
+                ensure(frame.len() != 0usize,BinarySocketError.Wire(BinaryError.Invalid));
+            }
+            let end = try deadline(self.peer.idle_ms) else |e| return Err(BinarySocketError.Transport(e));
+            try self.peer.send_bytes(out.as_slice(),stop,end);
+        }
+        return Ok(true);
+    }
+
+    pub fn serve_unary[linear I,linear O,linear X,cap F](inout self,method: BinaryRpc[I,O,X],stop: Cancellation,
+        handler: inout scoped fn(Request,I) -> Result[O,X] can(F)) -> Result[(),BinarySocketError] can(Alloc,Ffi,Block,F) {
+        ensure(!method.rpc.streaming,BinarySocketError.Wire(BinaryError.Invalid));
+        var bounded = method;
+        bounded.limit = min(self.peer.limit,method.limit);
+        loop {
+            let more = try self.serve_next(stop,|frame,inout out| {
+                if let Envelope.Request(req) = frame { return bounded.dispatch(req,inout out,handler); }
+                if let Envelope.Interrupt(_) = frame { return Ok(()); }
+                return Err(BinaryError.Invalid);
+            });
+            if !more { return Ok(()); }
+        }
+    }
+
+    /// Includes buffered results until they are taken or abandoned.
+    pub fn pending(self) -> usize { return self.calls.len(); }
+
+    fn release(inout self,i: usize,interrupt: bool) -> Result[(),BinarySocketError] can(Alloc,Ffi,Block) {
+        var call = self.calls.swap_remove(i) ?? return Err(BinarySocketError.Wire(BinaryError.Invalid));
+        defer (move call).dispose();
+        if interrupt && !call.terminal() && self.peer.failure == None {
+            let key = replace(inout call.key,CallId { text: StrBuf.new(),number: None });
+            let index = self.retired.len();
+            try self.retired.push_or_dispose(move key) else |e| {
+                // Continuing without the identity could route a late reply to a new call.
+                self.peer.failure = Some(BinarySocketError.Wire(BinaryError.Allocation));
+                return Err(BinarySocketError.Wire(BinaryError.Allocation));
+            };
+            return self.peer.send(Envelope.Interrupt(self.retired.at[index].id()),Cancellation.none());
+        }
+        return Ok(());
+    }
+
+    pub fn cancel(inout self,id: RequestId) -> Result[bool,BinarySocketError] can(Alloc,Ffi,Block) {
+        let i = lookup(self.calls,id) ?? return Ok(false);
+        try self.release(i,true);
+        return Ok(true);
+    }
+
+    fn cleanup(inout self) -> Result[(),BinarySocketError] can(Alloc,Ffi,Block) {
+        var failure: Option[BinarySocketError] = None;
+        var i = self.calls.len();
+        while i > 0usize {
+            i -= 1usize;
+            if self.calls.at[i].depth != self.depth { continue; }
+            if let Err(e) = self.release(i,true) { if failure == None { failure = Some(e); } }
+        }
+        if let Some(e) = failure { return Err(e); }
+        return Ok(());
+    }
+
+    /// Retire only calls started within this scope, even on early return.
+    pub fn scoped[cap F](inout self,use: inout scoped fn(inout BinarySocket) -> Result[(),BinarySocketError] can(F))
+        -> Result[(),BinarySocketError] can(Alloc,Ffi,Block,F) {
+        self.depth += 1usize;
+        let result = use(inout self);
+        let cleaned = self.cleanup();
+        self.depth -= 1usize;
+        try result;
+        return cleaned;
+    }
+
+    pub fn start[linear I,linear O,linear X](inout self,method: BinaryRpc[I,O,X],input: I,headers: Headers,
+        delivery: Delivery,stop: Cancellation) -> Result[(),BinarySocketError] can(Alloc,Ffi,Block) {
+        ensure(self.peer.failure == None,BinarySocketError.Closed);
+        try cancelled(stop) else |e| return Err(BinarySocketError.Transport(e));
+        var request = StrBuf.new();
+        defer (move request).dispose();
+        var bounded = method;
+        bounded.limit = min(self.peer.limit,method.limit);
+        try bounded.request(input,headers,delivery,inout request) else |e| return Err(BinarySocketError.Wire(e));
+        let end = try deadline(self.peer.idle_ms) else |e| return Err(BinarySocketError.Transport(e));
+        if delivery == Delivery.Notification { return self.peer.send_bytes(request.as_slice(),stop,end); }
+        let call = try Pending.make::[I,O,X](bounded,delivery,self.depth) else |e| return Err(BinarySocketError.Wire(e));
+        if lookup(self.calls,call.key.id()) != None || retired_index(self.retired,call.key.id()) != None {
+            (move call).dispose();
+            return Err(BinarySocketError.Wire(BinaryError.Invalid));
+        }
+        let i = self.calls.len();
+        try self.calls.push_or_dispose(move call) else |e| return Err(BinarySocketError.Wire(BinaryError.Allocation));
+        errdefer { let _ = self.release(i,false); }
+        return self.peer.send_bytes(request.as_slice(),stop,end);
+    }
+
+    fn index[linear I,linear O,linear X](self,method: BinaryRpc[I,O,X],delivery: Delivery) -> Option[usize] {
+        for i in 0usize..self.calls.len() {
+            if !self.calls.at[i].key.matches_method(method.request_id,method.rpc.id) { continue; }
+            if self.calls.at[i].codec != codec_token::[BinaryRpc[I,O,X]]() ||
+                self.calls.at[i].delivery != delivery || self.calls.at[i].streaming != method.rpc.streaming ||
+                !self.calls.at[i].tag.eq_slice(method.rpc.tag) { return None; }
+            return Some(i);
+        }
+        return None;
+    }
+
+    fn next_reply[linear I,linear O,linear X](inout self,i: usize,method: BinaryRpc[I,O,X],stop: Cancellation)
+        -> Result[BinaryReply[O,X],BinarySocketError] can(Alloc,Ffi,Block) {
+        errdefer { let _ = self.release(i,true); }
+        try cancelled(stop) else |e| return Err(BinarySocketError.Transport(e));
+        while !self.calls.at[i].ready() { try self.peer.pump(inout self.calls,inout self.retired,stop); }
+        let reply = try self.calls.at[i].decode::[I,O,X](method) else |e| return Err(BinarySocketError.Wire(e));
+        if let BinaryReply.Chunk(_) = reply { return Ok(move reply); }
+        let _ = self.release(i,false);
+        return Ok(move reply);
+    }
+
+    /// The unary result owns its decoded values independently of the connection.
+    pub fn call[linear I,linear O,linear X](inout self,method: BinaryRpc[I,O,X],input: I,headers: Headers,stop: Cancellation)
+        -> Result[BinaryReply[O,X],BinarySocketError] can(Alloc,Ffi,Block) {
+        ensure(!method.rpc.streaming,BinarySocketError.Wire(BinaryError.Invalid));
+        let i = self.calls.len();
+        try self.start::[I,O,X](method,input,headers,Delivery.Call,stop);
+        return self.next_reply::[I,O,X](i,method,stop);
+    }
+
+    /// Return credit only for the selected stream, after consumption.
+    pub fn receive[linear I,linear O,linear X,cap F](inout self,method: BinaryRpc[I,O,X],delivery: Delivery,
+        stop: Cancellation,consume: inout scoped fn(BinaryReply[O,X]) -> bool can(F))
+        -> Result[bool,BinarySocketError] can(Alloc,Ffi,Block,F) {
+        let i = self.index::[I,O,X](method,delivery) ?? return Err(BinarySocketError.Wire(BinaryError.Invalid));
+        let part = try self.next_reply::[I,O,X](i,method,stop);
+        defer (move part).dispose();
+        let more = consume(part);
+        if let BinaryReply.Chunk(_) = part {
+            if !more { try self.release(i,true); return Ok(false); }
+            errdefer { let _ = self.release(i,true); }
+            try cancelled(stop) else |e| return Err(BinarySocketError.Transport(e));
+            if self.peer.failure == None && !self.calls.at[i].terminal() {
+                try self.peer.send(Envelope.Ack(self.calls.at[i].key.id()),stop);
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+}
+
+// Server peers release their lock before waiting for more bytes. A worker
+// blocked on an acknowledgement must be able to publish while reads are idle.
+impl BinarySocket {
+    fn start_output(inout self) -> Result[Arc[Output],HttpClientErr] can(Alloc,Block,Ffi) {
+        try self.peer.stream.start_output();
+        return Ok(self.peer.stream.writer() ?? return Err(HttpClientErr.Capacity));
+    }
+
+    pub fn wait_web(self,wake: Cancellation,end: Instant) -> Result[(),WaitError] can(Ffi,Block) {
+        return self.peer.stream.wait(false,wake,end);
+    }
+
+    pub fn send_packet(inout self,packet: RpcPacket,stop: Cancellation) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        let until = try deadline(self.peer.idle_ms) else |e| return Err(WaitError.Closed);
+        try self.peer.send_bytes(packet.body.as_slice(),stop,until) else |e| return Err(match e {
+            BinarySocketError.Transport(HttpClientErr.Cancelled) => WaitError.Cancelled,
+            BinarySocketError.Transport(HttpClientErr.Timeout) => WaitError.Timeout,
+            BinarySocketError.Transport(HttpClientErr.Wait(code)) => WaitError.System(code),
+            BinarySocketError.Transport(HttpClientErr.Transfer(io)) => WaitError.System(io.code),
+            _ => WaitError.Closed,
+        });
+        return Ok(());
+    }
+
+    pub fn probe_packet(inout self,id: u64,headers: StrBuf,inout malformed: bool,inout draining: bool,stop: Cancellation,end: Instant)
+        -> Result[Option[RpcPacket],HttpClientErr] can(Alloc,Block,Ffi) {
+        var received = false;
+        loop {
+            let frame = match self.peer.stream {
+                Transport.WebServer(ws) => self.peer.parser.pull_map::[Result[RpcPacket,HttpClientErr]](
+                    ws.payload(),inout self.peer.pos,|msg| packet_for(id,msg,headers,inout draining)),
+                _ => self.peer.parser.pull_map::[Result[RpcPacket,HttpClientErr]](
+                    self.peer.incoming[..][..self.peer.used],inout self.peer.pos,|msg| packet_for(id,msg,headers,inout draining)),
+            };
+            let next = try move frame else |e| return Err(HttpClientErr.InvalidResponse);
+            if let Some(result) = move next { return Ok(Some(try move result)); }
+            if let Transport.WebServer(ws) = inout self.peer.stream {
+                match try ws.poll(stop) else |e| return Err(peer_error(e)) {
+                    PeerMessage.Close(_) => return Err(HttpClientErr.Stopped),
+                    PeerMessage.Pending => return Ok(None),
+                    PeerMessage.Text => return Err(HttpClientErr.InvalidResponse),
+                    PeerMessage.Binary => { self.peer.pos = 0usize; continue; }
+                }
+            }
+            if received { return Ok(None); }
+            received = true;
+            let n = try self.peer.stream.receive_bytes((inout self.peer.incoming).as_mut_slice()) ?? return Ok(None);
+            if n == 0usize {
+                try self.peer.parser.finish() else |e| return Err(HttpClientErr.InvalidResponse);
+                return Err(HttpClientErr.Stopped);
+            }
+            self.peer.pos = 0usize;
+            self.peer.used = n;
+        }
+    }
+}

@@ -1,0 +1,613 @@
+import std.alloc.arc.{Arc};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec,LinearVec};
+import std.core.storage.{Unstored,replace};
+import std.core.text.{slice_eq,parse_u64};
+import std.core.time.{Instant};
+import std.codec.json_dom.{JsonDoc,JSON_ARRAY};
+import rpc_error.{RpcProtocolError};
+import std.linux.thread.{scoped};
+import std.linux.time.{monotonic};
+import std.linux.mutex.{Mutex};
+import std.linux.reactor.{CancelToken,Cancellation,Interest,Selector,Selection,wait_until,wait_for};
+import std.linux.posix.{Rejected};
+import std.linux.fd.{Event,BorrowedFd,OwnedFd,event_signal};
+import http_client.{HttpClientErr};
+import endpoint.{Client};
+import rpc_contract.{Rpc};
+import rpc_protocol.{RpcPacket};
+import rpc_transport.{Transport,RpcWire,RpcClient,RpcSocket,RpcConnectionEvent,RpcConnectionOptions,ClientSlot,RpcError,
+    Envelope,Delivery,RpcPart,raw_value,reply_id,next_rpc_id,deadline,wait_error,schema_error,cancelled};
+
+// The scoped reader owns the parser and all socket I/O. Only the routing
+// table is shared. In particular a slow visitor never holds its mutex.
+enum LivePhase { Queued, WritingOnly, Sent, Held, Ack, Done }
+enum LiveWrite { Request(u64,StrBuf,bool), Control(u64,bool) }
+enum LiveReply { Accepted, Protocol(RpcProtocolError), Frame(JsonDoc), Defect(Arc[JsonDoc]), Failed(HttpClientErr) }
+
+linear struct LiveCall {
+    slot: ClientSlot, phase: LivePhase, delivery: Delivery, streaming: bool, request: Option[StrBuf],
+    error: Option[HttpClientErr], defect: Option[Arc[JsonDoc]], notify: OwnedFd,
+}
+
+impl LiveCall {
+    fn wake(self) can(Ffi) { let _ = event_signal(self.notify.borrow()); }
+
+    fn reject(inout self,reason: RpcProtocolError) can(Alloc,Ffi) {
+        if self.phase == LivePhase.Done || self.phase == LivePhase.Queued { return; }
+        if self.slot.reject(reason) {
+            self.phase = LivePhase.Done;
+            self.wake();
+        } else { self.fail(HttpClientErr.Capacity); }
+    }
+
+    fn fail(inout self, error: HttpClientErr) can(Ffi) {
+        if self.phase == LivePhase.Done { return; }
+        self.phase = LivePhase.Done;
+        self.error = Some(error);
+        self.wake();
+    }
+
+    fn take(inout self) -> Option[LiveReply] {
+        if let Some(doc) = self.slot.take_batch() { return Some(LiveReply.Frame(move doc)); }
+        if let Some(doc) = self.slot.take_exit() { return Some(LiveReply.Frame(move doc)); }
+        if let Some(reason) = self.slot.take_failure() { return Some(LiveReply.Protocol(move reason)); }
+        if let Some(doc) = replace(inout self.defect,None) { return Some(LiveReply.Defect(move doc)); }
+        if let Some(e) = self.error { return Some(LiveReply.Failed(e)); }
+        if self.phase == LivePhase.Done { return Some(LiveReply.Accepted); }
+        return None;
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let LiveCall { slot,phase: _,delivery: _,streaming: _,request,error: _,defect,notify } = move self;
+        if let Some(bytes) = move request { (move bytes).dispose(); }
+        if let Some(doc) = move defect { (move doc).dispose(); }
+        (move slot).dispose();
+        let _ = (move notify).close();
+    }
+}
+
+enum Receive {
+    Request(fn(u64,Envelope,Cancellation) can(Alloc,Block,Ffi)),
+    Response(fn(RpcPacket,Cancellation) can(Alloc,Block,Ffi)),
+}
+struct Listener { id: u64, receive: Receive }
+
+linear struct LiveBook {
+    listeners: Vec[Listener],
+    calls: LinearVec[LiveCall], interrupts: Vec[u64], capacity: usize, failure: Option[HttpClientErr],
+}
+
+impl LiveBook {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let LiveBook { listeners,calls,interrupts,capacity: _,failure: _ } = move self;
+        (move listeners).dispose();
+        (move calls).dispose();
+        (move interrupts).dispose();
+    }
+
+    fn find(self,id: u64) -> Option[usize] {
+        for i in 0usize..self.calls.len() { if self.calls.at[i].slot.id == id { return Some(i); } }
+        return None;
+    }
+
+    fn release(inout self,id: u64) -> bool can(Alloc,Block,Ffi) {
+        let i = self.find(id) ?? return false;
+        let call = self.calls.swap_remove(i) ?? return false;
+        defer (move call).dispose();
+        if call.phase == LivePhase.Done || call.phase == LivePhase.Queued || call.phase == LivePhase.WritingOnly { return false; }
+        // Only the writer can move a call out of Queued. It drains all
+        // outstanding interrupts before taking another request.
+        return self.interrupts.push(id) == Ok(());
+    }
+
+    fn next(inout self,strict: bool) -> Option[LiveWrite] can(Ffi) {
+        if let Some(id) = self.interrupts.remove(0usize) { return Some(LiveWrite.Control(id,false)); }
+        for i in 0usize..self.calls.len() {
+            let id = self.calls.at[i].slot.id;
+            if self.calls.at[i].phase == LivePhase.Ack {
+                self.calls.at[i].phase = LivePhase.Sent;
+                return Some(LiveWrite.Control(id,true));
+            }
+            if self.calls.at[i].phase != LivePhase.Queued { continue; }
+            if strict && self.calls.at[i].streaming {
+                self.calls.at[i].fail(HttpClientErr.Configure);
+                continue;
+            }
+            let bytes = replace(inout self.calls.at[i].request,None) ?? continue;
+            let mode = self.calls.at[i].delivery;
+            let local = mode == Delivery.Notification || (strict && mode == Delivery.Discard);
+            self.calls.at[i].phase = if local { LivePhase.WritingOnly } else { LivePhase.Sent };
+            return Some(LiveWrite.Request(id,move bytes,local));
+        }
+        return None;
+    }
+
+    fn reject(inout self,own reason: RpcProtocolError,own selection: Option[JsonDoc]) -> Result[(),HttpClientErr] can(Alloc,Ffi) {
+        defer { if let Some(doc) = move selection { (move doc).dispose(); } }
+        defer (move reason).dispose();
+        if let Some(doc) = selection {
+            if let Some(ids) = doc.obj_get(doc.root(),"requestIds") {
+                ensure(doc.kind(ids) == JSON_ARRAY,HttpClientErr.InvalidResponse);
+                var node = doc.array_first_child(ids);
+                while let Some(item) = node {
+                    node = doc.node_next_sibling(item);
+                    let raw = doc.str_slice(item);
+                    if raw.is_empty() || (raw.len() > 1usize && raw[0usize] == '0') { continue; }
+                    let i = self.find(parse_u64(raw) ?? continue) ?? continue;
+                    self.calls.at[i].reject(reason);
+                }
+                return Ok(());
+            }
+        }
+        for i in 0usize..self.calls.len() { self.calls.at[i].reject(reason); }
+        return Ok(());
+    }
+
+    fn disconnect(inout self,e: HttpClientErr) can(Ffi) {
+        self.failure = Some(e);
+        self.interrupts.clear();
+        for i in 0usize..self.calls.len() { self.calls.at[i].fail(e); }
+    }
+}
+
+fn live_submit(inout book: LiveBook,own call: LiveCall) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+    if let Some(e) = book.failure { (move call).dispose(); return Err(e); }
+    if book.calls.len() >= book.capacity { (move call).dispose(); return Err(HttpClientErr.Capacity); }
+    try book.calls.push_or_dispose(move call) else |e| return Err(HttpClientErr.OutOfMemory);
+    return Ok(());
+}
+
+// Retire the affected calls and capture the recipients in one critical
+// section. A caller woken by a defect may immediately install a listener.
+fn live_deliver(inout book: LiveBook,own doc: JsonDoc)
+    -> Result[Option[(Vec[Listener],RpcPacket)],HttpClientErr] can(Alloc,Ffi) {
+    let tag = doc.obj_get_str_slice(doc.root(),"_tag");
+    if slice_eq(tag,"Pong") { (move doc).dispose(); return Ok(None); }
+    let chunk = slice_eq(tag,"Chunk");
+    if chunk || slice_eq(tag,"Exit") {
+        if let Some(id) = reply_id(doc) {
+            if let Some(i) = book.find(id) {
+                let phase = book.calls.at[i].phase;
+                if phase != LivePhase.Done && phase != LivePhase.Queued {
+                    if chunk && phase != LivePhase.Sent { (move doc).dispose(); return Err(HttpClientErr.InvalidResponse); }
+                    ensure(book.calls.at[i].slot.offer(move doc,chunk),HttpClientErr.InvalidResponse);
+                    book.calls.at[i].phase = if chunk { LivePhase.Held } else { LivePhase.Done };
+                    book.calls.at[i].wake();
+                    return Ok(None);
+                }
+            }
+        }
+    } else if !slice_eq(tag,"Defect") && !slice_eq(tag,"ClientProtocolError") {
+        (move doc).dispose();
+        return Err(HttpClientErr.InvalidResponse);
+    }
+    for entry in book.listeners.as_slice() {
+        if let Receive.Response(_) = entry.receive {
+            let listeners = try book.listeners.clone() else |e| { (move doc).dispose(); return Err(HttpClientErr.OutOfMemory); };
+            errdefer (move listeners).dispose();
+            let packet = try RpcPacket.from_node(0u64,doc,doc.root()) else |e| { (move doc).dispose(); return Err(schema_error(e)); };
+            errdefer (move packet).dispose();
+            try book.broadcast(move doc);
+            return Ok(Some((move listeners,move packet)));
+        }
+    }
+    try book.broadcast(move doc);
+    return Ok(None);
+}
+
+impl LiveBook {
+    fn broadcast(inout self,own doc: JsonDoc) -> Result[(),HttpClientErr] can(Alloc,Ffi) {
+        let tag = doc.obj_get_str_slice(doc.root(),"_tag");
+        if slice_eq(tag,"ClientProtocolError") {
+            let node = doc.obj_get(doc.root(),"error") ?? { (move doc).dispose(); return Err(HttpClientErr.InvalidResponse); };
+            let reason = try RpcProtocolError.from_node(doc,node) else |e| { (move doc).dispose(); return Err(schema_error(e)); };
+            return self.reject(move reason,Some(move doc));
+        }
+        if slice_eq(tag,"Defect") {
+            let shared = try Arc::[JsonDoc].new(move doc) else |failure| {
+                let Unstored { item,reason: _ } = move failure;
+                (move item).dispose();
+                return Err(HttpClientErr.OutOfMemory);
+            };
+            defer (move shared).dispose();
+            for i in 0usize..self.calls.len() {
+                if self.calls.at[i].phase == LivePhase.Done { continue; }
+                let copy = shared.clone() ?? return Err(HttpClientErr.Capacity);
+                if let Some(old) = replace(inout self.calls.at[i].defect,Some(move copy)) { (move old).dispose(); }
+                self.calls.at[i].phase = LivePhase.Done;
+                self.calls.at[i].wake();
+            }
+            return Ok(());
+        }
+        (move doc).dispose();
+        return Ok(());
+    }
+}
+
+pub linear struct RpcLiveClient {
+    book: Mutex[LiveBook], wake: Event, ready: Event, closing: CancelToken,
+}
+
+impl RpcLiveClient {
+    fn new(capacity: usize) -> Result[RpcLiveClient,i32] can(Alloc,Ffi,Block) {
+        let wake = try Event.new();
+        errdefer { let _ = (move wake).close(); }
+        let ready = try Event.new();
+        errdefer { let _ = (move ready).close(); }
+        let closing = try CancelToken.new();
+        errdefer { let _ = (move closing).close(); }
+        let state = LiveBook { listeners: Vec::[Listener].new(),capacity,calls: LinearVec::[LiveCall].new(),interrupts: Vec::[u64].new(),failure: None };
+        let book = try Mutex::[LiveBook].new(move state) else |failure| {
+            let Rejected { code,item } = move failure;
+            (move item).dispose();
+            return Err(code);
+        };
+        return Ok(RpcLiveClient { book: move book,wake: move wake,ready: move ready,closing: move closing });
+    }
+
+    fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcLiveClient { book,wake,ready,closing } = move self;
+        (move book).dispose();
+        let _ = (move wake).close();
+        let _ = (move ready).close();
+        let _ = (move closing).close();
+    }
+
+    pub fn await_connected(self,until: Option[Instant],stop: Cancellation) -> Result[(),HttpClientErr] can(Block,Ffi) {
+        try wait_for(Interest.read(self.ready.borrow()),stop,until) else |e| return Err(wait_error(e));
+        if let Some(e) = self.book.with::[Option[HttpClientErr]](|inout book| book.failure) { return Err(e); }
+        return Ok(());
+    }
+
+    fn release(self,id: u64) can(Alloc,Block,Ffi) {
+        if self.book.with::[bool](|inout book| book.release(id)) { let _ = self.wake.signal(); }
+    }
+
+    fn malformed(self) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        return self.book.with::[Result[(),HttpClientErr]](|inout book| {
+            let failure = try RpcProtocolError.defect("Error decoding message","null") else |err| return Err(schema_error(err));
+            return book.reject(move failure,None);
+        });
+    }
+
+    fn flush(self,inout socket: RpcSocket,stop: Cancellation,inout received: bool) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        let strict = socket.strict();
+        loop {
+            let action = self.book.with::[Option[LiveWrite]](|inout book| book.next(strict)) ?? return Ok(());
+            match move action {
+                LiveWrite.Control(id,ack) => {
+                    if strict { continue; }
+                    var packet = try RpcPacket.signal(0u64,id,ack) else |e| return Err(schema_error(e));
+                    defer (move packet).dispose();
+                    try packet.body.push_byte(10u8) else |e| return Err(HttpClientErr.OutOfMemory);
+                    try socket.write_live(self,packet.body.as_slice(),stop,inout received);
+                }
+                LiveWrite.Request(id,bytes,local) => {
+                    defer (move bytes).dispose();
+                    if let Err(e) = socket.write_live(self,bytes.as_slice(),stop,inout received) {
+                        if e != HttpClientErr.ResponseTooLarge { return Err(e); }
+                        self.book.with::[()](|inout book| {
+                            if let Some(i) = book.find(id) { book.calls.at[i].fail(e); }
+                        });
+                    } else if local {
+                        self.book.with::[()](|inout book| {
+                            if let Some(i) = book.find(id) {
+                                book.calls.at[i].phase = LivePhase.Done;
+                                book.calls.at[i].wake();
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each server request goes to the listeners active when the frame
+    /// arrived. The reader lends the envelope outside the routing lock.
+    pub fn listen[linear A,cap F](self,id: u64,receive: fn(u64,Envelope,Cancellation) can(Alloc,Block,Ffi),
+        use: inout scoped fn() -> A can(F)) -> Result[A,HttpClientErr] can(Alloc,Block,F) {
+        return self.subscribe::[A](id,Receive.Request(receive),use);
+    }
+
+    /// Observe terminal broadcasts and replies without a pending owner.
+    pub fn listen_responses[linear A,cap F](self,id: u64,receive: fn(RpcPacket,Cancellation) can(Alloc,Block,Ffi),
+        use: inout scoped fn() -> A can(F)) -> Result[A,HttpClientErr] can(Alloc,Block,F) {
+        return self.subscribe::[A](id,Receive.Response(receive),use);
+    }
+
+    fn subscribe[linear A,cap F](self,id: u64,receive: Receive,use: inout scoped fn() -> A can(F))
+        -> Result[A,HttpClientErr] can(Alloc,Block,F) {
+        try self.book.with::[Result[(),HttpClientErr]](|inout book| {
+            for listener in book.listeners.as_slice() { ensure(listener.id != id,HttpClientErr.Configure); }
+            try book.listeners.push(Listener { id,receive }) else |e| return Err(HttpClientErr.OutOfMemory);
+            return Ok(());
+        });
+        defer self.book.with::[()](|inout book| {
+            for i in 0usize..book.listeners.len() {
+                if book.listeners.as_slice()[i].id == id { let _ = book.listeners.remove(i); break; }
+            }
+        });
+        return Ok(use());
+    }
+
+    fn deliver(self,own doc: JsonDoc,stop: Cancellation) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        if !slice_eq(doc.obj_get_str_slice(doc.root(),"_tag"),"Request") {
+            let snapshot = try self.book.apply::[JsonDoc,Result[Option[(Vec[Listener],RpcPacket)],HttpClientErr]](move doc,live_deliver);
+            let (listeners,frame) = move snapshot ?? return Ok(());
+            defer (move listeners).dispose();
+            var packet = move frame;
+            defer (move packet).dispose();
+            for entry in listeners.as_slice() {
+                if let Receive.Response(receive) = entry.receive {
+                    packet.client_id = entry.id;
+                    receive(packet,stop);
+                }
+            }
+            return Ok(());
+        }
+        let request = try Envelope.decode(move doc) else |e| return Err(schema_error(e));
+        defer (move request).dispose();
+        let listeners = try self.book.with::[Result[Vec[Listener],HttpClientErr]](|inout book| {
+            return Ok(try book.listeners.clone() else |e| return Err(HttpClientErr.OutOfMemory));
+        });
+        defer (move listeners).dispose();
+        for entry in listeners.as_slice() {
+            try cancelled(stop);
+            if let Receive.Request(receive) = entry.receive { receive(entry.id,request,stop); }
+        }
+        return Ok(());
+    }
+
+    fn receive(self,inout socket: RpcSocket,options: RpcConnectionOptions,stop: Cancellation)
+        -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        let interval = options.ping_interval_ms;
+        let ping = !socket.strict() && interval > 0u64;
+        var tick = try deadline(if ping { interval } else { socket.idle_timeout() });
+        var idle = try deadline(socket.idle_timeout());
+        var silence = try deadline(options.ping_timeout_ms ?? interval);
+        var awaiting = false;
+        // A submission wakes only the read wait. Partial records and the
+        // original idle and ping deadlines survive every such wakeup.
+        let wake = Cancellation { source: Some(Interest.read(self.wake.borrow())),signals: false };
+        loop {
+            try self.wake.clear() else |e| return Err(HttpClientErr.Wait(e));
+            try cancelled(stop);
+            var received = false;
+            try self.flush(inout socket,stop,inout received);
+            if received {
+                awaiting = false;
+                idle = try deadline(socket.idle_timeout());
+                silence = try deadline(options.ping_timeout_ms ?? interval);
+            }
+            let end = if ping && tick.before(idle) { tick } else { idle };
+            var malformed = false;
+            let doc = try socket.read_checked(wake,end,inout malformed) else |e| {
+                if e == HttpClientErr.Cancelled { continue; }
+                // The line decoder drops the failed read and resets its
+                // cursor. Fail pending calls once, then keep the same socket.
+                if malformed { try self.malformed(); continue; }
+                if e != HttpClientErr.Timeout { return Err(e); }
+                let now = try monotonic() else |code| return Err(HttpClientErr.Clock(code));
+                ensure(now.before(idle),HttpClientErr.Timeout);
+                if awaiting && silence.before(now) {
+                    options.emit(RpcConnectionEvent.PingTimeout);
+                    return Err(HttpClientErr.Timeout);
+                }
+                received = false;
+                try socket.write_live(self,"{\"_tag\":\"Ping\"}\n",stop,inout received);
+                if received {
+                    idle = try deadline(socket.idle_timeout());
+                    silence = try deadline(options.ping_timeout_ms ?? interval);
+                }
+                // The duplex writer may already have delivered a frame.
+                awaiting = !received;
+                tick = try deadline(interval);
+                continue;
+            };
+            try self.deliver(move doc,stop);
+            awaiting = false;
+            idle = try deadline(socket.idle_timeout());
+            silence = try deadline(options.ping_timeout_ms ?? interval);
+        }
+    }
+
+    fn run[linear S: Sync](self,source: S,options: RpcConnectionOptions,
+        connect: fn(S,Cancellation) -> Result[RpcSocket,HttpClientErr] can(Alloc,Block,Ffi))
+        -> HttpClientErr can(Alloc,Block,Ffi) {
+        let stop = self.closing.watch();
+        var attempt = 0usize;
+        var backoff = 500u64;
+        loop {
+            if let Err(_) = stop.check() { return HttpClientErr.Cancelled; }
+            var opened = false;
+            let reason = match connect(source,stop) {
+                Err(e) => e,
+                Ok(peer) => {
+                    var socket = move peer;
+                    defer (move socket).dispose();
+                    opened = true;
+                    self.book.with::[()](|inout book| { book.failure = None; });
+                    options.emit(RpcConnectionEvent.Connected);
+                    let _ = self.ready.signal();
+                    defer { let _ = self.ready.clear(); }
+                    match self.receive(inout socket,options,stop) {
+                        Err(e) => e,
+                        Ok(_) => HttpClientErr.Stopped,
+                    }
+                }
+            };
+            options.emit(RpcConnectionEvent.Disconnected);
+            if reason == HttpClientErr.Cancelled { return reason; }
+            if opened || !options.retry_transient_errors {
+                self.book.with::[()](|inout book| book.disconnect(reason));
+            } else { options.report_transient(reason); }
+            let delay = match options.retry {
+                Some(policy) => policy(attempt,reason) ?? return reason,
+                None => backoff,
+            };
+            options.emit(RpcConnectionEvent.Retrying(attempt,reason));
+            let end = try deadline(delay) else |e| return e;
+            if let Err(e) = wait_until(Some(end),stop) { return wait_error(e); }
+            backoff = min(5000u64,backoff + backoff / 2u64);
+            attempt += 1usize;
+        }
+    }
+}
+
+fn wait_duplex(fd: BorrowedFd,end: Instant,stop: Cancellation) -> Result[(),HttpClientErr] can(Block,Ffi) {
+    var select = Selector::[3].new();
+    let sources = [Interest.read(fd),Interest.write(fd)];
+    match try select.wait(sources[..],Some(end),stop) else |e| return Err(HttpClientErr.Wait(e)) {
+        Selection.Source(_) => return Ok(()),
+        Selection.Cancelled => return Err(HttpClientErr.Cancelled),
+        Selection.Timer => return Err(HttpClientErr.Timeout),
+    }
+}
+
+impl RpcSocket {
+    // One writer retains the unsent suffix. A peer can fill both socket
+    // buffers, so process incoming frames before waiting for writable space.
+    fn write_live(inout self,live: RpcLiveClient,bytes: Slice[u8],stop: Cancellation,inout received: bool)
+        -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        match self.stream {
+            Transport.Worker(_) | Transport.Tcp(_) => {},
+            _ => return self.write(bytes,stop),
+        }
+        var encoded = StrBuf.new();
+        defer (move encoded).dispose();
+        let native = self.wire == RpcWire.Native;
+        if !native && !(try self.encode_rpc(bytes,inout encoded)) { return Ok(()); }
+        let data = if native { bytes } else { encoded.as_slice() };
+        try self.check_size(data);
+        let end = try deadline(self.idle_timeout());
+        var pos = 0usize;
+        while pos < data.len() {
+            try cancelled(stop);
+            if let Some(sent) = try self.stream.send(data[pos..]) {
+                ensure(sent > 0usize,HttpClientErr.Stopped);
+                pos += sent;
+                continue;
+            }
+            let now = try monotonic() else |e| return Err(HttpClientErr.Clock(e));
+            ensure(now.before(end),HttpClientErr.Timeout);
+            var invalid = false;
+            let frame = try self.probe(inout invalid,stop,Some(end)) else |e| {
+                if invalid { try live.malformed(); continue; }
+                // A read failure after a partial write invalidates the connection.
+                return Err(if e == HttpClientErr.ResponseTooLarge { HttpClientErr.InvalidResponse } else { e });
+            };
+            if let Some(doc) = move frame {
+                try live.deliver(move doc,stop);
+                received = true;
+                continue;
+            }
+            match self.stream {
+                Transport.Tcp(tcp) => try wait_duplex(tcp.borrow(),end,stop),
+                Transport.Worker(peer) => try wait_duplex(peer.borrow(),end,stop),
+                _ => return Err(HttpClientErr.Configure),
+            }
+        }
+        return Ok(());
+    }
+}
+
+impl RpcClient {
+    /// Share a scoped client across concurrent callers. Joining the reader
+    /// also covers shutdown during acquisition or retry backoff.
+    pub fn background[linear S: Sync,cap E](capacity: usize,options: RpcConnectionOptions,source: S,
+        connect: fn(S,Cancellation) -> Result[RpcSocket,HttpClientErr] can(Alloc,Block,Ffi),
+        body: inout scoped fn(RpcLiveClient) -> Result[(),i32] can(E))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,E) {
+        let live = try RpcLiveClient.new(capacity);
+        defer (move live).dispose();
+        return scoped(|| {
+            let reason = live.run::[S](source,options,connect);
+            live.book.with::[()](|inout book| book.disconnect(reason));
+            let _ = live.ready.signal();
+        },|| {
+            let result = body(live);
+            try live.closing.cancel();
+            try live.wake.signal();
+            return result;
+        });
+    }
+}
+
+fn live_defect[linear X](shared: Arc[JsonDoc]) -> Result[StrBuf,RpcError[X]] can(Alloc) {
+    return shared.with::[Result[StrBuf,RpcError[X]]](|doc| raw_value::[X](doc,doc.root(),"defect",None));
+}
+
+impl[linear I,linear O,linear X] Rpc[I,O,X] {
+    /// Each caller waits on its own event. The visitor runs on that caller
+    /// and grants credit only after accepting the entire decoded chunk.
+    pub fn exchange_live[cap E](self,live: RpcLiveClient,config: Client,input: I,delivery: Delivery,stop: Cancellation,
+        visit: inout scoped fn(O) -> bool can(E)) -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,E) {
+        var rpc = self;
+        rpc.id = next_rpc_id();
+        return rpc.live_frames(live,config,input,delivery,stop,|value,last| visit(value));
+    }
+
+    fn live_frames[cap E](self,live: RpcLiveClient,config: Client,input: I,delivery: Delivery,stop: Cancellation,
+        visit: inout scoped fn(O,bool) -> bool can(E)) -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,E) {
+        try cancelled(stop) else |e| return Err(RpcError::[X].Transport(e));
+        let id = self.id;
+        let ticket = self.protocol_ticket(delivery);
+        let event = try Event.new() else |e| return Err(RpcError::[X].Transport(HttpClientErr.Wait(e)));
+        defer { let _ = (move event).close(); }
+        let request = try self.request(config,input,delivery);
+        let notify = try event.borrow().duplicate() else |e| {
+            (move request).dispose();
+            return Err(RpcError::[X].Transport(HttpClientErr.Wait(e)));
+        };
+        let slot = ClientSlot.new(id);
+        let call = LiveCall { slot: move slot,delivery,phase: LivePhase.Queued,streaming: self.streaming,
+            request: Some(move request),error: None,defect: None,notify: move notify };
+        try live.book.apply::[LiveCall,Result[(),HttpClientErr]](move call,live_submit)
+            else |e| return Err(RpcError::[X].socket_error(e));
+        defer live.release(id);
+        try live.wake.signal() else |e| return Err(RpcError::[X].Transport(HttpClientErr.Wait(e)));
+        loop {
+            try cancelled(stop) else |e| return Err(RpcError::[X].Transport(e));
+            try event.clear() else |e| return Err(RpcError::[X].Transport(HttpClientErr.Wait(e)));
+            let next = live.book.with::[Option[LiveReply]](|inout book| {
+                let i = book.find(id) ?? return Some(LiveReply.Failed(HttpClientErr.Stopped));
+                return book.calls.at[i].take();
+            });
+            if let Some(reply) = move next {
+                match move reply {
+                    LiveReply.Accepted => return Ok(None),
+                    LiveReply.Protocol(reason) => return Err(RpcError::[X].Protocol(move reason)),
+                    LiveReply.Failed(e) => return Err(RpcError::[X].socket_error(e)),
+                    LiveReply.Defect(shared) => {
+                        defer (move shared).dispose();
+                        let value = try live_defect::[X](shared);
+                        return Err(RpcError::[X].Defect(move value));
+                    }
+                    LiveReply.Frame(doc) => {
+                        defer (move doc).dispose();
+                        match try ticket.frame_part(doc,stop,visit) {
+                            RpcPart.Success(value) => return Ok(Some(move value)),
+                            RpcPart.End => return Ok(None),
+                            RpcPart.Chunk => {
+                                try cancelled(stop) else |e| return Err(RpcError::[X].Transport(e));
+                                let ack = live.book.with::[bool](|inout book| {
+                                    let i = book.find(id) ?? return false;
+                                    if book.calls.at[i].phase != LivePhase.Held { return false; }
+                                    book.calls.at[i].phase = LivePhase.Ack;
+                                    return true;
+                                });
+                                if ack {
+                                    try live.wake.signal() else |e| return Err(RpcError::[X].Transport(HttpClientErr.Wait(e)));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                try wait_for(Interest.read(event.borrow()),stop,None) else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+            }
+        }
+    }
+}
+

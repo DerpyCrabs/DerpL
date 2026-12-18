@@ -1,0 +1,246 @@
+// A decoded server lends events, including Deferred results shared by
+// multiple observers. Copy domain values into independent client queues.
+// Only metadata and defects have a JSON representation on this path.
+import std.alloc.arc.{Arc};
+import std.alloc.map.{LinearStrMap};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.core.storage.{Unstored};
+import std.core.stream.{Overflow};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{Rejected,ENOMEM,EINVAL};
+import std.linux.queue.{AsyncQueue,ReadError};
+import std.linux.reactor.{Cancellation,WaitError};
+import std.linux.concurrency.{Unsent};
+import rpc_inbox.{route_key};
+import rpc_server.{RpcEvent,RpcRequestOptions,RpcServer,RpcServerOptions};
+import rpc_contract.{Rpc,RpcPipeline,RpcClientError};
+import rpc_transport.{RpcError,RpcReason,Delivery,Completion,next_rpc_id,wait_error};
+import endpoint.{Client};
+import http_client.{HttpClientErr};
+
+fn copy_reason[X](reason: RpcReason[X]) -> Result[RpcReason[X],WaitError] can(Alloc) {
+    return match reason {
+        RpcReason.Fail(value) => Ok(RpcReason::[X].Fail(value)),
+        RpcReason.Interrupt(id) => Ok(RpcReason::[X].Interrupt(id)),
+        RpcReason.Die(raw) => Ok(RpcReason::[X].Die(try raw.clone() else |e| return Err(WaitError.System(ENOMEM)))),
+    };
+}
+
+fn copy_error[X](error: RpcError[X]) -> Result[RpcError[X],WaitError] can(Alloc) {
+    match error {
+        RpcError.Failure(values) => {
+            var reasons = LinearVec::[RpcReason[X]].new();
+            errdefer (move reasons).dispose();
+            for i in 0usize..values.len() {
+                try reasons.push_or_dispose(try copy_reason::[X](values.at[i])) else |e| return Err(WaitError.System(ENOMEM));
+            }
+            return Ok(RpcError::[X].Failure(move reasons));
+        }
+        RpcError.Defect(raw) => return Ok(RpcError::[X].Defect(try raw.clone() else |e| return Err(WaitError.System(ENOMEM)))),
+        RpcError.Protocol(reason) => return Ok(RpcError::[X].Protocol(try reason.clone() else |e| return Err(WaitError.System(ENOMEM)))),
+        RpcError.Status(status) => return Ok(RpcError::[X].Status(status)),
+        RpcError.Transport(e) => return Ok(RpcError::[X].Transport(e)),
+        RpcError.Codec(e) => return Ok(RpcError::[X].Codec(e)),
+        RpcError.InvalidRoute => return Ok(RpcError::[X].InvalidRoute),
+    }
+}
+
+fn copy_event[O,X](event: RpcEvent[O,X]) -> Result[RpcEvent[O,X],WaitError] can(Alloc) {
+    match event {
+        RpcEvent.Chunk(batch) => {
+            var items = LinearVec::[O].new();
+            errdefer (move items).dispose();
+            for i in 0usize..batch.len() {
+                try items.push_or_dispose(batch.at[i]) else |e| return Err(WaitError.System(ENOMEM));
+            }
+            return Ok(RpcEvent::[O,X].Chunk(move items));
+        }
+        RpcEvent.Success(value) => return Ok(RpcEvent::[O,X].Success(value)),
+        RpcEvent.Failure(error) => return Ok(RpcEvent::[O,X].Failure(try copy_error::[X](error))),
+        RpcEvent.Defect(reason) => return Ok(RpcEvent::[O,X].Defect(try copy_reason::[X](reason))),
+        _ => return Ok(RpcEvent::[O,X].End),
+    }
+}
+
+linear struct Channel[O:Send+Sync,X:Send+Sync] { queue: AsyncQueue[RpcEvent[O,X],(),(),1] }
+impl[O:Send+Sync,X:Send+Sync] Channel[O,X] {
+    fn new() -> Result[Arc[Channel[O,X]],WaitError] can(Alloc) {
+        // One chunk awaiting credit plus a terminal event (including a
+        // broadcast defect arriving while the visitor runs).
+        let queue = try AsyncQueue::[RpcEvent[O,X],(),(),1].new(2usize,Overflow.Backpressure)
+            else |e| return Err(WaitError.System(e));
+        return Ok(try Arc::[Channel[O,X]].new(Channel::[O,X] { queue: move queue }) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(WaitError.System(ENOMEM));
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Channel { queue } = move self;
+        (move queue).dispose();
+    }
+
+    fn send(self,event: RpcEvent[O,X]) can(Alloc,Block,Ffi) {
+        let item = try copy_event::[O,X](event) else |e| { let _ = self.queue.shutdown(); return; };
+        if let Err(failure) = self.queue.try_offer(move item) {
+            let Unsent { item: unused,reason: _ } = move failure;
+            (move unused).dispose();
+            let _ = self.queue.shutdown();
+        }
+    }
+}
+
+pub linear struct TestSink[linear S:Send+Sync,O:Send+Sync,X:Send+Sync] {
+    pub app: S, pending: Mutex[LinearStrMap[Arc[Channel[O,X]]]],
+}
+
+impl[linear S:Send+Sync,O:Send+Sync,X:Send+Sync] TestSink[S,O,X] {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let TestSink { app,pending } = move self;
+        (move pending).dispose();
+        (move app).dispose();
+    }
+    pub fn report[linear Y](self,client: u64,id: u64,error: RpcError[Y]) can(Alloc,Block,Ffi) {
+        self.app.report::[Y](client,id,error);
+    }
+    pub fn close(self,client: u64,id: u64,why: Completion) can(Alloc,Block,Ffi) { self.app.close(client,id,why); }
+
+    fn register(self,id: u64,channel: Arc[Channel[O,X]]) -> Result[(),WaitError] can(Alloc,Block) {
+        let key = route_key(id);
+        return self.pending.with::[Result[(),WaitError]](|inout active| {
+            ensure(!active.contains(key[..]),WaitError.WouldBlock);
+            let owner = channel.clone() ?? return Err(WaitError.System(ENOMEM));
+            let old = try active.insert(key[..],move owner) else |e| {
+                let Unstored { item,reason: _ } = move e;
+                (move item).dispose();
+                return Err(WaitError.System(ENOMEM));
+            };
+            if let Some(previous) = move old { (move previous).dispose(); }
+            return Ok(());
+        });
+    }
+
+    fn remove(self,id: u64) can(Alloc,Block) {
+        let key = route_key(id);
+        let old = self.pending.with::[Option[Arc[Channel[O,X]]]](|inout active| active.remove(key[..]));
+        if let Some(owner) = move old { (move owner).dispose(); }
+    }
+
+    pub fn send[linear V,linear E](self,client: u64,id: u64,event: RpcEvent[V,E]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        comptime if is_same_type::[V,O]() && is_same_type::[E,X]() {
+            let key = route_key(id);
+            self.pending.with::[()](|inout active| {
+                if let RpcEvent.Defect(_) = event {
+                    active.drain(|name,own owner| {
+                        defer (move owner).dispose();
+                        owner.with::[()](|box| box.send(event));
+                    });
+                } else if let RpcEvent.Chunk(_) = event {
+                    let _ = active.with::[()](key[..],|owner| owner.with::[()](|box| box.send(event)));
+                } else if let Some(owner) = active.remove(key[..]) {
+                    defer (move owner).dispose();
+                    owner.with::[()](|box| box.send(event));
+                }
+            });
+        }
+        return Ok(());
+    }
+}
+
+fn accepts_result[B,O,X]() {
+    static_assert(is_same_type::[B.type_arg[1],O]() && is_same_type::[B.type_arg[2],X](),
+        "The decoded client requires a common result and error type");
+}
+
+pub linear struct RpcTestClient[linear S:Send+Sync,const N:usize,R,O:Send+Sync,X:Send+Sync] {
+    server: Mutex[RpcServer[TestSink[S,O,X],N,R]],
+}
+
+impl[linear S:Send+Sync,const N:usize,R,O:Send+Sync,X:Send+Sync] RpcTestClient[S,N,R,O,X] {
+    pub fn make(own services: S,routes: R,options: RpcServerOptions) -> Result[RpcTestClient[S,N,R,O,X],i32] can(Alloc,Block,Ffi) {
+        comptime for f in fields_of::[R]() {
+            accepts_result::[f.type,O,X]();
+        }
+        let pending = try Mutex::[LinearStrMap[Arc[Channel[O,X]]]].new(LinearStrMap::[Arc[Channel[O,X]]].new()) else |e| {
+            let Rejected { code,item } = move e;
+            (move item).dispose();
+            (move services).dispose();
+            return Err(code);
+        };
+        let sink = TestSink::[S,O,X] { app: move services,pending: move pending };
+        var settings = options;
+        settings.disable_client_acks = false;
+        let server = try RpcServer::[TestSink[S,O,X],N,R].new(move sink,routes,settings);
+        let lock = try Mutex::[RpcServer[TestSink[S,O,X],N,R]].new(move server) else |e| {
+            let Rejected { code,item } = move e;
+            (move item).dispose();
+            return Err(code);
+        };
+        return Ok(RpcTestClient::[S,N,R,O,X] { server: move lock });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcTestClient { server } = move self;
+        (move server).dispose();
+    }
+
+    pub fn exchange[I:Send,L,linear C,linear B,const H:usize,cap F](self,pipeline: RpcPipeline[I,O,X,L],client: C,
+        config: Client,input: I,delivery: Delivery,stop: Cancellation,visit: inout scoped fn(O) -> bool can(F))
+        -> Result[Option[O],RpcClientError[B,X]] can(Alloc,Block,Ffi,F) {
+        var request = pipeline;
+        request.rpc.id = next_rpc_id();
+        return request.client::[C,Option[O],B,H](client,config,input,stop,|cfg,value,token|
+            self.submit::[I](request.rpc,cfg,value,delivery,token,visit));
+    }
+
+    fn submit[I:Send,cap F](self,rpc: Rpc[I,O,X],config: Client,input: I,delivery: Delivery,stop: Cancellation,
+        visit: inout scoped fn(O) -> bool can(F)) -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,F) {
+        try stop.check() else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+        let channel = try Channel::[O,X].new() else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+        defer (move channel).dispose();
+        let id = rpc.id;
+        let registered = self.server.with::[Result[(),WaitError]](|inout server| {
+            ensure(server.accepts::[I](rpc.tag,rpc.streaming),WaitError.System(EINVAL));
+            if delivery != Delivery.Notification {
+                try server.with_services::[Result[(),WaitError]](|sink| sink.register(id,channel));
+            }
+            errdefer server.with_services::[()](|sink| sink.remove(id));
+            return server.write::[I](0u64,id,rpc.tag,config,input,delivery,RpcRequestOptions::[TestSink[S,O,X],I] { ..default });
+        });
+        try registered else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+        if delivery == Delivery.Notification { return Ok(None); }
+        var pending = true;
+        defer {
+            if pending {
+                self.server.with::[()](|inout server| {
+                    server.with_services::[()](|sink| sink.remove(id));
+                    let _ = server.interrupt(0u64,id);
+                });
+            }
+        }
+        loop {
+            let event = try channel.with::[Result[RpcEvent[O,X],ReadError[(),(),1]]](|box| box.queue.take(None,stop)) else |e| {
+                if let ReadError.Wait(reason) = e { return Err(RpcError::[X].Transport(wait_error(reason))); }
+                return Err(RpcError::[X].InvalidRoute);
+            };
+            match move event {
+                RpcEvent.Success(value) => { pending = false; return Ok(Some(value)); }
+                RpcEvent.End | RpcEvent.ClientEnd => { pending = false; return Ok(None); }
+                RpcEvent.Failure(error) => { pending = false; return Err(move error); }
+                RpcEvent.Defect(RpcReason.Die(raw)) => return Err(RpcError::[X].Defect(move raw)),
+                RpcEvent.Defect(reason) => return Err(RpcError::[X].reason(move reason)),
+                RpcEvent.Chunk(batch) => {
+                    defer (move batch).dispose();
+                    for i in 0usize..batch.len() {
+                        ensure(visit(batch.at[i]),RpcError::[X].Transport(HttpClientErr.Cancelled));
+                        try stop.check() else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+                    }
+                    try self.server.with::[Result[(),WaitError]](|inout server| server.ack(0u64,id))
+                        else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+                }
+            }
+        }
+    }
+}

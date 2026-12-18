@@ -1,0 +1,549 @@
+import std.alloc.str.{StrBuf};
+import std.codec.json.{json_dispose_value};
+import std.alloc.arc.{Arc};
+import std.alloc.map.{LinearStrMap};
+import std.core.storage.{Unstored,replace};
+import std.core.text.{slice_eq,parse_u64};
+import std.core.stream.{Overflow};
+import std.core.cause.{Exit};
+import std.linux.queue.{AsyncQueue,ReadError};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{Rejected,EINVAL,ENOMEM};
+import std.linux.reactor.{Cancellation,WaitError,CancelToken,OwnedCancellation,WakePair,wait_for};
+import std.linux.thread.{spawn,JoinHandle};
+import std.linux.concurrency.{Unsent};
+import std.codec.json_dom.{JsonDoc,JSON_ARRAY};
+import std.codec.schema.{SchemaErr};
+import http_client.{HttpClientErr};
+import endpoint.{Client};
+import rpc_error.{RpcProtocolError};
+import rpc_protocol.{RpcClientProtocol,RpcPacket};
+import rpc_contract.{Rpc};
+import rpc_transport.{RpcTicket,RpcError,RpcPart,Delivery,wait_error,cancelled,next_rpc_id};
+import rpc_inbox.{route_key};
+
+pub enum Incoming { Message(RpcPacket), Accepted, Error(RpcError[()]) }
+impl Incoming {
+    pub fn dispose(own self) can(Alloc) {
+        match move self {
+            Incoming.Message(packet) => (move packet).dispose(),
+            Incoming.Error(e) => (move e).dispose(),
+            Incoming.Accepted => {}
+        }
+    }
+}
+
+// End the chunk queue without having to enqueue a final item. A stalled
+// stream must not hold up the other recipients of a client-wide failure.
+pub linear struct Mailbox {
+    pub replies: AsyncQueue[Incoming,(),(),1],
+    terminal: Mutex[Option[Incoming]],
+    writer: Option[WriteSignal],
+}
+
+linear struct WriteSignal {
+    stop: CancelToken,discard: bool,answered: AtomicBool,
+}
+
+// Only a caller that already has two cancellation descriptors needs a
+// relay. The same event wakes it on send completion or remote failure.
+linear struct Relay {
+    external: OwnedCancellation,box: Arc[Mailbox],
+}
+fn relay_stop(own relay: Relay) can(Alloc,Block,Ffi,LockLevel <= 65535) {
+    defer (move relay).dispose();
+    relay.box.with::[()](|mailbox| {
+        if let Some(signal) = mailbox.writer {
+            let source = signal.stop.watch().source ?? return;
+            if let Err(_) = wait_for(source,relay.external.watch(),None) {
+                let _ = signal.stop.cancel();
+            }
+        }
+    });
+}
+impl Relay {
+    fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Relay { external,box } = move self;
+        let _ = (move external).close();
+        (move box).dispose();
+    }
+    fn start(box: Arc[Mailbox],stop: Cancellation) -> Result[Option[JoinHandle],i32] can(Alloc,Block,Ffi) {
+        if !stop.paired() { return Ok(None); }
+        let copy = box.clone() ?? return Err(ENOMEM);
+        errdefer (move copy).dispose();
+        let external = try stop.duplicate();
+        let worker = try spawn::[Relay](Relay { external: move external,box: move copy },relay_stop) else |e| {
+            let Rejected { code,item } = move e;
+            (move item).dispose();
+            return Err(code);
+        };
+        return Ok(Some(move worker));
+    }
+}
+fn store_terminal(inout slot: Option[Incoming],own item: Incoming) -> Option[Incoming] {
+    return replace(inout slot,Some(move item));
+}
+
+// Removing the registry entry gives exactly one sender this right.
+pub fn finish_reply(box: Mailbox,own reply: Incoming) can(Alloc,Block,Ffi) {
+    publish_reply(box,move reply,false);
+}
+
+fn publish_reply(box: Mailbox,own reply: Incoming,success: bool) can(Alloc,Block,Ffi) {
+    let old = box.terminal.apply::[Incoming,Option[Incoming]](move reply,store_terminal);
+    if let Some(unused) = move old { (move unused).dispose(); }
+    // A successful discard acknowledgement cannot abort a write that
+    // still owns the server request. Any other terminal reply wins.
+    if let Some(writer) = box.writer {
+        if !success || !writer.discard {
+            writer.answered.store(true,Ordering.Release);
+            let _ = writer.stop.cancel();
+        }
+    }
+    let _ = box.replies.complete(Exit::[(),(),(),1].Success(()));
+}
+
+impl Mailbox {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Mailbox { replies,terminal,writer } = move self;
+        if let Some(signal) = move writer {
+            let WriteSignal { stop,discard: _,answered: _ } = move signal;
+            let _ = (move stop).close();
+        }
+        if let Some(item) = (move terminal).into_inner() { (move item).dispose(); }
+        (move replies).dispose();
+    }
+
+    fn send(self,own reply: Incoming,stop: Cancellation) can(Alloc,Block,Ffi) {
+        if let Err(failure) = self.replies.offer(move reply,None,stop) {
+            let Unsent { item,reason: _ } = move failure;
+            (move item).dispose();
+        }
+    }
+
+    pub fn read[linear O,linear X,cap F,cap G](self,ticket: RpcTicket[O,X],stop: Cancellation,
+        visit: inout scoped fn(O) -> bool can(F),ack: inout scoped fn() -> Result[(),WaitError] can(G))
+        -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,F,G) {
+        return self.read_owned(ticket,stop,|own value| {
+            defer json_dispose_value::[O](move value);
+            return visit(value);
+        },ack);
+    }
+
+    fn read_owned[linear O,linear X,cap F,cap G](self,ticket: RpcTicket[O,X],stop: Cancellation,
+        visit: inout scoped fn(own O) -> bool can(F),ack: inout scoped fn() -> Result[(),WaitError] can(G))
+        -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,F,G) {
+        return self.read_with::[O,X](stop,|packet| {
+            let doc = try JsonDoc.parse(packet.body.as_slice()) else |e| return Err(RpcError::[X].Codec(SchemaErr.Invalid));
+            defer (move doc).dispose();
+            return ticket.take_part(doc,stop,|own value,last| visit(move value));
+        },ack);
+    }
+
+    pub fn read_with[linear O,linear X,cap F,cap G](self,stop: Cancellation,
+        decode: inout scoped fn(RpcPacket) -> Result[RpcPart[O],RpcError[X]] can(F),
+        ack: inout scoped fn() -> Result[(),WaitError] can(G))
+        -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,F,G) {
+        // Release a writer parked behind a cancelled or rejected stream.
+        defer { let _ = self.replies.shutdown(); }
+        loop {
+            try cancelled(stop) else |e| return Err(RpcError::[X].Transport(e));
+            let reply = match self.replies.take(None,stop) {
+                Ok(item) => move item,
+                Err(ReadError.Wait(reason)) => return Err(RpcError::[X].Transport(wait_error(reason))),
+                Err(_) => self.terminal.with::[Option[Incoming]](|inout slot| replace(inout slot,None))
+                    ?? return Err(RpcError::[X].Transport(HttpClientErr.Stopped)),
+            };
+            match move reply {
+                Incoming.Accepted => return Ok(None),
+                Incoming.Error(RpcError.Transport(e)) => return Err(RpcError::[X].Transport(e)),
+                Incoming.Error(RpcError.Status(code)) => return Err(RpcError::[X].Status(code)),
+                Incoming.Error(RpcError.Codec(e)) => return Err(RpcError::[X].Codec(e)),
+                Incoming.Error(RpcError.Protocol(reason)) => return Err(RpcError::[X].Protocol(move reason)),
+                Incoming.Error(e) => { (move e).dispose(); return Err(RpcError::[X].InvalidRoute); }
+                Incoming.Message(packet) => {
+                    defer (move packet).dispose();
+                    match try decode(packet) {
+                        RpcPart.Success(value) => return Ok(Some(move value)),
+                        RpcPart.End => return Ok(None),
+                        RpcPart.Chunk => try ack() else |e| return Err(RpcError::[X].Transport(wait_error(e))),
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Generated request ids are canonical decimal strings. A numeric id or
+// a padded string names a different request, even in a selective failure.
+pub fn request_id(raw: Slice[u8]) -> Option[u64] {
+    if raw.len() > 1usize && raw[0usize] == '0' { return None; }
+    return parse_u64(raw);
+}
+
+fn fail_call(own owner: Arc[Mailbox],failure: Option[RpcProtocolError],doc: JsonDoc,node: u32) can(Alloc,Block,Ffi) {
+    defer (move owner).dispose();
+    let reply = if let Some(reason) = failure {
+        match reason.clone() {
+            Ok(copy) => Incoming.Error(RpcError::[()].Protocol(move copy)),
+            Err(e) => Incoming.Error(RpcError::[()].Codec(e)),
+        }
+    } else {
+        match RpcPacket.from_node(0u64,doc,node) {
+            Ok(packet) => Incoming.Message(move packet),
+            Err(e) => Incoming.Error(RpcError::[()].Codec(e)),
+        }
+    };
+    owner.apply::[Incoming,()](move reply,finish_reply);
+}
+
+impl Mailbox {
+    pub fn new(capacity: usize) -> Result[Arc[Mailbox],HttpClientErr] can(Alloc,Ffi,Block) {
+        return Mailbox.open(capacity,None);
+    }
+
+    fn open(capacity: usize,delivery: Option[Delivery]) -> Result[Arc[Mailbox],HttpClientErr] can(Alloc,Ffi,Block) {
+        let q = try AsyncQueue::[Incoming,(),(),1].new(capacity,Overflow.Backpressure)
+            else |e| return Err(HttpClientErr.Synchronization(e));
+        let terminal = try Mutex::[Option[Incoming]].new(None) else |e| {
+            let Rejected { code,item } = move e;
+            if let Some(unused) = move item { (move unused).dispose(); }
+            (move q).dispose();
+            return Err(HttpClientErr.Synchronization(code));
+        };
+        let writer = if let Some(mode) = delivery {
+            let token = try CancelToken.new() else |e| {
+                (move q).dispose();
+                if let Some(item) = (move terminal).into_inner() { (move item).dispose(); }
+                return Err(HttpClientErr.Synchronization(e));
+            };
+            Some(WriteSignal { stop: move token,discard: mode == Delivery.Discard,answered: AtomicBool.new(false) })
+        } else { None };
+        let mailbox = try Arc::[Mailbox].new(Mailbox { replies: move q,terminal: move terminal,writer: move writer }) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(HttpClientErr.OutOfMemory);
+        };
+        return Ok(move mailbox);
+    }
+}
+
+/// Each attachment has its own request namespace. Only the terminal
+/// sender removes the entry. Cancellation competes for the same entry.
+pub linear struct RpcClientReceiver {
+    id: u64,closing: CancelToken,
+    pending: Mutex[LinearStrMap[Arc[Mailbox]]],
+    on_request: Option[fn(RpcPacket,Cancellation) can(Alloc,Block,Ffi)],
+}
+
+impl RpcClientReceiver {
+    pub fn new(id: u64,on_request: Option[fn(RpcPacket,Cancellation) can(Alloc,Block,Ffi)])
+        -> Result[RpcClientReceiver,i32] can(Alloc,Block,Ffi) {
+        let pending = try Mutex::[LinearStrMap[Arc[Mailbox]]].new(LinearStrMap::[Arc[Mailbox]].new()) else |e| {
+            let Rejected { code,item } = move e;
+            (move item).dispose();
+            return Err(code);
+        };
+        let closing = try CancelToken.new() else |e| {
+            (move pending).dispose();
+            return Err(e);
+        };
+        return Ok(RpcClientReceiver { id,closing: move closing,on_request,pending: move pending });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcClientReceiver { id: _,closing,pending,on_request: _ } = move self;
+        let _ = (move closing).close();
+        (move pending).dispose();
+    }
+
+    pub fn deliver(self,id: u64,last: bool,doc: JsonDoc,node: u32,stop: Cancellation)
+        -> Result[(),RpcError[()]] can(Alloc,Block,Ffi) {
+        let packet = try RpcPacket.from_node(self.id,doc,node) else |e| return Err(RpcError::[()].Codec(e));
+        let success = last && match doc.obj_get(node,"exit") {
+            Some(exit) => slice_eq(doc.obj_get_str_slice(exit,"_tag"),"Success"),
+            None => false,
+        };
+        return self.deliver_packet(id,last,move packet,stop,success);
+    }
+
+    pub fn deliver_packet(self,id: u64,last: bool,own packet: RpcPacket,stop: Cancellation,success: bool)
+        -> Result[(),RpcError[()]] can(Alloc,Block,Ffi) {
+        let owner = self.lookup(id,last) ?? { (move packet).dispose(); return Ok(()); };
+        defer (move owner).dispose();
+        if last {
+            if success {
+                owner.apply::[Incoming,()](Incoming.Message(move packet),|box,own item| publish_reply(box,move item,true));
+            } else {
+                owner.apply::[Incoming,()](Incoming.Message(move packet),finish_reply);
+            }
+        } else {
+            var pending = Some(Incoming.Message(move packet));
+            defer { if let Some(unused) = move pending { (move unused).dispose(); } }
+            owner.with::[()](|box| {
+                let item = replace::[Option[Incoming]](inout pending,None);
+                if let Some(chunk) = move item { box.send(move chunk,stop); }
+            });
+        }
+        return Ok(());
+    }
+
+    pub fn register(self,id: u64,mailbox: Arc[Mailbox]) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        let key = route_key(id);
+        return self.pending.with::[Result[(),HttpClientErr]](|inout active| {
+            try self.closing.watch().check() else |e| return Err(HttpClientErr.Stopped);
+            ensure(!active.contains(key[..]),HttpClientErr.Capacity);
+            let pin = mailbox.clone() ?? return Err(HttpClientErr.Capacity);
+            let old = try active.insert(key[..],move pin) else |err| {
+                let Unstored { item,reason: _ } = move err;
+                (move item).dispose();
+                return Err(HttpClientErr.OutOfMemory);
+            };
+            if let Some(unused) = move old { (move unused).dispose(); }
+            return Ok(());
+        });
+    }
+
+    pub fn lookup(self,id: u64,last: bool) -> Option[Arc[Mailbox]] can(Alloc,Block) {
+        let key = route_key(id);
+        return self.pending.with::[Option[Arc[Mailbox]]](|inout active| {
+            if last { return active.remove(key[..]); }
+            return active.with::[Option[Arc[Mailbox]]](key[..],|pin| pin.clone()) ?? None;
+        });
+    }
+
+    pub fn fail_binary(self,body: Slice[u8]) can(Alloc,Block,Ffi) {
+        self.pending.with::[()](|inout active| {
+            active.drain(|key,own owner| {
+                defer (move owner).dispose();
+                let reply = match StrBuf.from_slice(body) {
+                    Ok(bytes) => Incoming.Message(RpcPacket.new(self.id,move bytes)),
+                    Err(_) => Incoming.Error(RpcError::[()].Codec(SchemaErr.OutOfMemory)),
+                };
+                owner.apply::[Incoming,()](move reply,finish_reply);
+            });
+        });
+    }
+
+    pub fn fail_pending(self,doc: JsonDoc,node: u32) -> Result[(),RpcError[()]] can(Alloc,Block,Ffi) {
+        let protocol = slice_eq(doc.obj_get_str_slice(node,"_tag"),"ClientProtocolError");
+        let ids = if protocol { doc.obj_get(node,"requestIds") } else { None };
+        if let Some(list) = ids { ensure(doc.kind(list) == JSON_ARRAY,RpcError::[()].Codec(SchemaErr.Invalid)); }
+        let failure = if protocol {
+            let value = doc.obj_get(node,"error") ?? return Err(RpcError::[()].Codec(SchemaErr.Invalid));
+            Some(try RpcProtocolError.from_node(doc,value) else |e| return Err(RpcError::[()].Codec(e)))
+        } else { None };
+        defer { if let Some(error) = move failure { (move error).dispose(); } }
+        // Keep registration and removal atomic across all the affected ids.
+        // Completing a queue never waits for a reader or invokes its visitor.
+        self.pending.with::[()](|inout active| {
+            if let Some(list) = ids {
+                var cursor = doc.array_first_child(list);
+                while let Some(item) = cursor {
+                    cursor = doc.node_next_sibling(item);
+                    let id = request_id(doc.str_slice(item)) ?? continue;
+                    let key = route_key(id);
+                    let owner = active.remove(key[..]) ?? continue;
+                    fail_call(move owner,failure,doc,node);
+                }
+            } else {
+                active.drain(|key,own owner| fail_call(move owner,failure,doc,node));
+            }
+        });
+        return Ok(());
+    }
+
+    pub fn receive(self,context: (),packet: RpcPacket,stop: Cancellation) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        ensure(packet.client_id == self.id,WaitError.System(EINVAL));
+        let doc = try JsonDoc.parse(packet.body.as_slice()) else |e| return Err(WaitError.System(EINVAL));
+        defer (move doc).dispose();
+        let node = doc.root();
+        let tag = doc.obj_get_str_slice(node,"_tag");
+        if slice_eq(tag,"Request") {
+            if let Some(observe) = self.on_request { observe(packet,stop); }
+            return Ok(());
+        }
+        let result = if slice_eq(tag,"Defect") || slice_eq(tag,"ClientProtocolError") {
+            self.fail_pending(doc,node)
+        } else {
+            let last = slice_eq(tag,"Exit");
+            if !last && !slice_eq(tag,"Chunk") { return Ok(()); }
+            let id = request_id(doc.obj_get_str_slice(node,"requestId")) ?? return Ok(());
+            self.deliver(id,last,doc,node,stop)
+        };
+        if let Err(e) = move result {
+            (move e).dispose();
+            return Err(WaitError.System(EINVAL));
+        }
+        return Ok(());
+    }
+
+    // A caller can borrow the protocol outside this attachment. Wake any
+    // such callers on detach and let them send their normal Interrupt.
+    fn close(self) can(Alloc,Block,Ffi) {
+        self.pending.with::[()](|inout active| {
+            let _ = self.closing.cancel();
+            active.for_each(|key,owner| owner.with::[()](|box| {
+                if let Some(writer) = box.writer { let _ = writer.stop.cancel(); }
+                let _ = box.replies.shutdown();
+            }));
+        });
+    }
+
+    pub fn layer[linear D,cap F](protocol: RpcClientProtocol[(),RpcClientReceiver,D],id: u64,
+        on_request: Option[fn(RpcPacket,Cancellation) can(Alloc,Block,Ffi)],stop: Cancellation,
+        use: inout scoped fn() -> Result[(),WaitError] can(F)) -> Result[(),WaitError] can(Alloc,Block,Ffi,F) {
+        let receiver = try RpcClientReceiver.new(id,on_request) else |e| return Err(WaitError.System(e));
+        let owner = try Arc::[RpcClientReceiver].new(move receiver) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(WaitError.System(ENOMEM));
+        };
+        defer (move owner).dispose();
+        defer owner.with::[()](|receiver| receiver.close());
+        return protocol.inbox.listen(id,owner,None,stop,use);
+    }
+}
+
+impl[linear I,linear O,linear X] Rpc[I,O,X] {
+    pub fn exchange_protocol[linear D,cap F](self,protocol: RpcClientProtocol[(),RpcClientReceiver,D],id: u64,
+        config: Client,input: I,delivery: Delivery,stop: Cancellation,visit: inout scoped fn(O) -> bool can(F))
+        -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,D.send,F) {
+        var rpc = self;
+        rpc.id = next_rpc_id();
+        return rpc.protocol_frames::[(),D]((),protocol,id,config,input,delivery,stop,visit);
+    }
+
+    fn protocol_frames[P,linear D,cap F](self,context: P,protocol: RpcClientProtocol[(),RpcClientReceiver,D],id: u64,
+        config: Client,input: I,delivery: Delivery,stop: Cancellation,visit: inout scoped fn(O) -> bool can(F))
+        -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,D.send,F) {
+        if delivery == Delivery.Notification {
+            let owner = protocol.inbox.receiver(id) ?? return Err(RpcError::[X].InvalidRoute);
+            defer (move owner).dispose();
+            try cancelled(stop) else |e| return Err(RpcError::[X].Transport(e));
+            var method = self;
+            if method.parse == None { method.parse = protocol.options.parse; }
+            let _ = try protocol.request_in::[P,I,O,X](context,id,method,config,input,delivery,stop);
+            return Ok(None);
+        }
+        let active = try self.registered::[P,D](context,protocol,id,config,input,delivery,stop);
+        defer (move active).close::[P,D](context,protocol,id);
+        return active.read::[P,D](context,protocol,id,stop,|own value| {
+            defer json_dispose_value::[O](move value);
+            return visit(value);
+        });
+    }
+
+    fn registered[P,linear D](self,context: P,protocol: RpcClientProtocol[(),RpcClientReceiver,D],id: u64,
+        config: Client,input: I,delivery: Delivery,stop: Cancellation)
+        -> Result[RpcRegistration[O,X],RpcError[X]] can(Alloc,Block,Ffi,D.send) {
+        let owner = protocol.inbox.receiver(id) ?? return Err(RpcError::[X].InvalidRoute);
+        errdefer (move owner).dispose();
+        var method = self;
+        if method.parse == None { method.parse = protocol.options.parse; }
+        try cancelled(stop) else |e| return Err(RpcError::[X].Transport(e));
+        // Unacknowledged transports may send several chunks synchronously
+        // inside send. Acknowledged transports have one outstanding credit.
+        let capacity = if protocol.options.supports_ack { 1usize } else { usize.MAX };
+        let box = try Mailbox.open(capacity,Some(delivery)) else |e| return Err(RpcError::[X].Transport(e));
+        errdefer (move box).dispose();
+        try owner.with::[Result[(),RpcError[X]]](|receiver| {
+            try receiver.register(method.id,box) else |e| return Err(RpcError::[X].Transport(e));
+            let relay = try Relay.start(box,stop) else |e| {
+                receiver.unregister::[P,D](context,protocol,id,method.id,false);
+                return Err(RpcError::[X].Transport(HttpClientErr.Synchronization(e)));
+            };
+            let sent = box.with::[Result[(),RpcError[X]]](|mailbox| {
+                if let Some(writer) = mailbox.writer {
+                    let pair = WakePair { left: stop,right: writer.stop.watch() };
+                    let watch = pair.combined() ?? writer.stop.watch();
+                    let _ = try protocol.request_in::[P,I,O,X](context,id,method,config,input,delivery,watch) else |e| {
+                        if writer.answered.load(Ordering.Acquire) {
+                            (move e).dispose();
+                            return Ok(());
+                        }
+                        return Err(move e);
+                    };
+                    return Ok(());
+                }
+                return Err(RpcError::[X].InvalidRoute);
+            });
+            if let Some(handle) = move relay {
+                box.with::[()](|mailbox| {
+                    if let Some(writer) = mailbox.writer { let _ = writer.stop.cancel(); }
+                });
+                let _ = (move handle).join();
+            }
+            if let Err(e) = move sent {
+                // A cancelled writer may already have handed off the request.
+                // A rejected write has no remote work to interrupt.
+                let interrupted = match e { RpcError.Transport(HttpClientErr.Cancelled) => true, _ => false };
+                receiver.unregister::[P,D](context,protocol,id,method.id,interrupted);
+                return Err(move e);
+            }
+            return Ok(());
+        });
+        return Ok(RpcRegistration::[O,X] { owner: move owner,box: move box,ticket: method.protocol_ticket(delivery) });
+    }
+}
+
+/// A submitted call stays registered until its reader or the enclosing
+/// middleware finishes. Only an outstanding registration needs Interrupt.
+pub linear struct RpcRegistration[linear O,linear X] {
+    owner: Arc[RpcClientReceiver],box: Arc[Mailbox],ticket: RpcTicket[O,X],
+}
+
+impl[linear O,linear X] RpcRegistration[O,X] {
+    fn interrupt[P,linear D](self,context: P,protocol: RpcClientProtocol[(),RpcClientReceiver,D],id: u64)
+        can(Alloc,Block,Ffi,D.send) {
+        self.owner.with::[()](|receiver| receiver.unregister::[P,D](context,protocol,id,self.ticket.request_id(),true));
+    }
+
+    fn close[P,linear D](own self,context: P,protocol: RpcClientProtocol[(),RpcClientReceiver,D],id: u64)
+        can(Alloc,Block,Ffi,D.send) {
+        self.interrupt::[P,D](context,protocol,id);
+        (move self).release();
+    }
+
+    fn release(own self) can(Alloc,Block,Ffi) {
+        let RpcRegistration { owner,box,ticket: _ } = move self;
+        (move box).dispose();
+        (move owner).dispose();
+    }
+
+    fn read[P,linear D,cap F](self,context: P,protocol: RpcClientProtocol[(),RpcClientReceiver,D],id: u64,
+        stop: Cancellation,visit: inout scoped fn(own O) -> bool can(F))
+        -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,D.send,F) {
+        return self.owner.with::[Result[Option[O],RpcError[X]]](|receiver|
+            self.box.with::[Result[Option[O],RpcError[X]]](|mailbox|
+                receiver.read_protocol::[P,D,O,X](context,protocol,id,mailbox,self.ticket,stop,visit)));
+    }
+}
+
+impl RpcClientReceiver {
+    fn unregister[P,linear D](self,context: P,protocol: RpcClientProtocol[(),RpcClientReceiver,D],id: u64,
+        request: u64,interrupt: bool) can(Alloc,Block,Ffi,D.send) {
+        let old = self.lookup(request,true) ?? return;
+        defer (move old).dispose();
+        old.with::[()](|mailbox| { let _ = mailbox.replies.shutdown(); });
+        if interrupt {
+            if let Ok(packet) = RpcPacket.interrupt(id,request,[]) {
+                // Reader cancellation must not cancel its own cleanup. Only
+                // detaching the whole client can end a stalled reconnect.
+                let _ = protocol.send_in(context,move packet,self.closing.watch());
+            }
+        }
+    }
+
+    fn read_protocol[P,linear D,linear O,linear X,cap F](self,context: P,protocol: RpcClientProtocol[(),RpcClientReceiver,D],
+        id: u64,mailbox: Mailbox,ticket: RpcTicket[O,X],stop: Cancellation,visit: inout scoped fn(own O) -> bool can(F))
+        -> Result[Option[O],RpcError[X]] can(Alloc,Block,Ffi,D.send,F) {
+        return mailbox.read_owned(ticket,stop,visit,|| {
+            if !protocol.options.supports_ack { return Ok(()); }
+            let active = self.lookup(ticket.request_id(),false) ?? return Ok(());
+            defer (move active).dispose();
+            let ack = try RpcPacket.signal(id,ticket.request_id(),true) else |e| return Err(WaitError.System(ENOMEM));
+            return protocol.send_in(context,move ack,stop);
+        });
+    }
+}

@@ -19,7 +19,12 @@ import std.alloc.vec.{Vec, LinearVec};
 import std.alloc.mem.{alloc_bytes, free_bytes};
 import std.core.storage.{Unstored};
 import std.core.io.{IoError, Operation, Reason};
-import std.linux.net.{TcpStream,TcpConnectErr};
+import std.linux.net.{shutdown_fd,TcpStream,TcpConnectErr,UnixStream,UnixStreamPair};
+import std.linux.fd.{OwnedFd};
+import std.linux.thread.{ThreadPool};
+import std.linux.queue.{AsyncQueue};
+import std.linux.concurrency.{Unsent};
+import std.core.stream.{Overflow};
 import std.protocol.url.{parse_url};
 import std.protocol.multipart.{MultipartWriter, MultipartError};
 import tls.{TlsClientConfig, TlsStream, TlsErr};
@@ -35,6 +40,7 @@ pub enum HttpClientErr {
     Timeout,
     Configure,
     InvalidResponse,
+    EmptyBody,
     ResponseTooLarge,
     OutOfMemory,
 }
@@ -57,7 +63,7 @@ impl HttpClientResponse {
     }
 }
 
-enum Connection { Plain(TcpStream), Secure(TlsStream) }
+enum Connection { Plain(OwnedFd), Secure(TlsStream), Buffered }
 
 fn wait_error(e: WaitError) -> HttpClientErr {
     return match e {
@@ -82,6 +88,7 @@ impl Connection {
                 wait_for(interest, stop, deadline)
             }
             Connection.Secure(s) => s.wait_retry(e, stop, deadline),
+            Connection.Buffered => return Err(HttpClientErr.Configure),
         };
         try ready else |fail| return Err(wait_error(fail));
         return Ok(());
@@ -93,7 +100,8 @@ impl Connection {
         while pos < bytes.len() {
             try check_deadline(deadline, stop);
             let result = match self {
-                Connection.Plain(s) => s.write(bytes[pos..]), Connection.Secure(s) => s.write(bytes[pos..]),
+                Connection.Plain(s) => s.borrow().send(bytes[pos..]), Connection.Secure(s) => s.write(bytes[pos..]),
+                Connection.Buffered => return Err(HttpClientErr.Configure),
             };
             match result {
                 Ok(n) => {
@@ -113,14 +121,14 @@ impl Connection {
     }
 
     fn descriptor(self) -> i32 {
-        return match self { Connection.Plain(s) => s.raw_fd(), Connection.Secure(s) => s.raw_fd() };
+        return match self { Connection.Plain(s) => s.raw_fd(), Connection.Secure(s) => s.raw_fd(), Connection.Buffered => -1i32 };
     }
 
     fn read(self, dst: MutSlice[u8], stop: Cancellation, deadline: Option[Instant])
         -> Result[usize, HttpClientErr] can(Ffi, Block) {
         loop {
             try check_deadline(deadline, stop);
-            let result = match self { Connection.Plain(s) => s.read(dst), Connection.Secure(s) => s.read(dst) };
+            let result = match self { Connection.Plain(s) => s.borrow().read(dst), Connection.Secure(s) => s.read(dst), Connection.Buffered => return Ok(0usize) };
             match result { Ok(n) => return Ok(n), Err(e) => { try self.retry(e, stop, deadline); } }
         }
     }
@@ -129,6 +137,7 @@ impl Connection {
         match move self {
             Connection.Plain(s) => { let _ = (move s).close(); },
             Connection.Secure(s) => { let _ = (move s).close(); },
+            Connection.Buffered => {},
         }
     }
 }
@@ -140,7 +149,21 @@ const IDLE_CAPACITY: usize = 64usize;
 struct IdlePoll { fd: i32, events: i16, revents: i16 }
 @extern("C") fn poll(fds: *mut IdlePoll, n: usize, ms: i32) -> i32;
 linear struct IdleConnection { key: StrBuf, socket: Connection, at: Instant }
-pub linear struct HttpPool { idle: Mutex[LinearVec[IdleConnection]] }
+linear struct LocalPeer { socket: OwnedFd }
+
+impl LocalPeer {
+    pub fn dispose(own self) can(Ffi,Block) {
+        let LocalPeer { socket } = move self;
+        let _ = (move socket).close();
+    }
+}
+
+enum PoolBackend {
+    Network(Mutex[LinearVec[IdleConnection]]),
+    Local(Arc[AsyncQueue[LocalPeer,(),(),1]]),
+}
+
+pub linear struct HttpPool { backend: PoolBackend }
 
 impl IdleConnection {
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
@@ -159,7 +182,83 @@ fn put_idle(inout list: LinearVec[IdleConnection], own entry: IdleConnection)
     };
 }
 
+fn local_connect(queue: AsyncQueue[LocalPeer,(),(),1], deadline: Option[Instant], stop: Cancellation)
+    -> Result[Connection,HttpClientErr] can(Alloc,Block,Ffi) {
+    let pair = try UnixStream.pair() else |e| return Err(HttpClientErr.ConnectFailed);
+    let UnixStreamPair { left, right } = move pair;
+    errdefer { let _ = (move left).close(); }
+    let peer = LocalPeer { socket: (move right).into_fd() };
+    if left.set_nonblocking(true) != Ok(()) || peer.socket.borrow().set_nonblocking(true) != Ok(()) {
+        (move peer).dispose();
+        return Err(HttpClientErr.Configure);
+    }
+    try queue.offer(move peer, deadline, stop) else |failure| {
+        let Unsent { reason, item } = move failure;
+        (move item).dispose();
+        return Err(wait_error(reason));
+    };
+    return Ok(Connection.Plain((move left).into_fd()));
+}
+
+fn serve_local[linear H: Sync,linear S: Sync,cap E](local: Arc[AsyncQueue[LocalPeer,(),(),1]], pool: HttpPool,
+    handler: H, services: S, serve: fn(H,S,own OwnedFd) can(Alloc,Block,Ffi),
+    use: inout scoped fn(HttpPool) -> Result[(),i32] can(E))
+    -> Result[(),i32] can(Alloc,Block,Ffi,Panic,E) {
+    return local.with::[Result[(),i32]](|requests| {
+        // A live writer can be parked until another call releases it. Give
+        // each accepted peer a worker and join all of them before returning.
+        return ThreadPool::[LocalPeer,1].scoped(1usize,1usize,|own peer| {
+            let LocalPeer { socket } = move peer;
+            serve(handler,services,move socket);
+        },|inout workers| {
+            return workers.drive(|inout jobs| {
+                defer { let _ = requests.shutdown(); }
+                while let Ok(peer) = requests.take(None,Cancellation.none()) {
+                    if let Err(failure) = jobs.submit_unbounded(move peer) {
+                        let Rejected { item,code: _ } = move failure;
+                        (move item).dispose();
+                        break;
+                    }
+                }
+            },|| {
+                defer { let _ = requests.shutdown(); }
+                return use(pool);
+            });
+        });
+    });
+}
+
+fn local_socket(queue: Arc[AsyncQueue[LocalPeer,(),(),1]], deadline: Option[Instant], stop: Cancellation)
+    -> Result[Connection,HttpClientErr] can(Alloc,Block,Ffi) {
+    return queue.with::[Result[Connection,HttpClientErr]](|channel| local_connect(channel,deadline,stop));
+}
+
+fn recycle_idle(idle: Mutex[LinearVec[IdleConnection]], own entry: IdleConnection) can(Alloc,Block,Ffi) {
+    if let Some(unused) = idle.apply::[IdleConnection, Option[IdleConnection]](move entry, put_idle) {
+        (move unused).dispose();
+    }
+}
+
 impl HttpPool {
+    /// Each request connects to a scoped peer over a fresh local socket pair.
+    /// The URL supplies the HTTP target and Host. No DNS, TCP or TLS is used.
+    pub fn scoped_local[linear H: Sync,linear S: Sync,cap E](handler: H, services: S, serve: fn(H,S,own OwnedFd) can(Alloc,Block,Ffi),
+        use: inout scoped fn(HttpPool) -> Result[(),i32] can(E))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,E) {
+        let channel = try AsyncQueue::[LocalPeer,(),(),1].new(0usize,Overflow.Backpressure);
+        let queue = try Arc::[AsyncQueue[LocalPeer,(),(),1]].new(move channel) else |e| {
+            let Unstored { item, reason: _ } = move e;
+            (move item).dispose();
+            return Err(12i32);
+        };
+        let pool = HttpPool { backend: PoolBackend.Local(move queue) };
+        defer (move pool).dispose();
+        if let PoolBackend.Local(local) = pool.backend {
+            return serve_local::[H,S](local,pool,handler,services,serve,use);
+        }
+        return Err(22i32);
+    }
+
     pub fn new() -> Result[HttpPool, HttpClientErr] can(Alloc, Ffi, Block) {
         let entries = LinearVec::[IdleConnection].new();
         let idle = match Mutex::[LinearVec[IdleConnection]].new(move entries) {
@@ -170,13 +269,13 @@ impl HttpPool {
                 return Err(HttpClientErr.Synchronization(code));
             }
         };
-        return Ok(HttpPool { idle: move idle });
+        return Ok(HttpPool { backend: PoolBackend.Network(move idle) });
     }
 
-    fn take(self, key: Slice[u8]) -> Option[Connection] can(Alloc, Block, Ffi) {
+    fn take(idle: Mutex[LinearVec[IdleConnection]], key: Slice[u8]) -> Option[Connection] can(Alloc, Block, Ffi) {
         let now = match monotonic() { Ok(t) => t, Err(_) => return None };
         loop {
-            let item = self.idle.with::[Option[IdleConnection]](|inout list| {
+            let item = idle.with::[Option[IdleConnection]](|inout list| {
                 var i = list.len();
                 while i > 0usize {
                     i -= 1usize;
@@ -207,15 +306,21 @@ impl HttpPool {
         (move raw).dispose();
         (move buffer).dispose();
         let entry = IdleConnection { socket: move socket, key: move origin, at: stamp };
-        match self.idle.apply::[IdleConnection, Option[IdleConnection]](move entry, put_idle) {
-            Some(unused) => (move unused).dispose(), None => {},
+        match self.backend {
+            PoolBackend.Local(_) => (move entry).dispose(),
+            PoolBackend.Network(idle) => recycle_idle(idle,move entry),
         }
     }
 
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let HttpPool { idle } = move self;
-        let entries = (move idle).into_inner();
-        (move entries).dispose();
+        let HttpPool { backend } = move self;
+        match move backend {
+            PoolBackend.Network(idle) => {
+                let entries = (move idle).into_inner();
+                (move entries).dispose();
+            }
+            PoolBackend.Local(queue) => (move queue).dispose(),
+        }
     }
 }
 
@@ -231,12 +336,17 @@ impl ProtocolFailure{
         ProtocolFailure.MissingChunkDigit=>"Invalid chunk size line: missing size digit",
     };}
 }
+/// Only a local peer can acknowledge that it read an incomplete upload.
+/// Never interpret this private test transport header on a network socket.
+pub const LOCAL_REQUEST_ERROR: Slice[u8] = "X-DerpL-Test-Request-Error";
+
 pub struct HttpFailure{
+    pub local_request: Option[HttpClientErr],
     pub connect:Option[TcpConnectErr],
     pub protocol:ProtocolFailure,
 }
 impl HttpFailure{
-    pub fn new()->HttpFailure{return HttpFailure{connect:None,protocol:ProtocolFailure.NoFailure};}
+    pub fn new()->HttpFailure{return HttpFailure{connect:None,protocol:ProtocolFailure.NoFailure,local_request:None};}
 }
 
 pub linear struct StreamingResponse {
@@ -255,6 +365,23 @@ pub linear struct StreamingResponse {
 }
 
 impl StreamingResponse {
+    /// A custom transport may already have the decoded HTTP entity. Copy
+    /// the head and bytes into the same owned reader used by live replies.
+    /// No connection is opened or returned to the idle list.
+    pub fn from_bytes(status: u16,headers: Slice[u8],body: Slice[u8]) -> Result[StreamingResponse,HttpClientErr] can(Alloc) {
+        let decoder = try BodyDecoder.new(Framing.Length(body.len() as u64),body.len() as u64)
+            else |e| return Err(HttpClientErr.ResponseTooLarge);
+        var raw = try StrBuf.from_slice(headers) else |e| return Err(HttpClientErr.OutOfMemory);
+        errdefer (move raw).dispose();
+        try raw.push_slice("\r\n\r\n") else |e| return Err(HttpClientErr.OutOfMemory);
+        var buffer = Vec::[u8].new();
+        errdefer (move buffer).dispose();
+        try buffer.extend_from_slice(body) else |e| return Err(HttpClientErr.OutOfMemory);
+        return Ok(StreamingResponse { failure_reason: ProtocolFailure.NoFailure,origin: StrBuf.new(),persistent: false,
+            status,raw: move raw,header_start: 0usize,socket: Connection.Buffered,buffer: move buffer,
+            cursor: 0usize,end: body.len(),start: 0usize,chunk_len: 0usize,decoder });
+    }
+
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let StreamingResponse { failure_reason:_,origin,persistent:_,socket, buffer, raw, header_start: _, status: _, cursor: _, end: _, start: _, chunk_len: _, decoder: _ } = move self;
         (move origin).dispose();(move socket).dispose();
@@ -326,6 +453,14 @@ impl StreamingResponse {
     // Returned data remains valid up to the next mutable operation or close.
     pub fn chunk(self) -> Slice[u8] {
         return self.buffer.as_slice()[self.start..self.start + self.chunk_len];
+    }
+
+    /// A bodyless response cannot supply a stream. A present zero-length
+    /// body, including a 200 with Content-Length: 0, is an empty stream.
+    pub fn require_body(self,method: Slice[u8]) -> Result[(),HttpClientErr] {
+        ensure(!slice_eq(method,"HEAD") && self.status != 204u16 && self.status != 205u16 &&
+            self.status != 304u16,HttpClientErr.EmptyBody);
+        return Ok(());
     }
 
     pub fn collect_body(inout self, stop: Cancellation, idle_ms: u64, limit: usize, inout cause: HttpFailure,
@@ -475,7 +610,12 @@ impl HttpPool {
     fn connect(self, key: Slice[u8], host: Slice[u8], port: u16, https: bool, deadline: Option[Instant],
                stop: Cancellation, inout cause: Option[TcpConnectErr]) -> Result[Connection, HttpClientErr] can(Alloc, Ffi, Block) {
         try check_deadline(deadline, stop);
-        match self.take(key) { Some(conn) => return Ok(move conn), None => {} }
+        match self.backend {
+            PoolBackend.Local(queue) => return local_socket(queue,deadline,stop),
+            PoolBackend.Network(idle) => {
+                if let Some(conn) = HttpPool.take(idle,key) { return Ok(move conn); }
+            }
+        }
         let max_connect = try deadline_after_ms(10000u64) else |e| return Err(HttpClientErr.Clock(e));
         let end = match deadline { Some(t) => if t.before(max_connect) { t } else { max_connect }, None => max_connect };
         let tcp = match TcpStream.connect_host(host, port, Some(end), stop) {
@@ -499,7 +639,7 @@ impl HttpPool {
         }
         let _ = tcp.set_nodelay(true);
         if let Err(_) = tcp.borrow().set_nonblocking(true) { let _ = (move tcp).close(); return Err(HttpClientErr.Configure); }
-        return Ok(Connection.Plain(move tcp));
+        return Ok(Connection.Plain((move tcp).into_fd()));
     }
 
     pub fn stream(self, request: Request, stop: Cancellation, inout cause: HttpFailure)
@@ -545,7 +685,20 @@ impl HttpPool {
         loop {
             try check_deadline(deadline, stop);
             chunk.clear();
-            let more = try next(inout chunk);
+            let more = try next(inout chunk) else |source| {
+                // Leave the read half open so a streaming peer can observe EOF
+                // and distinguish a failed body read from an early rejection.
+                if let PoolBackend.Local(_) = self.backend {
+                    if let Connection.Plain(socket) = response.socket {
+                        if shutdown_fd(socket.borrow(),1i32) == Ok(()) &&
+                            response.read_head(request.method,false,deadline,stop) == Ok(()) &&
+                            response.status == 400u16 && slice_eq(response.header(LOCAL_REQUEST_ERROR) ?? "","TruncatedBody") {
+                            cause.local_request = Some(source);
+                        }
+                    }
+                }
+                return Err(source);
+            };
             ensure(!chunk.failed(), HttpClientErr.OutOfMemory);
             frame.clear();
             if more {
@@ -895,12 +1048,21 @@ pub struct MultiRequest {
     pub method: Slice[u8],
     pub url: Slice[u8],
     pub proxy: Slice[u8] = "",
+    pub use_env_proxy: bool = false,
     pub connect_to: Slice[u8] = "",
     pub ca_file: Slice[u8] = "",
+    pub user_agent: Slice[u8] = "",
+    pub expected_ip: Slice[u8] = "",
     /// None disables upload, Some(-1) streams an unknown length.
     pub upload_length: Option[i64] = None,
+    /// Optional inline request body copied into libcurl (mutually exclusive with upload_length).
+    pub body: Slice[u8] = "",
     pub connect_timeout_ms: i64 = 10000i64,
     pub total_timeout_ms: i64 = 0i64,
+    pub max_file_size: i64 = 0i64,
+    pub low_speed_limit: i64 = 0i64,
+    pub low_speed_time: i64 = 0i64,
+    pub fail_on_error: bool = false,
     pub h2_prior_knowledge: bool = false,
 }
 
@@ -913,18 +1075,28 @@ pub enum ResponsePart { Proxy, Header, Body }
 pub struct TransferInfo {
     pub id: u64, pub result: i32, pub status: i64, pub proxy_status: i64,
     pub version: i64, pub connect_us: i64, pub connected: bool,
+    pub primary_ip: [u8; 64] = [0u8; 64], pub primary_ip_len: usize = 0usize,
 }
 
 // Libcurl may call back synchronously during resume. The box and both slists
 // remain pinned until removal, including cancellation and configuration errors.
 linear struct Callbacks[linear T] {
     state: T, connected: bool, receive_paused: bool, send_paused: bool,
+    expected_ip: [u8; 64], expected_ip_len: usize,
     write: fn(inout T, ResponsePart, Slice[u8]) -> Flow can(Alloc, Ffi, Block),
     read: fn(inout T, MutSlice[u8]) -> Upload can(Alloc, Ffi, Block),
 }
 
 fn connected[linear T](raw: *mut u8, remote: *u8, local: *u8, rp: i32, lp: i32) -> i32 {
-    trust(RawPtr) { (*(raw as *mut Callbacks[T])).connected = true; }
+    trust(RawPtr) {
+        let cb = raw as *mut Callbacks[T];
+        if (*cb).expected_ip_len > 0usize {
+            if ptr_is_null(remote) { return 1i32; }
+            let actual = trust(Ffi) { cstr_to_slice(remote) };
+            if !slice_eq(actual, (*cb).expected_ip[..(*cb).expected_ip_len]) { return 1i32; }
+        }
+        (*cb).connected = true;
+    }
     return 0i32;
 }
 
@@ -981,12 +1153,12 @@ impl[linear T] MultiStream[T] {
         read: fn(inout T, MutSlice[u8]) -> Upload can(Alloc, Ffi, Block))
         -> Result[MultiStream[T], HttpClientErr] can(Alloc, Ffi, T.dispose) {
         let cb = Callbacks::[T] { state: move state, connected: false, receive_paused: false,
-            send_paused: false, write: write, read: read };
+            send_paused: false, expected_ip: [0u8; 64], expected_ip_len: 0usize, write: write, read: read };
         let callbacks = match Box::[Callbacks[T]].new(move cb) {
             Ok(b) => move b,
             Err(failure) => {
                 let Unstored { item, reason: _ } = move failure;
-                let Callbacks { state: old, connected: _, receive_paused: _, send_paused: _, write: _, read: _ } = move item;
+                let Callbacks { state: old, connected: _, receive_paused: _, send_paused: _, expected_ip: _, expected_ip_len: _, write: _, read: _ } = move item;
                 (move old).dispose();
                 return Err(HttpClientErr.OutOfMemory);
             }
@@ -1016,6 +1188,12 @@ impl[linear T] MultiStream[T] {
             (*cb).connected = false;
             (*cb).receive_paused = false;
             (*cb).send_paused = false;
+            (*cb).expected_ip_len = 0usize;
+            if r.expected_ip.len() > 0usize {
+                ensure(r.expected_ip.len() <= 64usize, HttpClientErr.Configure);
+                for i in 0usize..r.expected_ip.len() { (*cb).expected_ip[i] = r.expected_ip[i]; }
+                (*cb).expected_ip_len = r.expected_ip.len();
+            }
         }
         let ctx = cb as *mut u8;
         let version = if r.h2_prior_knowledge { CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE } else { 4i64 };
@@ -1030,12 +1208,28 @@ impl[linear T] MultiStream[T] {
         }
         try string_option(e, CURLOPT_URL, r.url);
         try string_option(e, CURLOPT_CUSTOMREQUEST, r.method);
-        try string_option(e, 10004i32, r.proxy);
+        if r.proxy.len() > 0usize || !r.use_env_proxy {
+            try string_option(e, 10004i32, r.proxy);
+        }
         if r.ca_file.len() > 0usize { try string_option(e, 10065i32, r.ca_file); }
+        if r.user_agent.len() > 0usize { try string_option(e, 10018i32, r.user_agent); }
+        if r.max_file_size > 0i64 {
+            ensure(curl_easy_setopt(e, 30117i32, r.max_file_size) == 0i32, HttpClientErr.Configure);
+        }
+        if r.low_speed_limit > 0i64 {
+            ensure(curl_easy_setopt(e, 19i32, r.low_speed_limit) == 0i32, HttpClientErr.Configure);
+        }
+        if r.low_speed_time > 0i64 {
+            ensure(curl_easy_setopt(e, 20i32, r.low_speed_time) == 0i32, HttpClientErr.Configure);
+        }
+        if r.fail_on_error {
+            ensure(curl_easy_setopt(e, 45i32, 1i64) == 0i32, HttpClientErr.Configure);
+        }
         ensure(curl_easy_setopt(e, 10100i32, cache) == 0i32
             && curl_easy_setopt(e, 10243i32, self.connect) == 0i32
             && curl_easy_setopt(e, CURLOPT_HTTPHEADER, self.headers) == 0i32
             && curl_easy_setopt(e, 10177i32, c_literal("")) == 0i32
+            && curl_easy_setopt(e, 10318i32, c_literal("http,https")) == 0i32
             && curl_easy_setopt(e, 20312i32, connected::[T]) == 0i32
             && curl_easy_setopt(e, 10313i32, ctx) == 0i32
             && curl_easy_setopt(e, CURLOPT_HTTP_VERSION, version) == 0i32
@@ -1050,6 +1244,10 @@ impl[linear T] MultiStream[T] {
             && curl_easy_setopt(e, 10029i32, ctx) == 0i32, HttpClientErr.Configure);
         if slice_eq(r.method, "HEAD") {
             ensure(curl_easy_setopt(e, CURLOPT_NOBODY, 1i64) == 0i32, HttpClientErr.Configure);
+        } else if r.body.len() > 0usize {
+            let ptr = trust(RawPtr) { slice_ptr(r.body) };
+            ensure(curl_easy_setopt(e, 30120i32, r.body.len() as i64) == 0i32
+                && curl_easy_setopt(e, 10165i32, ptr) == 0i32, HttpClientErr.Configure);
         } else if let Some(length) = r.upload_length {
             ensure(length >= -1i64 && curl_easy_setopt(e, 46i32, 1i64) == 0i32
                 && curl_easy_setopt(e, 30115i32, length) == 0i32
@@ -1064,7 +1262,7 @@ impl[linear T] MultiStream[T] {
         if !ptr_is_null(easy) { curl_easy_cleanup(easy); }
         curl_slist_free_all(headers);
         curl_slist_free_all(connect);
-        let Callbacks { state, connected: _, receive_paused: _, send_paused: _, write: _, read: _ } = (move callbacks).into_inner();
+        let Callbacks { state, connected: _, receive_paused: _, send_paused: _, expected_ip: _, expected_ip_len: _, write: _, read: _ } = (move callbacks).into_inner();
         return move state;
     }
 
@@ -1214,10 +1412,20 @@ impl[linear T] MultiClient[T] {
         if let Some(moved_id) = self.active.with::[u64](index, |a| a.id) {
             if let Some(slot) = self.ids.get(moved_id) { let _ = self.slots.set(slot, index); }
         }
+        var primary_ip = [0u8; 64];
+        var primary_ip_len = 0usize;
+        var ip_ptr = null_ptr::[u8]();
+        if trust(RawPtr) { curl_easy_getinfo(e, 0x100020i32, raw_mut(inout ip_ptr)) } == 0i32 && !ptr_is_null(ip_ptr) {
+            let actual = trust(RawPtr) { cstr_to_slice(ip_ptr) };
+            let n = if actual.len() <= 64usize { actual.len() } else { 64usize };
+            for k in 0usize..n { primary_ip[k] = actual[k]; }
+            primary_ip_len = n;
+        }
         let summary = TransferInfo {
             id: id, result: code, status: match info(e, CURLINFO_RESPONSE_CODE) { Ok(v) => v, Err(_) => 0i64 },
             version: match info(e, CURLINFO_HTTP_VERSION) { Ok(v) => v, Err(_) => 0i64 }, proxy_status: match info(e, 0x200016i32) { Ok(v) => v, Err(_) => 0i64 },
             connect_us: match info(e, 0x600034i32) { Ok(v) => v, Err(_) => 0i64 }, connected: trust(RawPtr) { (*stream.callbacks.as_ptr()).connected },
+            primary_ip: primary_ip, primary_ip_len: primary_ip_len,
         };
         let _ = curl_multi_remove_handle(self.multi, e);
         let _ = curl_easy_setopt(e, 10100i32, null_mut::[u8]());
@@ -1253,6 +1461,26 @@ impl[linear T] MultiClient[T] {
         match self.detach(i, -1i32) {
             Some(pair) => { let (summary, stream) = move pair; return Some(move stream); }
             None => return None,
+        }
+    }
+
+    pub fn run_one(own stream: MultiStream[T], request: MultiRequest)
+        -> Result[(TransferInfo, T), HttpClientErr] can(Alloc, Ffi, Block, T.dispose) {
+        var client = match MultiClient::[T].new() {
+            Ok(c) => move c,
+            Err(e) => { (move stream).dispose(); return Err(e); }
+        };
+        defer (move client).dispose();
+        let _ = try client.start(move stream, request);
+        var none = [WaitFd { fd: -1i32, events: 0i16, ..default }; 0];
+        loop {
+            let active = try client.perform();
+            if let Some(pair) = client.next() {
+                let (summary, done_stream) = move pair;
+                return Ok((summary, (move done_stream).into_inner()));
+            }
+            if active == 0i32 { return Err(HttpClientErr.Stopped); }
+            let _ = try client.poll(none.as_mut_slice(), 1000i32);
         }
     }
 
@@ -1365,7 +1593,7 @@ impl[linear T: Send, const N: usize, const C: usize] Mailbox[T, N, C] {
                         let b = bytes.as_slice();
                         let req = MultiRequest { method: b[..ends[0]], url: b[ends[0]..ends[1]],
                             proxy: b[ends[1]..ends[2]], connect_to: b[ends[2]..ends[3]], ca_file: b[ends[3]..ends[4]],
-                            upload_length: length, connect_timeout_ms: timeout, total_timeout_ms: total, h2_prior_knowledge: h2 };
+                            upload_length: length, connect_timeout_ms: timeout, total_timeout_ms: total, h2_prior_knowledge: h2, ..default };
                         client.next_id = id;
                         if let Err(e) = client.start(move stream, req) { self.complete(id, Err(e), None); }
                     },
@@ -2222,7 +2450,8 @@ impl WebSocket {
                     self.stream.end = try self.stream.socket.read(dst, stop, deadline);
                 } else {
                     let result = match self.stream.socket {
-                        Connection.Plain(s) => s.read(dst), Connection.Secure(s) => s.read(dst),
+                        Connection.Plain(s) => s.borrow().read(dst), Connection.Secure(s) => s.read(dst),
+                        Connection.Buffered => return Err(HttpClientErr.Configure),
                     };
                     self.stream.end = try result else |e| {
                         if e.reason == Reason.WouldBlock { return Ok(WebSocketMessage.Pending); }

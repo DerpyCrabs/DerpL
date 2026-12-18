@@ -1,0 +1,660 @@
+import identity.{CodecId};
+import registry.{ContractPart,HttpSchema};
+import response_annotations.{HeaderSchema};
+import openapi.{schema_doc};
+import std.alloc.str.{StrBuf, append_utf8_lossy};
+import std.core.text.{slice_eq, slice_eq_ascii_ci, slice_find_byte, is_valid_utf8, slice_trim};
+import std.codec.json.{json_dispose_value};
+import std.codec.json_dom.{JsonDoc};
+import std.codec.schema.{
+    SchemaErr, ValidationErrors, OpenApiBuilder, ApiOperation, ApiScheme, ApiSecurity, ApiSecurityLayer,
+    KeyLocation,
+};
+import std.linux.reactor.{Cancellation};
+import http_client.{HttpClientErr,Request, HttpPool, StreamingResponse, Upgraded, HttpFailure, Header};
+import http_server.{RequestView, ResponseWriter, ServerError, HttpMethod, CookieOptions};
+import std.codec.url.{percent_decode, form_encode, component_encode, PercentMode, PercentError};
+import std.protocol.url.{query_value, Duplicate, QueryError};
+import std.protocol.http1.{next_header, valid_header_name, valid_header_value, valid_upgrade, contains_token};
+import std.codec.base64.{base64_encode, base64_decode, Base64Error};
+
+import endpoint.{CallError, Client, Endpoint, apply_headers};
+import codec.{
+    Encoding, explicit_fields, empty_body, valid_fields, single_header, decode_bound, encode_bound,
+    operation_path, project_schema,
+};
+import replies.{
+    SchemaLocation, declared_reply, write_reply, describe_replies, InternalServerErrorProblem, declares,
+    encoding_failure,
+};
+
+pub const UPGRADED_TYPE_ID: Slice[u8] = "~effect/http-api/HttpApiClient/Upgraded";
+
+/// Foreign values are branded by property presence. This check grants
+/// no access to a socket. Only the native Switched case owns one.
+pub fn is_upgraded(doc: JsonDoc,node: u32) -> bool {
+    return doc.obj_get(node,UPGRADED_TYPE_ID) != None;
+}
+
+pub enum UpgradeDecision[linear H, linear O] { Switch(H), Decline(O) }
+
+pub enum UpgradeResult[linear H, linear O] { Switched(H, Upgraded), Ordinary(O) }
+
+impl[linear H, linear O] UpgradeResult[H,O] {
+    pub fn is_upgraded(self) -> bool {
+        if let UpgradeResult.Switched(_,_) = self { return true; }
+        return false;
+    }
+
+    /// Inspect response metadata before transferring or closing the socket.
+    pub fn with_headers[R,cap E](self,use: inout scoped fn(H,Slice[u8]) -> R can(E)) -> Option[R] can(E) {
+        if let UpgradeResult.Switched(headers,socket) = self { return Some(use(headers,socket.headers())); }
+        return None;
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        match move self {
+            UpgradeResult.Switched(headers, connection) => {
+                json_dispose_value::[H](move headers);
+                (move connection).dispose();
+            }
+            UpgradeResult.Ordinary(body) => json_dispose_value::[O](move body),
+        }
+    }
+}
+
+fn upgrade_issue(method: HttpMethod,protocol: Slice[u8]) -> Option[Slice[u8]] {
+    if !valid_upgrade(protocol) {
+        if slice_eq_ascii_ci(protocol,"websocket") { return Some("Upgrade does not support WebSocket"); }
+        return Some("Invalid HTTP upgrade protocol");
+    }
+    if method == HttpMethod.Head { return Some("HEAD endpoints cannot declare an upgrade"); }
+    return None;
+}
+
+fn fallback_issue(schema: HttpSchema) -> Option[Slice[u8]] {
+    if schema.status == Some(101u16) { return Some("Cannot combine an upgrade with another success response for status: 101"); }
+    if schema.is_stream() { return Some("Cannot combine an upgrade with a streaming success response"); }
+    return None;
+}
+
+impl HttpSchema {
+    /// Resolve a handoff before expanding the media aliases of an upload.
+    /// The caller retains the original protocol and header schema.
+    pub fn upgrade_index(method: HttpMethod,payloads: Slice[HttpSchema],successes: Slice[HttpSchema],inout message: StrBuf)
+        -> Result[Option[usize],SchemaErr] can(Alloc) {
+        message.clear();
+        var selected: Option[usize] = None;
+        for i in 0usize..successes.len() {
+            let item = successes[i];
+            let protocol = item.protocol ?? continue;
+            if item.mapped_headers() { message.append("encodeToWithHeaders cannot wrap an upgrade"); }
+            else if item.with_headers { message.append("WithHeaders cannot wrap an upgrade"); }
+            else if selected != None { message.append("Cannot declare more than one upgrade"); }
+            else if let Some(issue) = upgrade_issue(method,protocol) { message.append(issue); }
+            else if item.status != Some(101u16) { message.append("An upgrade requires status 101"); }
+            ensure(!message.failed(),SchemaErr.OutOfMemory);
+            ensure(message.is_empty(),SchemaErr.Invalid);
+            selected = Some(i);
+        }
+        let index = selected ?? return Ok(None);
+        for payload in payloads {
+            if payload.is_stream() || payload.multipart_stream {
+                message.append("Upgrade endpoints cannot declare a streaming payload");
+                return Err(if message.failed() { SchemaErr.OutOfMemory } else { SchemaErr.Invalid });
+            }
+        }
+        for i in 0usize..successes.len() {
+            if index == i { continue; }
+            if let Some(issue) = fallback_issue(successes[i]) {
+                message.append(issue);
+                return Err(if message.failed() { SchemaErr.OutOfMemory } else { SchemaErr.Invalid });
+            }
+        }
+        return Ok(selected);
+    }
+}
+
+// A Connection option can occur on any of several header lines. The
+// selected protocol, in contrast, must identify exactly one handoff.
+fn valid_switch(headers: Slice[u8],protocol: Slice[u8]) -> bool {
+    var offered = false;
+    var selected = false;
+    var pos = 0usize;
+    while pos < headers.len() {
+        let row = try next_header(headers[pos..]) else |e| return false;
+        pos += row.consumed;
+        if slice_eq_ascii_ci(row.name,"Connection") {
+            if contains_token(row.value,"close") { return false; }
+            offered = offered || contains_token(row.value,"upgrade");
+        } else if slice_eq_ascii_ci(row.name,"Upgrade") {
+            if selected || !slice_eq_ascii_ci(row.value,protocol) { return false; }
+            selected = true;
+        } else if slice_eq_ascii_ci(row.name,"Content-Length") || slice_eq_ascii_ci(row.name,"Transfer-Encoding") {
+            return false;
+        }
+    }
+    return offered && selected;
+}
+
+/// HTTP/1.1 protocol handoff. H is an empty-body record whose fields are
+/// response headers. O describes ordinary non-101 success when allowed.
+@view
+pub struct UpgradeEndpoint[linear I, linear H, linear O, linear X] {
+    pub route: Endpoint[I,O,X],
+    pub protocol: Slice[u8],
+    pub upgrade_only: bool = false,
+}
+
+impl[linear I, linear H, linear O, linear X] UpgradeEndpoint[I,H,O,X] {
+    pub fn set_headers[linear V](self) -> UpgradeEndpoint[I,V,O,X] {
+        return UpgradeEndpoint::[I,V,O,X] { route: self.route,protocol: self.protocol,upgrade_only: self.upgrade_only };
+    }
+
+    pub fn schema_at(self,part: ContractPart,index: usize) -> Option[HttpSchema] {
+        if part != ContractPart.Success { return self.route.schema_at(part,index); }
+        if index == 0usize {
+            return Some(HttpSchema { codec: Some(CodecId.of::[Upgraded]()),name: type_name::[Upgraded](),domain: None,media: "",encoding: Encoding.Empty,
+                status: Some(101u16),with_headers: false,protocol: Some(self.protocol),
+                header_schema: Some(HeaderSchema.named::[H]()),..default });
+        }
+        if self.upgrade_only { return None; }
+        return self.route.schema_at(part,index-1usize);
+    }
+
+    fn declaration_issue(self) -> Option[Slice[u8]] {
+        if let Some(issue) = upgrade_issue(self.route.method,self.protocol) { return Some(issue); }
+        var index = 1usize;
+        while let Some(item) = self.schema_at(ContractPart.Success,index) {
+            if let Some(issue) = fallback_issue(item) { return Some(issue); }
+            index += 1usize;
+        }
+        return None;
+    }
+
+    fn valid(self) -> bool {
+        return upgrade_issue(self.route.method,self.protocol) == None && self.route.valid()
+            && (!self.route.disable_codecs || explicit_fields::[H]("",false)) && empty_body::[H]() && valid_fields::[H]("", false, true);
+    }
+
+    pub fn matches(self, req: RequestView) -> bool can(Alloc) { return self.valid() && self.route.matches(req); }
+
+    pub fn describe(self, inout api: OpenApiBuilder, op: ApiOperation) -> Result[(), SchemaErr] can(Alloc) {
+        if op.excluded() { return Ok(()); }
+        ensure(self.valid(), SchemaErr.Invalid);
+        let path = try operation_path::[I](self.route.path);
+        defer (move path).dispose();
+        return api.project(self.route.method.as_str(), path.as_slice(), op, |inout builder, inout out| {
+            try self.route.describe_input(inout builder, inout out);
+            out.begin_field_object("responses");
+            out.begin_field_object("101");
+            out.field_str("description", "Switching Protocols");
+            let doc = try schema_doc::[H](builder.include_annotation_key);
+            defer (move doc).dispose();
+            try project_schema::[H](inout builder,inout out, doc, "", false, true, Some(self.protocol),"");
+            out.end_object();
+            if !self.upgrade_only { try describe_replies::[O](inout builder, inout out, 200); }
+            try describe_replies::[X](inout builder, inout out, 500);
+            out.end_object();
+            return Ok(());
+        });
+    }
+
+    pub fn call(self, pool: HttpPool, config: Client, input: I, stop: Cancellation, inout cause: HttpFailure)
+        -> Result[UpgradeResult[H,O], CallError[X]] can(Alloc, Block, Ffi) {
+        ensure(self.valid(), CallError::[X].InvalidRoute);
+        let response = try self.route.send(config, input, |req| {
+            return pool.upgrade(req, self.protocol, stop, inout cause);
+        });
+        return self.decode_response(pool,config,move response,stop,inout cause);
+    }
+
+    pub fn decode_response(self,pool: HttpPool,config: Client,own response: StreamingResponse,stop: Cancellation,
+        inout cause: HttpFailure) -> Result[UpgradeResult[H,O],CallError[X]] can(Alloc,Block,Ffi) {
+        // A caller can supply a response directly, bypassing call and the
+        // pool's protocol negotiation. Never transfer an invalid switch.
+        if !self.valid() {
+            (move response).dispose();
+            return Err(CallError::[X].InvalidRoute);
+        }
+        if response.status != 101u16 {
+            if self.upgrade_only && !declared_reply::[X](response.status,500) {
+                let status = response.status;
+                pool.recycle(move response);
+                return Err(CallError::[X].Status(status));
+            }
+            let ordinary = try self.route.decode_response(pool,config,move response,stop,inout cause);
+            return Ok(UpgradeResult::[H,O].Ordinary(move ordinary));
+        }
+        let status = response.status;
+        if !valid_switch(response.headers(),self.protocol) {
+            (move response).dispose();
+            return Err(CallError::[X].Response(status,HttpClientErr.InvalidResponse));
+        }
+        let connection = try (move response).into_upgraded() else |e| return Err(CallError::[X].Response(status, e));
+        errdefer (move connection).dispose();
+        var issues = ValidationErrors.new();
+        defer (move issues).dispose();
+        let headers = try decode_bound::[H](None, "", "", connection.headers(), "", false, self.route.parse.resolve(), inout issues,|inout parts| Ok(()))
+            else |e| return Err(CallError::[X].Codec(e.cause));
+        return Ok(UpgradeResult::[H,O].Switched(move headers, move connection));
+    }
+
+    /// The switch consumes the HTTP response. Only upgraded byte I/O is
+    /// available to the second callback, which cannot return an HTTP body.
+    pub fn serve[cap E, cap F](self, req: RequestView, inout w: ResponseWriter,
+        negotiate: inout scoped fn(I) -> Result[UpgradeDecision[H,O], X] can(E),
+        run: inout scoped fn(I, ResponseWriter) -> Result[(), ServerError] can(F))
+        -> Result[(), ServerError] can(Alloc, Ffi, Block, E, F) {
+        ensure(self.matches(req), ServerError.InvalidState);
+        if !slice_eq_ascii_ci(req.header("Upgrade") ?? "", self.protocol) ||
+            !contains_token(req.header("Connection") ?? "", "upgrade") {
+            try w.status(426);
+            try w.header("Upgrade", self.protocol);
+            return w.bytes("", "");
+        }
+        return self.route.dispatch(req, inout w, |input, inout writer| {
+            let decision = try negotiate(input) else |e| return write_reply::[X,X](inout writer, move e, 500,self.route.parse);
+            match move decision {
+                UpgradeDecision.Decline(value) => {
+                    if self.upgrade_only {
+                        json_dispose_value::[O](move value);
+                        return Err(ServerError.InvalidState);
+                    }
+                    return write_reply::[O,X](inout writer, move value, 200,self.route.parse);
+                }
+                UpgradeDecision.Switch(headers) => {
+                    defer json_dispose_value::[H](move headers);
+                    var block = StrBuf.new();
+                    defer (move block).dispose();
+                    var kind = SchemaLocation.ResponseHeaders;
+                    let data = try encode_bound::[H]("", headers, false, self.route.parse.resolve(), inout block, inout kind)
+                        else |e| return encoding_failure(inout writer, declares::[X,InternalServerErrorProblem](), kind, e);
+                    defer (move data).dispose();
+                    try apply_headers(inout writer, block.as_slice());
+                    try writer.status(101);
+                    try writer.header("Upgrade", self.protocol);
+                    try writer.bytes("", "");
+                    return run(input, writer);
+                }
+            }
+        });
+    }
+}
+
+/// A borrowed view preserves the scheme even for absent credentials.
+@view
+pub enum Credential { Basic(Slice[u8],Slice[u8]), Token(Slice[u8]) }
+
+/// Per-attempt storage. The credential stays borrowed during authorization.
+pub linear struct Credentials {
+    bytes: StrBuf,
+    separator: Option[usize],
+}
+
+impl Credentials {
+    pub fn token(value: Slice[u8]) -> Result[Credentials,SchemaErr] can(Alloc) {
+        let bytes = try StrBuf.from_slice(value) else |e| return Err(SchemaErr.OutOfMemory);
+        return Ok(Credentials { bytes: move bytes,separator: None });
+    }
+
+    pub fn basic(user: Slice[u8],password: Slice[u8]) -> Result[Credentials,SchemaErr] can(Alloc) {
+        var bytes = StrBuf.new();
+        errdefer (move bytes).dispose();
+        bytes.append(user);
+        bytes.write_byte(':');
+        bytes.append(password);
+        ensure(!bytes.failed(),SchemaErr.OutOfMemory);
+        return Ok(Credentials { bytes: move bytes,separator: Some(user.len()) });
+    }
+
+    fn basic_user(self) -> Option[Slice[u8]] {
+        if self.separator == None { return None; }
+        return Some(self.username());
+    }
+
+    pub fn credential(self) -> Credential {
+        if let Some(user) = self.basic_user() { return Credential.Basic(user,self.value()); }
+        return Credential.Token(self.value());
+    }
+
+    pub fn username(self) -> Slice[u8] {
+        let end = self.separator ?? return "";
+        return self.bytes.as_slice()[..end];
+    }
+
+    pub fn value(self) -> Slice[u8] {
+        let start = match self.separator { Some(at) => at + 1usize, None => 0usize };
+        return self.bytes.as_slice()[start..];
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Credentials { bytes, separator: _ } = move self;
+        (move bytes).dispose();
+    }
+}
+
+fn authorization(req: RequestView, scheme: Slice[u8]) -> Slice[u8] {
+    let line = req.header("Authorization") ?? return "";
+    var i = scheme.len();
+    if line.len() <= i || line[i] != ' ' || !slice_eq_ascii_ci(line[..i], scheme) { return ""; }
+    while i < line.len() && line[i] == ' ' { i += 1; }
+    return line[i..];
+}
+
+fn cookie_value(line: Slice[u8], name: Slice[u8], inout bytes: StrBuf) -> Result[(), ServerError] can(Alloc) {
+    var pos = 0usize;
+    while pos < line.len() {
+        let end = pos + (slice_find_byte(line[pos..], ';') ?? (line.len() - pos));
+        let pair = line[pos..end];
+        pos = end + 1usize;
+        let split = slice_find_byte(pair, '=') ?? continue;
+        if !slice_eq(slice_trim(pair[..split]), name) { continue; }
+        let raw = slice_trim(pair[split + 1usize..]);
+        let value = if raw.len() == 1usize && raw[0] == '"' { "" } else if raw.len() >= 2usize && raw[0] == '"' { slice_trim(raw[1usize..raw.len() - 1usize]) } else { raw };
+        let decoded = percent_decode(value, PercentMode.Strict, inout bytes);
+        if let Err(PercentError.Storage(_)) = decoded { return Err(ServerError.Allocation); }
+        if decoded != Ok(()) || !is_valid_utf8(bytes.as_slice()) {
+            bytes.clear();
+            bytes.append(value);
+        }
+        break;
+    }
+    ensure(!bytes.failed(), ServerError.Allocation);
+    return Ok(());
+}
+
+/// Missing or malformed credentials decode to the empty value. The
+/// authorizer decides which credentials admit a request.
+pub fn security_decode(spec: ApiSecurity, req: RequestView) -> Result[Credentials, ServerError] can(Alloc) {
+    var bytes = StrBuf.new();
+    errdefer (move bytes).dispose();
+    var separator: Option[usize] = None;
+    match spec.scheme {
+        ApiScheme.Basic => {
+            let raw = authorization(req, "Basic");
+            var decoded = StrBuf.new();
+            defer (move decoded).dispose();
+            match base64_decode(raw, inout decoded) {
+                Ok(_) => {
+                    append_utf8_lossy(decoded.as_slice(),inout bytes);
+                    separator = slice_find_byte(bytes.as_slice(), ':');
+                    if separator == None { bytes.clear(); }
+                }
+                Err(Base64Error.InvalidBase64) => bytes.clear(),
+                Err(Base64Error.OutOfMemory) => return Err(ServerError.Allocation),
+            }
+            if separator == None {
+                bytes.write_byte(':');
+                separator = Some(0usize);
+            }
+        }
+        ApiScheme.Http(scheme, _) => {
+            ensure(valid_header_name(scheme), ServerError.InvalidState);
+            bytes.append(authorization(req, scheme));
+        }
+        ApiScheme.ApiKey(location, key) => {
+            ensure(!key.is_empty(), ServerError.InvalidState);
+            match location {
+                KeyLocation.Header => bytes.append(req.header(key) ?? ""),
+                KeyLocation.Query => {
+                    var decoded = StrBuf.new();
+                    defer (move decoded).dispose();
+                    match query_value(req.query, key, Duplicate.Reject, inout decoded) {
+                        Ok(_) => append_utf8_lossy(decoded.as_slice(),inout bytes),
+                        Err(QueryError.Storage(_)) | Err(QueryError.Decode(PercentError.Storage(_))) => return Err(ServerError.Allocation),
+                        Err(_) => bytes.clear(),
+                    }
+                }
+                KeyLocation.Cookie => try cookie_value(req.header("Cookie") ?? "", key, inout bytes),
+            }
+        }
+    }
+    ensure(!bytes.failed(), ServerError.Allocation);
+    return Ok(Credentials { bytes: move bytes, separator });
+}
+
+/// Alternatives are evaluated in declaration order. Only an admission
+/// failure can advance to another scheme. The application owns the last
+/// denial and receives the admitted context once during cleanup.
+pub fn secure[linear C, linear X, cap E](layer: ApiSecurityLayer, req: RequestView, inout w: ResponseWriter,
+    authorize: inout scoped fn(ApiSecurity, Credentials) -> Result[C, X] can(E),
+    deny: inout scoped fn(own X, inout ResponseWriter) -> Result[(), ServerError] can(E),
+    dispatch: inout scoped fn(C, RequestView, inout ResponseWriter) -> Result[(), ServerError] can(E),
+    leave: inout scoped fn(own C, Option[ServerError]) -> () can(E)) -> Result[(), ServerError] can(Alloc, E) {
+    ensure(!layer.alternatives.is_empty(), ServerError.InvalidState);
+    for i in 0usize..layer.alternatives.len() {
+        let spec = layer.alternatives[i];
+        let credential = try security_decode(spec, req);
+        let admission = authorize(spec, credential);
+        (move credential).dispose();
+        match move admission {
+            Err(error) => {
+                if i + 1usize == layer.alternatives.len() { return deny(move error, inout w); }
+                json_dispose_value::[X](move error);
+            }
+            Ok(context) => {
+                let result = dispatch(context, req, inout w);
+                leave(move context, match result { Err(e) => Some(e), Ok(_) => None });
+                return result;
+            }
+        }
+    }
+    return Err(ServerError.InvalidState);
+}
+
+fn cookie_component(value: Slice[u8], inout out: StrBuf) -> Result[(), ServerError] can(Alloc) {
+    ensure(is_valid_utf8(value), ServerError.InvalidState);
+    try component_encode(value,inout out) else |e| return Err(ServerError.Allocation);
+    return Ok(());
+}
+
+pub fn security_set_cookie(spec: ApiSecurity, value: Slice[u8], options: CookieOptions, inout w: ResponseWriter)
+    -> Result[(), ServerError] can(Alloc) {
+    let name = match spec.scheme { ApiScheme.ApiKey(_, key) => key, _ => return Err(ServerError.InvalidState) };
+    return w.set_cookie_before_send(name,value,options);
+}
+
+@view
+pub struct SecurityBinding {
+    pub spec: ApiSecurity,
+    pub username: Option[Slice[u8]] = None,
+    pub value: Slice[u8],
+}
+
+fn set_query(inout url: StrBuf, name: Slice[u8], value: Slice[u8]) -> Result[(), SchemaErr] can(Alloc) {
+    var next = StrBuf.new();
+    defer (move next).dispose();
+    let original = url.as_slice();
+    let full = original[..(slice_find_byte(original,'#') ?? original.len())];
+    let mark = slice_find_byte(full, '?') ?? full.len();
+    next.append(full[..mark]);
+    var first = true;
+    var pos = if mark < full.len() { mark + 1usize } else { mark };
+    var key = StrBuf.new();
+    defer (move key).dispose();
+    while pos < full.len() {
+        let end = pos + (slice_find_byte(full[pos..], '&') ?? (full.len() - pos));
+        let pair = full[pos..end];
+        pos = end + 1usize;
+        if pair.is_empty() { continue; }
+        key.clear();
+        try percent_decode(pair[..(slice_find_byte(pair, '=') ?? pair.len())], PercentMode.Form, inout key)
+            else |e| return Err(match e { PercentError.Storage(_) => SchemaErr.OutOfMemory, _ => SchemaErr.Invalid });
+        if key.eq_slice(name) { continue; }
+        next.write_byte(if first { '?' } else { '&' });
+        first = false;
+        next.append(pair);
+    }
+    next.write_byte(if first { '?' } else { '&' });
+    try form_encode(name, inout next) else |e| return Err(SchemaErr.OutOfMemory);
+    next.write_byte('=');
+    try form_encode(value, inout next) else |e| return Err(SchemaErr.OutOfMemory);
+    next.append(original[full.len()..]);
+    ensure(!next.failed(), SchemaErr.OutOfMemory);
+    url.clear();
+    try url.push_slice(next.as_slice()) else |e| return Err(SchemaErr.OutOfMemory);
+    return Ok(());
+}
+
+pub fn append_header(name: Slice[u8], value: Slice[u8], inout out: StrBuf) -> Result[(), SchemaErr] can(Alloc) {
+    ensure(valid_header_name(name) && valid_header_value(value), SchemaErr.Invalid);
+    out.append(name);
+    out.append(": ");
+    out.append(value);
+    out.append("\r\n");
+    ensure(!out.failed(), SchemaErr.OutOfMemory);
+    return Ok(());
+}
+
+pub fn replace_header(inout block: StrBuf, name: Slice[u8], value: Slice[u8]) -> Result[(), SchemaErr] can(Alloc) {
+    var next = StrBuf.new();
+    defer (move next).dispose();
+    var pos = 0usize;
+    while pos < block.len() {
+        let field = try next_header(block.as_slice()[pos..]) else |e| return Err(SchemaErr.Invalid);
+        if !slice_eq_ascii_ci(field.name, name) { try append_header(field.name, field.value, inout next); }
+        pos += field.consumed;
+    }
+    try append_header(name, value, inout next);
+    try block.reserve(next.len()) else |e| return Err(SchemaErr.OutOfMemory);
+    block.clear();
+    block.append(next.as_slice());
+    return Ok(());
+}
+
+fn update_cookie(inout block: StrBuf, key: Slice[u8], value: Slice[u8]) -> Result[(), SchemaErr] can(Alloc) {
+    ensure(valid_header_name(key), SchemaErr.Invalid);
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    let existing = (try single_header(block.as_slice(), "cookie")) ?? "";
+    var pos = 0usize;
+    while pos < existing.len() {
+        let end = pos + (slice_find_byte(existing[pos..], ';') ?? (existing.len() - pos));
+        let pair = slice_trim(existing[pos..end]);
+        pos = end + 1usize;
+        if pair.is_empty() || slice_eq(slice_trim(pair[..(slice_find_byte(pair, '=') ?? pair.len())]), key) { continue; }
+        out.append(pair);
+        out.append("; ");
+    }
+    out.append(key);
+    out.write_byte('=');
+    try cookie_component(value, inout out) else |e| return Err(if e == ServerError.Allocation { SchemaErr.OutOfMemory } else { SchemaErr.Invalid });
+    return replace_header(inout block, "Cookie", out.as_slice());
+}
+
+impl SecurityBinding {
+    /// Lend the edited request to the next middleware. Keep both sources of
+    /// caller headers, replacing only fields targeted by this credential.
+    pub fn security_encode[linear R,cap E](self,request: Request,use: inout scoped fn(Request) -> R can(E))
+        -> Result[R,SchemaErr] can(Alloc,E) {
+        var url = try StrBuf.from_slice(request.url) else |e| return Err(SchemaErr.OutOfMemory);
+        defer (move url).dispose();
+        var headers = StrBuf.new();
+        defer (move headers).dispose();
+        if let Some(extra) = request.extra_headers {
+            for field in extra { try append_header(field.name,field.value,inout headers); }
+        }
+        var offset = 0usize;
+        while offset < request.header_block.len() {
+            let field = try next_header(request.header_block[offset..]) else |e| return Err(SchemaErr.Invalid);
+            try append_header(field.name,field.value,inout headers);
+            offset += field.consumed;
+        }
+        try self.apply(inout url,inout headers);
+        var result = request;
+        result.url = url.as_slice();
+        result.extra_headers = None;
+        result.header_block = headers.as_slice();
+        match self.spec.scheme {
+            ApiScheme.ApiKey(location,key) => {
+                if location == KeyLocation.Header && slice_eq_ascii_ci(key,"authorization") { result.bearer = None; }
+                if location == KeyLocation.Header && slice_eq_ascii_ci(key,"content-type") { result.media = ""; }
+            }
+            _ => result.bearer = None,
+        }
+        return Ok(use(result));
+    }
+
+    fn apply(self, inout url: StrBuf, inout headers: StrBuf) -> Result[(), SchemaErr] can(Alloc) {
+        var auth = StrBuf.new();
+        defer (move auth).dispose();
+        match self.spec.scheme {
+            ApiScheme.Basic => {
+                let user = self.username ?? return Err(SchemaErr.Invalid);
+                var plain = StrBuf.new();
+                defer (move plain).dispose();
+                plain.append(user);
+                plain.write_byte(':');
+                plain.append(self.value);
+                ensure(!plain.failed(), SchemaErr.OutOfMemory);
+                auth.append("Basic ");
+                try base64_encode(plain.as_slice(), inout auth) else |e| return Err(SchemaErr.OutOfMemory);
+            }
+            ApiScheme.Http(scheme, _) => {
+                ensure(self.username == None && valid_header_name(scheme), SchemaErr.Invalid);
+                auth.append(scheme);
+                auth.write_byte(' ');
+                auth.append(self.value);
+            }
+            ApiScheme.ApiKey(location, key) => {
+                ensure(self.username == None && !key.is_empty(), SchemaErr.Invalid);
+                return match location {
+                    KeyLocation.Query => set_query(inout url, key, self.value),
+                    KeyLocation.Cookie => update_cookie(inout headers, key, self.value),
+                    KeyLocation.Header => replace_header(inout headers, key, self.value),
+                };
+            }
+        }
+        ensure(!auth.failed(), SchemaErr.OutOfMemory);
+        return replace_header(inout headers, "Authorization", auth.as_slice());
+    }
+}
+
+impl Client {
+    fn apply_security(self, inout url: StrBuf, inout block: StrBuf) -> Result[Option[Slice[Header]], SchemaErr] can(Alloc) {
+        let security = self.security ?? return Ok(self.headers);
+        if let Some(extra) = self.headers {
+            for header in extra { try append_header(header.name, header.value, inout block); }
+        }
+        for binding in security { try binding.apply(inout url, inout block); }
+        return Ok(None);
+    }
+}
+
+/// Only the decoder can construct a borrowed secret. Reading it is explicit.
+@view
+pub struct SecurityToken { bytes: Slice[u8] }
+impl SecurityToken {
+    pub fn value(self) -> Slice[u8] { return self.bytes; }
+}
+@view
+pub struct BasicCredentials { pub username: Slice[u8],pub password: SecurityToken }
+
+/// The credential parameter occurs only as the output of the scheme.
+@view
+pub struct SecurityScheme[A] { spec: ApiSecurity }
+
+pub fn basic_security(id: Slice[u8]) -> SecurityScheme[BasicCredentials] {
+    return SecurityScheme::[BasicCredentials] { spec: ApiSecurity { id,scheme: ApiScheme.Basic,..default } };
+}
+
+pub fn http_security(spec: ApiSecurity) -> Option[SecurityScheme[SecurityToken]] {
+    if let ApiScheme.Basic = spec.scheme { return None; }
+    return Some(SecurityScheme::[SecurityToken] { spec });
+}
+
+impl[A] SecurityScheme[A] {
+    pub fn descriptor(self) -> ApiSecurity { return self.spec; }
+    pub fn type_id(self) -> Slice[u8] { return self.spec.type_id(); }
+
+    pub fn decode[linear R,cap F](self,req: RequestView,use: inout scoped fn(A) -> R can(F))
+        -> Result[R,ServerError] can(Alloc,F) {
+        let credentials = try security_decode(self.spec,req);
+        defer (move credentials).dispose();
+        let secret = SecurityToken { bytes: credentials.value() };
+        comptime if is_same_type::[A,BasicCredentials]() {
+            return Ok(use(BasicCredentials { username: credentials.username(),password: secret }));
+        } else { return Ok(use(secret)); }
+    }
+}

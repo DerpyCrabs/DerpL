@@ -1,0 +1,385 @@
+import std.alloc.str.{StrBuf};
+import std.alloc.arc.{Arc};
+import std.core.storage.{Unstored,replace};
+import std.alloc.vec.{LinearVec};
+import std.core.text.{slice_eq};
+import std.core.time.{Instant};
+import std.codec.schema.{SchemaErr, ValidationErrors};
+import std.codec.json.{json_dispose_value};
+import std.codec.json_dom.{JsonDoc};
+import std.linux.net.{UnixStream, UnixStreamPair};
+import std.linux.reactor.{Cancellation, Interest, wait_for};
+import std.linux.epoll.{Epoll};
+import std.linux.time.{monotonic, deadline_after_ms};
+import std.linux.thread.{JoinHandle, spawn};
+import std.linux.posix.{Rejected};
+import http_client.{HttpClientErr};
+import endpoint.{Client, invalid_json};
+import rpc_contract.{Rpc,rpc_write};
+import rpc_transfer.{collect_transfers};
+import rpc_transport.{RpcClient, RpcSocket, RpcPart, RpcTicket, RpcError, Delivery, rpc_decode, cancelled, poll_worker, wait_error};
+
+/// The JSON envelope and all explicitly transferred byte buffers move into
+/// one worker. A missing message is distinct from a message carrying null.
+pub linear struct InitialMessage {
+    packet: StrBuf,
+    pub transfers: LinearVec[StrBuf],
+}
+
+impl InitialMessage {
+    pub fn empty() -> InitialMessage {
+        return InitialMessage { packet: StrBuf.new(), transfers: LinearVec::[StrBuf].new() };
+    }
+
+    pub fn make[linear T](value: T) -> Result[InitialMessage,SchemaErr] can(Alloc) {
+        var bytes = StrBuf.new();
+        errdefer (move bytes).dispose();
+        bytes.append("{\"_tag\":\"InitialMessage\",\"value\":");
+        try rpc_write::[T](value,None,inout bytes);
+        bytes.append("}");
+        ensure(!bytes.failed(), SchemaErr.OutOfMemory);
+        var transfers = LinearVec::[StrBuf].new();
+        errdefer (move transfers).dispose();
+        try collect_transfers::[T](value,inout transfers);
+        return Ok(InitialMessage { packet: move bytes, transfers: move transfers });
+    }
+
+    pub fn encoded(self) -> Option[Slice[u8]] {
+        if self.packet.len() > 0usize { return Some(self.packet.as_slice()); }
+        return None;
+    }
+
+    pub fn read[linear T](self) -> Result[Option[T],SchemaErr] can(Alloc) {
+        let bytes = self.encoded() ?? return Ok(None);
+        let doc = try JsonDoc.parse(bytes) else |e| return Err(invalid_json(e));
+        defer (move doc).dispose();
+        ensure(slice_eq(doc.obj_get_str_slice(doc.root(), "_tag"), "InitialMessage"),SchemaErr.Invalid);
+        let value = doc.obj_get(doc.root(),"value") ?? return Err(SchemaErr.Invalid);
+        var issues = ValidationErrors.new();
+        defer (move issues).dispose();
+        return Ok(Some(try rpc_decode::[T](doc,value,None,inout issues)));
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let InitialMessage { packet, transfers } = move self;
+        (move packet).dispose();
+        (move transfers).dispose();
+    }
+}
+
+pub enum InitialMessageError { Missing, Codec(SchemaErr) }
+
+impl InitialMessage {
+    pub fn require[linear T](self) -> Result[T,InitialMessageError] can(Alloc) {
+        let value = try self.read::[T]() else |e| return Err(InitialMessageError.Codec(e));
+        return Ok(move value ?? return Err(InitialMessageError.Missing));
+    }
+}
+
+/// Capture the provider's context once, evaluating its builder separately
+/// for every worker. The builder never lends fields into a running worker.
+pub linear struct RpcInitialLayer[linear C,linear T] {
+    pub context: C,
+    pub build: fn(C,u64) -> Result[T,SchemaErr] can(Alloc,Block,Ffi),
+}
+
+impl[linear C,linear T] RpcInitialLayer[C,T] {
+    pub fn initialize(self,id: u64) -> Result[InitialMessage,SchemaErr] can(Alloc,Block,Ffi) {
+        let value = try (self.build)(self.context,id);
+        defer json_dispose_value::[T](move value);
+        return InitialMessage.make::[T](value);
+    }
+    pub fn dispose(own self) can(C.dispose) {
+        let RpcInitialLayer { context,build: _ } = move self;
+        (move context).dispose();
+    }
+}
+
+pub linear struct RpcWorkerRunner {
+    pub id: u64,
+    pub concurrency: usize,
+    pub initial: InitialMessage,
+    pub socket: RpcSocket,
+}
+
+impl RpcWorkerRunner {
+    fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcWorkerRunner { id: _, concurrency: _, initial, socket } = move self;
+        (move initial).dispose();
+        (move socket).dispose();
+    }
+}
+
+pub struct RpcWorkerLayer {
+    pub initialize: Option[fn(u64) -> Result[InitialMessage,HttpClientErr] can(Alloc,Block,Ffi)] = None,
+    pub run: fn(inout RpcWorkerRunner) can(Alloc,Block,Ffi),
+}
+
+pub interface CurrentRpcWorkers {
+    fn layer(self) -> RpcWorkerLayer;
+}
+
+impl CurrentRpcWorkers for RpcWorkerLayer {
+    fn layer(self) -> RpcWorkerLayer { return self; }
+}
+
+pub struct RpcWorkerOptions {
+    pub min_size: usize = 1usize,
+    pub max_size: usize = 1usize,
+    pub concurrency: usize = 1usize,
+    pub target_utilization: f64 = 1.0,
+    pub time_to_live_ms: Option[u64] = None,
+    pub frame_limit: usize = 1048576usize,
+    pub idle_ms: u64 = 30000u64,
+}
+
+linear struct WorkerJob {
+    runner: RpcWorkerRunner,
+    run: fn(inout RpcWorkerRunner) can(Alloc,Block,Ffi),
+}
+
+fn launch(own task: WorkerJob) can(Alloc,Block,Ffi) {
+    let WorkerJob { runner, run } = move task;
+    var server = move runner;
+    defer (move server).dispose();
+    run(inout server);
+}
+
+linear struct StartedWorker { socket: RpcSocket, thread: JoinHandle }
+
+linear struct WorkerSlot {
+    id: u64, client: RpcClient, thread: JoinHandle, idle_since: Instant,
+}
+
+impl WorkerSlot {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let WorkerSlot { id: _, client, thread, idle_since: _ } = move self;
+        // Closing the peer also interrupts a handler waiting on downstream.
+        (move client).dispose();
+        let _ = (move thread).join();
+    }
+}
+
+pub linear struct RpcWorkers {
+    layer: RpcWorkerLayer, options: RpcWorkerOptions,
+    next: u64, slots: LinearVec[WorkerSlot],
+}
+
+impl RpcWorkers {
+    pub fn make(options: RpcWorkerOptions) -> Result[RpcWorkers,HttpClientErr] can(CurrentRpcWorkers,Alloc,Block,Ffi) {
+        ensure(options.max_size >= options.min_size && options.max_size > 0usize && options.concurrency > 0usize
+            && options.frame_limit > 0usize && options.idle_ms > 0u64
+            && options.target_utilization > 0.0 && options.target_utilization <= 1.0, HttpClientErr.Configure);
+        var pool = RpcWorkers { layer: CurrentRpcWorkers.layer(), options, next: 0u64, slots: LinearVec::[WorkerSlot].new() };
+        errdefer (move pool).dispose();
+        // Warm one connection even for an elastic pool with a zero minimum.
+        let now = try monotonic() else |e| return Err(HttpClientErr.Clock(e));
+        for i in 0usize..max(1usize,options.min_size) { let _ = try pool.grow(now); }
+        return Ok(move pool);
+    }
+
+    pub fn len(self) -> usize { return self.slots.len(); }
+
+    fn grow(inout self, now: Instant) -> Result[usize,HttpClientErr] can(Alloc,Block,Ffi) {
+        let id = self.next;
+        ensure(id != u64.MAX, HttpClientErr.Capacity);
+        self.next += 1u64;
+        try self.slots.reserve(1usize) else |e| return Err(HttpClientErr.OutOfMemory);
+        let StartedWorker { socket,thread } = try self.spawn_worker(id);
+        let slot = WorkerSlot { id,client: RpcClient.new(move socket,usize.MAX),thread: move thread,idle_since: now };
+        let index = self.len();
+        try self.slots.push_or_dispose(move slot) else |e| return Err(HttpClientErr.OutOfMemory);
+        return Ok(index);
+    }
+
+    fn spawn_worker(self,id: u64) -> Result[StartedWorker,HttpClientErr] can(Alloc,Block,Ffi) {
+        let initial = match self.layer.initialize {
+            Some(create) => try create(id),
+            None => InitialMessage.empty(),
+        };
+        errdefer (move initial).dispose();
+        let sockets = try UnixStream.pair() else |e| return Err(HttpClientErr.ConnectFailed);
+        let UnixStreamPair { left, right } = move sockets;
+        let options = self.options;
+        let client = RpcSocket.worker(move left,options.frame_limit,options.idle_ms);
+        errdefer (move client).dispose();
+        let runner = RpcWorkerRunner { id, initial: move initial, concurrency: options.concurrency,
+            socket: RpcSocket.worker(move right,options.frame_limit,options.idle_ms) };
+        let job = WorkerJob { runner: move runner, run: self.layer.run };
+        let thread = try spawn::[WorkerJob](move job,launch) else |e| {
+            let Rejected { code, item } = move e;
+            let WorkerJob { runner: refused, run: _ } = move item;
+            (move refused).dispose();
+            return Err(HttpClientErr.Synchronization(code));
+        };
+        return Ok(StartedWorker { socket: move client,thread: move thread });
+    }
+
+    fn restart(inout self,i: usize,now: Instant) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        let id = self.slots.at[i].id;
+        let StartedWorker { socket,thread } = try self.spawn_worker(id);
+        let closed = self.slots.at[i].client.restart_worker(move socket);
+        (move closed).dispose();
+        let previous = replace(inout self.slots.at[i].thread,move thread);
+        let _ = (move previous).join();
+        self.slots.at[i].idle_since = now;
+        return Ok(());
+    }
+
+    fn index(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.len() { if self.slots.at[i].id == id { return Some(i); } }
+        return None;
+    }
+
+    /// Retire idle workers beyond the warm floor.
+    pub fn sweep(inout self, now: Instant) can(Alloc,Block,Ffi) {
+        var i = self.len();
+        while i > 0usize {
+            i -= 1usize;
+            if self.slots.at[i].client.pending() != 0usize { continue; }
+            var retire = false;
+            if self.len() > self.options.min_size {
+                if let Some(ttl) = self.options.time_to_live_ms {
+                    if let Some(age) = now.since(self.slots.at[i].idle_since) { retire = retire || age.as_ms() >= ttl; }
+                }
+            }
+            if retire {
+                if let Some(slot) = self.slots.swap_remove(i) { (move slot).dispose(); }
+            }
+        }
+    }
+
+    fn select(inout self) -> Result[usize,HttpClientErr] can(Alloc,Block,Ffi) {
+        let now = try monotonic() else |e| return Err(HttpClientErr.Clock(e));
+        self.sweep(now);
+        while self.len() < self.options.min_size { let _ = try self.grow(now); }
+        var restart_error: Option[HttpClientErr] = None;
+        for i in 0usize..self.len() {
+            if self.slots.at[i].client.failed() {
+                if let Err(e) = self.restart(i,now) { restart_error = Some(e); }
+            }
+        }
+        var best: Option[usize] = None;
+        var load = self.options.concurrency;
+        var total = 0usize;
+        for i in 0usize..self.len() {
+            if self.slots.at[i].client.failed() { continue; }
+            let n = self.slots.at[i].client.in_flight();
+            total += n;
+            if n < load { best = Some(i); load = n; }
+        }
+        let target = (self.len() as f64) * (self.options.concurrency as f64) * self.options.target_utilization;
+        if self.len() < self.options.max_size && (best == None || (total as f64) >= target) {
+            return self.grow(now);
+        }
+        return Ok(best ?? return Err(restart_error ?? HttpClientErr.Capacity));
+    }
+
+    fn wait_turn(inout self, end: Instant, stop: Cancellation) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        let ep = try Epoll.new() else |e| return Err(HttpClientErr.Wait(e));
+        defer { let _ = (move ep).close(); }
+        var progress = false;
+        for i in 0usize..self.len() {
+            if self.slots.at[i].client.failed() { continue; }
+            let result = poll_worker(inout self.slots.at[i].client,ep,stop);
+            match result {
+                Ok(ready) => { if ready { progress = true; } }
+                Err(e) => {
+                    if !self.slots.at[i].client.failed() { return Err(e); }
+                    progress = true;
+                    continue;
+                }
+            }
+            // I/O failures are local. Only a decoded Defect crosses worker
+            // boundaries, and a delivered Exit always wins.
+            let doc = self.slots.at[i].client.take_worker_defect() ?? continue;
+            let shared = try Arc::[JsonDoc].new(move doc) else |failure| {
+                let Unstored { item,reason: _ } = move failure;
+                (move item).dispose();
+                return Err(HttpClientErr.OutOfMemory);
+            };
+            defer (move shared).dispose();
+            for j in 0usize..self.len() {
+                if !self.slots.at[j].client.failed() { self.slots.at[j].client.worker_defect(shared); }
+            }
+        }
+        if progress { return Ok(()); }
+        try wait_for(Interest.read(ep.borrow()),stop,Some(end)) else |e| return Err(wait_error(e));
+        return Ok(());
+    }
+
+    fn acquire(inout self, timeout_ms: u64, stop: Cancellation) -> Result[usize,HttpClientErr] can(Alloc,Block,Ffi) {
+        let end = try deadline_after_ms(timeout_ms) else |e| return Err(HttpClientErr.Clock(e));
+        loop {
+            try cancelled(stop);
+            match self.select() {
+                Ok(i) => return Ok(i),
+                Err(HttpClientErr.Capacity) => {},
+                Err(e) => return Err(e),
+            }
+            ensure(timeout_ms != 0u64, HttpClientErr.Capacity);
+            let now = try monotonic() else |e| return Err(HttpClientErr.Clock(e));
+            ensure(now.before(end), HttpClientErr.Timeout);
+            try self.wait_turn(end,stop);
+        }
+    }
+
+    fn settled(inout self, i: usize) can(Ffi) {
+        if self.slots.at[i].client.pending() == 0usize {
+            if let Ok(now) = monotonic() { self.slots.at[i].idle_since = now; }
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcWorkers { layer: _, options: _, next: _, slots } = move self;
+        (move slots).dispose();
+    }
+}
+
+pub struct WorkerTicket[linear O,linear X] {
+    pub worker_id: u64, inner: RpcTicket[O,X], discard: bool,
+}
+
+impl[linear I,linear O,linear X] Rpc[I,O,X] {
+    pub fn start_worker(self, inout pool: RpcWorkers, config: Client, input: I, delivery: Delivery, stop: Cancellation)
+        -> Result[WorkerTicket[O,X],RpcError[X]] can(Alloc,Block,Ffi) {
+        let i = try pool.acquire(config.timeout_ms,stop) else |e| return Err(RpcError::[X].Transport(e));
+        // A discarded call still occupies the worker until its handler exits.
+        let mode = if delivery == Delivery.Discard { Delivery.Call } else { delivery };
+        let ticket = try self.start(inout pool.slots.at[i].client,config,input,mode,stop);
+        return Ok(WorkerTicket::[O,X] { worker_id: pool.slots.at[i].id, inner: ticket, discard: delivery == Delivery.Discard });
+    }
+}
+
+impl[linear O,linear X] WorkerTicket[O,X] {
+    pub fn request_id(self) -> u64 { return self.inner.request_id(); }
+
+    pub fn cancel(self, inout pool: RpcWorkers) -> Result[bool,HttpClientErr] can(Alloc,Block,Ffi) {
+        let i = pool.index(self.worker_id) ?? return Ok(false);
+        defer pool.settled(i);
+        return self.inner.cancel(inout pool.slots.at[i].client);
+    }
+
+    pub fn pull[cap E](self, inout pool: RpcWorkers, stop: Cancellation, visit: inout scoped fn(O) -> bool can(E))
+        -> Result[RpcPart[O],RpcError[X]] can(Alloc,Block,Ffi,E) {
+        let i = pool.index(self.worker_id) ?? return Err(RpcError::[X].Transport(HttpClientErr.Stopped));
+        defer pool.settled(i);
+        ensure(self.inner.pending(pool.slots.at[i].client),RpcError::[X].Transport(HttpClientErr.Stopped));
+        errdefer { let _ = self.inner.cancel(inout pool.slots.at[i].client); }
+        loop {
+            let end = try deadline_after_ms(pool.options.idle_ms) else |e| return Err(RpcError::[X].Transport(HttpClientErr.Clock(e)));
+            while !self.inner.ready(pool.slots.at[i].client) {
+                try cancelled(stop) else |e| return Err(RpcError::[X].Transport(e));
+                let now = try monotonic() else |e| return Err(RpcError::[X].Transport(HttpClientErr.Clock(e)));
+                ensure(now.before(end),RpcError::[X].Transport(HttpClientErr.Timeout));
+                try pool.wait_turn(end,stop) else |e| return Err(RpcError::[X].Transport(e));
+            }
+            if !self.discard { return self.inner.pull(inout pool.slots.at[i].client,stop,visit); }
+            match try self.inner.pull(inout pool.slots.at[i].client,stop,|value| true) {
+                RpcPart.Chunk => {},
+                RpcPart.Success(value) => { json_dispose_value::[O](move value); return Ok(RpcPart::[O].End); }
+                RpcPart.End => return Ok(RpcPart::[O].End),
+            }
+        }
+    }
+}

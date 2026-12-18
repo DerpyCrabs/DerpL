@@ -1,0 +1,434 @@
+// The per-connection lock protects both the incremental decoder and JSON-RPC
+// batch correlation. TCP and stdin wait outside the lock. WebSocket
+// senders signal the wait before acquiring it. Dispatch always runs unlocked.
+import rpc_binary_socket.{BinarySocket};
+import rpc_stdio.{Output};
+import std.linux.reactor.{WakePair};
+import rpc_binary.{RpcBinarySerialization};
+import std.linux.net.{UnixStream};
+import http_server.{RequestView,ResponseWriter,ServerError,WebSocketPeer};
+import endpoint.{valid_path};
+import rpc_http_server.{incoming,transport_headers};
+import rpc_http.{fail_post};
+import std.core.text.{slice_eq,slice_starts_with};
+import std.linux.reactor.{wait_for};
+import std.protocol.json_rpc.{InvalidItems};
+import std.core.time.{Instant};
+import rpc_transport.{StdinEnd};
+import std.alloc.arc.{Arc};
+import std.alloc.map.{LinearStrMap};
+import std.alloc.str.{StrBuf};
+import std.core.storage.{Unstored};
+import std.codec.json_dom.{JsonDoc};
+import std.linux.fd.{BorrowedFd,Event};
+import std.linux.mutex.{Mutex};
+import std.linux.net.{TcpStream};
+import std.linux.posix.{Rejected,ENOMEM,EINVAL};
+import std.linux.reactor.{Cancellation,WaitError,Selector,Selection,Interest};
+import std.protocol.json_rpc.{Serialization,Framing,RpcCodecError};
+import http_client.{HttpClientErr};
+import rpc_inbox.{route_key};
+import rpc_http.{HttpCodec};
+import rpc_server.{RpcServerOptions,RpcServerReceiver};
+import rpc_protocol.{RpcServerProtocol,RpcProtocolOptions,ClientEnd,RpcPacket,CurrentRpcSerialization,RpcSerialization};
+import rpc_transport.{RpcSocket,RpcWire,Transport,deadline,wait_error};
+import rpc_worker.{InitialMessage};
+
+impl RpcSocket {
+    fn start_output(inout self) -> Result[Arc[Output],HttpClientErr] can(Alloc,Block,Ffi) {
+        try self.stream.start_output();
+        return Ok(self.stream.writer() ?? return Err(HttpClientErr.Capacity));
+    }
+
+    fn probe_packet(inout self,id: u64,headers: StrBuf,inout malformed: bool,inout draining: bool,stop: Cancellation,end: Instant)
+        -> Result[Option[RpcPacket],HttpClientErr] can(Alloc,Block,Ffi) {
+        let doc = try self.probe(inout malformed,stop,Some(end)) ?? return Ok(None);
+        defer (move doc).dispose();
+        if slice_eq(doc.obj_get_str_slice(doc.root(),"_tag"),"Eof") { draining = true; }
+        return Ok(Some(try incoming(id,doc,doc.root(),headers) else |e| return Err(HttpClientErr.OutOfMemory)));
+    }
+
+    fn wait_web(self,wake: Cancellation,end: Instant) -> Result[(),WaitError] can(Ffi,Block) {
+        return self.stream.wait(false,wake,end);
+    }
+
+    fn connected(own stream: Transport,format: Serialization,idle_ms: u64) -> RpcSocket {
+        let wire = if !format.supports_control() { RpcWire.StrictJsonRpc }
+            else if format.rpc != None { RpcWire.JsonRpc } else { RpcWire.Native };
+        return RpcSocket { wire,framing: format.framing,codec: format.parser(),stream: move stream,
+            incoming: [0u8;4096],pos: 0usize,used: 0usize,idle_ms,limit: format.max_wire_bytes,ended: false,web_pending: false };
+    }
+
+    fn send_packet(inout self,packet: RpcPacket,stop: Cancellation) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        var bytes = StrBuf.new();
+        defer (move bytes).dispose();
+        let ready = try packet.encode(inout self.codec,inout bytes) else |e|
+            return Err(WaitError.System(if e == RpcCodecError.Allocation { ENOMEM } else { EINVAL }));
+        if ready {
+            try self.send(bytes.as_slice(),stop) else |e| return Err(match e {
+                HttpClientErr.Cancelled => WaitError.Cancelled,
+                HttpClientErr.Timeout => WaitError.Timeout,
+                HttpClientErr.Wait(code) => WaitError.System(code),
+                HttpClientErr.Transfer(io) => WaitError.System(io.code),
+                _ => WaitError.Closed,
+            });
+        }
+        return Ok(());
+    }
+}
+
+linear struct Peer[linear T:Send] {
+    socket: Mutex[T],done: Event,web: bool,writers: AtomicU32,closed: AtomicBool,
+}
+
+impl[linear T:Send] Peer[T] {
+    fn new(own socket: T,web: bool) -> Result[Arc[Peer[T]],i32] can(Alloc,Block,Ffi) {
+        let lock = try Mutex::[T].new(move socket) else |e| {
+            let Rejected { code,item } = move e;
+            (move item).dispose();
+            return Err(code);
+        };
+        errdefer (move lock).dispose();
+        let done = try Event.new();
+        return Ok(try Arc::[Peer[T]].new(Peer::[T] { socket: move lock,done: move done,web,writers: AtomicU32.new(0u32),closed: AtomicBool.new(false) }) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(ENOMEM);
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Peer { socket,done,web: _,writers: _,closed: _ } = move self;
+        (move socket).dispose();
+        let _ = (move done).close();
+    }
+
+    fn read[linear P](self,id: u64,protocol: P,fd: Option[BorrowedFd],idle_ms: u64,stop: Cancellation,
+        headers: StrBuf,policy: Option[StdinEnd],done: Interest)
+        -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        var selector = Selector::[3].new();
+
+        var draining = false;
+        var end = try deadline(idle_ms);
+        loop {
+            try stop.check() else |e| return Err(wait_error(e));
+            if self.closed.load(Ordering.Acquire) || !protocol.active(id) { return Ok(()); }
+            var malformed = false;
+            let frame = try self.socket.with::[Result[Option[RpcPacket],HttpClientErr]](|inout socket| {
+                return socket.probe_packet(id,headers,inout malformed,inout draining,stop,end);
+            }) else |e| {
+                if e == HttpClientErr.Stopped {
+                    if policy != Some(StdinEnd.Drain) { return Ok(()); }
+                    // A wire Eof still admits Ack and Interrupt. Closing stdin
+                    // after the last Ack must not submit a second Eof.
+                    if !draining {
+                        let body = try StrBuf.from_slice("{\"_tag\":\"Eof\"}") else |err| return Err(HttpClientErr.OutOfMemory);
+                        try protocol.write((),RpcPacket.new(id,move body),stop) else |err| {
+                            if !protocol.active(id) { return Ok(()); }
+                            return Err(wait_error(err));
+                        };
+                    }
+                    try wait_for(done,stop,Some(try deadline(idle_ms)))
+                        else |err| return Err(wait_error(err));
+                    return Ok(());
+                }
+                if !malformed { return Err(e); }
+                comptime if is_same_type::[T,RpcSocket]() {
+                    try self.socket.with::[Result[(),HttpClientErr]](|inout socket| socket.invalid(true,stop));
+                } else { return Err(e); }
+                continue;
+            };
+            if let Some(packet) = move frame {
+                try protocol.write((),move packet,stop) else |e| {
+                    if !protocol.active(id) { return Ok(()); }
+                    return Err(wait_error(e));
+                };
+                end = try deadline(idle_ms);
+                continue;
+            }
+            // WebSocketPeer owns TLS retry state and selects its own read
+            // or write interest. Give any queued sender the lock before
+            // sleeping. A new sender wakes the wait through the event.
+            if self.web {
+                let ready = self.socket.with::[Result[(),WaitError]](|inout socket| {
+                    try self.done.clear() else |e| return Err(WaitError.System(e));
+                    if self.closed.load(Ordering.Acquire) || self.writers.load(Ordering.Acquire) != 0u32 { return Ok(()); }
+                    let wake = Cancellation { source: Some(Interest.read(self.done.borrow())),signals: stop.signals };
+                    return socket.wait_web(wake,end);
+                });
+                if let Err(e) = ready { if e != WaitError.Cancelled { return Err(wait_error(e)); } }
+                continue;
+            }
+            let source = fd ?? return Err(HttpClientErr.Configure);
+            let sources = [done,Interest.read(source)];
+            match try selector.wait(sources,Some(end),stop) else |e| return Err(HttpClientErr.Wait(e)) {
+                Selection.Source(0usize) => return Ok(()),
+                Selection.Source(_) => continue,
+                Selection.Timer => return Err(HttpClientErr.Timeout),
+                Selection.Cancelled => return Err(HttpClientErr.Cancelled),
+            }
+        }
+    }
+}
+
+pub linear struct RpcSocketDriver[linear T:Send] { peers: Mutex[LinearStrMap[Arc[Peer[T]]]] }
+
+impl[linear T:Send] RpcSocketDriver[T] {
+    fn new() -> Result[RpcSocketDriver[T],i32] can(Alloc,Block,Ffi) {
+        let peers = try Mutex::[LinearStrMap[Arc[Peer[T]]]].new(LinearStrMap::[Arc[Peer[T]]].new()) else |e| {
+            let Rejected { code,item } = move e;
+            (move item).dispose();
+            return Err(code);
+        };
+        return Ok(RpcSocketDriver::[T] { peers: move peers });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcSocketDriver { peers } = move self;
+        (move peers).dispose();
+    }
+
+    fn attach(self,id: u64,peer: Arc[Peer[T]]) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        let key = route_key(id);
+        return self.peers.with::[Result[(),HttpClientErr]](|inout active| {
+            ensure(!active.contains(key[..]),HttpClientErr.Capacity);
+            let copy = peer.clone() ?? return Err(HttpClientErr.Capacity);
+            let old = try active.insert(key[..],move copy) else |e| {
+                let Unstored { item,reason: _ } = move e;
+                (move item).dispose();
+                return Err(HttpClientErr.OutOfMemory);
+            };
+            if let Some(previous) = move old { (move previous).dispose(); }
+            return Ok(());
+        });
+    }
+
+    fn detach(self,id: u64) can(Alloc,Block,Ffi) {
+        let key = route_key(id);
+        let old = self.peers.with::[Option[Arc[Peer[T]]]](|inout active| active.remove(key[..]));
+        if let Some(peer) = move old { (move peer).dispose(); }
+    }
+
+    fn lookup(self,id: u64) -> Option[Arc[Peer[T]]] can(Block) {
+        let key = route_key(id);
+        return self.peers.with::[Option[Arc[Peer[T]]]](|inout active|
+            active.with::[Option[Arc[Peer[T]]]](key[..],|owner| owner.clone()) ?? None);
+    }
+
+    pub fn send(self,own packet: RpcPacket,stop: Cancellation) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        defer (move packet).dispose();
+        let peer = self.lookup(packet.client_id) ?? return Err(WaitError.Closed);
+        defer (move peer).dispose();
+        return peer.with::[Result[(),WaitError]](|p| {
+            if p.web {
+                let _ = p.writers.fetch_add(1u32,Ordering.AcqRel);
+                let _ = p.done.signal();
+            }
+            defer { if p.web { let _ = p.writers.fetch_sub(1u32,Ordering.AcqRel); } }
+            return p.socket.with::[Result[(),WaitError]](|inout socket| {
+                try stop.check();
+                let result = socket.send_packet(packet,stop);
+                // An interrupted write may have put only a prefix on the wire.
+                if let Err(_) = result { p.closed.store(true,Ordering.Release); let _ = p.done.signal(); }
+                return result;
+            });
+        });
+    }
+
+    pub fn end(self,event: ClientEnd) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        let peer = self.lookup(event.client_id) ?? return Err(WaitError.Closed);
+        defer (move peer).dispose();
+        try peer.with::[Result[(),i32]](|p| { p.closed.store(true,Ordering.Release); return p.done.signal(); }) else |e| return Err(WaitError.System(e));
+        return Ok(());
+    }
+}
+
+/// A listener may lend this service to several connection workers. One
+/// receiver owns the routes and application services for the entire layer.
+pub linear struct RpcSocketServer[linear S:Send+Sync,const N:usize,R] {
+    pub protocol: RpcServerProtocol[(),RpcServerReceiver[S,N,R,RpcSocketDriver[RpcSocket]],RpcSocketDriver[RpcSocket],N],
+    next: AtomicU64,codec: HttpCodec,idle_ms: u64,path: StrBuf,
+}
+
+impl[linear S:Send+Sync,const N:usize,R] RpcSocketServer[S,N,R] {
+    pub fn make(codec: RpcSerialization,idle_ms: u64) -> Result[RpcSocketServer[S,N,R],i32] can(Alloc,Block,Ffi) {
+        ensure(codec.format.framing == Framing.Lines,EINVAL);
+        return RpcSocketServer::[S,N,R].create("",codec,idle_ms);
+    }
+
+    /// The listener and upgraded peers share the same receiver and service layer.
+    pub fn websocket(path: Slice[u8],codec: RpcSerialization,idle_ms: u64)
+        -> Result[RpcSocketServer[S,N,R],i32] can(Alloc,Block,Ffi) {
+        ensure(valid_path(path),EINVAL);
+        return RpcSocketServer::[S,N,R].create(path,codec,idle_ms);
+    }
+
+    fn create(path: Slice[u8],codec: RpcSerialization,idle_ms: u64)
+        -> Result[RpcSocketServer[S,N,R],i32] can(Alloc,Block,Ffi) {
+        ensure(idle_ms > 0u64,EINVAL);
+        let route = try StrBuf.from_slice(path) else |e| return Err(ENOMEM);
+        errdefer (move route).dispose();
+        let bound = codec.bind();
+        let media = try HttpCodec.new(bound.format) else |e| return Err(ENOMEM);
+        errdefer (move media).dispose();
+        with CurrentRpcSerialization = bound;
+        let protocol = try RpcServerProtocol::[(),RpcServerReceiver[S,N,R,RpcSocketDriver[RpcSocket]],RpcSocketDriver[RpcSocket],N].make(
+            RpcProtocolOptions.socket_server(),try RpcSocketDriver::[RpcSocket].new(),InitialMessage.empty());
+        return Ok(RpcSocketServer::[S,N,R] { protocol: move protocol,next: AtomicU64.new(0u64),codec: move media,idle_ms,path: move route });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcSocketServer { protocol,next: _,codec,idle_ms: _,path } = move self;
+        (move path).dispose();
+        (move protocol).dispose();
+        (move codec).dispose();
+    }
+
+    pub fn layer[cap F](self,own services: S,routes: R,options: RpcServerOptions,stop: Cancellation,
+        use: inout scoped fn() -> Result[(),WaitError] can(F)) -> Result[(),WaitError] can(Alloc,Block,Ffi,Panic,F) {
+        return RpcServerReceiver::[S,N,R,RpcSocketDriver[RpcSocket]].layer(move services,routes,options,self.protocol,stop,use);
+    }
+
+    pub fn serve(self,own stream: TcpStream,stop: Cancellation) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        if !self.path.is_empty() { let _ = (move stream).close(); return Err(HttpClientErr.Configure); }
+        let fd = try stream.borrow().duplicate() else |e| {
+            let _ = (move stream).close();
+            return Err(HttpClientErr.Wait(e));
+        };
+        defer { let _ = (move fd).close(); }
+        let headers = StrBuf.new();
+        defer (move headers).dispose();
+        return self.accept(Transport.Tcp(move stream),Some(fd.borrow()),headers,None,stop);
+    }
+
+    /// The layer's first and only stdin peer is client zero.
+    pub fn serve_stdio(self,policy: StdinEnd,stop: Cancellation) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        ensure(self.next.load(Ordering.Relaxed) == 0u64 && self.path.is_empty(),HttpClientErr.Configure);
+        let source = BorrowedFd.from_raw(0i32) ?? return Err(HttpClientErr.Configure);
+        let headers = StrBuf.new();
+        defer (move headers).dispose();
+        return self.accept(try Transport.stdio(policy),Some(source),headers,Some(policy),stop);
+    }
+
+    pub fn matches(self,req: RequestView) -> bool {
+        let path = self.path.as_slice();
+        return !path.is_empty() && slice_eq(req.method,"GET") && (slice_eq(req.path,path) ||
+            (req.path.len() == path.len()+1usize && req.path[path.len()] == '/' && slice_starts_with(req.path,path)));
+    }
+
+    pub fn handle(self,req: RequestView,inout w: ResponseWriter) -> Result[(),ServerError] can(Alloc,Block,Ffi) {
+        if !self.matches(req) { return fail_post(inout w,404u16); }
+        if !self.protocol.inbox.active() { return fail_post(inout w,503u16); }
+        let headers = try transport_headers(req);
+        defer (move headers).dispose();
+        let format = self.codec.format();
+        let socket = try WebSocketPeer.accept(req,inout w,min(format.max_wire_bytes,format.max_buffer_size));
+        try self.accept(Transport.WebServer(move socket),None,headers,None,Cancellation.shutdown())
+            else |e| return Err(ServerError.Closed);
+        return Ok(());
+    }
+
+    fn accept(self,own transport: Transport,fd: Option[BorrowedFd],headers: StrBuf,policy: Option[StdinEnd],stop: Cancellation)
+        -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        var format = self.codec.format();
+        if policy != None { format.invalid = InvalidItems.Report; }
+        return run_peer::[S,N,R,RpcSocket](self.protocol,self.next,RpcSocket.connected(move transport,format,self.idle_ms),
+            fd,headers,policy,self.idle_ms,stop);
+    }
+}
+
+fn run_peer[linear S:Send+Sync,const N:usize,R,linear T:Send](
+    protocol: RpcServerProtocol[(),RpcServerReceiver[S,N,R,RpcSocketDriver[T]],RpcSocketDriver[T],N],
+    next: AtomicU64,own socket: T,fd: Option[BorrowedFd],headers: StrBuf,policy: Option[StdinEnd],idle_ms: u64,stop: Cancellation)
+    -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+    let peer: Arc[Peer[T]] = try Peer::[T].new(move socket,fd == None)
+        else |e| return Err(HttpClientErr.Wait(e));
+    defer (move peer).dispose();
+    ensure(protocol.inbox.active(),HttpClientErr.Configure);
+    let id = next.fetch_add(1u64,Ordering.Relaxed);
+    ensure(policy == None || id == 0u64,HttpClientErr.Configure);
+    let output: Option[Arc[Output]] = if policy != None {
+        Some(try peer.with::[Result[Arc[Output],HttpClientErr]](|p|
+            p.socket.with::[Result[Arc[Output],HttpClientErr]](|inout s| s.start_output())))
+    } else { None };
+    defer { if let Some(writer) = move output { (move writer).dispose(); } }
+    try protocol.with_driver::[Result[(),HttpClientErr]](|d| d.attach(id,peer));
+    defer protocol.with_driver::[()](|d| d.detach(id));
+    ensure(try protocol.connect(id) else |e| return Err(wait_error(e)),HttpClientErr.Capacity);
+    defer { let _ = protocol.disconnect(id); }
+    return peer.with::[Result[(),HttpClientErr]](|p| {
+        let done = Interest.read(p.done.borrow());
+        // Keep the output independently reachable while a sender owns the
+        // parser lock. A failed writer must wake even an idle stdin reader.
+        if let Some(writer) = output { return writer.with::[Result[(),HttpClientErr]](|out| {
+            errdefer out.abort();
+            let wake = WakePair { left: Cancellation { source: Some(done),signals: false },
+                right: Cancellation { source: Some(Interest.read(out.readable())),signals: false } };
+            let pair = wake.combined() ?? return Err(HttpClientErr.Configure);
+            try p.read(id,protocol,fd,idle_ms,stop,headers,policy,pair.source ?? return Err(HttpClientErr.Configure));
+            return out.finish(stop);
+        }); }
+        return p.read(id,protocol,fd,idle_ms,stop,headers,policy,done);
+    });
+}
+
+/// Shared route, permit and disconnect state across binary connections.
+pub linear struct RpcBinaryServer[linear S:Send+Sync,const N:usize,R] {
+    pub protocol: RpcServerProtocol[(),RpcServerReceiver[S,N,R,RpcSocketDriver[BinarySocket]],RpcSocketDriver[BinarySocket],N],
+    next: AtomicU64,format: RpcBinarySerialization,idle_ms: u64,
+}
+
+impl[linear S:Send+Sync,const N:usize,R] RpcBinaryServer[S,N,R] {
+    pub fn make(format: RpcBinarySerialization,idle_ms: u64) -> Result[RpcBinaryServer[S,N,R],i32] can(Alloc,Block,Ffi) {
+        ensure(idle_ms > 0u64 && format.limit > 0usize,EINVAL);
+        with CurrentRpcSerialization = format;
+        let protocol = try RpcServerProtocol::[(),RpcServerReceiver[S,N,R,RpcSocketDriver[BinarySocket]],RpcSocketDriver[BinarySocket],N].make(
+            RpcProtocolOptions.socket_server(),try RpcSocketDriver::[BinarySocket].new(),InitialMessage.empty());
+        return Ok(RpcBinaryServer::[S,N,R] { protocol: move protocol,next: AtomicU64.new(0u64),format,idle_ms });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcBinaryServer { protocol,next: _,format: _,idle_ms: _ } = move self;
+        (move protocol).dispose();
+    }
+
+    pub fn layer[cap F](self,own services: S,routes: R,options: RpcServerOptions,stop: Cancellation,
+        use: inout scoped fn() -> Result[(),WaitError] can(F)) -> Result[(),WaitError] can(Alloc,Block,Ffi,Panic,F) {
+        return RpcServerReceiver::[S,N,R,RpcSocketDriver[BinarySocket]].layer(move services,routes,options,self.protocol,stop,use);
+    }
+
+    fn accept(self,own socket: BinarySocket,source: BorrowedFd,policy: Option[StdinEnd],stop: Cancellation)
+        -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        let headers = StrBuf.new();
+        defer (move headers).dispose();
+        return run_peer::[S,N,R,BinarySocket](self.protocol,self.next,move socket,Some(source),headers,policy,self.idle_ms,stop);
+    }
+
+    pub fn serve(self,own stream: TcpStream,stop: Cancellation) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        let fd = try stream.borrow().duplicate() else |e| { let _ = (move stream).close(); return Err(HttpClientErr.Wait(e)); };
+        defer { let _ = (move fd).close(); }
+        return self.accept(BinarySocket.tcp(move stream,self.format.limit,self.idle_ms),fd.borrow(),None,stop);
+    }
+
+    pub fn worker(self,own stream: UnixStream,stop: Cancellation) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        let fd = try stream.borrow().duplicate() else |e| { let _ = (move stream).close(); return Err(HttpClientErr.Wait(e)); };
+        defer { let _ = (move fd).close(); }
+        return self.accept(BinarySocket.worker(move stream,self.format.limit,self.idle_ms),fd.borrow(),None,stop);
+    }
+
+    pub fn serve_stdio(self,policy: StdinEnd,stop: Cancellation) -> Result[(),HttpClientErr] can(Alloc,Block,Ffi) {
+        ensure(self.next.load(Ordering.Relaxed) == 0u64,HttpClientErr.Configure);
+        let source = BorrowedFd.from_raw(0i32) ?? return Err(HttpClientErr.Configure);
+        return self.accept(try BinarySocket.stdio(self.format.limit,self.idle_ms),source,Some(policy),stop);
+    }
+
+    pub fn upgrade(self,req: RequestView,inout w: ResponseWriter,stop: Cancellation) -> Result[(),ServerError] can(Alloc,Block,Ffi) {
+        if !self.protocol.inbox.active() { return fail_post(inout w,503u16); }
+        let headers = try transport_headers(req);
+        defer (move headers).dispose();
+        let socket = try BinarySocket.upgrade(req,inout w,self.format.limit,self.idle_ms);
+        try run_peer::[S,N,R,BinarySocket](self.protocol,self.next,move socket,None,headers,None,self.idle_ms,stop)
+            else |e| return Err(ServerError.Closed);
+        return Ok(());
+    }
+}

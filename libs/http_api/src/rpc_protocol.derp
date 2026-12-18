@@ -1,0 +1,861 @@
+// Transport-neutral RPC services. Routing and ownership metadata travel
+// beside the Effect envelope and are never injected into its JSON payload.
+import std.alloc.arc.{Arc};
+import std.core.storage.{Unstored,replace};
+import std.alloc.map.{LinearStrMap};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec,LinearVec};
+import std.codec.json_dom.{JsonDoc};
+import std.protocol.json_rpc.{CodecBinding,JsonCodec,Serialization,Parser as JsonParser,RpcCodecError};
+import rpc_serialization.{RpcParser as Parser};
+import rpc_binary.{RpcBinarySerialization};
+import std.protocol.rpc_binary.{BinaryError,CONTENT_TYPE};
+import rpc_contract.{rpc_mapped};
+import codec.{write_error};
+import std.codec.schema.{ParseOptions,SchemaErr,ValidationErrors};
+import std.core.stream.{Overflow};
+import std.core.telemetry.{ActiveSpan,Tracer};
+import std.core.effect.{Clock};
+import std.linux.task.{FiberContext};
+import std.core.text.{slice_eq};
+import std.core.time.{Instant};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{EINVAL,ENOMEM,EOVERFLOW,Rejected};
+import std.linux.queue.{AsyncQueue,ReadError};
+import std.linux.reactor.{Cancellation,WaitError};
+import endpoint.{Client,invalid_json};
+import rpc_inbox.{RpcClientInbox,RpcServerInbox,route_key};
+import rpc_contract.{Rpc,RpcDefinition,RpcMethod,RpcPipeline,RpcStreamSchema,rpc_write,RpcTraceOptions};
+import rpc_transport.{Envelope,Delivery,RpcError,RpcTicket,RpcPart,rpc_decode,wait_error};
+import rpc_worker.{InitialMessage};
+import rpc_transfer.{collect_transfers};
+import rpc_receiver.{RpcClientReceiver};
+import rpc_server.{RpcServerOptions,RpcServerReceiver};
+
+/// One specialization per method schema. Both sides use the same domain
+/// conversions as Rpc.request and Rpc.payload, including RpcValue mappings.
+pub struct RpcCodec[linear T] { custom: Option[JsonCodec] = None,parse: Option[ParseOptions], binary: Option[RpcBinarySerialization] = None }
+// Do not instantiate the binary reader for JSON-only shapes. In particular
+// vector storage and enum representations are never binary record fields.
+comptime fn binary_shape[linear T]() -> bool {
+    comptime if is_same_type::[T,()]() || is_int::[T]() || is_float::[T]() || is_bool::[T]() || is_same_type::[T,StrBuf]() {
+        return true;
+    } else if is_instance_of::[T,LinearVec]() {
+        return binary_shape::[T.type_arg[0]]();
+    } else if is_struct::[T]() && !T.has_attr("vector") {
+        comptime for f in fields_of::[T]() {
+            comptime if is_option::[f.type]() && !T.has_attr("json","tuple") {
+                comptime if !binary_shape::[option_elem[f.type]]() { return false; }
+            } else if !binary_shape::[f.type]() { return false; }
+        }
+        return true;
+    } else { return false; }
+}
+
+comptime fn binary_payload[linear T]() -> bool {
+    comptime if rpc_mapped::[T]() { return binary_payload::[T.type_arg[1]](); }
+    else { return binary_shape::[T](); }
+}
+
+fn binary_issue(error: BinaryError) -> SchemaErr {
+    return if error == BinaryError.Allocation { SchemaErr.OutOfMemory } else { SchemaErr.Invalid };
+}
+
+fn custom_issue(e: RpcCodecError) -> SchemaErr {
+    return if e == RpcCodecError.Allocation { SchemaErr.OutOfMemory } else { SchemaErr.Invalid };
+}
+
+impl[linear T] RpcCodec[T] {
+    pub fn encode(self, value: T) -> Result[StrBuf,SchemaErr] can(Alloc) {
+        if let Some(service) = self.binary {
+            comptime if binary_payload::[T]() {
+                return Ok(try service.codec_for::[T]().encode(value) else |e| return Err(binary_issue(e)));
+            } else { return Err(SchemaErr.Invalid); }
+        }
+        var bytes = StrBuf.new();
+        errdefer (move bytes).dispose();
+        try rpc_write::[T](value,self.parse,inout bytes);
+        ensure(!bytes.failed(),SchemaErr.OutOfMemory);
+        if let Some(codec) = self.custom {
+            var doc = try JsonDoc.parse(bytes.as_slice()) else |e| return Err(invalid_json(e));
+            defer (move doc).dispose();
+            bytes.clear();
+            try (codec.encode)(doc,doc.root(),inout bytes) else |e| return Err(custom_issue(e));
+            ensure(!bytes.failed(),SchemaErr.OutOfMemory);
+            let _ = try doc.parse_node(bytes.as_slice()) else |e| return Err(invalid_json(e));
+        }
+        return Ok(move bytes);
+    }
+
+    pub fn decode_bytes(self,bytes: Slice[u8]) -> Result[T,SchemaErr] can(Alloc) {
+        if let Some(service) = self.binary {
+            comptime if binary_payload::[T]() {
+                return Ok(try service.codec_for::[T]().decode_method(bytes,self.parse) else |e| return Err(binary_issue(e)));
+            } else { return Err(SchemaErr.Invalid); }
+        }
+        let doc = try JsonDoc.parse(bytes) else |e| return Err(invalid_json(e));
+        defer (move doc).dispose();
+        var issues = ValidationErrors.new();
+        defer (move issues).dispose();
+        return self.decode(doc,doc.root(),inout issues);
+    }
+
+    pub fn decode(self, doc: JsonDoc, node: u32, inout issues: ValidationErrors) -> Result[T,SchemaErr] can(Alloc) {
+        ensure(self.binary == None,SchemaErr.Invalid);
+        if let Some(codec) = self.custom {
+            var bytes = StrBuf.new();
+            defer (move bytes).dispose();
+            try (codec.decode)(doc,node,inout bytes) else |e| return Err(custom_issue(e));
+            ensure(!bytes.failed(),SchemaErr.OutOfMemory);
+            let decoded = try JsonDoc.parse(bytes.as_slice()) else |e| return Err(invalid_json(e));
+            defer (move decoded).dispose();
+            return rpc_decode::[T](decoded,decoded.root(),self.parse,inout issues);
+        }
+        return rpc_decode::[T](doc,node,self.parse,inout issues);
+    }
+}
+
+// A missing error declaration represents Never. A type mismatch must
+// never recover a codec merely because the wire representations agree.
+impl[linear I,linear O,linear X,L] RpcPipeline[I,O,X,L] {
+    pub fn middleware_error[linear E](self,index: usize) -> Option[RpcCodec[E]] {
+        if !slice_eq(try self.error_at(index),type_name::[E]()) { return None; }
+        return Some(RpcCodec::[E] { parse: self.rpc.parse,..default });
+    }
+}
+impl[A] RpcDefinition[A] {
+    pub fn middleware_error[linear E](self,index: usize) -> Option[RpcCodec[E]] {
+        if index >= self.services.len() || !slice_eq(try self.services[index].error(),type_name::[E]()) { return None; }
+        return Some(RpcCodec::[E] { parse: self.parse,..default });
+    }
+}
+impl[linear S,A] RpcMethod[S,A] {
+    pub fn middleware_error[linear E](self,index: usize) -> Option[RpcCodec[E]] {
+        if !slice_eq(try self.error_at(index),type_name::[E]()) { return None; }
+        return Some(RpcCodec::[E] { parse: self.parse,..default });
+    }
+}
+
+impl RpcStreamSchema {
+    /// Recover both codecs together. The complete mapped types have to match,
+    /// even if two different transformations share the same wire format.
+    pub fn codecs[linear O,linear X](self) -> Option[(RpcCodec[O],RpcCodec[X])] {
+        if !slice_eq(self.signature,type_name::[Rpc[(),O,X]]()) { return None; }
+        return Some((RpcCodec::[O] { parse: self.parse,..default },RpcCodec::[X] { parse: self.parse,..default }));
+    }
+}
+
+/// Bind one serialization recipe. Each call to make_parser owns
+/// fresh framing and batch state. The content type may borrow caller data.
+pub interface CurrentRpcSerialization {
+    fn make_parser(self) -> Parser;
+    fn binary_format(self) -> Option[RpcBinarySerialization];
+    fn json_codec(self) -> Option[JsonCodec];
+    fn includes_framing(self) -> bool;
+    fn supports_control_messages(self) -> bool;
+    fn content_type(self,inout out: StrBuf) -> Result[(),SchemaErr] can(Alloc);
+    fn parse_options(self) -> Option[ParseOptions];
+}
+
+@view
+pub struct RpcSerialization {
+    pub format: Serialization,
+    pub parse: Option[ParseOptions] = None,
+}
+
+impl RpcSerialization {
+    pub fn bind(self) -> RpcSerialization {
+        var bound = self;
+        bound.format.codecs = if let Some(codec) = self.format.codecs.bind() { CodecBinding.Bound(codec) } else { CodecBinding.Default };
+        return bound;
+    }
+
+    pub fn codec_for[linear T](self) -> RpcCodec[T] { return RpcCodec::[T] { parse: self.parse,custom: self.format.codecs.bind(),..default }; }
+}
+
+impl CurrentRpcSerialization for RpcSerialization {
+    fn json_codec(self) -> Option[JsonCodec] { return self.format.codecs.bind(); }
+    fn make_parser(self) -> Parser { return Parser.Json(self.format.parser(),self.format.includes_framing()); }
+    fn binary_format(self) -> Option[RpcBinarySerialization] { return None; }
+    fn includes_framing(self) -> bool { return self.format.includes_framing(); }
+    fn supports_control_messages(self) -> bool { return self.format.supports_control(); }
+    fn content_type(self,inout out: StrBuf) -> Result[(),SchemaErr] can(Alloc) {
+        try out.push_slice(self.format.content_type()) else |e| return Err(SchemaErr.OutOfMemory);
+        return Ok(());
+    }
+    fn parse_options(self) -> Option[ParseOptions] { return self.parse; }
+}
+
+impl CurrentRpcSerialization for RpcBinarySerialization {
+    fn json_codec(self) -> Option[JsonCodec] { return None; }
+    fn make_parser(self) -> Parser { return Parser.Binary(self.make_parser(),self.limit); }
+    fn binary_format(self) -> Option[RpcBinarySerialization] { return Some(self); }
+    fn includes_framing(self) -> bool { return true; }
+    fn supports_control_messages(self) -> bool { return true; }
+    fn content_type(self,inout out: StrBuf) -> Result[(),SchemaErr] can(Alloc) {
+        try out.push_slice(CONTENT_TYPE) else |e| return Err(SchemaErr.OutOfMemory);
+        return Ok(());
+    }
+    fn parse_options(self) -> Option[ParseOptions] { return None; }
+}
+
+pub struct RpcProtocolOptions {
+    pub custom: Option[JsonCodec] = None,
+    pub binary: Option[RpcBinarySerialization] = None,
+    pub supports_ack: bool = true,
+    pub supports_transferables: bool = false,
+    pub supports_span_propagation: bool = true,
+    pub supports_notifications: bool = true,
+    pub parse: Option[ParseOptions] = None,
+}
+impl RpcProtocolOptions {
+    /// Match the capabilities of a socket server using this serialization.
+    pub fn socket_server() -> RpcProtocolOptions can(CurrentRpcSerialization) {
+        return RpcProtocolOptions { supports_ack: CurrentRpcSerialization.supports_control_messages(),
+            custom: CurrentRpcSerialization.json_codec(),parse: CurrentRpcSerialization.parse_options(), binary: CurrentRpcSerialization.binary_format(), ..default };
+    }
+
+    pub fn http_server() -> RpcProtocolOptions can(CurrentRpcSerialization) {
+        return RpcProtocolOptions { supports_ack: false,supports_span_propagation: false,
+            supports_notifications: CurrentRpcSerialization.includes_framing(),
+            custom: CurrentRpcSerialization.json_codec(),parse: CurrentRpcSerialization.parse_options(), binary: CurrentRpcSerialization.binary_format(), ..default };
+    }
+
+    pub fn codec_for[linear T](self) -> RpcCodec[T] { return RpcCodec::[T] { parse: self.parse,binary: self.binary,custom: self.custom }; }
+}
+
+/// A packet has exactly one owner during delivery. An in-process worker
+/// receives byte buffers by move. A transport without transfer support
+/// rejects such a packet before invoking its driver.
+pub linear struct RpcPacket {
+    pub client_id: u64,
+    pub body: StrBuf,
+    pub transfers: LinearVec[StrBuf],
+    pub interruptors: Vec[u64],
+    generation: u64,
+}
+
+impl RpcPacket {
+    pub fn new(client_id: u64, own body: StrBuf) -> RpcPacket {
+        return RpcPacket { client_id,generation: 0u64, body: move body, transfers: LinearVec::[StrBuf].new(), interruptors: Vec::[u64].new() };
+    }
+
+    fn outgoing[linear T](id: u64,own bytes: StrBuf,value: T,enabled: bool) -> Result[RpcPacket,SchemaErr] can(Alloc) {
+        var packet = RpcPacket.new(id,move bytes);
+        errdefer (move packet).dispose();
+        if enabled { try collect_transfers::[T](value,inout packet.transfers); }
+        return Ok(move packet);
+    }
+
+    fn session(self) -> Session { return Session { client: self.client_id,generation: self.generation }; }
+
+    fn reply(session: Session,own bytes: StrBuf) -> RpcPacket {
+        var packet = RpcPacket.new(session.client,move bytes);
+        packet.generation = session.generation;
+        return move packet;
+    }
+
+    /// Detach an envelope from a decode visitor, including whole-array
+    /// children. Out-of-band metadata stays local when writing it back.
+    pub fn from_node(client_id: u64, doc: JsonDoc, node: u32) -> Result[RpcPacket,SchemaErr] can(Alloc) {
+        var bytes = StrBuf.new();
+        errdefer (move bytes).dispose();
+        try doc.serialize(node,inout bytes) else |e| return Err(write_error(e));
+        return Ok(RpcPacket.new(client_id,move bytes));
+    }
+
+    pub fn encode(self,inout parser: JsonParser,inout out: StrBuf) -> Result[bool,RpcCodecError] can(Alloc) {
+        let doc = try JsonDoc.parse(self.body.as_slice()) else |e| {
+            if invalid_json(e) == SchemaErr.OutOfMemory { return Err(RpcCodecError.Allocation); }
+            return Err(RpcCodecError.Invalid);
+        };
+        defer (move doc).dispose();
+        return parser.encode(doc,inout out);
+    }
+
+    pub fn interrupt(client_id: u64, request_id: u64, ids: Slice[u64]) -> Result[RpcPacket,SchemaErr] can(Alloc) {
+        var packet = try RpcPacket.signal(client_id,request_id,false);
+        errdefer (move packet).dispose();
+        try packet.interruptors.extend_from_slice(ids) else |e| return Err(SchemaErr.OutOfMemory);
+        return Ok(move packet);
+    }
+
+    // The compact cause covers the common case. Continue from the
+    // number of known IDs, since anonymous and duplicate entries consume
+    // journal positions without contributing an ID.
+    fn cancelled_by(client_id: u64,request_id: u64,fiber: FiberContext) -> Result[RpcPacket,SchemaErr] can(Alloc) {
+        let ids = fiber.interruptions::[(),()]().interruptors();
+        var packet = try RpcPacket.interrupt(client_id,request_id,ids.as_slice());
+        errdefer (move packet).dispose();
+        var index = ids.len();
+        while let Some(cause) = fiber.interruption_at::[(),()](index) {
+            index += 1usize;
+            let senders = cause.interruptors();
+            for id in senders.as_slice() {
+                var known = false;
+                for prior in packet.interruptors.as_slice() { if prior == id { known = true; break; } }
+                if !known { try packet.interruptors.push(id) else |e| return Err(SchemaErr.OutOfMemory); }
+            }
+        }
+        return Ok(move packet);
+    }
+
+    fn signal(client_id: u64, request_id: u64, ack: bool) -> Result[RpcPacket,SchemaErr] can(Alloc) {
+        var id = StrBuf.new();
+        defer (move id).dispose();
+        id.write_byte('"');
+        id.write_u64(request_id);
+        id.write_byte('"');
+        ensure(!id.failed(),SchemaErr.OutOfMemory);
+        return RpcPacket.control(client_id,id.as_slice(),ack);
+    }
+
+    fn control(client_id: u64, id: Slice[u8], ack: bool) -> Result[RpcPacket,SchemaErr] can(Alloc) {
+        var packet = RpcPacket.new(client_id,StrBuf.new());
+        errdefer (move packet).dispose();
+        packet.body.append(if ack { "{\"_tag\":\"Ack\",\"requestId\":" } else { "{\"_tag\":\"Interrupt\",\"requestId\":" });
+        packet.body.append(id);
+        packet.body.write_byte('}');
+        ensure(!packet.body.failed(),SchemaErr.OutOfMemory);
+        return Ok(move packet);
+    }
+
+    pub fn envelope(self) -> Result[Envelope,SchemaErr] can(Alloc) {
+        let doc = try JsonDoc.parse(self.body.as_slice()) else |e| return Err(invalid_json(e));
+        return Envelope.from_packet(move doc,self.client_id);
+    }
+
+    fn check(self, options: RpcProtocolOptions, stop: Cancellation) -> Result[(),WaitError] can(Ffi) {
+        try stop.check();
+        ensure(options.supports_transferables || self.transfers.len() == 0usize,WaitError.System(EINVAL));
+        return Ok(());
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let RpcPacket { client_id: _,generation: _,body,transfers,interruptors } = move self;
+        (move body).dispose();
+        (move transfers).dispose();
+        (move interruptors).dispose();
+    }
+}
+
+impl Envelope {
+    fn from_packet(own doc: JsonDoc,peer: u64) -> Result[Envelope,SchemaErr] can(Alloc) {
+        var request = try Envelope.decode(move doc);
+        request.peer = Some(peer);
+        return Ok(move request);
+    }
+
+    /// An encoded interrupt never carries the local sender list.
+    pub fn interrupt(self,ids: Slice[u64]) -> Result[RpcPacket,SchemaErr] can(Alloc) {
+        let peer = self.peer ?? return Err(SchemaErr.Invalid);
+        ensure(self.delivery() == Delivery.Call && self.payload != None,SchemaErr.Invalid);
+        var packet = try RpcPacket.control(peer,self.id_json(),false);
+        errdefer (move packet).dispose();
+        try packet.interruptors.extend_from_slice(ids) else |e| return Err(SchemaErr.OutOfMemory);
+        return Ok(move packet);
+    }
+
+    pub fn ack(self) -> Result[RpcPacket,SchemaErr] can(Alloc) {
+        let peer = self.peer ?? return Err(SchemaErr.Invalid);
+        ensure(self.delivery() == Delivery.Call && self.payload != None,SchemaErr.Invalid);
+        return RpcPacket.control(peer,self.id_json(),true);
+    }
+}
+
+/// A ticket is scoped to the sending client as well as the request id.
+/// Even a connection-wide defect must be routed to the right client.
+pub struct RpcRoute[linear O,linear X] {
+    pub client_id: u64,
+    ticket: RpcTicket[O,X],
+}
+
+impl[linear O,linear X] RpcRoute[O,X] {
+    pub fn request_id(self) -> u64 { return self.ticket.request_id(); }
+
+    pub fn read[cap E](self, packet: RpcPacket, stop: Cancellation, visit: inout scoped fn(O) -> bool can(E))
+        -> Result[RpcPart[O],RpcError[X]] can(Alloc,Ffi,E) {
+        ensure(self.client_id == packet.client_id,RpcError::[X].InvalidRoute);
+        let doc = try JsonDoc.parse(packet.body.as_slice()) else |e| return Err(RpcError::[X].Codec(invalid_json(e)));
+        defer (move doc).dispose();
+        let tag = doc.obj_get_str_slice(doc.root(),"_tag");
+        ensure(!slice_eq(tag,"Request"),RpcError::[X].InvalidRoute);
+        return self.ticket.http_part(doc,stop,visit);
+    }
+}
+
+// A driver may supply a schema-specific codec with its own service
+// dependencies. Its result has to survive the borrow of the driver.
+fn protocol_codec[linear D,linear T,linear K](driver: D,options: RpcProtocolOptions) -> K can(Alloc,Block,Ffi) {
+    comptime if is_struct::[D]() && D.has_attr("rpc","codec_factory") {
+        static_assert(D.attr_bool("rpc","codec_factory"),"Enable the RPC codec factory");
+        return driver.codec_for::[T](options);
+    } else { return options.codec_for::[T](); }
+}
+
+pub linear struct RpcClientProtocol[linear C:Send+Sync,linear S:Send+Sync,linear D] {
+    pub options: RpcProtocolOptions,
+    pub inbox: RpcClientInbox[C,RpcPacket,S],
+    driver: D,
+}
+
+impl[linear C:Send+Sync,linear S:Send+Sync,linear D] RpcClientProtocol[C,S,D] {
+    pub fn codec_for[linear T,linear K](self) -> K can(Alloc,Block,Ffi) {
+        return protocol_codec::[D,T,K](self.driver,self.options);
+    }
+
+    pub fn make(options: RpcProtocolOptions, own driver: D) -> Result[RpcClientProtocol[C,S,D],i32]
+        can(Alloc,C.dispose,S.dispose,D.dispose) {
+        errdefer (move driver).dispose();
+        let inbox = try RpcClientInbox::[C,RpcPacket,S].new();
+        return Ok(RpcClientProtocol::[C,S,D] { options, inbox: move inbox, driver: move driver });
+    }
+
+    /// Own the receiver through replay and live delivery. Detachment
+    /// releases the route even if the body fails or replay is interrupted.
+    pub fn listen[cap F](self,id: u64,own receiver: S,until: Option[Instant],stop: Cancellation,
+        use: inout scoped fn() -> Result[(),WaitError] can(F))
+        -> Result[(),WaitError] can(Alloc,Block,Ffi,C.dispose,S.dispose,F) {
+        let owner = try Arc::[S].new(move receiver) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(WaitError.System(ENOMEM));
+        };
+        defer (move owner).dispose();
+        return self.inbox.listen(id,owner,until,stop,use);
+    }
+
+    pub fn write(self, own context: C, own packet: RpcPacket, stop: Cancellation)
+        -> Result[(),WaitError] can(Alloc,Block,Ffi,C.dispose,S.dispose) {
+        let id = packet.client_id;
+        return self.inbox.write(id,move context,move packet,stop);
+    }
+
+    /// Socket requests have no response owner. Deliver to a snapshot of
+    /// active listeners, with an independent packet and context per id.
+    pub fn broadcast_request[cap E](self, request: Envelope, stop: Cancellation,
+        context: inout scoped fn(u64) -> C can(E)) -> Result[(),WaitError] can(Alloc,Block,Ffi,C.dispose,S.dispose,E) {
+        try stop.check();
+        let ids = try self.inbox.client_ids();
+        defer (move ids).dispose();
+        if ids.is_empty() { return Ok(()); }
+        let bytes = try request.record() else |e| return Err(WaitError.System(if e == SchemaErr.OutOfMemory { ENOMEM } else { EINVAL }));
+        defer (move bytes).dispose();
+        for id in ids.as_slice() {
+            try stop.check();
+            let body = try bytes.clone() else |e| return Err(WaitError.System(ENOMEM));
+            try self.write(context(id),RpcPacket.new(id,move body),stop);
+        }
+        return Ok(());
+    }
+
+    pub fn send(self, own packet: RpcPacket, stop: Cancellation) -> Result[(),WaitError] can(Alloc,Ffi,D.send) {
+        try packet.check(self.options,stop) else |e| { (move packet).dispose(); return Err(e); };
+        return self.driver.send(move packet,stop);
+    }
+
+    // Per-call context is local to the transport. Control packets carry
+    // the same context as the request even when the scope is closing.
+    fn send_in[P](self,context: P,own packet: RpcPacket,stop: Cancellation) -> Result[(),WaitError] can(Alloc,Ffi,D.send) {
+        comptime if !is_same_type::[P,()]() && D.has_attr("rpc","request_context") {
+            static_assert(D.attr_bool("rpc","request_context"),"Enable the RPC request context");
+            try packet.check(self.options,stop) else |e| { (move packet).dispose(); return Err(e); };
+            return self.driver.send_context(context,move packet,stop);
+        } else { return self.send(move packet,stop); }
+    }
+
+    pub fn request[linear I,linear O,linear X](self, client_id: u64, method: Rpc[I,O,X], config: Client,
+        value: I, delivery: Delivery, stop: Cancellation) -> Result[RpcRoute[O,X],RpcError[X]] can(Alloc,Ffi,D.send) {
+        return self.request_in::[(),I,O,X]((),client_id,method,config,value,delivery,stop);
+    }
+
+    fn request_in[P,linear I,linear O,linear X](self, context: P, client_id: u64, method: Rpc[I,O,X], config: Client,
+        value: I, delivery: Delivery, stop: Cancellation) -> Result[RpcRoute[O,X],RpcError[X]] can(Alloc,Ffi,D.send) {
+        ensure(delivery != Delivery.Notification || self.options.supports_notifications,RpcError::[X].InvalidRoute);
+        let bytes = try method.request(config,value,delivery);
+        let packet = try RpcPacket.outgoing::[I](client_id,move bytes,value,self.options.supports_transferables)
+            else |e| return Err(RpcError::[X].Codec(e));
+        try self.send_in(context,move packet,stop) else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+        return Ok(RpcRoute::[O,X] { client_id, ticket: method.protocol_ticket(delivery) });
+    }
+
+    /// The caller supplies the route's receive queue. A dropped chunk or
+    /// interrupted wait cancels the outstanding request outside the cancelled
+    /// context. The driver can inspect the local interruptors before encoding.
+    pub fn exchange[linear I,linear O,linear X,cap E,cap F](self, client_id: u64, method: Rpc[I,O,X],
+        config: Client, input: I, fiber: FiberContext, trace: RpcTraceOptions,
+        receive: inout scoped fn(Cancellation) -> Result[RpcPacket,WaitError] can(E),
+        visit: inout scoped fn(O) -> bool can(F)) -> Result[Option[O],RpcError[X]]
+        can(Alloc,Ffi,ActiveSpan,Tracer,Clock,D.send,E,F) {
+        var settings = trace;
+        settings.propagate = trace.propagate && self.options.supports_span_propagation;
+        let tracing = try method.tracing(settings) else |e| return Err(RpcError::[X].Codec(e));
+        return tracing.client::[Option[O],RpcError[X]](config,|cfg| {
+            let route = try self.request::[I,O,X](client_id,method,cfg,input,Delivery.Call,fiber.stop);
+            return self.collect::[O,X](route,fiber,receive,visit);
+        });
+    }
+
+    fn collect[linear O,linear X,cap E,cap F](self, route: RpcRoute[O,X], fiber: FiberContext,
+        receive: inout scoped fn(Cancellation) -> Result[RpcPacket,WaitError] can(E),
+        visit: inout scoped fn(O) -> bool can(F)) -> Result[Option[O],RpcError[X]] can(Alloc,Ffi,D.send,E,F) {
+        let client_id = route.client_id;
+        var pending = true;
+        errdefer {
+            if pending {
+                if let Ok(packet) = RpcPacket.cancelled_by(client_id,route.request_id(),fiber) {
+                    let _ = self.send(move packet,Cancellation.none());
+                }
+            }
+        }
+        loop {
+            let packet = try receive(fiber.stop) else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+            defer (move packet).dispose();
+            let part = try route.read(packet,fiber.stop,visit) else |e| {
+                match e {
+                    RpcError.Failure(_) | RpcError.Defect(_) => { pending = false; }
+                    _ => {}
+                }
+                return Err(move e);
+            };
+            match move part {
+                RpcPart.Success(value) => return Ok(Some(move value)),
+                RpcPart.End => return Ok(None),
+                RpcPart.Chunk => {
+                    if self.options.supports_ack {
+                        let ack = try RpcPacket.signal(client_id,route.request_id(),true) else |e| return Err(RpcError::[X].Codec(e));
+                        try self.send(move ack,fiber.stop) else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc,D.dispose,C.dispose,S.dispose) {
+        let RpcClientProtocol { options: _,inbox,driver } = move self;
+        (move driver).dispose();
+        (move inbox).dispose();
+    }
+}
+
+pub struct ClientEnd { pub client_id: u64 }
+
+/// The peer set is independent of the receive loop. An early request
+/// may sit in the inbox while another peer is already disconnecting.
+pub linear struct RpcServerProtocol[linear C:Send+Sync,linear S:Send+Sync,linear D:Send+Sync,const N:usize] {
+    pub options: RpcProtocolOptions,
+    pub inbox: RpcServerInbox[C,RpcPacket,S,N],
+    pub initial_message: InitialMessage,
+    port: Arc[ServerPort[D]],
+}
+
+// A numeric peer id may reconnect before the disconnect reader runs.
+// Keep old buffered packets, replies and end events on their own session.
+pub struct Session { pub client: u64,pub generation: u64 }
+
+pub linear struct ServerPort[linear D:Send+Sync] {
+    driver: D,
+    clients: Mutex[LinearStrMap[Session]],
+    last: AtomicU64,
+    disconnects: AsyncQueue[Session,(),(),1],
+}
+
+impl[linear C:Send+Sync,linear S:Send+Sync,linear D:Send+Sync,const N:usize] RpcServerProtocol[C,S,D,N] {
+    pub fn codec_for[linear T,linear K](self) -> K can(Alloc,Block,Ffi) {
+        return self.with_driver::[K](|driver| protocol_codec::[D,T,K](driver,self.options));
+    }
+
+    pub fn make(options: RpcProtocolOptions, own driver: D, own initial: InitialMessage)
+        -> Result[RpcServerProtocol[C,S,D,N],i32] can(Alloc,C.dispose,S.dispose,D.dispose) {
+        errdefer (move initial).dispose();
+        let port = try ServerPort::[D].new(move driver);
+        errdefer (move port).dispose();
+        ensure(options.supports_transferables || initial.transfers.len() == 0usize,EINVAL);
+        let inbox = try RpcServerInbox::[C,RpcPacket,S,N].new();
+        return Ok(RpcServerProtocol::[C,S,D,N] { options, port: move port, inbox: move inbox, initial_message: move initial });
+    }
+
+    fn with_driver[linear A,cap F](self,visit: inout scoped fn(D) -> A can(F)) -> A can(F) {
+        return self.port.with::[A](|port| visit(port.driver));
+    }
+
+    fn shared_port(self) -> Option[Arc[ServerPort[D]]] { return self.port.clone(); }
+
+    pub fn connect(self,id: u64) -> Result[bool,WaitError] can(Block,Alloc) {
+        return self.port.with::[Result[bool,WaitError]](|p| p.connect(id));
+    }
+
+    pub fn active(self,id: u64) -> bool can(Block) { return self.port.with::[bool](|p| p.active(id)); }
+
+    pub fn client_ids(self) -> Result[Vec[u64],WaitError] can(Alloc,Block) {
+        return self.port.with::[Result[Vec[u64],WaitError]](|p| p.client_ids());
+    }
+
+    /// Own the receiver through replay and live delivery. Detachment
+    /// releases the route even if the body fails or replay is interrupted.
+    pub fn listen[cap F](self,own receiver: S,until: Option[Instant],stop: Cancellation,
+        use: inout scoped fn() -> Result[(),WaitError] can(F))
+        -> Result[(),WaitError] can(Alloc,Block,Ffi,C.dispose,S.dispose,F) {
+        let owner = try Arc::[S].new(move receiver) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(WaitError.System(ENOMEM));
+        };
+        defer (move owner).dispose();
+        return self.inbox.listen(owner,until,stop,use,|| {});
+    }
+
+    pub fn write(self, own context: C, own packet: RpcPacket, stop: Cancellation)
+        -> Result[(),WaitError] can(Alloc,Block,Ffi,C.dispose,S.dispose) {
+        let session = self.port.with::[Option[Session]](|p| p.lookup(packet.client_id)) ?? {
+            (move context).dispose();
+            (move packet).dispose();
+            return Err(WaitError.Closed);
+        };
+        var incoming = move packet;
+        incoming.generation = session.generation;
+        return self.inbox.write(move context,move incoming,stop);
+    }
+
+    pub fn send(self, own packet: RpcPacket, stop: Cancellation) -> Result[(),WaitError] can(Alloc,Block,Ffi,D.send) {
+        try packet.check(self.options,stop) else |e| { (move packet).dispose(); return Err(e); };
+        return send_packet::[D](self.port,move packet,stop);
+    }
+
+    /// Only the addressed peer receives this encoded request. The server
+    /// does not acquire a client-side ticket or reserve the request id.
+    pub fn request[linear I,linear O,linear X](self, client_id: u64, method: Rpc[I,O,X], config: Client,
+        value: I, delivery: Delivery, stop: Cancellation) -> Result[(),RpcError[X]] can(Alloc,Block,Ffi,D.send) {
+        ensure(delivery != Delivery.Notification || self.options.supports_notifications,RpcError::[X].InvalidRoute);
+        let bytes = try method.request(config,value,delivery);
+        let packet = try RpcPacket.outgoing::[I](client_id,move bytes,value,self.options.supports_transferables)
+            else |e| return Err(RpcError::[X].Codec(e));
+        try self.send(move packet,stop) else |e| return Err(RpcError::[X].Transport(wait_error(e)));
+        return Ok(());
+    }
+
+    pub fn disconnect(self,id: u64) -> Result[bool,WaitError] can(Alloc,Block,Ffi) {
+        return self.port.with::[Result[bool,WaitError]](|p| p.disconnect(id,None));
+    }
+
+    pub fn end(self, event: ClientEnd) -> Result[bool,WaitError] can(Alloc,Block,Ffi,D.end) {
+        return self.port.with::[Result[bool,WaitError]](|p| p.end(event,None));
+    }
+
+    pub fn next_disconnect(self, until: Option[Instant], stop: Cancellation) -> Result[u64,ReadError[(),(),1]]
+        can(Alloc,Block,Ffi) {
+        let session = try self.disconnected(until,stop);
+        return Ok(session.client);
+    }
+
+    fn poll_disconnect(self) -> Option[Session] can(Alloc,Block,Ffi) {
+        return self.port.with::[Option[Session]](|p| {
+            if let Ok(session) = p.disconnects.try_take() { return Some(session); }
+            return None;
+        });
+    }
+
+    fn disconnected(self,until: Option[Instant],stop: Cancellation) -> Result[Session,ReadError[(),(),1]]
+        can(Alloc,Block,Ffi) {
+        return self.port.with::[Result[Session,ReadError[(),(),1]]](|p| p.disconnects.take(until,stop));
+    }
+
+    pub fn dispose(own self) can(Alloc,D.dispose,C.dispose,S.dispose) {
+        let RpcServerProtocol { options: _,inbox,initial_message,port } = move self;
+        (move inbox).dispose();
+        (move port).dispose();
+        (move initial_message).dispose();
+    }
+}
+
+pub fn send_packet[linear D:Send+Sync](port: Arc[ServerPort[D]],own packet: RpcPacket,stop: Cancellation)
+    -> Result[(),WaitError] can(Alloc,Block,Ffi,D.send) {
+    var pending = Some(move packet);
+    defer { if let Some(unused) = move pending { (move unused).dispose(); } }
+    return port.with::[Result[(),WaitError]](|p| {
+        let outgoing = replace::[Option[RpcPacket]](inout pending,None);
+        return p.send(move outgoing ?? return Err(WaitError.Closed),stop);
+    });
+}
+
+// Workers share only the outbound port. Keeping the inbox outside this
+// owner avoids a reference cycle through its installed request receiver.
+impl[linear D:Send+Sync] ServerPort[D] {
+    fn new(own driver: D) -> Result[Arc[ServerPort[D]],i32] can(Alloc,D.dispose) {
+        errdefer (move driver).dispose();
+        let clients = try Mutex::[LinearStrMap[Session]].new(LinearStrMap::[Session].new()) else |e| {
+            let Rejected { code,item } = move e;
+            (move item).dispose();
+            return Err(code);
+        };
+        errdefer (move clients).dispose();
+        let disconnects = try AsyncQueue::[Session,(),(),1].new(usize.MAX,Overflow.Backpressure);
+        let port = ServerPort::[D] { last: AtomicU64.new(0u64),driver: move driver,clients: move clients,disconnects: move disconnects };
+        let shared = try Arc::[ServerPort[D]].new(move port) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(ENOMEM);
+        };
+        return Ok(move shared);
+    }
+
+    pub fn connect(self,id: u64) -> Result[bool,WaitError] can(Block,Alloc) {
+        let key = route_key(id);
+        return self.clients.with::[Result[bool,WaitError]](|inout active| {
+            if active.contains(key[..]) { return Ok(false); }
+            let generation = checked_add(self.last.load(Ordering.Relaxed),1u64) ?? return Err(WaitError.System(EOVERFLOW));
+            let _ = try active.insert(key[..],Session { client: id,generation }) else |e| return Err(WaitError.System(ENOMEM));
+            self.last.store(generation,Ordering.Relaxed);
+            return Ok(true);
+        });
+    }
+
+    pub fn active(self,id: u64) -> bool can(Block) { return self.lookup(id) != None; }
+
+    pub fn lookup(self,id: u64) -> Option[Session] can(Block) {
+        let key = route_key(id);
+        return self.clients.with::[Option[Session]](|inout active| active.with::[Session](key[..],|value| value));
+    }
+
+    pub fn client_ids(self) -> Result[Vec[u64],WaitError] can(Alloc,Block) {
+        return self.clients.with::[Result[Vec[u64],WaitError]](|inout active| {
+            var ids = try Vec::[u64].with_capacity(active.len()) else |e| return Err(WaitError.System(ENOMEM));
+            active.for_each(|key,value| { let _ = ids.push(value.client); });
+            return Ok(move ids);
+        });
+    }
+
+    pub fn send(self, own packet: RpcPacket, stop: Cancellation) -> Result[(),WaitError] can(Alloc,Block,Ffi,D.send) {
+        let session = self.lookup(packet.client_id) ?? { (move packet).dispose(); return Err(WaitError.Closed); };
+        if packet.generation != 0u64 && packet.generation != session.generation {
+            (move packet).dispose();
+            return Err(WaitError.Closed);
+        }
+        return self.driver.send(move packet,stop);
+    }
+
+    /// Enqueue the disconnect before removing the peer so an allocation
+    /// failure leaves the operation retryable. No driver runs under the lock.
+    pub fn disconnect(self,id: u64,generation: Option[u64]) -> Result[bool,WaitError] can(Alloc,Block,Ffi) {
+        let key = route_key(id);
+        return self.clients.with::[Result[bool,WaitError]](|inout active| {
+            let session = active.with::[Session](key[..],|value| value) ?? return Ok(false);
+            if let Some(expected) = generation { if session.generation != expected { return Ok(false); } }
+            try self.disconnects.try_offer(session) else |e| return Err(e.reason);
+            let _ = active.remove(key[..]);
+            return Ok(true);
+        });
+    }
+
+    pub fn end(self, event: ClientEnd,generation: Option[u64]) -> Result[bool,WaitError] can(Alloc,Block,Ffi,D.end) {
+        if !(try self.disconnect(event.client_id,generation)) { return Ok(false); }
+        try self.driver.end(event);
+        return Ok(true);
+    }
+
+    pub fn dispose(own self) can(Alloc,D.dispose) {
+        let ServerPort { last: _,driver,clients,disconnects } = move self;
+        (move driver).dispose();
+        (move clients).dispose();
+        (move disconnects).dispose();
+    }
+}
+
+// The client owns the runner protocol. Only the return inbox is shared,
+// so closing the link cannot leave a cycle through the server workers.
+pub linear struct RpcWorkerReplies {
+    inbox: RpcClientInbox[(),RpcPacket,RpcClientReceiver],
+}
+
+impl RpcWorkerReplies {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcWorkerReplies { inbox } = move self;
+        (move inbox).dispose();
+    }
+
+    pub fn end(self,event: ClientEnd) -> Result[(),WaitError] { return Ok(()); }
+
+    pub fn send(self,own packet: RpcPacket,stop: Cancellation) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        defer (move packet).dispose();
+        let doc = try JsonDoc.parse(packet.body.as_slice()) else |e| return Err(WaitError.System(EINVAL));
+        defer (move doc).dispose();
+        let tag = doc.obj_get_str_slice(doc.root(),"_tag");
+        if slice_eq(tag,"Request") || slice_eq(tag,"Defect") {
+            let ids = try self.inbox.client_ids();
+            defer (move ids).dispose();
+            for id in ids.as_slice() {
+                let target = self.inbox.receiver(id) ?? continue;
+                defer (move target).dispose();
+                var copy = try RpcPacket.from_node(id,doc,doc.root()) else |e| return Err(WaitError.System(ENOMEM));
+                defer (move copy).dispose();
+                for i in 0usize..packet.transfers.len() {
+                    let bytes = try packet.transfers.at[i].clone() else |e| return Err(WaitError.System(ENOMEM));
+                    try copy.transfers.push_or_dispose(move bytes) else |e| return Err(WaitError.System(ENOMEM));
+                }
+                try target.with::[Result[(),WaitError]](|r| r.receive((),copy,stop));
+            }
+            return Ok(());
+        }
+        // A worker can finish after the caller has left. Never put its
+        // reply into the early-message queue of a later attachment.
+        let target = self.inbox.receiver(packet.client_id) ?? return Ok(());
+        defer (move target).dispose();
+        return target.with::[Result[(),WaitError]](|r| r.receive((),packet,stop));
+    }
+}
+
+pub linear struct RpcWorkerLink[linear S:Send+Sync,const N:usize,R] {
+    pub server: RpcServerProtocol[(),RpcServerReceiver[S,N,R,RpcWorkerReplies],RpcWorkerReplies,N],
+}
+
+impl[linear S:Send+Sync,const N:usize,R] RpcWorkerLink[S,N,R] {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RpcWorkerLink { server } = move self;
+        (move server).dispose();
+    }
+
+    pub fn send(self,own packet: RpcPacket,stop: Cancellation) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        var outgoing = move packet;
+        errdefer (move outgoing).dispose();
+        var doc = try JsonDoc.parse(outgoing.body.as_slice()) else |e| return Err(WaitError.System(EINVAL));
+        defer (move doc).dispose();
+        let root = doc.root();
+        // Hold the worker permit until the handler's real exit.
+        if slice_eq(doc.obj_get_str_slice(root,"_tag"),"Request") && doc.obj_get_bool(root,"discard") == Some(true) {
+            let _ = doc.obj_remove(root,"discard");
+            outgoing.body.clear();
+            try doc.serialize(root,inout outgoing.body) else |e| return Err(WaitError.System(ENOMEM));
+        }
+        return self.server.write((),move outgoing,stop);
+    }
+
+    pub fn make(own initial: InitialMessage)
+        -> Result[RpcClientProtocol[(),RpcClientReceiver,RpcWorkerLink[S,N,R]],i32] can(Alloc,Block,Ffi) {
+        errdefer (move initial).dispose();
+        let inbox = try RpcClientInbox::[(),RpcPacket,RpcClientReceiver].new();
+        errdefer (move inbox).dispose();
+        let replies = RpcWorkerReplies { inbox: inbox.share() ?? return Err(EOVERFLOW) };
+        let options = RpcProtocolOptions { supports_transferables: true,..default };
+        let server = try RpcServerProtocol::[(),RpcServerReceiver[S,N,R,RpcWorkerReplies],RpcWorkerReplies,N].make(
+            options,move replies,move initial);
+        let driver = RpcWorkerLink::[S,N,R] { server: move server };
+        return Ok(RpcClientProtocol::[(),RpcClientReceiver,RpcWorkerLink[S,N,R]] {
+            options,driver: move driver,inbox: move inbox });
+    }
+
+    pub fn layer[cap F](protocol: RpcClientProtocol[(),RpcClientReceiver,RpcWorkerLink[S,N,R]],own services: S,
+        routes: R,options: RpcServerOptions,stop: Cancellation,
+        use: inout scoped fn(RpcServerProtocol[(),RpcServerReceiver[S,N,R,RpcWorkerReplies],RpcWorkerReplies,N])
+            -> Result[(),WaitError] can(F)) -> Result[(),WaitError] can(Alloc,Block,Ffi,Panic,F) {
+        return RpcServerReceiver::[S,N,R,RpcWorkerReplies].layer(move services,routes,options,protocol.driver.server,stop,|| use(protocol.driver.server));
+    }
+
+    pub fn client[cap F](protocol: RpcClientProtocol[(),RpcClientReceiver,RpcWorkerLink[S,N,R]],id: u64,
+        on_request: Option[fn(RpcPacket,Cancellation) can(Alloc,Block,Ffi)],stop: Cancellation,
+        use: inout scoped fn() -> Result[(),WaitError] can(F)) -> Result[(),WaitError] can(Alloc,Block,Ffi,F) {
+        ensure(protocol.driver.server.inbox.active(),WaitError.Closed);
+        ensure(try protocol.driver.server.connect(id),WaitError.WouldBlock);
+        defer { let _ = protocol.driver.server.disconnect(id); }
+        return RpcClientReceiver.layer::[RpcWorkerLink[S,N,R]](protocol,id,on_request,stop,use);
+    }
+}
