@@ -1,0 +1,455 @@
+import std.core.context.{Services};
+// A lookup carries the first borrower's snapshot through the RcMap worker
+// queue. Only the logical key participates in hashing and equality.
+import std.core.layer.{BuildError,LayerError};
+import std.core.time.{Instant};
+import std.core.ring.{RingBuf};
+import std.linux.cache.{RcMap,Retention};
+import std.linux.cache_policy.{CacheError};
+import std.linux.reactor.{Cancellation,WaitError};
+
+// The synchronous worker callback is borrowed only until RcMap.scoped
+// joins all workers. The pointer retains the original callback type.
+@trusted_sync
+struct Worker[K,I,linear A,E] {
+    run: *sync scoped fn(K,I,Cancellation) -> Result[A,CacheError[BuildError[E]]] can(Alloc,Block,Ffi),
+}
+
+pub struct Lookup[K,I] {
+    pub key: K, pub input: I,
+    hash_key: fn(K) -> u64, equal: fn(K,K) -> bool, lifetime: fn(K) -> Option[u64],
+}
+
+impl[K,I] Lookup[K,I] {
+    pub fn new[linear S](key: K,services: S,hash_key: fn(K) -> u64,equal: fn(K,K) -> bool,
+        lifetime: fn(K) -> Option[u64]) -> Lookup[K,I] {
+        return Lookup::[K,I] { key,input: services.snapshot(),hash_key,equal,lifetime };
+    }
+
+    pub fn hash(request: Lookup[K,I]) -> u64 {
+        let hash = request.hash_key;
+        return hash(request.key);
+    }
+
+    pub fn same(a: Lookup[K,I],b: Lookup[K,I]) -> bool {
+        let eq = a.equal;
+        return eq(a.key,b.key);
+    }
+
+    pub fn idle(request: Lookup[K,I]) -> Option[u64] {
+        let idle = request.lifetime;
+        return idle(request.key);
+    }
+}
+
+impl[K: Send + Sync,I: Send + Sync] Lookup[K,I] {
+    /// Capture the input at creation, then overlay the initiating borrower's
+    /// services once per generation. Joins never replace the worker input.
+    pub fn scoped[linear A: Send + Sync,E: Send + Sync,const N: usize,cap C](self,workers: usize,
+        lookup: sync scoped fn(K,I,Cancellation) -> Result[A,CacheError[BuildError[E]]] can(Alloc,Block,Ffi),
+        body: inout scoped fn(RcMap[Lookup[K,I],A,BuildError[E],N]) -> Result[(),CacheError[BuildError[E]]] can(C))
+        -> Result[(),CacheError[BuildError[E]]] can(Alloc,Block,Ffi,Panic,C,A.dispose) {
+        let worker = Worker::[K,I,A,E] { run: trust(RawPtr) { raw_ptr(lookup) } };
+        var result: Result[(),CacheError[BuildError[E]]] = Ok(());
+        let joined = RcMap::[Lookup[K,I],A,BuildError[E],N].scoped(Retention.Map,workers,self,
+            |k| Lookup::[K,I].hash(k),|a,b| Lookup::[K,I].same(a,b),|k| Lookup::[K,I].idle(k),|request,stop| {
+                let input = try self.input.merge([request.input]) else |e|
+                    return Err(lookup_error::[E](BuildError::[E].Invalid(LayerError.Full)));
+                return trust(RawPtr) { (*worker.run)(request.key,input,stop) };
+            },|map| {
+                result = body(map);
+                return Ok(());
+            });
+        try result;
+        try joined else |code| return Err(CacheError::[BuildError[E]].Wait(WaitError.System(code)));
+        return Ok(());
+    }
+
+    /// A retained domain failure is a live entry. Report it to every
+    /// borrower while keeping the entry scope alive until retirement.
+    pub fn get[linear A,V: Send + Sync,linear R: Send + Sync,E: Send + Sync,const F: usize,const N: usize,cap C](self,
+        map: RcMap[Lookup[K,I],Acquired[Result[V,BuildError[E]],R,E,F],BuildError[E],N],
+        deadline: Option[Instant],stop: Cancellation,visit: inout scoped fn(V) -> A can(C))
+        -> Result[A,CacheError[BuildError[E]]] can(Alloc,Block,Ffi,C) {
+        let result = try map.get::[Result[A,BuildError[E]]](self,deadline,stop,|entry| {
+            let value = try entry.value;
+            return Ok(visit(value));
+        });
+        let value = try move result else |e| return Err(lookup_error::[E](e));
+        return Ok(move value);
+    }
+
+}
+
+import std.alloc.arc.{Arc};
+import std.alloc.mem.{alloc_typed,free_typed};
+import std.core.cause.{Cause,Reason,Exit};
+import std.core.sync.{SpinMutex};
+import std.linux.rc_state.{EntryLifetime,MapScope,EntryState};
+
+import std.core.log.{Level};
+import std.linux.effect_runtime.{RunOptions};
+import std.linux.log.{LogRecord,LogScope,LogMessage,LogError};
+
+// Capture only copyable logging configuration. A release can run after
+// the initiating visitor returns, including on the map's timer thread.
+struct ReleaseLog[E,const F: usize] {
+    level: Level, minimum: Level,
+    sink: fn(LogRecord,Cause[E,E,F+1]) -> Result[(),LogError] can(Alloc,Block,Ffi),
+}
+impl[E,const F: usize] ReleaseLog[E,F] {
+    fn emit(self,cause: Cause[E,E,F+1]) -> Result[(),LogError] can(Alloc,Block,Ffi) {
+        if cause.len() == 0 || !self.level.passes(self.minimum) { return Ok(()); }
+        let scope = LogScope::[1].new(0,self.minimum);
+        let write = self.sink;
+        let message = LogMessage.Text("Unhandled error in resource finalizer");
+        // The sink receives the typed cause separately. Error payloads may
+        // be opaque and need not implement a text formatter.
+        let logged = try scope.log::[Result[(),LogError]](self.level,[message],None,|record| write(record,cause));
+        return logged ?? Ok(());
+    }
+}
+
+struct Report[E,const F: usize] {
+    closing: bool, cause: Cause[CacheError[BuildError[E]],CacheError[BuildError[E]],F+1],
+}
+
+/// A cache may retire an owner on a worker or its timer. The enclosing
+/// scope joins both before reading this report. Keep one extra position
+/// to make exhaustion visible even after repeated invalidations.
+pub linear struct ReleaseErrors[E: Send + Sync,const F: usize] {
+    logger: Option[ReleaseLog[E,F]],
+    errors: Arc[SpinMutex[Report[E,F]]],
+}
+
+impl[E: Send + Sync,const F: usize] ReleaseErrors[E,F] {
+    pub fn new() -> Result[ReleaseErrors[E,F],BuildError[E]] can(Alloc) {
+        let cell = SpinMutex::[Report[E,F]].new(Report::[E,F] { closing: false,
+            cause: Cause::[CacheError[BuildError[E]],CacheError[BuildError[E]],F+1].empty() });
+        let errors = try Arc::[SpinMutex[Report[E,F]]].new(cell)
+            else |e| return Err(BuildError::[E].Invalid(LayerError.Exhausted));
+        return Ok(ReleaseErrors::[E,F] { errors: move errors,logger: None });
+    }
+
+    /// Configure future acquisitions. Detached cleanup reports one cause
+    /// per generation. Synchronous owner defects stay in the close report.
+    pub fn on_unhandled(inout self,options: RunOptions,
+        sink: fn(LogRecord,Cause[E,E,F+1]) -> Result[(),LogError] can(Alloc,Block,Ffi)) {
+        self.logger = Some(ReleaseLog::[E,F] { level: options.unhandled_log_level,minimum: options.minimum_log_level,sink });
+    }
+
+    fn share(self) -> Result[ReleaseErrors[E,F],BuildError[E]] {
+        let errors = self.errors.clone() ?? return Err(BuildError::[E].Invalid(LayerError.Exhausted));
+        return Ok(ReleaseErrors::[E,F] { errors: move errors,logger: self.logger });
+    }
+
+    fn record(self,result: Result[(),E]) {
+        if let Err(defect) = result { self.defect(BuildError::[E].Failed(defect)); }
+    }
+
+    pub fn defect(self,defect: BuildError[E]) {
+        self.errors.with::[()](|cell| cell.with::[()](|inout errors| {
+            let error = if errors.cause.len() < F { defect }
+                else { BuildError::[E].Invalid(LayerError.Full) };
+            let reason = Reason::[CacheError[BuildError[E]],CacheError[BuildError[E]]].Die(lookup_error::[E](error));
+            let _ = errors.cause.append::[1](Cause::[CacheError[BuildError[E]],CacheError[BuildError[E]],1].one(reason));
+        }));
+    }
+
+    pub fn snapshot(self) -> Cause[CacheError[BuildError[E]],CacheError[BuildError[E]],F+1] {
+        return self.errors.with::[Cause[CacheError[BuildError[E]],CacheError[BuildError[E]],F+1]](|cell|
+            cell.with::[Cause[CacheError[BuildError[E]],CacheError[BuildError[E]],F+1]](|inout errors| errors.cause));
+    }
+
+    /// Close admission and poll this owner's cumulative cleanup exit.
+    /// Use a dedicated report per map. A visitor, worker, or parked table
+    /// can still own an acquisition. Poll again after those pins return.
+    pub fn close_map[K: Send + Sync,V: Send + Sync,linear R: Send + Sync,X: Send + Sync,const N: usize](self,
+        map: RcMap[K,Acquired[V,R,E,F],X,N])
+        -> Option[Exit[(),CacheError[BuildError[E]],CacheError[BuildError[E]],F+1]] can(Alloc,Block,Ffi) {
+        self.errors.with::[()](|cell| cell.with::[()](|inout errors| { errors.closing = true; }));
+        let _ = map.close();
+        if !map.loaders_idle() || self.errors.strong_count() != 1usize { return None; }
+        let cause = self.snapshot();
+        if cause.len() != 0 { return Some(Exit::[(),CacheError[BuildError[E]],CacheError[BuildError[E]],F+1].Failure(cause)); }
+        return Some(Exit::[(),CacheError[BuildError[E]],CacheError[BuildError[E]],F+1].Success(()));
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let ReleaseErrors { errors,logger: _ } = move self;
+        (move errors).dispose();
+    }
+}
+
+pub fn release_cause[E](status: Result[(),BuildError[E]]) -> Cause[BuildError[E],BuildError[E],1] {
+    if let Err(error) = status {
+        return Cause::[BuildError[E],BuildError[E],1].one(match error {
+            BuildError.Interrupted => Reason::[BuildError[E],BuildError[E]].Interrupt(None),
+            BuildError.Invalid(_) => Reason::[BuildError[E],BuildError[E]].Die(error),
+            BuildError.Failed(_) => Reason::[BuildError[E],BuildError[E]].Fail(error),
+        });
+    }
+    return Cause::[BuildError[E],BuildError[E],1].empty();
+}
+
+enum Finalizer[linear R,E] {
+    Primary(R,fn(own R,Result[(),BuildError[E]]) -> Result[(),E] can(Alloc,Block,Ffi)),
+    Exit(R,fn(own R,Slice[Reason[BuildError[E],BuildError[E]]]) -> Result[(),E] can(Alloc,Block,Ffi)),
+}
+
+impl[linear R,E] Finalizer[R,E] {
+    fn run(own self,status: Result[(),BuildError[E]],reasons: Slice[Reason[BuildError[E],BuildError[E]]])
+        -> Result[(),E] can(Alloc,Block,Ffi) {
+        return match move self {
+            Finalizer.Primary(resource,release) => release(move resource,status),
+            Finalizer.Exit(resource,release) => release(move resource,reasons),
+        };
+    }
+}
+
+// A cache generation may own a memo observation whose graph bounds
+// are independent of its own. Only attach constructs this pair. It moves
+// a Send + Sync owner to typed storage and installs its matching drop.
+@trusted_send
+@trusted_sync
+linear struct Observation[E: Send + Sync,const F: usize] {
+    data: *mut u8,
+    release: fn(*mut u8,Result[(),BuildError[E]],ReleaseErrors[E,F]) can(Alloc,Block,Ffi),
+}
+
+fn detach[linear A: Send + Sync,E: Send + Sync,const F: usize](data: *mut u8,status: Result[(),BuildError[E]],
+    errors: ReleaseErrors[E,F]) can(Alloc,Block,Ffi) {
+    let ptr = data as *mut A;
+    let owner = trust(RawPtr) { move *ptr };
+    free_typed::[A](ptr);
+    (move owner).retire(status,errors);
+}
+
+/// Register each linear owner before the next fallible step. The callback
+/// belongs to the owner, so unrelated acquisitions may use different cleanup.
+pub linear struct Acquisition[linear R,E: Send + Sync,const F: usize] {
+    lifetime: EntryLifetime, background: AtomicBool,
+    stack: RingBuf[Finalizer[R,E],F], observation: Option[Observation[E,F]], errors: ReleaseErrors[E,F],
+}
+
+impl[linear R,E: Send + Sync,const F: usize] Acquisition[R,E,F] {
+    fn open(errors: ReleaseErrors[E,F]) -> Result[Acquisition[R,E,F],BuildError[E]] {
+        let shared = try errors.share();
+        return Ok(Acquisition::[R,E,F] { lifetime: EntryLifetime.new(),background: AtomicBool.new(false),
+            stack: RingBuf::[Finalizer[R,E],F].new(),observation: None,errors: move shared });
+    }
+
+    /// Observing the scope does not retain the resource.
+    pub fn scope(self) -> Option[MapScope] can(Alloc,Block,Ffi) { return self.lifetime.scope(); }
+
+    pub fn add(inout self,own resource: R,release: fn(own R,Result[(),BuildError[E]]) -> Result[(),E] can(Alloc,Block,Ffi))
+        -> Result[(),BuildError[E]] can(Alloc,Block,Ffi) {
+        return self.register(Finalizer::[R,E].Primary(move resource,release));
+    }
+
+    /// The empty slice denotes success. Failure lends the ordered reasons
+    /// before cleanup, including interrupts and concurrent provider errors.
+    pub fn add_exit(inout self,own resource: R,
+        release: fn(own R,Slice[Reason[BuildError[E],BuildError[E]]]) -> Result[(),E] can(Alloc,Block,Ffi))
+        -> Result[(),BuildError[E]] can(Alloc,Block,Ffi) {
+        return self.register(Finalizer::[R,E].Exit(move resource,release));
+    }
+
+    fn register(inout self,own action: Finalizer[R,E]) -> Result[(),BuildError[E]] can(Alloc,Block,Ffi) {
+        try self.stack.push(move action) else |item| {
+            let full = BuildError::[E].Invalid(LayerError.Full);
+            let failure = release_cause::[E](Err(full));
+            self.errors.record((move item).run(Err(full),failure.reasons()));
+            return Err(full);
+        };
+        return Ok(());
+    }
+
+    pub fn attach[linear A: Send + Sync](inout self,own owner: A)
+        -> Result[(),BuildError[E]] can(Alloc,Block,Ffi) {
+        let failure = BuildError::[E].Invalid(LayerError.Exhausted);
+        if let Some(_) = self.observation {
+            (move owner).retire(Err(failure),self.errors);
+            return Err(failure);
+        }
+        let ptr = alloc_typed::[A](1usize);
+        if ptr_is_null(ptr as *mut u8) {
+            (move owner).retire(Err(failure),self.errors);
+            return Err(failure);
+        }
+        trust(RawPtr) { *ptr = move owner; }
+        let item = Observation::[E,F] { data: ptr as *mut u8,release: detach::[A,E,F] };
+        if let Some(old) = replace(inout self.observation,Some(move item)) {
+            let Observation { data,release } = move old;
+            release(data,Err(failure),self.errors);
+            return Err(failure);
+        }
+        return Ok(());
+    }
+
+    fn close(own self,exit: Result[(),BuildError[E]]) can(Alloc,Block,Ffi) {
+        let cause = release_cause::[E](exit);
+        (move self).close_exit(cause.reasons());
+    }
+
+    fn close_exit(own self,reasons: Slice[Reason[BuildError[E],BuildError[E]]]) can(Alloc,Block,Ffi) {
+        let _ = (move self).finish(reasons,None);
+    }
+
+    // Only the interrupted lookup needs its own cleanup reasons in the
+    // deferred. Never derive them by subtracting shared report snapshots.
+    fn finish(own self,reasons: Slice[Reason[BuildError[E],BuildError[E]]],interrupted: Option[Cancellation])
+        -> Cause[E,E,F+1] can(Alloc,Block,Ffi) {
+        var exit: Result[(),BuildError[E]] = Ok(());
+        for reason in reasons {
+            if let Reason.Die(d) = reason { exit = Err(d); break; }
+            if let Reason.Fail(e) = reason {
+                if let Ok(_) = exit { exit = Err(e); }
+            }
+        }
+        if reasons.len() > 0usize { if let Ok(_) = exit { exit = Err(BuildError::[E].Interrupted); } }
+        let Acquisition { lifetime,stack,errors,observation,background } = move self;
+        (move lifetime).dispose();
+        defer (move errors).dispose();
+        var cause = Cause::[E,E,F+1].empty();
+        (move stack).into_reverse(|own item| {
+            if let Err(e) = (move item).run(exit,reasons) {
+                let _ = cause.append::[1](Cause::[E,E,1].one(Reason::[E,E].Die(e)));
+            }
+        });
+        let detached = match interrupted {
+            Some(stop) => stop.check() == Err(WaitError.Cancelled) &&
+                !errors.errors.with::[bool](|cell| cell.with::[bool](|inout report| report.closing)),
+            None => background.load(Ordering.Acquire),
+        };
+        // Keep the owner report as a backstop if a borrower cancels
+        // during publication or the configured logger fails.
+        let logged = if let Some(log) = errors.logger { detached && log.emit(cause) == Ok(()) } else { false };
+        if !logged {
+            for reason in cause.reasons() { if let Reason.Die(e) = reason { errors.record(Err(e)); } }
+        }
+        if let Some(item) = move observation {
+            let Observation { data,release } = move item;
+            release(data,exit,errors);
+        }
+        return cause;
+    }
+}
+
+/// RcMap retains this owner through the last callback and any idle period.
+/// Failed builds never publish a value, even when the map caches the error.
+pub linear struct Acquired[V,linear R,E: Send + Sync,const F: usize] {
+    pub value: V, owners: Acquisition[R,E,F],
+}
+
+impl[V,linear R,E: Send + Sync,const F: usize] Acquired[V,R,E,F] {
+    pub fn make[cap C](stop: Cancellation,errors: ReleaseErrors[E,F],
+        build: inout scoped fn(inout Acquisition[R,E,F]) -> Result[V,BuildError[E]] can(C))
+        -> Result[Acquired[V,R,E,F],BuildError[E]] can(Alloc,Block,Ffi,C) {
+        try stop.check() else |e| return Err(BuildError::[E].Interrupted);
+        var owners = try Acquisition::[R,E,F].open(errors);
+        let value = try build(inout owners) else |e| {
+            (move owners).close(Err(e));
+            return Err(e);
+        };
+        try stop.check() else |e| {
+            (move owners).close(Err(BuildError::[E].Interrupted));
+            return Err(BuildError::[E].Interrupted);
+        };
+        return Ok(Acquired::[V,R,E,F] { value,owners: move owners });
+    }
+
+    pub fn scope(self) -> Option[MapScope] can(Alloc,Block,Ffi) { return self.owners.scope(); }
+
+    /// The timer has removed this generation. Pins may still delay cleanup.
+    pub fn expired(self) { self.owners.background.store(true,Ordering.Release); }
+
+    /// Signal the scope immediately. Registered owners still protect
+    /// any values borrowed by a visitor until the generation retires.
+    pub fn request_close(self,status: Result[(),Reason[WaitError,WaitError]]) can(Alloc,Block,Ffi) {
+        self.owners.lifetime.close(status);
+    }
+
+    pub fn close(own self,exit: Result[(),BuildError[E]]) can(Alloc,Block,Ffi) {
+        let Acquired { value: _,owners } = move self;
+        (move owners).close(exit);
+    }
+
+    pub fn close_exit(own self,reasons: Slice[Reason[BuildError[E],BuildError[E]]]) can(Alloc,Block,Ffi) {
+        let Acquired { value: _,owners } = move self;
+        (move owners).close_exit(reasons);
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) { (move self).close(Ok(())); }
+}
+
+pub fn lookup_error[E](error: BuildError[E]) -> CacheError[BuildError[E]] {
+    if let BuildError.Interrupted = error { return CacheError::[BuildError[E]].Wait(WaitError.Cancelled); }
+    return CacheError::[BuildError[E]].Failed(error);
+}
+
+pub fn build_failure[E](e: CacheError[BuildError[E]]) -> BuildError[E] {
+    return match e {
+        CacheError.Failed(error) => error,
+        CacheError.Wait(WaitError.Cancelled) => BuildError::[E].Interrupted,
+        CacheError.Wait(_) => BuildError::[E].Invalid(LayerError.Exhausted),
+    };
+}
+
+/// Inspect a live map without copying its cache or extending its scope.
+pub fn type_id[K: Send + Sync,linear A: Send + Sync,E: Send + Sync,const N: usize](map: RcMap[K,A,E,N]) -> Slice[u8] {
+    return "~effect/RcMap";
+}
+
+/// RcMap stores the lookup result together with its registrations.
+/// Even a failed lookup closes with unit success on eviction. An
+/// interrupted lookup is abandoned and never becomes a cache hit.
+pub fn retain[V,linear R,E: Send + Sync,const F: usize,cap C](stop: Cancellation,errors: ReleaseErrors[E,F],
+    build: inout scoped fn(inout Acquisition[R,E,F]) -> Result[V,BuildError[E]] can(C))
+    -> Result[Acquired[Result[V,BuildError[E]],R,E,F],CacheError[BuildError[E]]] can(Alloc,Block,Ffi,C) {
+    return match retain_exit::[V,R,E,F](stop,errors,build) {
+        Ok(value) => Ok(move value),
+        Err(CacheError.Wait(e)) => Err(CacheError::[BuildError[E]].Wait(e)),
+        Err(CacheError.Failed(cause)) => Err(lookup_error::[E](cause.find_error() ?? BuildError::[E].Interrupted)),
+    };
+}
+
+/// Preserve interruption and this generation's release defects in one
+/// deferred result. A detached cancellation reports through the logger.
+pub fn retain_exit[V,linear R,E: Send + Sync,const F: usize,cap C](stop: Cancellation,errors: ReleaseErrors[E,F],
+    build: inout scoped fn(inout Acquisition[R,E,F]) -> Result[V,BuildError[E]] can(C))
+    -> Result[Acquired[Result[V,BuildError[E]],R,E,F],CacheError[Cause[BuildError[E],E,F+1]]] can(Alloc,Block,Ffi,C) {
+    try stop.check() else |e| return Err(CacheError::[Cause[BuildError[E],E,F+1]].Wait(e));
+    var owners = try Acquisition::[R,E,F].open(errors) else |e| return Err(
+        CacheError::[Cause[BuildError[E],E,F+1]].Failed(Cause::[BuildError[E],E,F+1].one(Reason::[BuildError[E],E].Fail(e))));
+    let result = build(inout owners);
+    if let Err(BuildError.Interrupted) = result {
+        let defects = (move owners).finish([],Some(stop));
+        var cause = Cause::[BuildError[E],E,F+1].one(Reason::[BuildError[E],E].Interrupt(None));
+        for reason in defects.reasons() {
+            if let Reason.Die(e) = reason {
+                let _ = cause.append::[1](Cause::[BuildError[E],E,1].one(Reason::[BuildError[E],E].Die(e)));
+            }
+        }
+        return Err(CacheError::[Cause[BuildError[E],E,F+1]].Failed(cause));
+    }
+    try stop.check() else |e| {
+        (move owners).close(Ok(()));
+        return Err(CacheError::[Cause[BuildError[E],E,F+1]].Wait(e));
+    };
+    return Ok(Acquired::[Result[V,BuildError[E]],R,E,F] { value: result,owners: move owners });
+}
+
+/// Enumerate the live table without acquiring entries or refreshing idle
+/// deadlines. A key retired between enumeration and inspection is skipped.
+/// Each row is sampled separately and the visitor may reenter the map.
+pub fn inspect[K: Send + Sync,linear A: Send + Sync,E: Send + Sync,const N: usize,cap C](
+    map: RcMap[K,A,E,N],visit: inout scoped fn(K,EntryState,Option[u64]) can(C))
+    -> Result[(),WaitError] can(Alloc,Block,Ffi,A.dispose,C) {
+    let keys = try map.keys();
+    defer (move keys).dispose();
+    for key in keys.as_slice() {
+        if let Some(entry) = map.entry(key) { visit(key,entry,entry.idle_ns); }
+    }
+    return Ok(());
+}

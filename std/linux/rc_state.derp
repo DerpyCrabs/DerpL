@@ -1,0 +1,465 @@
+import std.alloc.arc.{Arc};
+import std.alloc.mem.{alloc_typed,free_typed};
+import std.alloc.vec.{LinearVec};
+import std.core.cause.{Exit,Reason};
+import std.core.sync.{LinearSpinMutex,SpinMutex};
+import std.core.effect.{ClockWait};
+import std.core.time.{Duration};
+import std.linux.time.{sleep};
+import std.core.storage.{replace,Unstored};
+import std.core.identity.{OwnerKey};
+import std.linux.posix.{ENOMEM,EOVERFLOW};
+import std.core.time.{Instant};
+import std.linux.fd.{Event};
+import std.linux.mutex.{RawMutex,Condvar};
+import std.linux.cache_requests.{RequestIndex};
+import std.linux.cache_policy.{now,allocated};
+import std.linux.reactor.{Selector,Interest,Cancellation,CancelToken,WaitError};
+
+pub enum State { Open, Closed }
+
+/// Mutations are applied to a borrowed generation. Deadlines are absolute
+/// monotonic nanoseconds. Cancelling a timer leaves its last deadline visible.
+pub enum EntryUpdate { ExpireAt(u64), CancelTimer, Remove, Touch, CloseScope, FailScope(Reason[WaitError,WaitError]), Fire(TimerKey) }
+impl EntryUpdate {
+    pub fn closing(self) -> Option[Result[(),Reason[WaitError,WaitError]]] {
+        return match self {
+            EntryUpdate.CloseScope => Some(Ok(())),
+            EntryUpdate.Fire(_) => Some(Ok(())),
+            EntryUpdate.FailScope(reason) => Some(Err(reason)),
+            _ => None,
+        };
+    }
+}
+pub struct TimerKey { id: OwnerKey }
+
+linear struct Signal { stop: CancelToken }
+impl Signal {
+    pub fn dispose(own self) can(Block,Ffi) {
+        let Signal { stop } = move self;
+        let _ = (move stop).close();
+    }
+}
+
+/// The scheduler owns the work. The generation owns a second handle to
+/// the cancellation signal and accepts only its current timer's key.
+pub linear struct Expiry { key: TimerKey, signal: Arc[Signal] }
+impl Expiry {
+    pub fn fire(self) -> EntryUpdate { return EntryUpdate.Fire(self.key); }
+    pub fn cancelled(self) -> bool can(Ffi) {
+        return self.signal.with::[bool](|s| s.stop.watch().check() != Ok(()));
+    }
+    pub fn with_stop[linear B,cap C](self,body: inout scoped fn(Cancellation) -> B can(C)) -> B can(C) {
+        return self.signal.with::[B](|s| body(s.stop.watch()));
+    }
+    fn cancel(own self) can(Alloc,Block,Ffi) {
+        self.signal.with::[()](|s| { let _ = s.stop.cancel(); });
+        (move self).dispose();
+    }
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Expiry { key: _,signal } = move self;
+        (move signal).dispose();
+    }
+}
+pub enum IdleChange { Ignore, Remove, Schedule(Option[u64]) }
+
+pub fn due[K,linear V](inout table: RequestIndex[K,V],inout deadline: Option[Instant]) -> Option[V] can(Ffi) {
+    let (key,at) = table.next_expiry() ?? return None;
+    let time = match now() { Ok(t) => t, Err(_) => u64.MAX };
+    if time >= at { return table.invalidate(key); }
+    deadline = Some(Instant.at_ns(at));
+    return None;
+}
+
+pub struct EntryState {
+    pub ref_count: usize, pub ready: bool,
+    pub idle_ns: Option[u64] = None, pub expires_ns: Option[u64] = None, scheduled: bool = false, external: bool = false,
+}
+
+impl EntryState {
+    pub fn ready() -> EntryState { return EntryState { ref_count: 0,ready: true,..default }; }
+    pub fn timer_active(self,time: u64) -> bool {
+        return self.external || (self.scheduled && (self.ref_count == 0usize || time < (self.expires_ns ?? 0u64)));
+    }
+}
+
+// A generation captures its policy on admission. The index schedules only
+// idle keys. Reborrowing suspends eviction but preserves the old deadline
+// until the next release, just like a sleeping per-entry timer.
+pub linear struct Idle {
+    authority: AtomicU64, timer: LinearSpinMutex[Option[Expiry]],
+    pub duration: Option[u64], deadline: AtomicU64, scheduled: AtomicBool, linked: AtomicBool,
+}
+
+impl Idle {
+    pub fn new(duration: Option[u64]) -> Idle {
+        return Idle { authority: AtomicU64.new(0u64),timer: LinearSpinMutex::[Option[Expiry]].new(None),
+            duration,linked: AtomicBool.new(false),deadline: AtomicU64.new(0u64),scheduled: AtomicBool.new(false) };
+    }
+
+    // A newly loaded generation belongs to its origin. Transfer revokes
+    // old pins and parked indexes before another map can schedule it.
+    pub fn belongs(self,map: OwnerKey) -> bool {
+        let owner = self.authority.load(Ordering.Acquire);
+        return owner == 0u64 || owner == map.serial();
+    }
+    pub fn detach(self,time: u64) can(Alloc,Block,Ffi) {
+        self.authority.store(u64.MAX,Ordering.Release);
+        // A foreign scheduler cannot follow the old table into another
+        // map. Resume the captured idle policy if one was in control.
+        if self.has_external() { let _ = self.reset(time,true); }
+        else { self.cancel_external(); }
+    }
+    pub fn adopt(self,map: OwnerKey) { self.authority.store(map.serial(),Ordering.Release); }
+
+    pub fn has_external(self) -> bool {
+        return self.timer.with::[bool](|inout active| match active {
+            Some(t) => t.signal.strong_count() > 1usize,None => false,
+        });
+    }
+
+    pub fn external(self) -> Result[Expiry,WaitError] can(Alloc,Block,Ffi) {
+        let key = TimerKey { id: OwnerKey.fresh() ?? return Err(WaitError.System(EOVERFLOW)) };
+        let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+        let signal = try allocated::[Signal](Signal { stop: move stop });
+        errdefer (move signal).dispose();
+        let held = signal.clone() ?? return Err(WaitError.System(EOVERFLOW));
+        var guard = self.timer.lock();
+        let old = guard.replace(Some(Expiry { key,signal: move held }));
+        (move guard).unlock();
+        if let Some(previous) = move old { (move previous).cancel(); }
+        self.scheduled.store(false,Ordering.Release);
+        return Ok(Expiry { key,signal: move signal });
+    }
+    pub fn cancel_external(self) can(Alloc,Block,Ffi) {
+        let old = self.timer.with::[Option[Expiry]](|inout active| replace(inout active,None));
+        if let Some(previous) = move old { (move previous).cancel(); }
+    }
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Idle { timer,authority: _,duration: _,deadline: _,scheduled: _,linked: _ } = move self;
+        if let Some(active) = (move timer).into_inner() { (move active).cancel(); }
+    }
+
+    // A generation may also be linked into a saved table. Once linked,
+    // a release through any key must check every resident alias.
+    pub fn link(self) { self.linked.store(true,Ordering.Release); }
+    pub fn has_links(self) -> bool { return self.linked.load(Ordering.Acquire); }
+
+    pub fn placement(self,count: usize,time: u64) -> Option[Option[u64]] {
+        if count != 0usize { return Some(None); }
+        if self.duration == Some(0u64) { return None; }
+        if !self.scheduled.load(Ordering.Acquire) { return Some(None); }
+        let at = self.deadline.load(Ordering.Acquire);
+        if at <= time { return None; }
+        return Some(Some(at));
+    }
+
+    pub fn scheduled_zero(self) -> bool {
+        return self.duration == Some(0u64) && self.deadline.load(Ordering.Acquire) == 0u64 && self.scheduled.load(Ordering.Acquire);
+    }
+
+    pub fn last_release(self,ttl: u64,reference: bool) -> (bool,Option[u64]) can(Alloc,Block,Ffi) {
+        if ttl == 0u64 {
+            if reference {
+                self.deadline.store(0u64,Ordering.Release);
+                self.scheduled.store(true,Ordering.Release);
+            }
+            return (!reference,None);
+        }
+        let time = try now() else |e| return (true,None);
+        return (false,self.reset(time,true));
+    }
+
+    pub fn reset(self,time: u64,idle: bool) -> Option[u64] can(Alloc,Block,Ffi) {
+        if idle { self.cancel_external(); }
+        let duration = self.duration ?? return None;
+        if duration == 0u64 { return None; }
+        let deadline = saturating_add(time,duration);
+        if idle { self.scheduled.store(true,Ordering.Release); }
+        else if time >= self.deadline.load(Ordering.Acquire) { self.scheduled.store(false,Ordering.Release); }
+        self.deadline.store(deadline,Ordering.Release);
+        return Some(deadline);
+    }
+
+    /// Never schedule an active borrower for eviction. Last release will
+    /// start the normal idle period again, even after a timer cancellation.
+    pub fn edit(self,change: EntryUpdate,time: u64,count: usize) -> IdleChange can(Alloc,Block,Ffi) {
+        match change {
+            EntryUpdate.Touch => {
+                if self.scheduled_zero() { return IdleChange.Ignore; }
+                let running = count == 0usize && self.scheduled.load(Ordering.Acquire);
+                if running && time >= self.deadline.load(Ordering.Acquire) { return IdleChange.Remove; }
+                let next = self.reset(time,running) ?? return IdleChange.Ignore;
+                if !running { return IdleChange.Ignore; }
+                return IdleChange.Schedule(Some(next));
+            }
+            EntryUpdate.ExpireAt(at) => {
+                self.cancel_external();
+                self.deadline.store(at,Ordering.Release);
+                if count == 0usize {
+                    self.scheduled.store(true,Ordering.Release);
+                    return IdleChange.Schedule(Some(at));
+                }
+            }
+            EntryUpdate.CancelTimer => {
+                self.cancel_external();
+                self.scheduled.store(false,Ordering.Release);
+            }
+            EntryUpdate.Fire(key) => {
+                if count != 0usize || !self.timer.with::[bool](|inout active| match active {
+                    Some(t) => t.key.id.same(key.id) && t.signal.strong_count() > 1usize,None => false,
+                }) { return IdleChange.Ignore; }
+                self.cancel_external();
+                return IdleChange.Remove;
+            }
+            EntryUpdate.CloseScope => { self.cancel_external(); return IdleChange.Remove; }
+            EntryUpdate.FailScope(_) => { self.cancel_external(); return IdleChange.Remove; }
+            EntryUpdate.Remove => return IdleChange.Remove,
+        }
+        return IdleChange.Schedule(None);
+    }
+
+    pub fn snapshot(self,count: usize,ready: bool) -> EntryState {
+        let deadline = self.deadline.load(Ordering.Acquire);
+        return EntryState { ref_count: count,ready,idle_ns: self.duration,
+            expires_ns: if deadline == 0u64 { None } else { Some(deadline) },
+            scheduled: self.scheduled.load(Ordering.Acquire),external: self.has_external() };
+    }
+}
+
+// Only add_exit constructs an action. Its trampoline owns exactly one
+// allocation of the matching type. A registration may run on any worker.
+linear struct Registration[linear R: Send] {
+    resource: R, release: fn(own R,Exit[(),WaitError,WaitError,1]) can(Alloc,Block,Ffi),
+}
+@trusted_send
+linear struct Action {
+    data: *mut u8, run: fn(*mut u8,Exit[(),WaitError,WaitError,1]) can(Alloc,Block,Ffi),
+}
+fn invoke[linear R: Send](data: *mut u8,exit: Exit[(),WaitError,WaitError,1]) can(Alloc,Block,Ffi) {
+    let ptr = data as *mut Registration[R];
+    let Registration { resource,release } = trust(RawPtr) { move *ptr };
+    free_typed::[Registration[R]](ptr);
+    release(move resource,exit);
+}
+
+linear struct Registrations {
+    exit: Option[Result[(),Reason[WaitError,WaitError]]], actions: LinearVec[Action],
+}
+impl Registrations {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Registrations { exit,actions } = move self;
+        let status = Exit::[(),WaitError,WaitError,1].from_reason(exit ?? Ok(()));
+        (move actions).into_each(|own action| {
+            let Action { data,run } = move action;
+            run(data,status);
+        });
+    }
+}
+
+/// A handle retains the registrations and the first close result, never
+/// the map, the cached resource or a lease on the generation.
+pub linear struct MapScope { shared: Arc[LinearSpinMutex[Registrations]] }
+pub linear struct MapOwner { shared: Arc[LinearSpinMutex[Registrations]] }
+
+// Finite deadlines wake on index changes. A zero-duration sleep uses
+// the same cooperative host yield as the asynchronous runtime.
+pub struct IdleWait {
+    wait: Option[fn(ClockWait,Cancellation) -> Result[(),i32] can(Block,Ffi)],
+    failure: SpinMutex[Option[i32]], pub reference: bool, yielding: AtomicU64,
+}
+impl IdleWait {
+    pub fn new(wait: Option[fn(ClockWait,Cancellation) -> Result[(),i32] can(Block,Ffi)],reference: bool) -> IdleWait {
+        return IdleWait { wait,reference,yielding: AtomicU64.new(0),failure: SpinMutex::[Option[i32]].new(None) };
+    }
+    pub fn failed(self,code: i32) {
+        self.failure.with::[()](|inout error| { if error == None { error = Some(code); } });
+    }
+    pub fn result(self) -> Result[(),i32] {
+        if let Some(code) = self.failure.with::[Option[i32]](|inout error| error) { return Err(code); }
+        return Ok(());
+    }
+    pub fn busy(self) -> bool { return self.yielding.load(Ordering.Acquire) != 0u64; }
+
+    pub fn begin_yield(self,id: OwnerKey) { self.yielding.store(id.serial(),Ordering.Release); }
+
+    pub fn schedule(self,wake: Event,gate: RawMutex) can(Block,Ffi) {
+        // The worker can see the new idle entry before leave returns.
+        // Never cancel that same sleep with its own notification.
+        if self.reference { gate.lock(); }
+        if !self.busy() { let _ = wake.signal(); }
+        if self.reference { gate.unlock(); }
+    }
+
+    pub fn revive(self,id: OwnerKey,wake: Event,gate: RawMutex,handoff: Option[Condvar]) can(Block,Ffi) {
+        gate.lock();
+        defer gate.unlock();
+        if self.yielding.load(Ordering.Acquire) != id.serial() { return; }
+        let _ = wake.signal();
+        if let Some(changed) = handoff {
+            while self.yielding.load(Ordering.Acquire) == id.serial() { changed.wait(gate); }
+        }
+    }
+}
+
+impl MapOwner {
+    pub fn new() -> Result[MapOwner,i32] can(Alloc,Block,Ffi) { return MapOwner.create(None); }
+
+    fn create(exit: Option[Result[(),Reason[WaitError,WaitError]]]) -> Result[MapOwner,i32] can(Alloc,Block,Ffi) {
+        let empty = Registrations { exit,actions: LinearVec::[Action].new() };
+        let shared = try allocated::[LinearSpinMutex[Registrations]](LinearSpinMutex::[Registrations].new(move empty))
+            else |e| return Err(ENOMEM);
+        return Ok(MapOwner { shared: move shared });
+    }
+
+    /// One waiter per map. Poll detaches at most one owner under the
+    /// table lock. Its finalizer can reenter the map after unlocking.
+    pub fn expire[linear V,cap C](self,wake: Event,clock: IdleWait,gate: RawMutex,handoff: Option[Condvar],
+        poll: scoped fn(u64,inout Option[ClockWait]) -> Option[V] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,V.dispose,C) {
+        var selector = Selector::[2].new();
+        let stop = Cancellation { source: Some(Interest.read(wake.borrow())),signals: false };
+        loop {
+            gate.lock();
+            // Admission has already counted any reviving visitor. Wake it
+            // only once the old sleep has returned and we can recheck the key.
+            let fired = clock.yielding.load(Ordering.Acquire);
+            if fired != 0u64 {
+                clock.yielding.store(0u64,Ordering.Release);
+                if let Some(changed) = handoff { changed.notify_all(); }
+            }
+            let completed = if fired != 0u64 && stop.check() != Ok(()) { 0u64 } else { fired };
+            let _ = wake.clear();
+            if self.is_closed() { gate.unlock(); return Ok(()); }
+            var next: Option[ClockWait] = None;
+            let expired = poll(completed,inout next);
+            gate.unlock();
+            if let Some(owner) = move expired { (move owner).dispose(); continue; }
+            var deadline: Option[Instant] = None;
+            if let Some(request) = next {
+                if let Some(wait) = clock.wait {
+                    if let Err(code) = wait(request,stop) {
+                        if request != ClockWait.Yield { return Err(code); }
+                        clock.failed(code);
+                    }
+                    continue;
+                }
+                match request {
+                    ClockWait.Yield => {
+                        if let Err(code) = sleep(Duration.from_ns(1u64)) { clock.failed(code); }
+                        continue;
+                    }
+                    ClockWait.Until(end) => { deadline = Some(end); }
+                }
+            }
+            let _ = try selector.wait([Interest.read(wake.borrow())],deadline,Cancellation.none());
+        }
+    }
+
+    pub fn observe(self) -> Option[MapScope] {
+        let shared = try self.shared.clone();
+        return Some(MapScope { shared: move shared });
+    }
+
+    pub fn is_closed(self) -> bool { return closed(self.shared); }
+
+    fn detach(self,status: Result[(),Reason[WaitError,WaitError]]) -> Option[Registrations] {
+        return self.shared.with::[Option[Registrations]](|lock| lock.with::[Option[Registrations]](|inout state| {
+            if let Some(_) = state.exit { return None; }
+            state.exit = Some(status);
+            return Some(Registrations { exit: state.exit,actions: replace(inout state.actions,LinearVec::[Action].new()) });
+        }));
+    }
+
+    pub fn close(self) can(Alloc,Block,Ffi) {
+        if let Some(actions) = self.detach(Ok(())) { (move actions).dispose(); }
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        self.close();
+        let MapOwner { shared } = move self;
+        (move shared).dispose();
+    }
+}
+
+fn closed(shared: Arc[LinearSpinMutex[Registrations]]) -> bool {
+    return shared.with::[bool](|lock| lock.with::[bool](|inout state| state.exit != None));
+}
+
+impl MapScope {
+    pub fn same(self,other: MapScope) -> bool { return self.shared.ptr_eq(other.shared); }
+    pub fn state(self) -> State { return if closed(self.shared) { State.Closed } else { State.Open }; }
+
+    /// The caller recovers the owner on allocation failure. A closed
+    /// scope runs the finalizer inline without allocating or taking a lease.
+    pub fn add_exit[linear R: Send](self,own resource: R,
+        release: fn(own R,Exit[(),WaitError,WaitError,1]) can(Alloc,Block,Ffi))
+        -> Result[(),R] can(Alloc,Block,Ffi) {
+        var pending: Option[R] = Some(move resource);
+        let exit = self.shared.with::[Option[Result[(),Reason[WaitError,WaitError]]]](|lock|
+            lock.with::[Option[Result[(),Reason[WaitError,WaitError]]]](|inout state| {
+                if let Some(status) = state.exit { return Some(status); }
+                let ptr = alloc_typed::[Registration[R]](1usize);
+                if ptr_is_null(ptr as *mut u8) { return None; }
+                let action = Action { data: ptr as *mut u8,run: invoke::[R] };
+                if let Err(failure) = state.actions.push(move action) {
+                    let Unstored { item,reason: _ } = move failure;
+                    let Action { data: _,run: _ } = move item;
+                    free_typed::[Registration[R]](ptr);
+                    return None;
+                }
+                if let Some(value) = replace::[Option[R]](inout pending,None) {
+                    trust(RawPtr) { *ptr = Registration::[R] { resource: move value,release }; }
+                }
+                return None;
+            }));
+        if let Some(value) = move pending {
+            let status = exit ?? return Err(move value);
+            release(move value,Exit::[(),WaitError,WaitError,1].from_reason(status));
+        }
+        return Ok(());
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let MapScope { shared } = move self;
+        (move shared).dispose();
+    }
+}
+
+// Allocate the shared state only for observed generations. First observation
+// and close serialize here, including when observation comes after close.
+linear struct LazyScope {
+    owner: Option[MapOwner], exit: Option[Result[(),Reason[WaitError,WaitError]]],
+}
+pub linear struct EntryLifetime { state: LinearSpinMutex[LazyScope] }
+impl EntryLifetime {
+    pub fn new() -> EntryLifetime {
+        return EntryLifetime { state: LinearSpinMutex::[LazyScope].new(LazyScope { owner: None,exit: None }) };
+    }
+    pub fn status(self) -> Option[Result[(),Reason[WaitError,WaitError]]] {
+        return self.state.with::[Option[Result[(),Reason[WaitError,WaitError]]]](|inout state| state.exit);
+    }
+    pub fn scope(self) -> Option[MapScope] can(Alloc,Block,Ffi) {
+        return self.state.with::[Option[MapScope]](|inout state| {
+            if let Some(owner) = state.owner { return owner.observe(); }
+            let owner = try MapOwner.create(state.exit) else |e| return None;
+            let observed = owner.observe();
+            if let Some(old) = replace(inout state.owner,Some(move owner)) { (move old).dispose(); }
+            return move observed;
+        });
+    }
+    pub fn close(self,status: Result[(),Reason[WaitError,WaitError]]) can(Alloc,Block,Ffi) {
+        let batch = self.state.with::[Option[Registrations]](|inout state| {
+            if let Some(_) = state.exit { return None; }
+            state.exit = Some(status);
+            if let Some(owner) = state.owner { return owner.detach(status); }
+            return None;
+        });
+        if let Some(actions) = move batch { (move actions).dispose(); }
+    }
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let EntryLifetime { state } = move self;
+        let LazyScope { owner,exit: _ } = (move state).into_inner();
+        if let Some(active) = move owner { (move active).dispose(); }
+    }
+}

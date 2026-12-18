@@ -1,0 +1,323 @@
+// Joined parallel work for cache retirement, resolver groups and races.
+import std.linux.thread.{ThreadGroup,JoinHandle};
+import std.alloc.arc.{Arc};
+import std.alloc.vec.{LinearVec};
+import std.linux.fd.{Event};
+import std.linux.reactor.{Cancellation,Interest,CancelToken};
+import std.linux.posix.{ENOMEM};
+import std.core.batch.{Window};
+import std.linux.mutex.{RawMutex,Condvar};
+
+// A handler may depend on every other tag starting. Keep the start gate
+// closed until every thread exists. A failed launch publishes no replies.
+pub struct DispatchResult { pub start_error: Option[i32], pub joined: Result[(),i32] }
+
+struct StartGate { lock: RawMutex, done: Condvar, started: AtomicBool, finished: AtomicUsize }
+
+@trusted_send
+struct Worker { gate: *StartGate, callback: *u8, index: usize }
+
+fn run_worker(own worker: Worker) can(Alloc,Ffi,Block,LockLevel <= 65535) {
+    trust(RawPtr) {
+        let gate = worker.gate;
+        (*gate).lock.lock();
+        (*gate).lock.unlock();
+        if (*gate).started.load(Ordering.Acquire) {
+            let entry = worker.callback as *sync scoped fn(usize) can(Alloc,Block,Ffi,LockLevel <= 65535);
+            (*entry)(worker.index);
+        }
+        (*gate).lock.lock();
+        let _ = (*gate).finished.fetch_add(1usize,Ordering.Release);
+        (*gate).done.notify_all();
+        (*gate).lock.unlock();
+    }
+}
+
+pub fn dispatch_parallel(count: usize, run: sync scoped fn(usize) can(Alloc,Block,Ffi,LockLevel <= 65535),
+    supervise: inout scoped fn() can(Ffi,Block)) -> DispatchResult can(Alloc,Block,Ffi) {
+    let lock = try RawMutex.new() else |e| return DispatchResult { start_error: Some(e),joined: Ok(()) };
+    let done = try Condvar.new() else |e| {
+        (move lock).dispose();
+        return DispatchResult { start_error: Some(e),joined: Ok(()) };
+    };
+    let gate = StartGate { lock: move lock,done: move done,started: AtomicBool.new(false),finished: AtomicUsize.new(0) };
+    var threads = ThreadGroup.new();
+    var error: Option[i32] = None;
+    gate.lock.lock();
+    for index in 0usize..count {
+        let worker = Worker { gate: trust(RawPtr) { raw_ptr(gate) },callback: trust(RawPtr) { raw_ptr(run) as *u8 },index };
+        if let Err(e) = threads.start::[Worker](worker,run_worker) {
+            error = Some(e.code);
+            break;
+        }
+    }
+    let launched = threads.len();
+    gate.started.store(error == None,Ordering.Release);
+    gate.lock.unlock();
+    if error == None { supervise(); }
+    let joined = (move threads).join_all();
+    // Even an OS join failure must not outlive the borrowed callback.
+    gate.lock.lock();
+    while gate.finished.load(Ordering.Acquire) < launched { gate.done.wait(gate.lock); }
+    gate.lock.unlock();
+    let StartGate { lock: mutex,done: cv,started: _,finished: _ } = move gate;
+    (move cv).dispose();
+    (move mutex).dispose();
+    return DispatchResult { start_error: error,joined };
+}
+
+// One signal per worker. Only the worker resets it, under the same gate
+// as cancellation, after every flight in its previous window has retired.
+pub linear struct WindowWorker { pub stop: Event, pub active: AtomicUsize }
+impl WindowWorker {
+    pub fn watch(self) -> Cancellation {
+        return Cancellation { source: Some(Interest.read(self.stop.borrow())),signals: false };
+    }
+
+    pub fn dispose(own self) can(Ffi,Block) {
+        let WindowWorker { stop,active: _ } = move self;
+        let _ = (move stop).close();
+    }
+
+    pub fn create(count: usize) -> Result[LinearVec[WindowWorker],i32] can(Alloc,Block,Ffi) {
+        var workers = LinearVec::[WindowWorker].new();
+        errdefer (move workers).dispose();
+        for i in 0usize..count {
+            let item = WindowWorker { stop: try Event.new(),active: AtomicUsize.new(0) };
+            try workers.push_or_dispose(move item) else |e| return Err(ENOMEM);
+        }
+        return Ok(move workers);
+    }
+}
+
+// A timer is joined outside the dispatch lock. Its callback may be
+// borrowed, so keep a separate completion barrier even on a failed join.
+pub linear struct DelayState {
+    pub token: CancelToken, pub lock: RawMutex, pub done: Condvar, pub finished: AtomicBool,
+}
+impl DelayState {
+    pub fn new() -> Result[DelayState,i32] can(Alloc,Ffi,Block) {
+        let lock = try RawMutex.new();
+        errdefer (move lock).dispose();
+        let done = try Condvar.new();
+        errdefer (move done).dispose();
+        let token = try CancelToken.new();
+        return Ok(DelayState { token: move token,lock: move lock,done: move done,finished: AtomicBool.new(false) });
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let DelayState { token,lock,done,finished: _ } = move self;
+        let _ = (move token).close();
+        (move lock).dispose();
+        (move done).dispose();
+    }
+}
+
+pub linear struct WindowDelay { pub window: Window, pub state: Arc[DelayState], pub thread: JoinHandle }
+impl WindowDelay {
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let WindowDelay { window: _,state,thread } = move self;
+        defer (move state).dispose();
+        state.with::[()](|timer| { let _ = timer.token.cancel(); });
+        if (move thread).join() != 0i32 {
+            state.with::[()](|timer| {
+                timer.lock.lock();
+                while !timer.finished.load(Ordering.Acquire) { timer.done.wait(timer.lock); }
+                timer.lock.unlock();
+            });
+        }
+    }
+}
+
+import std.core.fixed.{FixedVec};
+import std.core.request.{same_input};
+
+/// Partition nonempty live positions once, retaining the submission order
+/// within each tag and the original indices needed for publication.
+pub fn partition_tags[K,Tag,const N: usize](entries: Slice[K],indices: Slice[usize],tag: fn(K) -> Tag)
+    -> (FixedVec[K,N],FixedVec[usize,N],FixedVec[(Tag,usize,usize),N]) {
+    let start_at = indices[0];
+    let first = entries[start_at];
+    let first_tag = tag(first);
+    var pending = FixedVec::[(usize,Tag),N].new((start_at,first_tag));
+    let _ = pending.push((start_at,first_tag));
+    for i in indices[1usize..] {
+        let _ = pending.push((i,tag(entries[i])));
+    }
+    var keys = FixedVec::[K,N].new(first);
+    var slots = FixedVec::[usize,N].new(0);
+    var ranges = FixedVec::[(Tag,usize,usize),N].new((first_tag,0usize,0usize));
+    while pending.len() != 0 {
+        let (head,category) = pending.as_slice()[0];
+        let start = keys.len();
+        var kept = 0usize;
+        for i in 0usize..pending.len() {
+            let (index,current) = pending.as_slice()[i];
+            if index == head || same_input::[Tag](current,category) {
+                let _ = keys.push(entries[index]);
+                let _ = slots.push(index);
+            } else {
+                pending.as_mut_slice()[kept] = (index,current);
+                kept += 1usize;
+            }
+        }
+        while pending.len() > kept { let _ = pending.pop(); }
+        let _ = ranges.push((category,start,keys.len()));
+    }
+    return (keys,slots,ranges);
+}
+
+
+import std.linux.reactor.{WaitError,wait_for};
+import std.linux.posix.{EINVAL};
+import std.linux.mutex.{Mutex};
+
+@trusted_send
+@trusted_sync
+struct RaceCallback { entry: *u8 }
+
+struct RaceState[E] {
+    won: bool,
+    first: Option[E],
+    second: Option[E],
+}
+
+impl[E] RaceState[E] {
+    fn record(inout self, outcome: Result[(),E]) -> bool {
+        if self.won { return false; }
+        if let Err(failure) = outcome {
+            if self.first == None { self.first = Some(failure); return false; }
+            self.second = Some(failure);
+        } else { self.won = true; }
+        return true;
+    }
+}
+
+pub fn race_workers[E: Send + Sync](stop: Cancellation,
+    run: sync scoped fn(usize,Cancellation) -> Result[(),E] can(Alloc,Block,Ffi,LockLevel <= 65535),
+    failure: fn(WaitError) -> E, combine: fn(E,E) -> E) -> Result[(),E] can(Alloc,Block,Ffi) {
+    try stop.check() else |e| return Err(failure(e));
+    let state = try Mutex::[RaceState[E]].new(RaceState::[E] { won: false,first: None,second: None })
+        else |e| return Err(failure(WaitError.System(e.code)));
+    defer (move state).dispose();
+    let signal = try CancelToken.new() else |e| return Err(failure(WaitError.System(e)));
+    defer { let _ = (move signal).close(); }
+    let done = try Event.new() else |e| return Err(failure(WaitError.System(e)));
+    defer { let _ = (move done).close(); }
+    var interrupted: Option[WaitError] = None;
+    // The start gate admits both workers together. The parent remains
+    // live until both exit, including their cancellation finalizers.
+    let callback = RaceCallback { entry: trust(RawPtr) { raw_ptr(run) as *u8 } };
+    let launched = dispatch_parallel(2usize,|index| {
+        let handler = callback.entry as *sync scoped fn(usize,Cancellation)
+            -> Result[(),E] can(Alloc,Block,Ffi,LockLevel <= 65535);
+        let answer = trust(RawPtr) { (*handler)(index,signal.watch()) };
+        if state.with::[bool](|inout race| race.record(answer)) { let _ = done.signal(); }
+    },|| {
+        if let Err(e) = wait_for(Interest.read(done.borrow()),stop,None) { interrupted = Some(e); }
+        let _ = signal.cancel();
+    });
+    if let Some(code) = launched.start_error { return Err(failure(WaitError.System(code))); }
+    try launched.joined else |e| return Err(failure(WaitError.System(e)));
+    if let Some(e) = interrupted { return Err(failure(e)); }
+    let outcome = state.with::[RaceState[E]](|inout race| race);
+    if outcome.won { return Ok(()); }
+    let first = outcome.first ?? return Err(failure(WaitError.System(EINVAL)));
+    let second = outcome.second ?? return Err(failure(WaitError.System(EINVAL)));
+    return Err(combine(first,second));
+}
+
+import std.linux.thread.{spawn};
+import std.linux.posix.{Rejected,EOVERFLOW};
+import std.core.batch.{Resolver};
+import std.core.storage.{Unstored};
+linear struct DelayJob[K: Send + Sync,linear O: Send + Sync] {
+    key: K, callback: fn(K,Cancellation) can(Alloc,Block,Ffi), state: Arc[DelayState], owner: Arc[O], notify: fn(O) can(Block,Ffi),
+}
+impl[K: Send + Sync,linear O: Send + Sync] DelayJob[K,O] {
+    fn dispose(own self) can(Alloc,Ffi,Block,O.dispose) {
+        let DelayJob { key: _,callback: _,state,owner,notify: _ } = move self;
+        (move owner).dispose();
+        (move state).dispose();
+    }
+}
+
+fn run_delay[K: Send + Sync,linear O: Send + Sync](
+    own job: DelayJob[K,O]) can(Alloc,Ffi,Block,LockLevel <= 65535,O.dispose) {
+    defer (move job).dispose();
+    let callback = job.callback;
+    job.state.with::[()](|timer| {
+        callback(job.key,timer.token.watch());
+        timer.lock.lock();
+        timer.finished.store(true,Ordering.Release);
+        timer.done.notify_all();
+        timer.lock.unlock();
+    });
+    let notify = job.notify;
+    job.owner.with::[()](|resolver| notify(resolver));
+}
+
+impl WindowDelay {
+    pub fn arm[K: Send + Sync,linear O: Send + Sync](inout timers: LinearVec[WindowDelay],
+        window: Window,key: K,handler: fn(K,Cancellation) can(Alloc,Block,Ffi),source: Arc[O],notify: fn(O) can(Block,Ffi))
+        -> Result[(),i32] can(Alloc,Ffi,Block,O.dispose) {
+        let state = try Arc::[DelayState].new(try DelayState.new()) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(ENOMEM);
+        };
+        errdefer (move state).dispose();
+        let held = state.clone() ?? return Err(EOVERFLOW);
+        let owner = source.clone() ?? { (move held).dispose(); return Err(EOVERFLOW); };
+        let job = DelayJob::[K,O] { key,notify,callback: handler,state: move held,owner: move owner };
+        let thread = try spawn::[DelayJob[K,O]](move job,run_delay::[K,O]) else |failure| {
+            let Rejected { code,item } = move failure;
+            (move item).dispose();
+            return Err(code);
+        };
+        let timer = WindowDelay { window,state: move state,thread: move thread };
+        try timers.push_or_dispose(move timer) else |e| return Err(ENOMEM);
+        return Ok(());
+    }
+
+    pub fn reap[K,const N: usize](inout timers: LinearVec[WindowDelay],inout planner: Resolver[K,(),N,0]) can(Alloc,Ffi,Block) {
+        var i = timers.len();
+        while i > 0usize {
+            i -= 1usize;
+            let window = timers.at[i].window;
+            let collecting = planner.collecting(window);
+            let finished = timers.at[i].state.with::[bool](|timer| {
+                if timer.finished.load(Ordering.Acquire) { return true; }
+                // A delay finalizer can depend on runAll or a new window.
+                // Signal cancellation now and join after the callback exits.
+                if !collecting { let _ = timer.token.cancel(); }
+                return false;
+            });
+            if !finished { continue; }
+            if collecting { let _ = planner.seal(window); }
+            if let Some(timer) = timers.remove(i) { (move timer).dispose(); }
+        }
+    }
+
+}
+
+import std.core.telemetry.{SpanId,Attributes,Tracer};
+
+pub fn link_callers[K,const N: usize](span: SpanId,keys: Slice[K],parent: fn(K) -> Option[SpanId]) can(Tracer) {
+    var seen = FixedVec::[SpanId,N].new(span);
+    for key in keys {
+        if let Some(link) = parent(key) {
+            var duplicate = false;
+            for prior in seen.as_slice() {
+                if prior.trace_high == link.trace_high && prior.trace_id == link.trace_id && prior.span_id == link.span_id {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if !duplicate {
+                let _ = seen.push(link);
+                let _ = span.link(link,Attributes.new());
+            }
+        }
+    }
+}

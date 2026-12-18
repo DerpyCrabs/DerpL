@@ -1,0 +1,494 @@
+// Diagnostics retain identities and immutable exit data, never fiber owners.
+// Start and end may grow storage. Blocking and resumption are allocation-free.
+// A snapshot owns its records independently of the tracker.
+import std.linux.fiber_wait.{FiberIds,WaitGroup};
+import std.alloc.vec.{Vec,LinearVec};
+import std.core.cause.{Exit,Reason,FailureContext};
+import std.core.effect.{Computation};
+import std.core.effect_id.{EffectId,EffectIds};
+import std.core.identity.{OwnerKey};
+import std.core.float.{is_nan};
+import std.core.sync.{LinearSpinMutex};
+import std.core.storage.{replace};
+import std.core.telemetry.{FiberExit,SpanValue};
+import std.core.time.{Duration,Instant};
+import std.linux.effect_runtime.{Runtime};
+import std.linux.supervisor_hooks.{Supervisor,Hooks,Blocked as Target};
+import std.linux.posix.{ENOMEM,EOVERFLOW,EINVAL};
+import std.linux.reactor.{CancelToken,WaitError,wait_until};
+import std.linux.thread.{scoped};
+import std.linux.time.{monotonic};
+
+pub struct Running { pub fiber: u64, pub parent: Option[u64] }
+pub struct Pending { pub fiber: u64, pub parent: Option[u64] }
+pub struct Blocked { pub fiber: u64, pub parent: Option[u64], pub blocked_on: Target }
+pub enum FiberState { Running(Running), Pending(Pending), Blocked(Blocked) }
+
+pub struct Stats {
+    pub started: u64, pub changes: u64, pub running: usize, pub blocked: usize, pub pending: usize,
+}
+
+impl Stats {
+    fn live(self) -> usize { return self.running + self.blocked + self.pending; }
+}
+
+/// A heterogeneous worker may have a linear result. Only the failure
+/// projection crosses the worker boundary. Keep each original stack.
+struct Detail { context: Option[FailureContext], identity: Option[OwnerKey] }
+
+pub linear struct DiagnosticCause {
+    items: Vec[Reason[SpanValue,SpanValue]],
+    details: Vec[Detail],
+}
+
+impl DiagnosticCause {
+    /// Capture the region exit as an exclusion even when the parent was
+    /// outside this supervisor. Use the same projection as the end hook.
+    pub fn capture(exit: dyn FiberExit) -> Result[DiagnosticCause,i32] can(Alloc) {
+        let n = exit.reason_count();
+        var items = try Vec::[Reason[SpanValue,SpanValue]].with_capacity(n) else |e| return Err(ENOMEM);
+        errdefer (move items).dispose();
+        var details = try Vec::[Detail].with_capacity(n) else |e| return Err(ENOMEM);
+        errdefer (move details).dispose();
+        for i in 0usize..n {
+            let item = exit.reason(i) ?? return Err(EINVAL);
+            let identity = if let Reason.Die(_) = item { exit.defect_identity(i) } else { None };
+            try items.push(item) else |e| return Err(ENOMEM);
+            try details.push(Detail { context: exit.reason_context(i),identity }) else |e| return Err(ENOMEM);
+        }
+        return Ok(DiagnosticCause { items: move items,details: move details });
+    }
+
+    fn copy(self) -> Result[DiagnosticCause,i32] can(Alloc) {
+        let items = try self.items.clone() else |e| return Err(ENOMEM);
+        errdefer (move items).dispose();
+        let details = try self.details.clone() else |e| return Err(ENOMEM);
+        return Ok(DiagnosticCause { items: move items,details: move details });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let DiagnosticCause { items,details } = move self;
+        (move items).dispose();
+        (move details).dispose();
+    }
+
+    pub fn reasons(self) -> Slice[Reason[SpanValue,SpanValue]] { return self.items.as_slice(); }
+    pub fn reason_context(self,index: usize) -> Option[FailureContext] {
+        let item = try self.details.get(index);
+        return item.context;
+    }
+
+    fn includes(self,value: SpanValue,key: Option[OwnerKey]) -> bool {
+        for i in 0usize..self.items.len() {
+            if let Reason.Die(other) = self.reasons()[i] {
+                if let Some(id) = key {
+                    if self.details.at[i].identity == Some(id) { return true; }
+                } else if self.details.at[i].identity == None && same_defect(value,other) { return true; }
+            }
+        }
+        return false;
+    }
+
+    fn unheld(self,except: Option[DiagnosticCause]) -> bool {
+        for i in 0usize..self.items.len() {
+            if let Reason.Die(value) = self.reasons()[i] {
+                if let Some(held) = except { if held.includes(value,self.details.at[i].identity) { continue; } }
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+// Effect uses a Set. Equal numbers share a key across representations,
+// including NaN. Round-trip integer conversions to avoid accidental matches
+// beyond the precision of a double.
+fn numeric_match(value: SpanValue,n: f64) -> bool {
+    return match value {
+        SpanValue.Int(i) => n < 9223372036854775808.0 && i as f64 == n && n as i64 == i,
+        SpanValue.Uint(u) => n < 18446744073709551616.0 && u as f64 == n && n as u64 == u,
+        SpanValue.Double(other) => n == other || (is_nan(n) && is_nan(other)),
+        _ => false,
+    };
+}
+
+fn same_defect(a: SpanValue,b: SpanValue) -> bool {
+    if let SpanValue.Double(x) = a { return numeric_match(b,x); }
+    if let SpanValue.Double(y) = b { return numeric_match(a,y); }
+    if let SpanValue.Int(i) = a {
+        if let SpanValue.Uint(u) = b { return i >= 0i64 && i as u64 == u; }
+    }
+    if let SpanValue.Uint(u) = a {
+        if let SpanValue.Int(i) = b { return i >= 0i64 && i as u64 == u; }
+    }
+    return a == b;
+}
+
+pub linear struct UnjoinedDefect { pub fiber_id: u64, pub cause: DiagnosticCause }
+impl UnjoinedDefect {
+    pub fn dispose(own self) can(Alloc) {
+        let UnjoinedDefect { fiber_id: _,cause } = move self;
+        (move cause).dispose();
+    }
+}
+
+struct Record { fiber: u64, parent: Option[u64], wait: Option[Target] }
+
+impl Record {
+    fn state(self) -> FiberState {
+        let fiber = self.fiber;
+        let parent = self.parent;
+        return match self.wait {
+            None => FiberState.Running(Running { fiber,parent }),
+            Some(Target.External) => FiberState.Pending(Pending { fiber,parent }),
+            Some(blocked_on) => FiberState.Blocked(Blocked { fiber,parent,blocked_on }),
+        };
+    }
+
+    fn awaits(self,id: u64) -> bool {
+        if let Some(Target.Fiber(child)) = self.wait { return child == id; }
+        if let Some(Target.Fibers(children)) = self.wait {
+            return children.contains(id);
+        }
+        return false;
+    }
+}
+
+linear struct Tracker {
+    key: OwnerKey, records: Vec[Record], started: u64, changes: u64,
+    defects: LinearVec[UnjoinedDefect], cursor: usize, start_error: Option[i32], history_error: Option[i32],
+}
+
+impl Tracker {
+    pub fn dispose(own self) can(Alloc) {
+        let Tracker { key: _,records,started: _,changes: _,defects,cursor: _,start_error: _,history_error: _ } = move self;
+        (move records).dispose();
+        (move defects).dispose();
+    }
+
+    fn find(self,id: u64) -> Option[usize] {
+        for i in 0usize..self.records.len() { if self.records.as_slice()[i].fiber == id { return Some(i); } }
+        return None;
+    }
+
+    fn stats(self) -> Stats {
+        var result = Stats { started: self.started,changes: self.changes,running: 0usize,blocked: 0usize,pending: 0usize };
+        for item in self.records.as_slice() {
+            match item.wait {
+                None => { result.running += 1usize; }
+                Some(Target.External) => { result.pending += 1usize; }
+                Some(_) => { result.blocked += 1usize; }
+            }
+        }
+        return result;
+    }
+
+    fn start(inout self,id: u64,parent: Option[u64]) can(Alloc) {
+        var seen: Option[u64] = None;
+        if let Some(p) = parent { if self.find(p) != None { seen = parent; } }
+        let record = Record { fiber: id,parent: seen,wait: None };
+        if let Some(index) = self.find(id) {
+            let _ = self.records.set(index,record);
+        } else {
+            if let Err(_) = self.records.push(record) { self.start_error = Some(ENOMEM); return; }
+        }
+        self.started += 1u64;
+        self.changes += 1u64;
+    }
+
+    fn change(inout self,id: u64,wait: Option[Target]) {
+        let index = self.find(id) ?? return;
+        var item = self.records.as_slice()[index];
+        if wait == None && item.wait == None { return; }
+        item.wait = wait;
+        let _ = self.records.set(index,item);
+        self.changes += 1u64;
+    }
+
+    fn end(inout self,id: u64,exit: dyn FiberExit) can(Alloc) {
+        let index = self.find(id) ?? return;
+        let _ = self.records.remove(index);
+        self.changes += 1u64;
+        if exit.reason_count() == 0usize { return; }
+        for item in self.records.as_slice() { if item.awaits(id) { return; } }
+        var dies = false;
+        for i in 0usize..exit.reason_count() { if let Some(Reason.Die(_)) = exit.reason(i) { dies = true; break; } }
+        if !dies { return; }
+        let cause = try DiagnosticCause.capture(exit) else |e| { self.history_error = Some(e); return; };
+        let next = UnjoinedDefect { fiber_id: id,cause: move cause };
+        if self.defects.len() < 100usize {
+            if let Err(_) = self.defects.push_or_dispose(move next) { self.history_error = Some(ENOMEM); }
+        } else {
+            let old = replace(inout self.defects.at[self.cursor],move next);
+            (move old).dispose();
+            self.cursor = (self.cursor + 1usize) % 100usize;
+        }
+    }
+}
+
+// A detached worker can safely notify after retirement. No slot or address
+// is reused as an identity. Removing an owner serializes with the last hook.
+static TRACKERS: LinearSpinMutex[LinearVec[Tracker]] = LinearSpinMutex::[LinearVec[Tracker]].new(LinearVec::[Tracker].new());
+
+fn visit[linear R,cap C](key: OwnerKey,use: inout scoped fn(inout Tracker) -> R can(C)) -> Option[R] can(C) {
+    return TRACKERS.with::[Option[R]](|inout all| {
+        for i in 0usize..all.len() {
+            if all.with::[bool](i,|t| t.key.same(key)) == Some(true) { return all.with_mut::[R](i,use); }
+        }
+        return None;
+    });
+}
+
+fn on_start(key: OwnerKey,id: u64,parent: Option[u64]) can(Alloc) {
+    let _ = visit::[()](key,|inout t| t.start(id,parent));
+}
+fn on_block(key: OwnerKey,id: u64,reason: Target) {
+    let _ = visit::[()](key,|inout t| t.change(id,Some(reason)));
+}
+fn on_unblock(key: OwnerKey,id: u64) {
+    let _ = visit::[()](key,|inout t| t.change(id,None));
+}
+fn on_end(key: OwnerKey,id: u64,exit: dyn FiberExit) can(Alloc) {
+    let _ = visit::[()](key,|inout t| t.end(id,exit));
+}
+
+pub linear struct FiberDiagnostics { observer: Supervisor }
+
+pub fn is_fiber_diagnostics(ids: EffectIds) -> bool { return ids.matches(EffectId.FiberDiagnostics); }
+
+pub fn make_unsafe(capacity: usize) -> Result[FiberDiagnostics,i32] can(Alloc) {
+    let observer = Supervisor.observe(Hooks { on_start,on_block,on_unblock,on_end }) ?? return Err(EOVERFLOW);
+    try TRACKERS.with::[Result[(),i32]](|inout all| {
+        let records = try Vec::[Record].with_capacity(capacity) else |e| return Err(ENOMEM);
+        let tracker = Tracker { key: observer.key(),records: move records,defects: LinearVec::[UnjoinedDefect].new(),
+            started: 0u64,changes: 0u64,cursor: 0usize,start_error: None,history_error: None };
+        try all.push_or_dispose(move tracker) else |e| return Err(ENOMEM);
+        return Ok(());
+    });
+    return Ok(FiberDiagnostics { observer });
+}
+
+impl FiberDiagnostics {
+    pub fn type_id(self) -> Slice[u8] { return EffectId.FiberDiagnostics.name(); }
+    pub fn supervisor(self) -> Supervisor { return self.observer; }
+
+    pub fn dispose(own self) can(Alloc) {
+        let FiberDiagnostics { observer } = move self;
+        let retired = TRACKERS.with::[Option[Tracker]](|inout all| {
+            for i in 0usize..all.len() {
+                if all.with::[bool](i,|t| t.key.same(observer.key())) == Some(true) {
+                    let result = all.swap_remove(i);
+                    if all.is_empty() {
+                        let storage = replace(inout all,LinearVec::[Tracker].new());
+                        (move storage).dispose();
+                    }
+                    return move result;
+                }
+            }
+            return None;
+        });
+        if let Some(item) = move retired { (move item).dispose(); }
+    }
+}
+
+pub struct Make { capacity: usize }
+impl Make {
+    pub fn evaluate(self) -> Exit[FiberDiagnostics,i32,(),1] can(Alloc) {
+        return Exit::[FiberDiagnostics,i32,(),1].from_result(make_unsafe(self.capacity));
+    }
+}
+
+pub fn make(capacity: usize) -> Computation[Make,FiberDiagnostics,i32,(),1] {
+    return Computation::[Make,FiberDiagnostics,i32,(),1].suspend(Make { capacity });
+}
+
+fn stats_now(key: OwnerKey) -> Result[Stats,i32] {
+    return visit::[Result[Stats,i32]](key,|inout t| {
+        if let Some(e) = t.start_error { return Err(e); }
+        return Ok(t.stats());
+    }) ?? Err(EINVAL);
+}
+
+/// Retain the full group through unblock, tracker disposal and subsequent waits.
+pub linear struct FiberSnapshot { states: Vec[FiberState], groups: LinearVec[WaitGroup] }
+impl FiberSnapshot {
+    pub fn len(self) -> usize { return self.states.len(); }
+    pub fn as_slice(self) -> Slice[FiberState] { return self.states.as_slice(); }
+    pub fn dispose(own self) can(Alloc) {
+        let FiberSnapshot { states,groups } = move self;
+        (move states).dispose();
+        (move groups).dispose();
+    }
+}
+
+fn snapshot_now(key: OwnerKey) -> Result[FiberSnapshot,i32] can(Alloc) {
+    return visit::[Result[FiberSnapshot,i32]](key,|inout t| {
+        if let Some(e) = t.start_error { return Err(e); }
+        var out = FiberSnapshot {
+            states: try Vec::[FiberState].with_capacity(t.records.len()) else |e| return Err(ENOMEM),
+            groups: LinearVec::[WaitGroup].new(),
+        };
+        errdefer (move out).dispose();
+        for entry in t.records.as_slice() {
+            let group = match entry.wait {
+                Some(Target.Fibers(ids)) => Some(ids),
+                Some(Target.TxRefs(ids)) => Some(ids),
+                _ => None,
+            };
+            if let Some(ids) = group {
+                if let FiberIds.Shared(_) = ids {
+                    let pinned = try ids.retain();
+                    try out.groups.push_or_dispose(move pinned) else |e| return Err(ENOMEM);
+                }
+            }
+            try out.states.push(entry.state()) else |e| return Err(ENOMEM);
+        }
+        return Ok(move out);
+    }) ?? Err(EINVAL);
+}
+
+fn defects_now(key: OwnerKey,except: Option[DiagnosticCause]) -> Result[LinearVec[UnjoinedDefect],i32] can(Alloc) {
+    return visit::[Result[LinearVec[UnjoinedDefect],i32]](key,|inout t| {
+        if let Some(e) = t.start_error { return Err(e); }
+        if let Some(e) = t.history_error { return Err(e); }
+        var out = LinearVec::[UnjoinedDefect].new();
+        errdefer (move out).dispose();
+        for offset in 0usize..t.defects.len() {
+            let index = (t.cursor+offset)%100usize;
+            if t.defects.at[index].cause.unheld(except) {
+                let cause = try t.defects.at[index].cause.copy();
+                let next = UnjoinedDefect { fiber_id: t.defects.at[index].fiber_id,cause: move cause };
+                try out.push_or_dispose(move next) else |e| return Err(ENOMEM);
+            }
+        }
+        return Ok(move out);
+    }) ?? Err(EINVAL);
+}
+
+// A suspended read holds the generation key and owns any exclusion.
+// Evaluating it after tracker disposal reports EINVAL.
+pub struct ReadStats { key: OwnerKey }
+pub struct Snapshot { key: OwnerKey }
+pub linear struct Defects { key: OwnerKey, except: Option[DiagnosticCause] }
+
+impl ReadStats {
+    pub fn evaluate(self) -> Exit[Stats,i32,(),1] {
+        return Exit::[Stats,i32,(),1].from_result(stats_now(self.key));
+    }
+}
+impl Snapshot {
+    pub fn evaluate(self) -> Exit[FiberSnapshot,i32,(),1] can(Alloc) {
+        return Exit::[FiberSnapshot,i32,(),1].from_result(snapshot_now(self.key));
+    }
+}
+impl Defects {
+    pub fn dispose(own self) can(Alloc) {
+        let Defects { key: _,except } = move self;
+        if let Some(cause) = move except { (move cause).dispose(); }
+    }
+
+    pub fn evaluate(self) -> Exit[LinearVec[UnjoinedDefect],i32,(),1] can(Alloc) {
+        return Exit::[LinearVec[UnjoinedDefect],i32,(),1].from_result(defects_now(self.key,self.except));
+    }
+}
+
+impl FiberDiagnostics {
+    pub fn stats_unsafe(self) -> Result[Stats,i32] { return stats_now(self.observer.key()); }
+
+    pub fn snapshot_unsafe(self) -> Result[FiberSnapshot,i32] can(Alloc) {
+        return snapshot_now(self.observer.key());
+    }
+
+    pub fn unjoined_defects_unsafe(self,own except: Option[DiagnosticCause]) -> Result[LinearVec[UnjoinedDefect],i32] can(Alloc) {
+        defer { if let Some(value) = move except { (move value).dispose(); } }
+        return defects_now(self.observer.key(),except);
+    }
+
+    pub fn stats(self) -> Computation[ReadStats,Stats,i32,(),1] {
+        return Computation::[ReadStats,Stats,i32,(),1].suspend(ReadStats { key: self.observer.key() });
+    }
+
+    pub fn snapshot(self) -> Computation[Snapshot,FiberSnapshot,i32,(),1] {
+        return Computation::[Snapshot,FiberSnapshot,i32,(),1].suspend(Snapshot { key: self.observer.key() });
+    }
+
+    pub fn unjoined_defects(self,own except: Option[DiagnosticCause]) -> Computation[Defects,LinearVec[UnjoinedDefect],i32,(),1] {
+        return Computation::[Defects,LinearVec[UnjoinedDefect],i32,(),1].suspend(Defects { key: self.observer.key(),except: move except });
+    }
+
+    /// The caller drives the scheduler. Pending external work is not a
+    /// known blocker. A busy tracker gets at most ten turns.
+    pub fn settle(self,rt: Runtime) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        var before = try self.stats_unsafe() else |e| return Err(WaitError.System(e));
+        for turn in 0usize..10usize {
+            if before.live() == 0usize { break; }
+            try rt.yield_now(0i32);
+            let after = try self.stats_unsafe() else |e| return Err(WaitError.System(e));
+            if before.changes == after.changes && after.pending == 0usize && after.running == 0usize { break; }
+            before = after;
+        }
+        return Ok(());
+    }
+
+    /// Scope exit interrupts the timer and joins the callback worker.
+    /// No diagnostic lock is held during the callback or the body.
+    pub fn watch[cap C](self,quiet_for: Duration,on_stall: sync scoped fn(Slice[FiberState]) can(Alloc,Block,Ffi),
+        body: inout scoped fn() -> Result[(),i32] can(C)) -> Result[(),i32] can(C,Alloc,Block,Ffi,Panic) {
+        let start = try monotonic();
+        let initial = try self.stats_unsafe();
+        let stop = try CancelToken.new();
+        defer { let _ = (move stop).close(); }
+        let failure = LinearSpinMutex::[Option[i32]].new(None);
+        let done = AtomicBool.new(false);
+        let key = self.observer.key();
+        let listener = Listener { callback: trust(RawPtr) { raw_ptr(on_stall) } };
+        try scoped(|| {
+            if let Err(e) = monitor(key,start,initial.changes,quiet_for,stop,done,listener) {
+                failure.with::[()](|inout slot| { slot = Some(e); });
+            }
+        },|| {
+            let result = body();
+            done.store(true,Ordering.Release);
+            try stop.cancel();
+            return result;
+        });
+        if let Some(code) = failure.with::[Option[i32]](|inout slot| slot) { return Err(code); }
+        return Ok(());
+    }
+}
+
+// A sync scoped callback is a view. Only the joined worker invokes this
+// private loan and thread.scoped joins before the caller can release it.
+@trusted_sync
+struct Listener { callback: *sync scoped fn(Slice[FiberState]) can(Alloc,Block,Ffi) }
+
+fn monitor(key: OwnerKey,start: Instant,changes: u64,quiet_for: Duration,stop: CancelToken,done: AtomicBool,
+    listener: Listener) -> Result[(),i32] can(Alloc,Block,Ffi) {
+    let interval = Duration.from_ns(max(10000000u64,min(1000000000u64,quiet_for.as_ns()/4u64)));
+    var since = start;
+    var seen = changes;
+    var stalled = false;
+    while !done.load(Ordering.Acquire) {
+        let deadline = (try monotonic()).after(interval) ?? return Err(EOVERFLOW);
+        match wait_until(Some(deadline),stop.watch()) {
+            Err(WaitError.Cancelled) => return Ok(()),
+            Err(WaitError.System(e)) => return Err(e),
+            Err(_) => return Err(EINVAL),
+            Ok(_) => {},
+        }
+        let tick = try monotonic();
+        let stats = try stats_now(key);
+        if stats.changes != seen {
+            seen = stats.changes;
+            since = tick;
+            stalled = false;
+        } else if !stalled && stats.live() > 0usize && tick.as_ns()-since.as_ns() >= quiet_for.as_ns() {
+            let states = try snapshot_now(key);
+            defer (move states).dispose();
+            if (try stats_now(key)).changes != seen || done.load(Ordering.Acquire) { continue; }
+            stalled = true;
+            trust(RawPtr) { (*listener.callback)(states.as_slice()); }
+        }
+    }
+    return Ok(());
+}

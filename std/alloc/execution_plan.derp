@@ -1,0 +1,760 @@
+// Retained plans own providers. Each actual attempt borrows a newly
+// acquired service, even on a retry of the same step. The scheduler in
+// std.core.retry owns counters, admission and the event boundary.
+import std.alloc.vec.{LinearVec};
+import std.core.effect.{Clock,Rng,Union};
+import std.core.storage.{MemErr};
+import std.core.fmt.{FmtError,debug_value};
+import std.core.schedule.{StepSchedule,Driver,ScheduleScope};
+import std.core.sync.{Cell};
+import std.core.retry.{Attempt,Decision,Exposure,PartialStream,PlanEvent,PlanStep,Metadata,
+    RetryError,Schedule,execute_plan,drive_plan,Admission,Recurrence,Progress};
+
+/// A named record of optional services. None leaves a field for a later
+/// capture or the execution site. Some(None) explicitly binds an absent
+/// optional service. Other requirement types are captured as a unit.
+pub struct Bindings[R] { pub services: R }
+
+fn binding[T](earlier: Option[T],later: Option[T]) -> Option[T] {
+    if let Some(value) = earlier { return Some(value); }
+    return later;
+}
+
+fn fill[R](earlier: R,later: R) -> R {
+    return R { comptime for f in fields_of::[R]() {
+        f: binding(field(earlier,f),field(later,f)),
+    } };
+}
+
+pub fn overlay[linear P,R](earlier: R,later: R) -> R {
+    comptime if is_instance_of::[P,Alternative]() {
+        return (overlay::[P.type_arg[0],P.type_arg[3]](earlier.0,later.0),
+                overlay::[P.type_arg[4],P.type_arg[7]](earlier.1,later.1));
+    } else comptime if is_instance_of::[R,Bindings]() {
+        return Bindings::[R.type_arg[0]] { services: fill(earlier.services,later.services) };
+    } else { return earlier; }
+}
+
+// A joined step stores any prior capture in its selected branch. Resolve
+// the same site for opening and resetting its policy as for acquisition.
+fn environment[linear P,R](provider: P,env: R) -> R {
+    comptime if is_instance_of::[P,Alternative]() {
+        return match provider {
+            Alternative.First(p,site) => (environment::[P.type_arg[0],P.type_arg[3]](p,overlay::[P.type_arg[0],P.type_arg[3]](site ?? env.0,env.0)),env.1),
+            Alternative.Second(q,site) => (env.0,environment::[P.type_arg[4],P.type_arg[7]](q,overlay::[P.type_arg[4],P.type_arg[7]](site ?? env.1,env.1))),
+        };
+    } else { return env; }
+}
+
+pub interface CurrentAttempt { fn current(self) -> Attempt; }
+
+/// Use one scope per execution flow. Cancellation belongs to the flow,
+/// so a nested plan cannot turn an interrupt into an eligible failure.
+pub struct PlanScope[E] {
+    active: Cell[Attempt], cancelled: Cell[Option[E]], pub schedule: ScheduleScope[E,E],
+}
+/// A queued callback can outlive the attempt that scheduled it. Capture
+/// only values, never a borrow of a scope or a copy of its mutable cells.
+pub struct AttemptSnapshot[E] {
+    attempt: Attempt, progress: Option[Progress[E,E]], cancelled: Result[(),E],
+}
+impl[E] AttemptSnapshot[E] {
+    pub fn resume[linear A,cap C](self,body: inout scoped fn(PlanScope[E]) -> A can(C))
+        -> A can(C) {
+        let local = PlanScope::[E].new();
+        if let Err(reason) = self.cancelled { local.cancel(reason); }
+        return local.scoped::[A](self.attempt,self.progress,false,|| body(local));
+    }
+}
+
+impl[E] CurrentAttempt for PlanScope[E] {
+    fn current(self) -> Attempt { return self.active.get(); }
+}
+impl[E] PlanScope[E] {
+    pub fn new() -> PlanScope[E] {
+        let initial = Attempt { attempt: 0,step_index: 0,step_attempt: 0 };
+        return PlanScope::[E] { active: Cell::[Attempt].new(initial),
+            cancelled: Cell::[Option[E]].new(None),schedule: ScheduleScope::[E,E].new() };
+    }
+
+    pub fn snapshot(self) -> AttemptSnapshot[E] {
+        return AttemptSnapshot::[E] { attempt: self.active.get(),progress: self.schedule.current(),cancelled: self.check() };
+    }
+
+    pub fn scoped[linear A,cap C](self,info: Attempt,progress: Option[Progress[E,E]],inherit: bool,
+        body: inout scoped fn() -> A can(C)) -> A can(C) {
+        let saved = self.active.replace(info);
+        defer self.active.set(saved);
+        if inherit { return body(); }
+        return self.schedule.scoped::[A](progress,body);
+    }
+
+    pub fn cancel(self,reason: E) {
+        if self.cancelled.get() == None { self.cancelled.set(Some(reason)); }
+    }
+
+    pub fn check(self) -> Result[(),E] {
+        if let Some(reason) = self.cancelled.get() { return Err(reason); }
+        return Ok(());
+    }
+
+    // Cancellation requested by a terminal observer is delivered after
+    // notification. A successful value still belongs to the driver then.
+    fn finish[linear A](self,own result: Result[A,RetryError[E]])
+        -> Result[A,RetryError[E]] can(A.dispose) {
+        let reason = self.cancelled.get() ?? return move result;
+        if let Ok(value) = move result { (move value).dispose(); }
+        return Err(RetryError::[E].Operation(reason));
+    }
+}
+
+// An unscheduled first step inherits the caller's schedule. A scheduled
+// first step starts at zero. Fallback consumes the preceding failure as
+// its first input, including a failure from the preceding policy.
+struct Run[E] { progress: Cell[Option[Progress[E,E]]], inherit: bool }
+impl[E] Run[E] {
+    fn new(inherit: bool) -> Run[E] {
+        return Run::[E] { progress: Cell::[Option[Progress[E,E]]].new(None),inherit };
+    }
+
+    fn scoped[linear A,cap C](self,scope: PlanScope[E],info: Attempt,body: inout scoped fn() -> A can(C))
+        -> A can(C) {
+        return scope.scoped::[A](info,self.progress.get(),info.step_index == 0usize && self.inherit,body);
+    }
+
+    fn emit[cap C](self,scope: PlanScope[E],event: PlanEvent[E],observe: inout scoped fn(PlanEvent[E]) can(C)) can(C) {
+        let info = match event {
+            PlanEvent.Start(meta) => meta,
+            PlanEvent.Success(meta,_) => meta,
+            PlanEvent.Failure(meta,_,_) => meta,
+        };
+        self.scoped::[()](scope,info,|| observe(event));
+    }
+}
+
+/// InvalidAttempts identifies the rejected step in the proposed sequence.
+/// The plan keeps its original length and ownership of all earlier steps.
+pub enum PlanError { InvalidAttempts(usize), Allocation(MemErr) }
+
+impl PlanError {
+    pub fn debug[linear W](self,inout writer: W) -> Result[(),FmtError] can(W.write_slice) {
+        match self {
+            PlanError.InvalidAttempts(index) => {
+                try writer.write_slice("ExecutionPlan.make: step[");
+                try debug_value::[usize,W](index,inout writer,'?',0,false);
+                return writer.write_slice("].attempts must be greater than 0");
+            }
+            PlanError.Allocation(error) => {
+                try writer.write_slice("Allocation(");
+                comptime for v in variants_of::[MemErr](error) { try writer.write_slice(v.name); }
+                return writer.write_slice(")");
+            }
+        }
+    }
+}
+
+pub struct Options[const N: usize] {
+    pub attempts: Option[u32] = None,
+    pub schedule: Option[Schedule[N]] = None,
+    pub reset_on_output: bool = false,
+}
+
+impl[const N: usize] Options[N] {
+    pub fn policy(self) -> PlanStep[N] {
+        let single = self.schedule == None && self.attempts == None;
+        let fallback = Schedule::[N].spaced(0u64);
+        let default_schedule = if single { fallback.take(1u32) } else { fallback };
+        return PlanStep::[N] { schedule: self.schedule ?? default_schedule,
+            attempts: self.attempts ?? (if single { 1u32 } else { u32.MAX }),
+            reset_on_output: self.reset_on_output };
+    }
+}
+
+linear struct Stage[linear P,R,const N: usize] {
+    provider: P, captured: Option[R], options: Options[N],
+}
+impl[linear P,R,const N: usize] Stage[P,R,N] {
+    pub fn dispose(own self) can(P.dispose) {
+        let Stage { provider,captured: _,options: _ } = move self;
+        (move provider).dispose();
+    }
+}
+
+pub linear struct ExecutionPlan[linear P,linear V,E,R,const N: usize] {
+    steps: LinearVec[Stage[P,R,N]], combine: fn(R,R) -> R,
+}
+
+impl[linear P,linear V,E,R,const N: usize] ExecutionPlan[P,V,E,R,N] {
+    pub fn make(own provider: P,options: Options[N])
+        -> Result[ExecutionPlan[P,V,E,R,N],PlanError] can(Alloc,P.dispose) {
+        var plan = ExecutionPlan::[P,V,E,R,N] { steps: LinearVec::[Stage[P,R,N]].new(),combine: overlay::[P,R] };
+        errdefer (move plan).dispose();
+        try plan.add(move provider,options);
+        return Ok(move plan);
+    }
+
+    pub fn len(self) -> usize { return self.steps.len(); }
+
+    pub fn add(inout self,own provider: P,options: Options[N]) -> Result[(),PlanError] can(Alloc,P.dispose) {
+        let step = Stage::[P,R,N] { provider: move provider,captured: None,options };
+        if options.attempts == Some(0u32) {
+            (move step).dispose();
+            return Err(PlanError.InvalidAttempts(self.steps.len()));
+        }
+        try self.steps.push_or_dispose(move step) else |err| return Err(PlanError.Allocation(err));
+        return Ok(());
+    }
+
+    pub fn merge(inout self,own other: ExecutionPlan[P,V,E,R,N]) -> Result[(),PlanError] can(Alloc,P.dispose) {
+        var rest = move other;
+        defer (move rest).dispose();
+        try self.steps.append(inout rest.steps) else |err| return Err(PlanError.Allocation(err));
+        return Ok(());
+    }
+
+    pub fn requirements(self,site: Option[R],env: R) -> R {
+        let captured = site ?? return env;
+        return (self.combine)(captured,env);
+    }
+
+    /// Capture applies to the current steps. Providers appended or merged
+    /// afterwards retain their own bindings. Earlier captures win.
+    pub fn capture(inout self,requirements: R) {
+        let combine = self.combine;
+        for index in 0usize..self.steps.len() {
+            let _ = self.steps.with_mut::[()](index,|inout step| {
+                step.captured = Some(match step.captured {
+                    Some(first) => combine(first,requirements),
+                    None => requirements,
+                });
+            });
+        }
+    }
+
+    pub fn inspect[linear A,cap C](self,index: usize,read: inout scoped fn(P,Options[N],Option[R]) -> A can(C))
+        -> Option[A] can(C) {
+        return self.steps.with::[A](index,|step| read(step.provider,step.options,step.captured));
+    }
+
+    fn invoke[linear A,cap C](self,scope: PlanScope[E],requirements: R,info: Attempt,inout exposure: Exposure,
+        operation: inout scoped fn(V,Attempt,inout Exposure) -> Result[A,E] can(C))
+        -> Result[A,E] can(P.acquire,V.dispose,C,Panic) {
+        try scope.check();
+        let acquired = self.steps.with::[Result[V,E]](info.step_index,|step|
+            step.provider.acquire(self.requirements(step.captured,requirements),info));
+        let service = match move acquired {
+            Some(result) => try move result,
+            None => panic("plan provider index"),
+        };
+        defer (move service).dispose();
+        try scope.check();
+        return operation(service,info,inout exposure);
+    }
+
+    fn attempt[linear A,cap C](self,run: Run[E],scope: PlanScope[E],requirements: R,info: Attempt,
+        inout exposure: Exposure,operation: inout scoped fn(V,Attempt,inout Exposure) -> Result[A,E] can(C))
+        -> Result[A,E] can(P.acquire,V.dispose,A.dispose,C,Panic) {
+        let result = run.scoped::[Result[A,E]](scope,info,|| {
+            return self.invoke::[A](scope,requirements,info,inout exposure,operation);
+        });
+        if let Some(reason) = scope.cancelled.get() {
+            exposure = Exposure.Aborted;
+            if let Ok(value) = move result { (move value).dispose(); }
+            return Err(reason);
+        }
+        return move result;
+    }
+
+    pub fn run[linear A,cap C](self,scope: PlanScope[E],requirements: R,partial: PartialStream,
+        wait: inout scoped fn(u64) -> Result[(),E] can(C),
+        operation: inout scoped fn(V,Attempt,inout Exposure) -> Result[A,E] can(C),
+        observe: inout scoped fn(PlanEvent[E]) -> () can(C))
+        -> Result[A,RetryError[E]] can(Clock,Rng,P.acquire,P.admit,V.dispose,A.dispose,C,Panic) {
+        try scope.check() else |e| return Err(RetryError::[E].Operation(e));
+        let single = self.steps.with::[bool](0usize,|step| step.options.policy().attempts == 1u32) ?? false;
+        let run = Run::[E].new(single);
+        let result = execute_plan::[A,E,N](self.len(),partial,
+            |index| self.steps.with::[PlanStep[N]](index,|step| step.options.policy()),
+            |index,error,decision| {
+                try scope.check();
+                return self.steps.with::[Result[Option[u64],E]](index,|step| {
+                    let env = self.requirements(step.captured,requirements);
+                    let allowed: bool = try step.provider.admit(env,error,decision);
+                    if !allowed { return Ok(None); }
+                    run.progress.set(Some(Progress::[E,E] { input: error,output: error,
+                        delay_ns: decision.delay_ns,meta: decision.meta }));
+                    return Ok(Some(decision.delay_ns));
+                }) ?? panic("plan policy index");
+            },|ns| {
+                try scope.check();
+                try wait(ns);
+                return scope.check();
+            },|info,inout exposure| {
+                return self.attempt::[A](run,scope,requirements,info,inout exposure,operation);
+            },|event| run.emit(scope,event,observe));
+        return scope.finish::[A](move result);
+    }
+
+    /// Open a fresh policy for a visited step. Both runners resolve joined
+    /// providers here so factory, pulls and resets use the same snapshot.
+    pub fn open_policy[Q,S,O,cap C](self,index: usize,requirements: R,
+        policy: scoped fn(P,Option[Schedule[N]]) -> StepSchedule[Q,S,E,O,E,R] can(C))
+        -> Option[Selection[Q,S,E,O,R]] can(Q.open,C) {
+        return self.steps.with::[Selection[Q,S,E,O,R]](index,|step| {
+            let attempts = step.options.attempts ?? u32.MAX;
+            if index == 0usize && attempts == 1u32 { return Selection::[Q,S,E,O,R].Single; }
+            let env = environment(step.provider,self.requirements(step.captured,requirements));
+            let plan = policy(step.provider,step.options.schedule);
+            return Selection::[Q,S,E,O,R].Scheduled(plan,plan.open(env),env,attempts,step.options.reset_on_output);
+        });
+    }
+
+    /// Each selected policy receives the provider and its configured inline
+    /// schedule. The policy controls exhaustion unless an attempt cap is set.
+    /// The provider's predicate receives Progress[E,O] under the captured site.
+    pub fn run_scheduled[linear A,Q,S,O,cap C](self,scope: PlanScope[E],requirements: R,partial: PartialStream,
+        policy: scoped fn(P,Option[Schedule[N]]) -> StepSchedule[Q,S,E,O,E,R] can(C),
+        wait: inout scoped fn(u64) -> Result[(),E] can(C),
+        operation: inout scoped fn(V,Attempt,inout Exposure) -> Result[A,E] can(C),
+        observe: inout scoped fn(PlanEvent[E]) -> () can(C))
+        -> Result[A,RetryError[E]] can(Clock,Q.open,S.decide,P.acquire,P.admit,V.dispose,A.dispose,C,Panic) {
+        let single = self.steps.with::[bool](0usize,|step| step.options.attempts == Some(1u32)) ?? false;
+        let run = Run::[E].new(single);
+        let result = drive_plan::[A,Selection[Q,S,E,O,R],E](partial,|index,start| {
+            try scope.check() else |e| return Err(RetryError::[E].Operation(e));
+            let selected = self.open_policy::[Q,S,O](index,requirements,policy);
+            try scope.check() else |e| return Err(RetryError::[E].Operation(e));
+            return Ok(selected);
+        },|inout selected,info,error,published| {
+            try scope.check() else |e| return Err(RetryError::[E].Operation(e));
+            let skip = Admission::[E].Next(error);
+            match inout selected {
+                Selection.Single => return Ok(skip),
+                Selection.Scheduled(plan,driver,env,attempts,reset) => {
+                    if published && reset {
+                        driver = plan.open(env);
+                        try scope.check() else |e| return Err(RetryError::[E].Operation(e));
+                    }
+                    let now = try Clock.monotonic_ns() else |e| return Err(RetryError::[E].Effect(e));
+                    let tick = try driver.decide_at(now,error,env)
+                        else |e| return Ok(Admission::[E].Next(e));
+                    if let Recurrence.Next(output,delay_ns) = tick.0 {
+                        try scope.check() else |e| return Err(RetryError::[E].Operation(e));
+                        let progress = Progress::[E,O] { input: error,output,delay_ns,meta: tick.1 };
+                        let check = self.steps.with::[Result[bool,E]](info.step_index,|step|
+                            step.provider.admit(self.requirements(step.captured,requirements),error,progress)) ?? panic("plan policy index");
+                        let allowed = try check else |e| return Ok(Admission::[E].Next(e));
+                        if !allowed || info.step_attempt >= attempts { return Ok(skip); }
+                        try scope.check() else |e| return Err(RetryError::[E].Operation(e));
+                        try wait(progress.delay_ns) else |e| return Err(RetryError::[E].Operation(e));
+                        try scope.check() else |e| return Err(RetryError::[E].Operation(e));
+                        run.progress.set(Some(Progress::[E,E] { input: error,output: error,delay_ns,meta: tick.1 }));
+                        return Ok(Admission::[E].Run);
+                    }
+                    return Ok(skip);
+                }
+            }
+        },|info,inout exposure| {
+            return self.attempt::[A](run,scope,requirements,info,inout exposure,operation);
+        },|event| run.emit(scope,event,observe));
+        return scope.finish::[A](move result);
+    }
+
+    pub fn dispose(own self) can(Alloc,P.dispose) {
+        let ExecutionPlan { steps,combine: _ } = move self;
+        (move steps).dispose();
+    }
+}
+
+
+/// A copyable provider can be captured more than once without modifying
+/// the original plan. Linear providers use the in-place capture operation.
+pub fn capture_requirements[P,linear V,E,R,const N: usize](plan: ExecutionPlan[P,V,E,R,N],requirements: R)
+    -> Result[ExecutionPlan[P,V,E,R,N],PlanError] can(Alloc,Panic) {
+    var copy = ExecutionPlan::[P,V,E,R,N] { steps: LinearVec::[Stage[P,R,N]].new(),combine: plan.combine };
+    errdefer (move copy).dispose();
+    for index in 0usize..plan.len() {
+        let item = plan.inspect::[Stage[P,R,N]](index,|provider,options,site| {
+            return Stage::[P,R,N] { provider,options,captured: Some(plan.requirements(site,requirements)) };
+        });
+        if let Some(step) = move item {
+            try copy.steps.push_or_dispose(move step) else |err| return Err(PlanError.Allocation(err));
+        } else { panic("plan provider index"); }
+    }
+    return Ok(move copy);
+}
+
+pub enum Selection[Q,S,E,O,R] {
+    Single,
+    Scheduled(StepSchedule[Q,S,E,O,E,R],Driver[S,E,O,E,R],R,u32,bool),
+}
+
+/// Each alternative keeps its own capture. A later capture supplies only
+/// the missing bindings, including when a joined plan is joined again.
+pub enum Alternative[linear P,linear V,E,R,linear Q,linear W,F,T,Step] {
+    First(P,Option[R]), Second(Q,Option[T]),
+}
+impl[linear P,linear V,E,R,linear Q,linear W,F,T,Step] Alternative[P,V,E,R,Q,W,F,T,Step] {
+    pub fn dispose(own self) can(P.dispose,Q.dispose) {
+        match move self {
+            Alternative.First(p,_) => (move p).dispose(),
+            Alternative.Second(q,_) => (move q).dispose(),
+        }
+    }
+
+    pub fn acquire(self,env: (R,T),info: Attempt) -> Result[Union[V,W],Union[E,F]] can(P.acquire,Q.acquire) {
+        match self {
+            Alternative.First(p,site) => {
+                let v = try p.acquire(overlay::[P,R](site ?? env.0,env.0),info) else |e| return Err(Union::[E,F].Left(e));
+                return Ok(Union::[V,W].Left(move v));
+            }
+            Alternative.Second(q,site) => {
+                let w = try q.acquire(overlay::[Q,T](site ?? env.1,env.1),info) else |e| return Err(Union::[E,F].Right(e));
+                return Ok(Union::[V,W].Right(move w));
+            }
+        }
+    }
+
+    pub fn admit(self,env: (R,T),error: Union[E,F],decision: Step) -> Result[bool,Union[E,F]] can(P.admit,Q.admit) {
+        match self {
+            Alternative.First(p,site) => return Ok(try p.admit(overlay::[P,R](site ?? env.0,env.0),error,decision)
+                else |e| return Err(Union::[E,F].Left(e))),
+            Alternative.Second(q,site) => return Ok(try q.admit(overlay::[Q,T](site ?? env.1,env.1),error,decision)
+                else |e| return Err(Union::[E,F].Right(e))),
+        }
+    }
+
+
+}
+
+impl[linear P,linear V,E,R,const N: usize] ExecutionPlan[P,V,E,R,N] {
+    fn transfer[linear Q,linear W,F,T,cap C](own self,inout target: ExecutionPlan[Q,W,F,T,N],
+        wrap: scoped fn(own P,Option[R]) -> Q can(C)) -> Result[(),PlanError] can(Alloc,P.dispose,Q.dispose,C) {
+        var rest = move self;
+        defer (move rest).dispose();
+        // Swap the tail into each vacated slot. Once the two cursors
+        // meet the remaining prefix is reversed and can be popped.
+        var index = 0usize;
+        while rest.len() > 0usize {
+            let item = if index < rest.len() { rest.steps.swap_remove(index) } else { rest.steps.pop() };
+            if let Some(step) = move item {
+                let Stage { provider,captured,options } = move step;
+                try target.add(wrap(move provider,captured),options);
+            }
+            index += 1usize;
+        }
+        return Ok(());
+    }
+
+    /// Concatenate unlike providers in order, tagging services and errors
+    /// by origin. Predicates receive the entire incoming error union.
+    /// Step is Decision for inline rules or Progress[Union[E,F],O] for
+    /// a policy selected by run_scheduled.
+    pub fn join[linear Q,linear W,F,T,Step](own self,own other: ExecutionPlan[Q,W,F,T,N])
+        -> Result[ExecutionPlan[Alternative[P,V,E,R,Q,W,F,T,Step],Union[V,W],Union[E,F],(R,T),N],PlanError]
+        can(Alloc,P.dispose,Q.dispose) {
+        return (move self).join_with(move other,overlay::[Alternative[P,V,E,R,Q,W,F,T,Step],(R,T)],
+            |own p,site| Alternative::[P,V,E,R,Q,W,F,T,Step].First(move p,site),
+            |own q,site| Alternative::[P,V,E,R,Q,W,F,T,Step].Second(move q,site));
+    }
+
+    pub fn join_with[linear Q,linear W,F,T,linear L,cap C](own self,own other: ExecutionPlan[Q,W,F,T,N],
+        combine: fn((R,T),(R,T)) -> (R,T),
+        left: scoped fn(own P,Option[R]) -> L can(C),right: scoped fn(own Q,Option[T]) -> L can(C))
+        -> Result[ExecutionPlan[L,Union[V,W],Union[E,F],(R,T),N],PlanError] can(Alloc,P.dispose,Q.dispose,L.dispose,C) {
+        var plan = ExecutionPlan::[L,Union[V,W],Union[E,F],(R,T),N] { steps: LinearVec::[Stage[L,(R,T),N]].new(),combine };
+        errdefer (move plan).dispose();
+        try (move self).transfer(inout plan,left)
+            else |e| { (move other).dispose(); return Err(e); };
+        try (move other).transfer(inout plan,right);
+        return Ok(move plan);
+    }
+}
+
+import std.core.context.{provides,Context};
+import std.core.text.{slice_eq};
+
+pub fn execution_plan_id() -> Slice[u8] { return "~effect/ExecutionPlan"; }
+
+/// The host lookup includes inherited properties. Even a null or false
+/// marker counts, and the result grants no access to the native provider.
+pub fn is_execution_plan[cap C](has: scoped fn(Slice[u8]) -> bool can(C)) -> bool can(C) {
+    return has(execution_plan_id());
+}
+
+/// A plan declares the intersection of its steps' service contracts.
+/// This witness carries no value. A single attempt still yields one branch.
+pub struct PlanProvides[linear V] {}
+
+comptime fn declared_field[linear V,linear T](name: Slice[u8]) -> u8 {
+    comptime if is_instance_of::[V,Union]() {
+        let left = declared_field::[V.type_arg[0],T](name);
+        let right = declared_field::[V.type_arg[1],T](name);
+        return if left > right { left } else { right };
+    } else comptime if is_struct::[V]() && !is_instance_of::[V,Context]() {
+        comptime for f in fields_of::[V]() {
+            if slice_eq(f.name,name) { return if is_same_type::[f.type,T]() { 1u8 } else { 2u8 }; }
+        }
+    }
+    return 0u8;
+}
+
+comptime fn declares[linear V,View]() -> bool {
+    comptime if is_same_type::[View,()]() { return true; }
+    else comptime if is_struct::[View]() && !is_instance_of::[View,Context]() {
+        comptime for f in fields_of::[View]() {
+            // Missing fields are neutral. A conflicting declaration wins
+            // over a match regardless of nesting or operand order.
+            if declared_field::[V,f.type](f.name) != 1u8 { return false; }
+        }
+        return true;
+    } else comptime if is_instance_of::[V,Union]() {
+        return declares::[V.type_arg[0],View]() || declares::[V.type_arg[1],View]();
+    } else { return is_same_type::[V,View](); }
+}
+
+/// A runtime projection must be valid in every possible provider.
+pub comptime fn plan_provides[V,View]() -> bool {
+    comptime if is_instance_of::[V,PlanProvides]() {
+        return declares::[V.type_arg[0],View]();
+    } else comptime if is_instance_of::[V,Union]() {
+        return plan_provides::[V.type_arg[0],View]() && plan_provides::[V.type_arg[1],View]();
+    } else { return provides::[V,View](); }
+}
+
+/// Project a common service record out of a joined plan. Predicates can
+/// use the same operation on a joint input to select their own fields.
+pub fn plan_view[V,View](value: V) -> View {
+    static_assert(!is_instance_of::[V,PlanProvides]() && plan_provides::[V,View](),"missing or incompatible field in a plan alternative");
+    comptime if is_instance_of::[V,Union]() {
+        return match value {
+            Union.Left(a) => plan_view::[V.type_arg[0],View](a),
+            Union.Right(b) => plan_view::[V.type_arg[1],View](b),
+        };
+    } else comptime if is_same_type::[V,View]() { return value; }
+    else comptime if is_same_type::[View,()]() { return (); }
+    else { return View { comptime for f in fields_of::[View]() { f: field(value,f), } }; }
+}
+
+pub struct ConfigBase[linear V,I,E,R] {}
+
+impl[linear P,linear V,E,R,const N: usize] ExecutionPlan[P,V,E,R,N] {
+    pub fn type_id(self) -> Slice[u8] { return execution_plan_id(); }
+    pub fn signature(self) -> ConfigBase[PlanProvides[V],E,E,R] { return ConfigBase::[PlanProvides[V],E,E,R] {}; }
+}
+
+/// A retained predicate and schedule can read different views of the
+/// operation failure. Unit imposes no constraint. The private fields tie
+/// both input types to the callbacks that will actually run.
+pub linear struct InputStep[linear P,linear V,E,R,I,Q,S,J,O] {
+    provider: P, predicate: fn(P,R,I) -> Result[bool,E], schedule: StepSchedule[Q,S,J,O,E,R],
+}
+
+/// Every possible operation failure must satisfy every leaf of the join.
+/// A single failure supplies the entire intersection.
+pub struct PlanInput[linear P] {}
+
+comptime fn fits_view[X,I]() -> bool {
+    comptime if is_instance_of::[X,Union]() {
+        return fits_view::[X.type_arg[0],I]() && fits_view::[X.type_arg[1],I]();
+    } else comptime if is_instance_of::[I,Union]() {
+        return fits_view::[X,I.type_arg[0]]() || fits_view::[X,I.type_arg[1]]();
+    } else { return !is_instance_of::[X,PlanProvides]() && provides::[X,I](); }
+}
+
+pub comptime fn accepts_input[linear Contract,X]() -> bool {
+    comptime if is_instance_of::[Contract,PlanInput]() {
+        return accepts_input::[Contract.type_arg[0],X]();
+    } else comptime if is_instance_of::[Contract,Alternative]() {
+        return accepts_input::[Contract.type_arg[0],X]() && accepts_input::[Contract.type_arg[4],X]();
+    } else comptime if is_instance_of::[Contract,InputStep]() {
+        return fits_view::[X,Contract.type_arg[4]]() && fits_view::[X,Contract.type_arg[7]]();
+    } else { return false; }
+}
+
+// Acquisition and policy errors can also reach the next step. Keep an
+// incompatible failure intact and skip that step instead of inventing fields.
+fn incoming[X,I](error: X) -> Option[I] {
+    comptime if is_instance_of::[X,Union]() {
+        return match error {
+            Union.Left(a) => incoming::[X.type_arg[0],I](a),
+            Union.Right(b) => incoming::[X.type_arg[1],I](b),
+        };
+    } else comptime if is_instance_of::[I,Union]() {
+        if let Some(a) = incoming::[X,I.type_arg[0]](error) {
+            return Some(Union::[I.type_arg[0],I.type_arg[1]].Left(a));
+        }
+        let b = incoming::[X,I.type_arg[1]](error) ?? return None;
+        return Some(Union::[I.type_arg[0],I.type_arg[1]].Right(b));
+    } else comptime if fits_view::[X,I]() { return Some(plan_view::[X,I](error)); }
+    else { return None; }
+}
+
+// Project only the selected cursor. Its driver retains the schedule's
+// concrete state and effects even when sibling policies are unrelated.
+pub struct InputCursor[I,J,S,O,E,R] {
+    driver: Driver[S,J,O,E,R], predicate_input: Option[I], schedule_input: Option[J],
+}
+fn prepare[S,X](inout state: S,error: X) {
+    comptime if is_instance_of::[S,Union]() {
+        match inout state {
+            Union.Left(left) => prepare::[S.type_arg[0],X](inout left,error),
+            Union.Right(right) => prepare::[S.type_arg[1],X](inout right,error),
+        }
+    } else {
+        state.predicate_input = incoming::[X,S.type_arg[0]](error);
+        state.schedule_input = incoming::[X,S.type_arg[1]](error);
+    }
+}
+
+impl[linear P,linear V,E,R,I,Q,S,J,O] InputStep[P,V,E,R,I,Q,S,J,O] {
+    pub fn dispose(own self) can(P.dispose) {
+        let InputStep { provider,predicate: _,schedule: _ } = move self;
+        (move provider).dispose();
+    }
+
+    pub fn acquire(self,env: R,info: Attempt) -> Result[V,E] can(P.acquire) {
+        return self.provider.acquire(env,info);
+    }
+
+    fn begin(self,env: R) -> InputCursor[I,J,S,O,E,R] can(Q.open) {
+        return InputCursor::[I,J,S,O,E,R] { driver: self.schedule.open(env),predicate_input: None,schedule_input: None };
+    }
+
+    fn pull(self,inout state: InputCursor[I,J,S,O,E,R],now: u64,env: R)
+        -> Result[Option[(u64,Metadata)],E] can(S.decide) {
+        let input = state.schedule_input ?? return Ok(None);
+        let view = state.predicate_input ?? return Ok(None);
+        let tick = try state.driver.decide_at(now,input,env);
+        if let Recurrence.Next(_,delay) = tick.0 {
+            if try (self.predicate)(self.provider,env,view) { return Ok(Some((delay,tick.1))); }
+        }
+        return Ok(None);
+    }
+}
+
+impl[linear P,linear V,E,R,linear Q,linear W,F,T,Step] Alternative[P,V,E,R,Q,W,F,T,Step] {
+    fn begin(self,env: (R,T)) -> Step can(P.begin,Q.begin) {
+        return match self {
+            Alternative.First(p,_) => Step.Left(p.begin(env.0)),
+            Alternative.Second(q,_) => Step.Right(q.begin(env.1)),
+        };
+    }
+
+    fn pull(self,inout state: Step,now: u64,env: (R,T))
+        -> Result[Option[(u64,Metadata)],Union[E,F]] can(P.pull,Q.pull,Panic) {
+        match self {
+            Alternative.First(p,_) => {
+                if let Union.Left(s) = inout state {
+                    return Ok(try p.pull(inout s,now,env.0) else |e| return Err(Union::[E,F].Left(e)));
+                }
+            }
+            Alternative.Second(q,_) => {
+                if let Union.Right(s) = inout state {
+                    return Ok(try q.pull(inout s,now,env.1) else |e| return Err(Union::[E,F].Right(e)));
+                }
+            }
+        }
+        panic("plan cursor does not belong to selected provider");
+    }
+}
+
+/// A typed policy owns its provider and schedule together. The underlying
+/// sequence handles transfer, ordering, capture and allocation rollback.
+pub linear struct PolicyPlan[linear P,linear V,E,R,S] { plan: ExecutionPlan[P,V,E,R,1] }
+pub struct Step[linear V,I] {}
+impl[linear V,I] Step[V,I] {
+    pub fn make[linear P,E,R,Q,S,J,O](own provider: P,predicate: fn(P,R,I) -> Result[bool,E],
+        schedule: StepSchedule[Q,S,J,O,E,R],attempts: Option[u32])
+        -> Result[PolicyPlan[InputStep[P,V,E,R,I,Q,S,J,O],V,E,R,InputCursor[I,J,S,O,E,R]],PlanError] can(Alloc,P.dispose) {
+        let step = InputStep::[P,V,E,R,I,Q,S,J,O] { provider: move provider,predicate,schedule };
+        let plan = try ExecutionPlan::[InputStep[P,V,E,R,I,Q,S,J,O],V,E,R,1].make(move step,Options::[1] { attempts,..default });
+        return Ok(PolicyPlan::[InputStep[P,V,E,R,I,Q,S,J,O],V,E,R,InputCursor[I,J,S,O,E,R]] { plan: move plan });
+    }
+}
+
+impl[linear P,linear V,E,R,S] PolicyPlan[P,V,E,R,S] {
+    pub fn signature(self) -> ConfigBase[PlanProvides[V],PlanInput[P],E,R] {
+        return ConfigBase::[PlanProvides[V],PlanInput[P],E,R] {};
+    }
+
+    pub fn capture(inout self,env: R) { self.plan.capture(env); }
+    fn into_plan(own self) -> ExecutionPlan[P,V,E,R,1] {
+        let PolicyPlan { plan } = move self;
+        return move plan;
+    }
+
+    pub fn join[linear Q,linear W,F,T,U](own self,own other: PolicyPlan[Q,W,F,T,U])
+        -> Result[PolicyPlan[Alternative[P,V,E,R,Q,W,F,T,Union[S,U]],Union[V,W],Union[E,F],(R,T),Union[S,U]],PlanError]
+        can(Alloc,P.dispose,Q.dispose) {
+        let left = (move self).into_plan();
+        let right = (move other).into_plan();
+        let joined = try (move left).join::[Q,W,F,T,Union[S,U]](move right);
+        return Ok(PolicyPlan::[Alternative[P,V,E,R,Q,W,F,T,Union[S,U]],Union[V,W],Union[E,F],(R,T),Union[S,U]] { plan: move joined });
+    }
+
+    pub fn dispose(own self) can(Alloc,P.dispose) {
+        let PolicyPlan { plan } = move self;
+        (move plan).dispose();
+    }
+
+    pub fn run[linear A,X,cap C](self,scope: PlanScope[Union[E,X]],requirements: R,
+        wait: inout scoped fn(u64) -> Result[(),Union[E,X]] can(C),
+        operation: inout scoped fn(V,Attempt) -> Result[A,X] can(C),
+        observe: inout scoped fn(PlanEvent[Union[E,X]]) can(C))
+        -> Result[A,RetryError[Union[E,X]]] can(Clock,P.begin,P.pull,P.acquire,V.dispose,A.dispose,C,Panic) {
+        comptime if !accepts_input::[PlanInput[P],X]() {
+            comptime compile_error("operation failure does not meet every plan predicate and schedule input");
+        }
+        let single = self.plan.inspect::[bool](0,|p,o,c| o.attempts == Some(1u32)) ?? false;
+        let run = Run::[Union[E,X]].new(single);
+        let result = drive_plan::[A,Option[(S,R,u32)],Union[E,X]](PartialStream.Stop,|index,start| {
+            try scope.check() else |e| return Err(RetryError::[Union[E,X]].Operation(e));
+            let selected = self.plan.inspect::[Option[(S,R,u32)]](index,|p,o,c| {
+                if index == 0usize && single { return None; }
+                let env = environment(p,self.plan.requirements(c,requirements));
+                return Some((p.begin(env),env,o.attempts ?? u32.MAX));
+            });
+            try scope.check() else |e| return Err(RetryError::[Union[E,X]].Operation(e));
+            return Ok(selected);
+        },|inout selected,info,error,published| {
+            try scope.check() else |e| return Err(RetryError::[Union[E,X]].Operation(e));
+            let skip = Admission::[Union[E,X]].Next(error);
+            if let Some(cursor) = inout selected {
+                let now = try Clock.monotonic_ns() else |e| return Err(RetryError::[Union[E,X]].Effect(e));
+                prepare::[S,Union[E,X]](inout cursor.0,error);
+                let next = self.plan.inspect::[Result[Option[(u64,Metadata)],E]](info.step_index,|p,o,c|
+                    p.pull(inout cursor.0,now,cursor.1)) ?? panic("plan policy index");
+                let live = try next else |e| return Ok(Admission::[Union[E,X]].Next(Union::[E,X].Left(e)));
+                let tick = live ?? return Ok(skip);
+                if info.step_attempt >= cursor.2 { return Ok(skip); }
+                try scope.check() else |e| return Err(RetryError::[Union[E,X]].Operation(e));
+                try wait(tick.0) else |e| return Err(RetryError::[Union[E,X]].Operation(e));
+                try scope.check() else |e| return Err(RetryError::[Union[E,X]].Operation(e));
+                run.progress.set(Some(Progress::[Union[E,X],Union[E,X]] { input: error,output: error,delay_ns: tick.0,meta: tick.1 }));
+                return Ok(Admission::[Union[E,X]].Run);
+            }
+            return Ok(skip);
+        },|info,inout exposure| {
+            let value = run.scoped::[Result[A,Union[E,X]]](scope,info,|| {
+                try scope.check();
+                let acquired = self.plan.inspect::[Result[V,E]](info.step_index,|p,o,c|
+                    p.acquire(self.plan.requirements(c,requirements),info));
+                let service = match move acquired {
+                    Some(result) => try move result else |e| return Err(Union::[E,X].Left(e)),
+                    None => panic("plan provider index"),
+                };
+                defer (move service).dispose();
+                try scope.check();
+                return Ok(try operation(service,info) else |e| return Err(Union::[E,X].Right(e)));
+            });
+            if let Err(e) = scope.check() {
+                exposure = Exposure.Aborted;
+                if let Ok(v) = move value { (move v).dispose(); }
+                return Err(e);
+            }
+            return move value;
+        },|event| run.emit(scope,event,observe));
+        return scope.finish::[A](move result);
+    }
+}

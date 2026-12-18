@@ -1,0 +1,386 @@
+// A scoped StreamPlan driver. Only the producer touches its cursor and
+// resource scope. The consumer may share the reader across scoped threads.
+import std.alloc.arc.{Arc};
+import std.core.float.{is_nan,is_finite};
+import std.linux.thread.{spawn,JoinHandle};
+import std.linux.reactor.{OwnedCancellation};
+import std.alloc.deque.{Deque};
+import std.alloc.stream_plan.{StreamPlan,Input};
+import std.core.channel.{Frame};
+import std.core.storage.{replace, Unstored};
+import std.core.time.{Instant};
+import std.linux.channel_pull.{PullError};
+import std.linux.coordination.{Admission,Semaphore};
+import std.linux.fd.{Event};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{ENOMEM,EOVERFLOW,EINVAL,Rejected};
+import std.linux.reactor.{CancelToken,Cancellation,Interest,Selector,Selection,WaitError,wait_for};
+import std.linux.stream.{embed_input};
+
+/// A readable pulls while queued weight is below high_water_mark. A
+/// pending read receives an item directly without calling size. A whole
+/// chunk can exceed the mark. Zero means no speculative pulls.
+pub struct Strategy[linear T] {
+    pub high_water_mark: f64 = 1.0,
+    pub size: Option[fn(T) -> f64] = None,
+}
+pub enum Delivery[linear T] { Iterator, Readable(Strategy[T]) }
+
+struct Entry[linear T] { value: T, weight: f64 }
+impl[linear T] Entry[T] {
+    pub fn dispose(own self) can(T.dispose) {
+        let Entry { value, weight: _ } = move self;
+        (move value).dispose();
+    }
+}
+
+linear struct State[linear T,E] {
+    items: Deque[Entry[T]], weight: f64, requested: bool, direct: Option[T],
+    cancelled: bool, closed: bool, failure: Option[PullError[E]],
+}
+impl[linear T,E] State[T,E] {
+    pub fn dispose(own self) can(Alloc,T.dispose) {
+        let State { items, weight: _, requested: _, direct, cancelled: _, closed: _, failure: _ } = move self;
+        if let Some(value) = move direct { (move value).dispose(); }
+        (move items).dispose();
+    }
+}
+
+/// Each execution has its own queue and completion. W bounds concurrent
+/// callers waiting behind the current read. An iterator opens on its first
+/// request, and only the active request sees a source error. A readable
+/// keeps reporting its error, dropping any undelivered buffered prefix.
+pub linear struct Output[linear T: Send,E: Send,const W: usize] {
+    state: Mutex[State[T,E]], gate: Semaphore[W], demand: Event, ready: Event, closed: Event,
+    stop: CancelToken, delivery: Delivery[T],
+}
+
+impl[linear T: Send,E: Send,const W: usize] Output[T,E,W] {
+    fn new(delivery: Delivery[T]) -> Result[Output[T,E,W],i32] can(Alloc,Block,Ffi,T.dispose) {
+        if let Delivery.Readable(strategy) = delivery {
+            ensure(!is_nan(strategy.high_water_mark) && strategy.high_water_mark >= 0.0,EINVAL);
+        }
+        let gate = try Semaphore::[W].new(1usize,Admission.FirstFit);
+        errdefer (move gate).dispose();
+        let demand = try Event.new();
+        errdefer { let _ = (move demand).close(); }
+        let ready = try Event.new();
+        errdefer { let _ = (move ready).close(); }
+        let closed = try Event.new();
+        errdefer { let _ = (move closed).close(); }
+        let stop = try CancelToken.new();
+        errdefer { let _ = (move stop).close(); }
+        let initial = State::[T,E] { items: Deque::[Entry[T]].new(), weight: 0.0, requested: false,
+            direct: None, cancelled: false, closed: false, failure: None };
+        let state = try Mutex::[State[T,E]].new(move initial) else |rejected| {
+            let Rejected { item, code } = move rejected;
+            (move item).dispose();
+            return Err(code);
+        };
+        return Ok(Output { state: move state, gate: move gate, demand: move demand, ready: move ready,
+            closed: move closed, stop: move stop, delivery });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi,T.dispose) {
+        let Output { state, gate, demand, ready, closed, stop, delivery: _ } = move self;
+        (move state).dispose();
+        (move gate).dispose();
+        let _ = (move stop).close();
+        let _ = (move closed).close();
+        let _ = (move ready).close();
+        let _ = (move demand).close();
+    }
+
+    fn wanted(self) -> bool can(Block) {
+        return self.state.with::[bool](|inout state| {
+            if state.cancelled { return false; }
+            if state.requested { return true; }
+            return match self.delivery {
+                Delivery.Iterator => false,
+                Delivery.Readable(strategy) => state.weight < strategy.high_water_mark,
+            };
+        });
+    }
+
+    fn enqueue(self, inout batch: Deque[T]) -> Result[(),WaitError] can(Alloc,Block,T.dispose) {
+        return self.state.with::[Result[(),WaitError]](|inout state| {
+            ensure(!state.cancelled,WaitError.Cancelled);
+            if state.requested {
+                state.requested = false;
+                let old = replace(inout state.direct,batch.pop());
+                if let Some(item) = move old { (move item).dispose(); }
+            }
+            try state.items.reserve(batch.len()) else |e| return Err(WaitError.System(ENOMEM));
+            while let Some(value) = batch.pop() {
+                var weight = 1.0f64;
+                if let Delivery.Readable(strategy) = self.delivery {
+                    if let Some(size) = strategy.size { weight = size(value); }
+                }
+                if weight < 0.0 || !is_finite(weight) {
+                    (move value).dispose();
+                    return Err(WaitError.System(EINVAL));
+                }
+                state.weight += weight;
+                try state.items.push(Entry::[T] { value: move value, weight }) else |lost| {
+                    let Unstored { item, reason: _ } = move lost;
+                    (move item).dispose();
+                    return Err(WaitError.System(ENOMEM));
+                };
+            }
+            return Ok(());
+        });
+    }
+
+    // Cancellation closes a reader and discards buffered owners. Aborting
+    // the producer closes normally, leaving already enqueued values to drain.
+    fn complete(self, failure: Option[PullError[E]]) can(Alloc,Block,Ffi,T.dispose) {
+        let discarded = self.state.with::[Deque[Entry[T]]](|inout state| {
+            state.closed = true;
+            if !state.cancelled { state.failure = failure; }
+            if let Some(_) = failure {
+                state.weight = 0.0;
+                return replace(inout state.items,Deque::[Entry[T]].new());
+            }
+            return Deque::[Entry[T]].new();
+        });
+        (move discarded).dispose();
+        let _ = self.closed.signal();
+        let _ = self.ready.signal();
+    }
+
+    fn wait(self, source: Interest, abort: Cancellation) -> Result[(),WaitError] can(Block,Ffi) {
+        let signal = self.stop.watch().source ?? return Err(WaitError.Cancelled);
+        var selector = Selector::[3].new();
+        let sources = [signal,source];
+        let choice = try selector.wait(sources[..],None,abort) else |e| return Err(WaitError.System(e));
+        ensure(choice == Selection.Source(1usize),WaitError.Cancelled);
+        return Ok(());
+    }
+
+    fn demand_pull(self, abort: Cancellation) -> Result[(),WaitError] can(Block,Ffi) {
+        loop {
+            try self.stop.watch().check();
+            try abort.check();
+            try self.demand.clear() else |e| return Err(WaitError.System(e));
+            if self.wanted() { return Ok(()); }
+            try self.wait(Interest.read(self.demand.borrow()),abort);
+        }
+    }
+
+    fn drive[linear C](self, inout cursor: Input[T,E,C], input: Option[Interest], abort: Cancellation)
+        -> Result[Option[E],WaitError] can(Alloc,Block,Ffi,T.dispose,C.pull,C.dispose) {
+        loop {
+            try self.demand_pull(abort);
+            let frame = cursor.pull();
+            if self.stop.watch().check() != Ok(()) || abort.check() != Ok(()) {
+                (move frame).dispose();
+                return Ok(None);
+            }
+            match move frame {
+                Frame.Yield => continue,
+                Frame.Pending => try self.wait(input ?? return Err(WaitError.WouldBlock),abort),
+                Frame.Done(_) => return Ok(None),
+                Frame.Failed(e) => return Ok(Some(e)),
+                Frame.Item(values) => {
+                    var batch = move values;
+                    defer (move batch).dispose();
+                    try self.enqueue(inout batch);
+                    try self.ready.signal() else |e| return Err(WaitError.System(e));
+                }
+            }
+        }
+    }
+
+    fn produce[S,linear P,linear C,linear H,const N: usize](self, plan: StreamPlan[T,E,S,P,C,H,N],
+        services: S, input: Option[Interest], abort: Cancellation)
+        can(Alloc,Block,Ffi,T.dispose,P.open,C.pull,C.dispose,H.dispose) {
+        let outcome = match self.delivery {
+            Delivery.Iterator => self.demand_pull(abort),
+            Delivery.Readable(_) => abort.check(),
+        };
+        if let Err(e) = outcome {
+            self.complete(if e == WaitError.Cancelled { None } else { Some(PullError::[E].Wait(e)) });
+            return;
+        }
+        let result = plan.with_pull::[Result[Option[E],WaitError]](services,|inout cursor| {
+            return self.drive::[C](inout cursor,input,abort);
+        }) ?? Err(WaitError.System(EOVERFLOW));
+        self.complete(match result {
+            Ok(None) => None,
+            Ok(Some(e)) => Some(PullError::[E].Source(e)),
+            Err(WaitError.Cancelled) => None,
+            Err(e) => Some(PullError::[E].Wait(e)),
+        });
+    }
+
+    /// The service record is captured once per execution. Pass () for a
+    /// pure plan or supply the enclosing effect's service record. Both
+    /// descriptors are duplicated before fork. Returning from consume
+    /// interrupts the worker and joins it before transferring the result.
+    pub fn run[S: Sync,linear P: Sync,linear C,linear H,const N: usize,linear R,cap G](
+        plan: StreamPlan[T,E,S,P,C,H,N], services: S, delivery: Delivery[T], input: Option[Interest],
+        abort: Cancellation, consume: inout scoped fn(Output[T,E,W]) -> R can(G))
+        -> Result[R,WaitError] can(Alloc,Block,Ffi,Panic,T.dispose,R.dispose,G) {
+        let source = try (Cancellation { source: input, signals: false }).duplicate() else |e| return Err(WaitError.System(e));
+        defer { let _ = (move source).close(); }
+        let signal = try abort.duplicate() else |e| return Err(WaitError.System(e));
+        defer { let _ = (move signal).close(); }
+        let reader = try Output::[T,E,W].new(delivery) else |e| return Err(WaitError.System(e));
+        defer (move reader).dispose();
+        return embed_input::[R](reader.stop,|| {
+            reader.produce::[S,P,C,H,N](plan,services,source.watch().source,signal.watch());
+        },|| consume(reader));
+    }
+
+    /// Number and total weight of queued items, excluding a direct handoff.
+    pub fn buffered(self) -> (usize,f64) can(Block) {
+        return self.state.with::[(usize,f64)](|inout state| (state.items.len(),state.weight));
+    }
+
+    /// A caller timeout leaves an outstanding request for the next caller.
+    /// No subsequent pull starts while the iterator has an unread suffix.
+    pub fn next(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Option[T],PullError[E]] can(Alloc,Block,Ffi,T.dispose) {
+        let result = try self.gate.with_permits::[Result[Option[T],PullError[E]]](0u64,1usize,deadline,stop,|| {
+            return self.receive(deadline,stop);
+        }) else |e| return Err(PullError::[E].Wait(e));
+        return move result;
+    }
+
+    fn receive(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Option[T],PullError[E]] can(Alloc,Block,Ffi,T.dispose) {
+        loop {
+            try self.ready.clear() else |e| return Err(PullError::[E].Wait(WaitError.System(e)));
+            let response = self.state.with::[Option[Result[Option[T],PullError[E]]]](|inout state| {
+                if let Some(value) = replace(inout state.direct,None) { return Some(Ok(Some(move value))); }
+                if let Some(item) = state.items.pop() {
+                    let Entry { value, weight } = move item;
+                    state.weight -= weight;
+                    if state.weight < 0.0 || state.items.len() == 0 { state.weight = 0.0; }
+                    let _ = self.demand.signal();
+                    return Some(Ok(Some(move value)));
+                }
+                if state.closed {
+                    if let Some(e) = state.failure {
+                        if let Delivery.Iterator = self.delivery { state.failure = None; }
+                        return Some(Err(e));
+                    }
+                    return Some(Ok(None));
+                }
+                if !state.cancelled && !state.requested {
+                    state.requested = true;
+                    try self.demand.signal() else |e| return Some(Err(PullError::[E].Wait(WaitError.System(e))));
+                }
+                return None;
+            });
+            if let Some(item) = move response { return move item; }
+            try wait_for(Interest.read(self.ready.borrow()),stop,deadline) else |e| return Err(PullError::[E].Wait(e));
+        }
+    }
+
+    pub fn await_closed(self, deadline: Option[Instant]) -> Result[(),WaitError] can(Block,Ffi) {
+        return wait_for(Interest.read(self.closed.borrow()),Cancellation.none(),deadline);
+    }
+
+    /// Return/cancel wakes a pending pull, then waits for the plan's scope
+    /// to close. Throw reports the supplied error to the closing caller.
+    /// A pending next observes normal completion in both cases.
+    pub fn close(self, error: Option[E], deadline: Option[Instant])
+        -> Result[(),PullError[E]] can(Alloc,Block,Ffi,T.dispose) {
+        let discarded = self.state.with::[Deque[Entry[T]]](|inout state| {
+            state.cancelled = true;
+            state.weight = 0.0;
+            return replace(inout state.items,Deque::[Entry[T]].new());
+        });
+        (move discarded).dispose();
+        try self.stop.cancel() else |e| return Err(PullError::[E].Wait(WaitError.System(e)));
+        try self.await_closed(deadline) else |e| return Err(PullError::[E].Wait(e));
+        if let Some(e) = error { return Err(PullError::[E].Source(e)); }
+        return Ok(());
+    }
+}
+
+/// A reader that outlives the lexical service binding. Finish joins the
+/// worker even after a timeout, early return or an external abort.
+pub linear struct OwnedOutput[linear T: Send,E: Send,const W: usize] {
+    reader: Arc[Output[T,E,W]], worker: JoinHandle,
+}
+
+linear struct Producer[linear T: Send,E: Send,const W: usize,S: Send,linear P: Send,linear C,linear H,const N: usize] {
+    reader: Arc[Output[T,E,W]], plan: StreamPlan[T,E,S,P,C,H,N], services: S,
+    input: OwnedCancellation, abort: OwnedCancellation,
+}
+
+impl[linear T: Send,E: Send,const W: usize,S: Send,linear P: Send,linear C,linear H,const N: usize]
+    Producer[T,E,W,S,P,C,H,N] {
+    fn dispose(own self) can(Alloc,Block,Ffi,T.dispose,P.dispose) {
+        let Producer { reader, plan, services: _, input, abort } = move self;
+        (move plan).dispose();
+        let _ = (move input).close();
+        let _ = (move abort).close();
+        (move reader).dispose();
+    }
+}
+
+fn produce_owned[linear T: Send,E: Send,const W: usize,S: Send,linear P: Send,linear C,linear H,const N: usize](
+    own job: Producer[T,E,W,S,P,C,H,N]) can(Alloc,Block,Ffi,LockLevel <= 65535) {
+    defer (move job).dispose();
+    job.reader.with::[()](|reader| {
+        reader.produce::[S,P,C,H,N](job.plan,job.services,job.input.watch().source,job.abort.watch());
+    });
+}
+
+impl[linear T: Send,E: Send,const W: usize] OwnedOutput[T,E,W] {
+    /// Evaluate snapshot once on the caller. Only owned data and duplicated
+    /// descriptors cross the thread boundary. Iteration stays demand-driven.
+    pub fn capture[S: Send,linear P: Send,linear C,linear H,const N: usize,cap F](
+        own plan: StreamPlan[T,E,S,P,C,H,N], snapshot: inout scoped fn() -> S can(F),
+        delivery: Delivery[T], input: Option[Interest], abort: Cancellation)
+        -> Result[OwnedOutput[T,E,W],WaitError] can(Alloc,Block,Ffi,F,T.dispose,P.dispose) {
+        let services = snapshot();
+        let job = {
+            errdefer (move plan).dispose();
+            let source = try (Cancellation { source: input, signals: false }).duplicate() else |e| return Err(WaitError.System(e));
+            errdefer { let _ = (move source).close(); }
+            let signal = try abort.duplicate() else |e| return Err(WaitError.System(e));
+            errdefer { let _ = (move signal).close(); }
+            let output = try Output::[T,E,W].new(delivery) else |e| return Err(WaitError.System(e));
+            let reader = try Arc::[Output[T,E,W]].new(move output) else |rejected| {
+                let Unstored { item, reason: _ } = move rejected;
+                (move item).dispose();
+                return Err(WaitError.System(ENOMEM));
+            };
+            Producer::[T,E,W,S,P,C,H,N] { reader: move reader, plan: move plan, services, input: move source, abort: move signal }
+        };
+        let reader = job.reader.clone() ?? {
+            (move job).dispose();
+            return Err(WaitError.System(EOVERFLOW));
+        };
+        errdefer (move reader).dispose();
+        let worker = try spawn::[Producer[T,E,W,S,P,C,H,N]](move job,produce_owned::[T,E,W,S,P,C,H,N]) else |rejected| {
+            let Rejected { code, item } = move rejected;
+            (move item).dispose();
+            return Err(WaitError.System(code));
+        };
+        return Ok(OwnedOutput::[T,E,W] { reader: move reader, worker: move worker });
+    }
+
+    pub fn next(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Option[T],PullError[E]] can(Alloc,Block,Ffi,T.dispose) {
+        return self.reader.with::[Result[Option[T],PullError[E]]](|output| output.next(deadline,stop));
+    }
+
+    pub fn close(self, error: Option[E], deadline: Option[Instant]) -> Result[(),PullError[E]] can(Alloc,Block,Ffi,T.dispose) {
+        return self.reader.with::[Result[(),PullError[E]]](|output| output.close(error,deadline));
+    }
+
+    pub fn finish(own self) -> Result[(),WaitError] can(Alloc,Block,Ffi,T.dispose) {
+        let OwnedOutput { reader, worker } = move self;
+        defer (move reader).dispose();
+        let stopped = reader.with::[Result[(),i32]](|output| output.stop.cancel());
+        let code = (move worker).join();
+        ensure(code == 0,WaitError.System(code));
+        try stopped else |e| return Err(WaitError.System(e));
+        return Ok(());
+    }
+}

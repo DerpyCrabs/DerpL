@@ -1,8 +1,7 @@
 // A domain serializes short journal operations. Optimistic computation
 // releases the domain and validates all observed versions on return.
 import std.core.time.{Instant, Duration};
-import std.core.float.{f32_to_bits, f64_to_bits};
-import std.core.storage.{Unstored};
+import std.core.storage.{Unstored,MemErr};
 import std.core.stream.{Pull};
 import std.core.cause.{Cause, Reason, Exit};
 import std.core.channel.{Frame};
@@ -11,12 +10,39 @@ import std.alloc.slot_map.{TypedHandle, LinearSlotMap};
 import std.linux.fd.{Event};
 import std.linux.mutex.{RawMutex};
 import std.linux.posix.{EINVAL, ENOMEM, EOVERFLOW};
-import std.linux.reactor.{Cancellation, WaitError, Interest, wait_for};
-import std.linux.time.{monotonic, sleep};
+import std.linux.reactor.{Cancellation, WaitError};
+import std.core.effect.{Clock};
+import std.linux.effect.{SystemClock};
+import std.linux.effect_runtime.{Runtime};
+import std.linux.stm.wait.{RetryTargets,check_wait,acquire as acquire_gate};
 
 pub enum TxError[E] { Aborted(E), Interrupted(Option[u64]), Wait(WaitError), Retry, InvalidRef, Capacity, Closed, InvalidArgument }
+/// Invalid arguments are defects at the effect boundary. Keep transaction
+/// and host errors available for typed recovery.
+pub fn tx_exit[linear A,E](own outcome: Result[A,TxError[E]]) -> Exit[A,TxError[E],TxError[E],1] {
+    return match move outcome {
+        Ok(value) => Exit::[A,TxError[E],TxError[E],1].Success(move value),
+        Err(TxError.InvalidArgument) => Exit::[A,TxError[E],TxError[E],1].die(TxError::[E].InvalidArgument),
+        Err(e) => Exit::[A,TxError[E],TxError[E],1].fail(e),
+    };
+}
 pub struct TxRef[T: Send] { handle: TypedHandle[Cell] }
+impl[T: Send] TxRef[T] {
+    /// Open a single-cell transaction. The domain validates this handle
+    /// before the callback chooses the returned value and the replacement.
+    pub fn modify[A](self,db: Stm,change: scoped fn(T) -> (A,T)) -> Result[A,TxError[()]] can(Alloc,Block,Ffi) {
+        return db.atomically::[A,()](None,Cancellation.none(),|inout tx| {
+            let (result,next) = change(try tx.get(self));
+            try tx.set(self,next);
+            return Ok(result);
+        });
+    }
+}
 import std.alloc.vec.{Vec};
+import std.alloc.map.{HashSet};
+import std.linux.stm.pages.{Page,Drafts,page,discard_pages};
+import std.linux.stm.table.{Entry,Table};
+import std.core.tx_value.{same_value};
 
 /// A changed version commits once per transaction. The value observes
 /// any writes in this attempt. Waiting counts live retry registrations.
@@ -38,96 +64,56 @@ pub struct TransactionMeta {
 
 pub struct JournalEntry[T] { pub value: T, pub version: u64, pub written: bool }
 
+/// Copying an object preserves its identity. Constructing another object
+/// with the same payload gives a distinct replacement.
+pub struct TxObject[T: Send] { id: OwnerKey, value: T }
+impl[T: Send] TxObject[T] {
+    pub fn new(value: T) -> Option[TxObject[T]] {
+        return Some(TxObject { id: try OwnerKey.fresh(), value });
+    }
+    pub fn get(self) -> T { return self.value; }
+    pub fn same(self, other: TxObject[T]) -> bool { return self.id.same(other.id); }
+}
+
+fn same_payload[T: Send](a: T,b: T) -> bool {
+    comptime if is_instance_of::[T,TxObject]() { return a.same(b); }
+    else { return same_value::[T](a,b); }
+}
+
 fn value_changed[T: Send](a: *u8, b: *u8) -> bool {
-    comptime if is_int::[T]() || is_bool::[T]() {
-        return trust(RawPtr) { *(a as *T) != *(b as *T) };
-    } else if is_same_type::[T,f64]() {
-        let x = trust(RawPtr) { *(a as *f64) };
-        let y = trust(RawPtr) { *(b as *f64) };
-        return (x == x || y == y) && f64_to_bits(x) != f64_to_bits(y);
-    } else if is_same_type::[T,f32]() {
-        let x = trust(RawPtr) { *(a as *f32) };
-        let y = trust(RawPtr) { *(b as *f32) };
-        return (x == x || y == y) && f32_to_bits(x) != f32_to_bits(y);
-    } else if is_same_type::[T,()]() { return false; }
-    else {
-        // Compound assignments are new values. Equality on arbitrary
-        // layouts could inspect padding or compare unrelated identities.
+    comptime if is_instance_of::[T,CollectionState]() || is_instance_of::[T,QueueBuffer]() {
+        return trust(RawPtr) { !(*(a as *T)).same_revision(*(b as *T)) };
+    } else if is_instance_of::[T,QueueStatus]() {
+        return trust(RawPtr) { !(*(a as *T)).id.same((*(b as *T)).id) };
+    } else if is_instance_of::[T,Listener]() {
+        // A log replacement can reuse the same cursor positions.
         return true;
+    } else {
+        return trust(RawPtr) { !same_payload::[T](*(a as *T),*(b as *T)) };
     }
 }
 
 import std.core.identity.{OwnerKey};
 
-// The active cursor lives in the typed cell. Payloads before its tail are
-// immutable until commit. New offers append behind them. Rollback forgets
-// only the appended suffix. Ring positions wrap modulo a power of two.
-struct Log {
-    data: *mut u8, capacity: usize, stride: usize, start: usize, appended: usize,
-}
-
-impl Log {
-    fn append[T: Send](inout self, first: usize, tail: usize, items: Slice[T]) -> Result[(), i32] can(Alloc) {
-        let held = tail -% first;
-        let need = checked_add(held, items.len()) ?? return Err(EOVERFLOW);
-        if need > self.capacity {
-            var next = max(self.capacity, 8usize);
-            while next < need { next = checked_add(next, next) ?? return Err(EOVERFLOW); }
-            let storage = alloc_typed::[T](next);
-            ensure(!ptr_is_null(storage), ENOMEM);
-            trust(RawPtr) {
-                for i in 0usize..held {
-                    let pos = first +% i;
-                    *ptr_add(storage, pos & (next - 1usize)) = *ptr_add(self.data as *T, pos & (self.capacity - 1usize));
-                }
-            }
-            free_bytes(self.data);
-            self.data = storage as *mut u8;
-            self.capacity = next;
-        }
-        if self.appended == 0usize { self.start = tail; }
-        for i in 0usize..items.len() {
-            trust(RawPtr) { *ptr_add(self.data as *mut T, (tail +% i) & (self.capacity - 1usize)) = items[i]; }
-        }
-        self.appended += items.len();
-        return Ok(());
-    }
-
-    // Only an optimistic split can release the gate with an uncommitted
-    // suffix. Pack its two contiguous spans into the same snapshot as the
-    // journal. Restoring after a capacity increase re-computes the spans.
-    fn transfer(self, snapshot: *mut u8, restore: bool) {
-        let pos = self.start & (self.capacity - 1usize);
-        let first = min(self.appended, self.capacity - pos) * self.stride;
-        let rest = self.appended * self.stride - first;
-        trust(RawPtr) {
-            let at = ptr_add(self.data, pos * self.stride);
-            if restore {
-                copy_bytes(at, snapshot as *u8, first);
-                if rest != 0usize { copy_bytes(self.data, ptr_add(snapshot, first) as *u8, rest); }
-            } else {
-                copy_bytes(snapshot, at as *u8, first);
-                if rest != 0usize { copy_bytes(ptr_add(snapshot, first), self.data as *u8, rest); }
-            }
-        }
-    }
-}
+import std.linux.stm.log.{Log,Cursor,queue_count};
 
 // The journal links stable heap cells, never a pointer into the user's stack.
 // Each cell owns two aligned typed slots. Readers see prior writes in this
 // transaction. Commit flips the slot, rollback just forgets the draft.
 @trusted_send
 linear struct Cell {
-    log: *mut Log, first: *mut u8, second: *mut u8, current: bool, touched: bool, written: bool,
+    identity: OwnerKey, provisional: bool, next_reader: Option[TypedHandle[Cell]], payload: *mut Page, drafts: Drafts,
+    log: *mut Log, first: *mut u8, second: *mut u8, current: bool, touched: bool, written: bool, draft: bool,
     bytes: usize, changed: fn(*u8, *u8) -> bool, next: *mut Cell, waiting: *mut Watch, version: u64, watchers: usize,
 }
 impl Cell {
     pub fn dispose(own self) can(Alloc) {
-        let Cell { log, first, bytes: _, changed: _, version: _, watchers: _, second: _, current: _, touched: _, written: _, next: _, waiting: _ } = move self;
+        let Cell { identity: _, provisional: _, next_reader: _, payload, drafts, log, first, bytes: _, changed: _, version: _, watchers: _, second: _, current: _, touched: _, written: _, draft: _, next: _, waiting: _ } = move self;
         if !ptr_is_null(log) {
             free_bytes(trust(RawPtr) { (*log).data });
             free_typed::[Log](log);
         }
+        trust(RawPtr) { discard_pages(payload); drafts.discard(); }
         free_bytes(first);
     }
 }
@@ -136,7 +122,35 @@ impl Cell {
 // unlinked under the same mutex as commit. No unrelated commit wakes us.
 struct Watch {
     cell: *mut Cell, next: *mut Watch, prev: *mut Watch, event: *Event,
-    first: *mut Watch, count: usize,
+    first: *mut Watch, count: usize, waiter: TxWaiter,
+}
+
+/// One retry has the same key on every cell it observed.
+pub struct TxWaiter { id: OwnerKey }
+
+fn watch_head(cells: *mut LinearSlotMap[Cell], key: TypedHandle[Cell]) -> Option[*mut Watch] can(RawPtr) {
+    return (*cells).with::[*mut Watch](key, |cell| cell.waiting);
+}
+
+impl TxWaiter {
+    /// Resume this retry once. Stale keys cannot signal a later attempt.
+    pub fn resume[T: Send](self, db: Stm, key: TxRef[T]) -> Result[bool, TxError[()]] can(Block,Ffi) {
+        db.gate.lock();
+        defer db.gate.unlock();
+        trust(RawPtr) {
+            var p = watch_head(db.cells.get(),key.handle) ?? return Err(TxError::[()].InvalidRef);
+            while !ptr_is_null(p) {
+                let watch = *p;
+                if self.id.same(watch.waiter.id) {
+                    try (*watch.event).signal() else |e| return Err(TxError::[()].Wait(WaitError.System(e)));
+                    unlink(watch.first);
+                    return Ok(true);
+                }
+                p = watch.next;
+            }
+        }
+        return Ok(false);
+    }
 }
 
 // Commit, cancellation and timeout compete for the same registration.
@@ -159,9 +173,10 @@ fn unlink(watches: *mut Watch) {
 
 @not_send
 pub linear struct Transaction[E] {
+    created: Vec[TypedHandle[Cell]],
     cells: *mut LinearSlotMap[Cell], head: *mut Cell, tail: *mut Cell, count: usize, suspended: bool,
     attempt: u64, start: Instant, now: Instant, previous: Instant,
-    retry_reason: Option[RetryReason], conflict: bool,
+    retry_reason: Option[RetryReason], conflict: bool, fault: Option[TxError[E]],
 }
 
 impl[E] Transaction[E] {
@@ -178,7 +193,8 @@ impl[E] Transaction[E] {
         trust(RawPtr) {
             let item = (*self.cells).with::[Option[JournalEntry[T]]](key.handle, |cell| {
                 if !cell.touched { return None; }
-                let slot = if cell.current != cell.written { cell.second } else { cell.first };
+                comptime if is_instance_of::[T,CollectionState]() { trust(RawPtr) { cell.drafts.pin(); } }
+                let slot = if cell.current != cell.draft { cell.second } else { cell.first };
                 let value = trust(RawPtr) { *(slot as *T) };
                 return Some(JournalEntry::[T] { version: cell.version, value: value, written: cell.written });
             }) ?? return Err(TxError::[E].InvalidRef);
@@ -211,12 +227,75 @@ impl[E] Transaction[E] {
         self.count += 1usize;
     }
 
-    fn touch[T: Send](inout self, key: TxRef[T]) -> Result[*mut Cell, TxError[E]] {
+    // A provisional cell must be invisible to peers while an optimistic
+    // computation releases the gate. The originating attempt owns its slot.
+    fn provisional[T: Send](inout self,value: T,payload: *mut Page) -> Result[TxRef[T],TxError[E]] can(Alloc) {
         trust(RawPtr) {
-            let p = (*self.cells).with_mut::[*mut Cell](key.handle, |inout cell| trust(RawPtr) { raw_mut(inout cell) })
+            let key = try register_locked::[T](self.cells,value,payload) else |e| return Err(allocation::[E]());
+            try self.created.push(key.handle) else |e| {
+                if let Some(item) = (*self.cells).remove(key.handle) { (move item).dispose(); }
+                return Err(allocation::[E]());
+            };
+            let _ = (*self.cells).with_mut::[()](key.handle,|inout item| { item.provisional = true; });
+            return Ok(key);
+        }
+    }
+
+    fn owns(self,handle: TypedHandle[Cell]) -> bool {
+        for h in self.created.as_slice() { if h == handle { return true; } }
+        return false;
+    }
+
+    fn touch[T: Send](inout self, key: TxRef[T]) -> Result[*mut Cell, TxError[E]] {
+        return self.touch_handle(key.handle);
+    }
+
+    fn touch_handle(inout self,key: TypedHandle[Cell]) -> Result[*mut Cell,TxError[E]] {
+        trust(RawPtr) {
+            let p = (*self.cells).with_mut::[*mut Cell](key, |inout cell| trust(RawPtr) { raw_mut(inout cell) })
                 ?? return Err(TxError::[E].InvalidRef);
+            ensure(!(*p).provisional || self.owns(key),TxError::[E].InvalidRef);
             if !(*p).touched { self.link(p); }
             return Ok(p);
+        }
+    }
+
+    /// Inspect the committed slot without adding a journal entry.
+    pub fn committed[T: Send](self, key: TxRef[T]) -> Result[Reading[T], TxError[E]] {
+        trust(RawPtr) {
+            let state = (*self.cells).with::[Option[Reading[T]]](key.handle, |cell| {
+                if cell.provisional && !self.owns(key.handle) { return None; }
+                let slot = if cell.current { cell.second } else { cell.first };
+                return Some(Reading::[T] { value: trust(RawPtr) { *(slot as *T) }, version: cell.version, waiting: cell.watchers });
+            }) ?? None;
+            return Ok(state ?? return Err(TxError::[E].InvalidRef));
+        }
+    }
+
+    /// Snapshot retry keys in registration order. No event address escapes.
+    pub fn pending[T: Send](self, key: TxRef[T]) -> Result[Vec[TxWaiter], TxError[E]] can(Alloc) {
+        let head = trust(RawPtr) { watch_head(self.cells,key.handle) }
+            ?? return Err(TxError::[E].InvalidRef);
+        var out = Vec::[TxWaiter].new();
+        errdefer (move out).dispose();
+        var p = head;
+        trust(RawPtr) {
+            while !ptr_is_null(p) && !ptr_is_null((*p).next) { p = (*p).next; }
+            while !ptr_is_null(p) {
+                try out.push((*p).waiter) else |e| return Err(allocation::[E]());
+                p = (*p).prev;
+            }
+        }
+        return Ok(move out);
+    }
+
+    // A transactional log must retain the oldest committed reader even
+    // when this attempt has already advanced or released that reader.
+    fn baseline[T: Send](inout self, key: TxRef[T]) -> Result[T, TxError[E]] {
+        let p = try self.touch(key);
+        trust(RawPtr) {
+            let slot = if (*p).current { (*p).second } else { (*p).first };
+            return Ok(*(slot as *T));
         }
     }
 
@@ -241,50 +320,15 @@ impl[E] Transaction[E] {
         return Ok(());
     }
 
-    // A long bounded transaction may consume its own writes repeatedly.
-    // Once two batches have been staged, all live entries must be in the
-    // suffix. Slide those entries down, retaining the entire committed
-    // prefix for rollback. The next batch now fits without reallocation.
-    fn compact[T: Send](inout self, key: TxRef[Cursor[T,E]], inout q: Cursor[T,E], bound: usize)
-        -> Result[(), TxError[E]] {
-        let cell = try self.touch(key);
-        trust(RawPtr) {
-            let log = (*cell).log;
-            if ptr_is_null(log) || (*log).appended / 2usize < bound { return Ok(()); }
-            let data = (*log).data as *mut T;
-            let mask = (*log).capacity - 1usize;
-            let count = q.tail -% q.head;
-            let start = (*log).start;
-            for i in 0usize..count {
-                *ptr_add(data, (start +% i) & mask) = *ptr_add(data, (q.head +% i) & mask);
-            }
-            q.head = start;
-            q.tail = start +% count;
-            (*log).appended = count;
-        }
-        return Ok(());
-    }
-
     fn range[K: Send,T: Send](inout self, key: TxRef[K], index: usize, n: usize)
         -> Result[Vec[T],TxError[E]] can(Alloc) {
         let cell = try self.touch(key);
-        let oom = TxError::[E].Wait(WaitError.System(ENOMEM));
-        var out = try Vec::[T].with_capacity(n) else |err| return Err(oom);
-        errdefer (move out).dispose();
-        if n != 0usize {
-            trust(RawPtr) {
-                let log = (*cell).log;
-                ensure(!ptr_is_null(log) && n <= (*log).capacity, TxError::[E].InvalidRef);
-                let pos = index & ((*log).capacity - 1usize);
-                let first = min(n, (*log).capacity - pos);
-                let data = (*log).data as *T;
-                try out.extend_from_slice(slice_from_raw(ptr_add(data, pos), first)) else |e| return Err(oom);
-                if n > first {
-                    try out.extend_from_slice(slice_from_raw(data, n - first)) else |e| return Err(oom);
-                }
-            }
+        if n == 0 { return Ok(Vec::[T].new()); }
+        trust(RawPtr) {
+            let log = (*cell).log;
+            ensure(!ptr_is_null(log) && n <= (*log).capacity, TxError::[E].InvalidRef);
+            return Ok(try (*log).range::[T](index,n) else |err| return Err(allocation::[E]()));
         }
-        return Ok(move out);
     }
 
     fn item[K: Send,T: Send](inout self, key: TxRef[K], index: usize) -> Result[T, TxError[E]] {
@@ -299,7 +343,8 @@ impl[E] Transaction[E] {
     pub fn get[T: Send](inout self, key: TxRef[T]) -> Result[T, TxError[E]] {
         let p = try self.touch::[T](key);
         trust(RawPtr) {
-            let slot = if (*p).current != (*p).written { (*p).second } else { (*p).first };
+            comptime if is_instance_of::[T,CollectionState]() { (*p).drafts.pin(); }
+            let slot = if (*p).current != (*p).draft { (*p).second } else { (*p).first };
             return Ok(*(slot as *T));
         }
     }
@@ -307,7 +352,8 @@ impl[E] Transaction[E] {
     pub fn read[T: Send](inout self, key: TxRef[T]) -> Result[Reading[T], TxError[E]] {
         let p = try self.touch::[T](key);
         trust(RawPtr) {
-            let slot = if (*p).current != (*p).written { (*p).second } else { (*p).first };
+            comptime if is_instance_of::[T,CollectionState]() { (*p).drafts.pin(); }
+            let slot = if (*p).current != (*p).draft { (*p).second } else { (*p).first };
             return Ok(Reading::[T] { value: *(slot as *T), version: (*p).version, waiting: (*p).watchers });
         }
     }
@@ -320,10 +366,25 @@ impl[E] Transaction[E] {
     pub fn set[T: Send](inout self, key: TxRef[T], value: T) -> Result[(), TxError[E]] {
         let p = try self.touch::[T](key);
         trust(RawPtr) {
+            comptime if is_instance_of::[T,CollectionState]() {
+                if value.spilled() {
+                    ensure((*p).drafts.select((*p).payload,value.id),TxError::[E].InvalidRef);
+                } else { (*p).drafts.inline(); }
+            }
             let slot = if (*p).current { (*p).first } else { (*p).second };
             *(slot as *mut T) = value;
             (*p).written = true;
+            (*p).draft = true;
         }
+        return Ok(());
+    }
+
+    // TxRef.modify may return the original object. This is still a write
+    // for retry observers, but it does not replace a value or invalidate an
+    // optimistic read. Preserve any earlier replacement in this attempt.
+    fn rewrite[T: Send](inout self, key: TxRef[T]) -> Result[(), TxError[E]] {
+        let p = try self.touch(key);
+        trust(RawPtr) { (*p).written = true; }
         return Ok(());
     }
 
@@ -341,56 +402,202 @@ impl[E] Transaction[E] {
         return TxError::[E].Retry;
     }
 
-    fn listen(self, watches: *mut Watch, event: Event) {
+    fn listen(self, watches: *mut Watch, event: Event, waiter: TxWaiter, inout targets: RetryTargets) can(Alloc) {
         trust(RawPtr) {
             var cell = self.head;
-            for i in 0usize..self.count {
+            var i = 0usize;
+            while !ptr_is_null(cell) {
+                if (*cell).provisional { cell = (*cell).next; continue; }
+                targets.add((*cell).identity.serial());
                 let w = ptr_add(watches, i);
+                i += 1usize;
                 let next = (*cell).waiting;
-                *w = Watch { cell: cell, next: next, prev: null_mut::[Watch](), event: raw_ptr(event), first: watches, count: self.count };
+                *w = Watch { cell: cell, next: next, prev: null_mut::[Watch](), event: raw_ptr(event), first: watches, count: self.count, waiter };
                 if !ptr_is_null(next) { (*next).prev = w; }
                 (*cell).waiting = w;
                 (*cell).watchers += 1;
                 cell = (*cell).next;
             }
+            if self.count > 0 { (*watches).count = i; }
         }
     }
 
-    fn finish(own self, commit: bool) can(Ffi) {
-        let Transaction { head, tail: _, retry_reason: _, conflict: _, cells: _, count: _, suspended: _, attempt: _, start: _, now: _, previous: _ } = move self;
+    fn finish(own self, commit: bool) can(Alloc,Ffi) {
+        let Transaction { created, head, tail: _, retry_reason: _, conflict: _, fault: _, cells, count: _, suspended: _, attempt: _, start: _, now: _, previous: _ } = move self;
         var cell = head;
         trust(RawPtr) {
             while !ptr_is_null(cell) {
+                var publish = false;
                 if commit && (*cell).written {
-                    let changed = (*cell).changed;
-                    if changed((*cell).first as *u8, (*cell).second as *u8) {
-                        (*cell).version = (*cell).version +% 1;
+                    if (*cell).draft {
+                        let changed = (*cell).changed;
+                        if changed((*cell).first as *u8, (*cell).second as *u8) {
+                            (*cell).version = (*cell).version +% 1;
+                            (*cell).current = !(*cell).current;
+                            publish = true;
+                        }
                     }
-                    (*cell).current = !(*cell).current;
                     while !ptr_is_null((*cell).waiting) {
                         let watch = *(*cell).waiting;
                         unlink(watch.first);
                         let _ = (*watch.event).signal();
                     }
                 }
+                (*cell).drafts.finish(inout (*cell).payload,publish);
                 if !ptr_is_null((*cell).log) { (*(*cell).log).appended = 0usize; }
                 (*cell).written = false;
+                (*cell).draft = false;
                 (*cell).touched = false;
                 cell = (*cell).next;
             }
+            for h in created.as_slice() {
+                if commit {
+                    let _ = (*cells).with_mut::[()](h,|inout item| { item.provisional = false; });
+                } else if let Some(item) = (*cells).remove(h) { (move item).dispose(); }
+            }
         }
+        (move created).dispose();
+    }
+}
+
+// The typed handle is the witness for the erased value and its writer.
+// Only the attempt owns these allocations. No address into a domain cell
+// is read outside the gate, including on repeated reads of a stale value.
+struct Draft[E] {
+    key: TypedHandle[Cell], version: u64, value: *mut u8, written: bool,
+    stage: fn(inout Transaction[E],TypedHandle[Cell],*u8) -> Result[(),TxError[E]] can(RawPtr),
+}
+
+fn stage_value[T: Send,E](inout tx: Transaction[E],key: TypedHandle[Cell],value: *u8)
+    -> Result[(),TxError[E]] can(RawPtr) {
+    return tx.set(TxRef::[T] { handle: key },*(value as *T));
+}
+
+pub struct JournalKey { handle: TypedHandle[Cell] }
+impl JournalKey {
+    pub fn matches[T: Send](self,key: TxRef[T]) -> bool { return self.handle == key.handle; }
+}
+
+/// An unlocked transaction service. Pass the same attempt to nested work.
+/// Its ordered journal retains the first version and the latest local value.
+@scoped_guard
+@not_send
+@not_sync
+pub linear struct Attempt[E] {
+    gate: *RawMutex, source: *Transaction[E], state: TransactionMeta, entries: Vec[Draft[E]],
+}
+
+impl[E] Attempt[E] {
+    pub fn meta(self) -> TransactionMeta { return self.state; }
+    pub fn retry(inout self) -> TxError[E] { self.state.retry = true; return TxError::[E].Retry; }
+
+    pub fn inspect(self,visit: inout scoped fn(JournalKey,u64,bool)) {
+        for item in self.entries.as_slice() { visit(JournalKey { handle: item.key },item.version,item.written); }
+    }
+    pub fn journal[T: Send](self,key: TxRef[T]) -> Option[JournalEntry[T]] {
+        for item in self.entries.as_slice() {
+            if item.key == key.handle {
+                return Some(JournalEntry::[T] { value: trust(RawPtr) { *(item.value as *T) },
+                    version: item.version,written: item.written });
+            }
+        }
+        return None;
+    }
+    fn enroll[T: Send](inout self,key: TxRef[T]) -> Result[usize,TxError[E]] can(Alloc,Block) {
+        for i,item in self.entries.as_slice() { if item.key == key.handle { return Ok(i); } }
+        let reading = trust(RawPtr) {
+            (*self.gate).lock();
+            defer (*self.gate).unlock();
+            try (*self.source).committed(key)
+        };
+        let value = alloc_typed::[T](1usize);
+        ensure(!ptr_is_null(value),allocation::[E]());
+        trust(RawPtr) { *value = reading.value; }
+        let entry = Draft::[E] { key: key.handle,version: reading.version,value: value as *mut u8,
+            written: false,stage: stage_value::[T,E] };
+        try self.entries.push(entry) else |e| { free_typed::[T](value); return Err(allocation::[E]()); };
+        self.state.journal_size = self.entries.len();
+        return Ok(self.entries.len()-1usize);
+    }
+
+    pub fn get[T: Send](inout self,key: TxRef[T]) -> Result[T,TxError[E]] can(Alloc,Block) {
+        let i = try self.enroll(key);
+        return Ok(trust(RawPtr) { *(self.entries.as_slice()[i].value as *T) });
+    }
+
+    pub fn set[T: Send](inout self,key: TxRef[T],value: T) -> Result[(),TxError[E]] can(Alloc,Block) {
+        let i = try self.enroll(key);
+        var item = self.entries.as_slice()[i];
+        trust(RawPtr) { *(item.value as *mut T) = value; }
+        item.written = true;
+        let _ = self.entries.set(i,item);
+        return Ok(());
+    }
+
+    pub fn update[T: Send](inout self,key: TxRef[T],change: scoped fn(T) -> T) -> Result[(),TxError[E]] can(Alloc,Block) {
+        let prior = try self.get(key);
+        return self.set(key,change(prior));
+    }
+
+    /// Update an existing entry without enrolling a miss. Version and
+    /// identity remain fixed until the entry is removed.
+    pub fn edit[T: Send](inout self,key: TxRef[T],change: scoped fn(inout T,inout bool)) -> bool {
+        for i,item in self.entries.as_slice() {
+            if item.key == key.handle {
+                var next = item;
+                trust(RawPtr) { change(inout *(item.value as *mut T),inout next.written); }
+                return self.entries.set(i,next);
+            }
+        }
+        return false;
+    }
+    pub fn forget[T: Send](inout self,key: TxRef[T]) -> bool can(Alloc) {
+        for i,item in self.entries.as_slice() {
+            if item.key == key.handle {
+                let removed = self.entries.remove(i) ?? return false;
+                free_bytes(removed.value);
+                self.state.journal_size = self.entries.len();
+                return true;
+            }
+        }
+        return false;
+    }
+    pub fn clear(inout self) can(Alloc) {
+        while let Some(item) = self.entries.pop() { free_bytes(item.value); }
+        self.state.journal_size = 0usize;
+    }
+    // Validate before linking writes. Retry registration and validation
+    // share the gate, so a change can never land between the two.
+    fn stage(self,inout tx: Transaction[E],publish: bool) -> Result[(),TxError[E]] {
+        tx.suspended = self.state.retry;
+        for item in self.entries.as_slice() {
+            let cell = try tx.touch_handle(item.key);
+            if trust(RawPtr) { (*cell).version } != item.version { tx.conflict = true; return Ok(()); }
+        }
+        if !publish || tx.suspended { return Ok(()); }
+        for item in self.entries.as_slice() {
+            if item.written { try trust(RawPtr) { (item.stage)(inout tx,item.key,item.value as *u8) }; }
+        }
+        return Ok(());
+    }
+
+    fn dispose(own self) can(Alloc) {
+        let Attempt { entries,gate: _,source: _,state: _ } = move self;
+        for item in entries.as_slice() { free_bytes(item.value); }
+        (move entries).dispose();
     }
 }
 
 // The shared borrow of Stm prevents cell removal throughout a split
 // transaction. LinearSlotMap keeps each cell stable on table growth.
 // Never retain a pointer into the table's growable slot array.
-struct Observation { cell: *mut Cell, version: u64, written: bool, start: usize, appended: usize }
+struct Observation { drafts: Drafts, cell: *mut Cell, version: u64, written: bool, draft: bool, start: usize, appended: usize }
 linear struct Snapshot { entries: *mut Observation, bytes: *mut u8, len: usize }
 
 impl Snapshot {
     fn dispose(own self) can(Alloc) {
-        let Snapshot { entries, bytes, len: _ } = move self;
+        let Snapshot { entries, bytes, len } = move self;
+        trust(RawPtr) { for i in 0usize..len { (*ptr_add(entries,i)).drafts.discard(); } }
         if !ptr_is_null(entries) { free_typed::[Observation](entries); }
         if !ptr_is_null(bytes) { free_bytes(bytes); }
     }
@@ -401,7 +608,7 @@ impl Snapshot {
         var ptr = tx.head;
         trust(RawPtr) {
             while !ptr_is_null(ptr) {
-                if (*ptr).written { size = checked_add(size, (*ptr).bytes) ?? return Err(TxError::[E].Capacity); }
+                if (*ptr).draft { size = checked_add(size, (*ptr).bytes) ?? return Err(TxError::[E].Capacity); }
                 let log = (*ptr).log;
                 if !ptr_is_null(log) {
                     size = checked_add(size, (*log).stride * (*log).appended) ?? return Err(TxError::[E].Capacity);
@@ -423,8 +630,8 @@ impl Snapshot {
                 let log = (*ptr).log;
                 let start = if ptr_is_null(log) { 0usize } else { (*log).start };
                 let appended = if ptr_is_null(log) { 0usize } else { (*log).appended };
-                *ptr_add(entries, i) = Observation { cell: ptr, version: (*ptr).version, written: (*ptr).written, start, appended };
-                if (*ptr).written && (*ptr).bytes > 0usize {
+                *ptr_add(entries, i) = Observation { drafts: (*ptr).drafts, cell: ptr, version: (*ptr).version, written: (*ptr).written, draft: (*ptr).draft, start, appended };
+                if (*ptr).draft && (*ptr).bytes > 0usize {
                     let draft = if (*ptr).current { (*ptr).first } else { (*ptr).second };
                     copy_bytes(ptr_add(bytes, offset), draft as *u8, (*ptr).bytes);
                     offset += (*ptr).bytes;
@@ -434,7 +641,9 @@ impl Snapshot {
                     offset += appended * (*log).stride;
                     (*log).appended = 0usize;
                 }
+                (*ptr).drafts = Drafts.empty();
                 (*ptr).written = false;
+                (*ptr).draft = false;
                 (*ptr).touched = false;
                 ptr = (*ptr).next;
             }
@@ -456,12 +665,16 @@ impl Snapshot {
             for i in 0usize..self.len {
                 let entry = *ptr_add(self.entries, i);
                 let cell = entry.cell;
+                (*cell).drafts = entry.drafts;
+                (*ptr_add(self.entries,i)).drafts = Drafts.empty();
                 (*cell).written = entry.written;
+                (*cell).draft = entry.draft;
                 tx.link(cell);
-                if !entry.written || (*cell).bytes == 0usize { continue; }
-                let draft = if (*cell).current { (*cell).first } else { (*cell).second };
-                copy_bytes(draft, ptr_add(self.bytes, offset) as *u8, (*cell).bytes);
-                offset += (*cell).bytes;
+                if entry.draft && (*cell).bytes != 0usize {
+                    let draft = if (*cell).current { (*cell).first } else { (*cell).second };
+                    copy_bytes(draft, ptr_add(self.bytes, offset) as *u8, (*cell).bytes);
+                    offset += (*cell).bytes;
+                }
                 if entry.appended > 0usize {
                     let log = (*cell).log;
                     (*log).start = entry.start;
@@ -475,17 +688,31 @@ impl Snapshot {
     }
 }
 
-fn stamp[E](deadline: Option[Instant], stop: Cancellation) -> Result[Instant, TxError[E]] can(Ffi) {
-    try stop.check() else |e| return Err(TxError::[E].Wait(e));
-    let now = try monotonic() else |e| return Err(TxError::[E].Wait(WaitError.System(e)));
-    if let Some(end) = deadline { ensure(now.before(end), TxError::[E].Wait(WaitError.Timeout)); }
-    return Ok(now);
-}
+// A fiber wait observes the caller's interrupt mask and external signal,
+// and refuses to suspend when the runner is synchronous.
+@view
+pub enum TxWait { Token(Cancellation), Fiber(Runtime) }
 
 // Only a committed attempt can return its linear result. Always run
 // cleanup after releasing the domain, including for a recovered retry.
 fn discard[linear A,E](own outcome: Result[A,TxError[E]]) can(A.dispose) {
     if let Ok(value) = move outcome { (move value).dispose(); }
+}
+
+fn register_locked[T: Send](cells: *mut LinearSlotMap[Cell],initial: T,payload: *mut Page)
+    -> Result[TxRef[T],i32] can(Alloc,RawPtr) {
+    let identity = OwnerKey.fresh() ?? { discard_pages(payload); return Err(EOVERFLOW); };
+    let data = alloc_typed::[T](2usize);
+    if ptr_is_null(data) { trust(RawPtr) { discard_pages(payload); } return Err(ENOMEM); }
+    trust(RawPtr) { *data = initial; }
+    let item = Cell { identity, provisional: false, next_reader: None, payload, drafts: Drafts.empty(), log: null_mut::[Log](), first: data as *mut u8, second: trust(RawPtr) { ptr_add(data, 1usize) as *mut u8 },
+        current: false, touched: false, written: false, draft: false, bytes: size_of::[T](), changed: value_changed::[T], next: null_mut::[Cell](), waiting: null_mut::[Watch](), version: 0, watchers: 0 };
+    let handle = try trust(RawPtr) { (*cells).insert(move item) } else |f| {
+        let Unstored { item: rejected, reason: _ } = move f;
+        (move rejected).dispose();
+        return Err(ENOMEM);
+    };
+    return Ok(TxRef::[T] { handle: handle });
 }
 
 /// Owns every cell and transactional collection created in this domain.
@@ -500,8 +727,8 @@ fn discard[linear A,E](own outcome: Result[A,TxError[E]]) can(A.dispose) {
 /// cancellation or deadline. A simple reference commit allocates no memory.
 ///
 /// Queue logs grow only when a transaction needs more payload storage.
-/// Collection snapshots and static batches are values. Choose their
-/// capacities with the caller's stack budget in mind. A transaction can
+/// Collection cells spill beyond N and return owned vectors. Static batches
+/// remain bounded by the caller's stack budget. A transaction can
 /// touch an arbitrary number of cells without a fixed-size journal.
 @trusted_sync
 pub linear struct Stm { gate: RawMutex, cells: UnsafeCell[LinearSlotMap[Cell]] }
@@ -515,19 +742,34 @@ impl Stm {
     /// A handle is copyable and checked on every use. Only the owning domain
     /// can resolve its slot and generation. No borrowed address escapes.
     pub fn cell[T: Send](self, initial: T) -> Result[TxRef[T], i32] can(Alloc, Block) {
-        let data = alloc_typed::[T](2usize);
-        ensure(!ptr_is_null(data), ENOMEM);
-        trust(RawPtr) { *data = initial; }
-        let item = Cell { log: null_mut::[Log](), first: data as *mut u8, second: trust(RawPtr) { ptr_add(data, 1usize) as *mut u8 },
-            current: false, touched: false, written: false, bytes: size_of::[T](), changed: value_changed::[T], next: null_mut::[Cell](), waiting: null_mut::[Watch](), version: 0, watchers: 0 };
+        comptime if is_instance_of::[T,CollectionState]() {
+            ensure(!initial.spilled(),EINVAL);
+        }
+        return self.register(initial,null_mut::[Page]());
+    }
+
+    fn register[T: Send](self,initial: T,payload: *mut Page) -> Result[TxRef[T],i32] can(Alloc,Block) {
         self.gate.lock();
         defer self.gate.unlock();
-        let handle = try trust(RawPtr) { (*self.cells.get()).insert(move item) } else |f| {
-            let Unstored { item: rejected, reason: _ } = move f;
-            (move rejected).dispose();
-            return Err(ENOMEM);
-        };
-        return Ok(TxRef::[T] { handle: handle });
+        return trust(RawPtr) { register_locked(self.cells.get(),initial,payload) };
+    }
+
+    // Constructor rollback only. A key that has never been published
+    // cannot have journal entries, waiters or optimistic readers.
+    fn retract[T: Send](self,key: TxRef[T]) can(Alloc,Block) {
+        self.gate.lock();
+        defer self.gate.unlock();
+        if let Some(cell) = trust(RawPtr) { (*self.cells.get()).remove(key.handle) } {
+            (move cell).dispose();
+        }
+    }
+
+    /// Match a supervised retry to a live reference without exposing its storage.
+    pub fn identity[T: Send](self,key: TxRef[T]) -> Option[OwnerKey] can(Block) {
+        self.gate.lock();
+        defer self.gate.unlock();
+        let cells: *mut LinearSlotMap[Cell] = self.cells.get();
+        return trust(RawPtr) { (*cells).with::[OwnerKey](key.handle,|cell| cell.identity) };
     }
 
     /// Exclusive access keeps registered waiters' cell pointers valid.
@@ -545,7 +787,27 @@ impl Stm {
     pub fn atomically[linear A, E](self, deadline: Option[Instant], stop: Cancellation,
         body: scoped fn(inout Transaction[E]) -> Result[A, TxError[E]] can(Alloc))
         -> Result[A, TxError[E]] can(Alloc, Ffi, Block, A.dispose) {
-        return self.drive::[A,E](deadline, stop, |inout tx| body(inout tx));
+        with Clock = SystemClock {};
+        return self.drive::[A,E](deadline, TxWait.Token(stop), |inout tx| body(inout tx));
+    }
+
+    /// Execute repeatable work without holding the domain lock. Even a
+    /// failed body must validate its reads before the failure can escape.
+    /// Clock supplies one monotonic timestamp per attempt, outside the gate.
+    pub fn tx[linear A,E,cap C](self,deadline: Option[Instant],wait: TxWait,
+        body: scoped fn(inout Attempt[E]) -> Result[A,TxError[E]] can(C))
+        -> Result[A,TxError[E]] can(Clock,Alloc,Block,Ffi,C,A.dispose) {
+        return self.drive::[A,E](deadline,wait,|inout tx| {
+            var attempt = Attempt::[E] { state: tx.meta(),entries: Vec::[Draft[E]].new(),
+                gate: trust(RawPtr) { raw_ptr(self.gate) },source: trust(RawPtr) { raw_ptr(tx) } };
+            defer (move attempt).dispose();
+            self.gate.unlock();
+            let result = body(inout attempt);
+            self.gate.lock();
+            let publish = match result { Ok(_) => true, Err(_) => false };
+            if let Err(e) = attempt.stage(inout tx,publish) { tx.fault = Some(e); }
+            return move result;
+        });
     }
 
     /// Read and finish execute under the domain lock. Compute runs outside
@@ -556,7 +818,8 @@ impl Stm {
         compute: scoped fn(T, TransactionMeta, Cancellation) -> Result[U, E] can(C),
         finish: scoped fn(inout Transaction[E], U) -> Result[A, TxError[E]] can(Alloc))
         -> Result[A, TxError[E]] can(Alloc, Ffi, Block, C, A.dispose) {
-        return self.drive::[A,E](deadline, stop, |inout tx| {
+        with Clock = SystemClock {};
+        return self.drive::[A,E](deadline, TxWait.Token(stop), |inout tx| {
             let input = try read(inout tx);
             if tx.suspended { return Err(TxError::[E].Retry); }
             let meta = tx.meta();
@@ -566,7 +829,7 @@ impl Stm {
             let output = compute(input, meta, stop);
             // drive always owns the gate on return, even after cancellation.
             self.gate.lock();
-            let _ = try stamp::[E](deadline, stop);
+            try check_wait::[E](deadline, TxWait.Token(stop));
             if !saved.restore::[E](inout tx) {
                 tx.conflict = true;
                 return Err(TxError::[E].Retry);
@@ -576,55 +839,56 @@ impl Stm {
         });
     }
 
-    fn drive[linear A, E, cap C](self, deadline: Option[Instant], stop: Cancellation,
+    fn drive[linear A, E, cap C](self, deadline: Option[Instant], wait: TxWait,
         body: scoped fn(inout Transaction[E]) -> Result[A, TxError[E]] can(C))
-        -> Result[A, TxError[E]] can(Alloc, Ffi, Block, C, A.dispose) {
-        let start = try stamp::[E](deadline, stop);
-        let guarded = deadline != None || stop.signals || stop.source != None;
+        -> Result[A, TxError[E]] can(Clock, Alloc, Ffi, Block, C, A.dispose) {
+        try check_wait::[E](deadline, wait);
+        var start = Instant.at_ns(0);
+        let guarded = match wait {
+            TxWait.Fiber(_) => true,
+            TxWait.Token(stop) => deadline != None || stop.signals || stop.source != None,
+        };
         var previous = start;
         var attempt = 0u64;
         var reason: Option[RetryReason] = None;
         loop {
             ensure(attempt != u64.MAX, TxError::[E].Wait(WaitError.System(EOVERFLOW)));
             attempt += 1u64;
-            // An unbounded acquisition can sleep in pthread_mutex_lock.
-            // A cancellable one must also check its budget while contended.
-            if !guarded {
-                self.gate.lock();
-            } else {
-                while !self.gate.try_lock() {
-                    let _ = try stamp::[E](deadline, stop);
-                    try sleep(Duration.from_ns(50000u64)) else |e| return Err(TxError::[E].Wait(WaitError.System(e)));
-                }
-            }
-            var now = start;
-            if attempt != 1u64 || guarded {
-                let checked = try stamp::[E](deadline, stop) else |e| { self.gate.unlock(); return Err(e); };
-                if attempt != 1u64 { now = checked; }
-            }
-            var tx = Transaction::[E] { cells: self.cells.get(), head: null_mut::[Cell](), tail: null_mut::[Cell](), count: 0usize,
-                suspended: false, attempt: attempt, start: start, now: now, previous: previous, retry_reason: reason, conflict: false };
+            let ticks = try Clock.monotonic_ns() else |e| return Err(TxError::[E].Wait(WaitError.System(e)));
+            let now = Instant.at_ns(ticks);
+            if attempt == 1 { start = now; previous = now; }
+            try acquire_gate::[E](self.gate,deadline,wait,guarded);
+            var tx = Transaction::[E] { created: Vec::[TypedHandle[Cell]].new(), cells: self.cells.get(), head: null_mut::[Cell](), tail: null_mut::[Cell](), count: 0usize,
+                suspended: false, attempt: attempt, start: start, now: now, previous: previous, retry_reason: reason, conflict: false, fault: None };
             previous = now;
             let result = body(inout tx);
             if guarded {
-                let _ = try stamp::[E](deadline, stop) else |e| {
+                try check_wait::[E](deadline, wait) else |e| {
                     (move tx).finish(false); self.gate.unlock();
                     discard::[A,E](move result);
                     return Err(e);
                 };
             }
-            if tx.conflict {
+            let retry = match result {
+                Ok(_) => tx.suspended,
+                Err(TxError.Interrupted(_)) => tx.suspended,
+                Err(TxError.Retry) => tx.suspended || !tx.conflict,
+                Err(_) => false,
+            };
+            if let Some(e) = tx.fault {
+                (move tx).finish(false); self.gate.unlock();
+                discard::[A,E](move result);
+                return Err(e);
+            }
+            // Only a non-interrupt failure overrides a caught retry. A stale retry
+            // reruns immediately and retains its explicit retry reason.
+            if tx.conflict && (!tx.suspended || retry) {
                 (move tx).finish(false);
                 self.gate.unlock();
                 discard::[A,E](move result);
-                reason = Some(RetryReason.Conflict);
+                reason = if retry { Some(RetryReason.Retry) } else { Some(RetryReason.Conflict) };
                 continue;
             }
-            let retry = match result {
-                Ok(_) => tx.suspended,
-                Err(TxError.Retry) => true,
-                Err(_) => false,
-            };
             if !retry {
                 let commit = match result { Ok(_) => true, Err(_) => false };
                 (move tx).finish(commit);
@@ -640,18 +904,24 @@ impl Stm {
                 return Err(TxError::[E].Wait(WaitError.System(e)));
             };
             defer { let _ = (move event).close(); }
+            let id = OwnerKey.fresh() ?? {
+                (move tx).finish(false); self.gate.unlock();
+                discard::[A,E](move result);
+                return Err(TxError::[E].Capacity);
+            };
             let watches = alloc_typed::[Watch](n);
             if n > 0usize && ptr_is_null(watches) {
                 (move tx).finish(false); self.gate.unlock();
                 discard::[A,E](move result);
                 return Err(TxError::[E].Wait(WaitError.System(ENOMEM)));
             }
-            tx.listen(watches, event);
+            var targets = RetryTargets.new(wait);
+            tx.listen(watches, event, TxWaiter { id },inout targets);
             (move tx).finish(false);
             self.gate.unlock();
 
             discard::[A,E](move result);
-            let woke = wait_for(Interest.read(event.borrow()), stop, deadline);
+            let woke = (move targets).park(wait,event,deadline);
             self.gate.lock();
             unlink(watches);
             self.gate.unlock();
@@ -673,11 +943,11 @@ pub enum Overflow { Backpressure, Dropping, Sliding, Unbounded }
 pub enum QueueState { Open, Closing, Done }
 
 pub struct QueueInfo {
-    pub policy: Overflow, pub capacity: usize, pub size: usize, pub state: QueueState,
+    pub policy: Overflow, pub capacity: usize, pub size: usize, pub state: QueueState, full: bool,
 }
 impl QueueInfo {
     pub fn is_empty(self) -> bool { return self.size == 0; }
-    pub fn is_full(self) -> bool { return self.size >= self.capacity; }
+    pub fn is_full(self) -> bool { return self.full; }
 }
 
 /// A FIFO snapshot returned by batch operations. Unoccupied slots contain None.
@@ -696,181 +966,274 @@ impl[T: Send, const N: usize] Batch[T, N] {
     }
 }
 
-struct Queue[T: Send, E: Send, const N: usize] {
-    items: [Option[T]; N], head: usize, len: usize, exit: Option[TxError[E]],
+// Fullness of a topic depends on the presence of a subscriber, including
+// for zero-capacity topics. A zero-capacity sliding queue keeps one value
+// because Effect drops the oldest value before each append.
+fn queue_info(policy: Overflow,capacity: usize,size: usize,state: QueueState,has_queue: bool) -> QueueInfo {
+    return QueueInfo { policy, capacity, size, state, full: has_queue && policy != Overflow.Unbounded && size >= capacity };
 }
-impl[T: Send, E: Send, const N: usize] Queue[T, E, N] {
-    fn push(inout self, value: T, policy: Overflow) -> bool {
-        if self.len == N {
-            if policy != Overflow.Sliding { return false; }
-            let _ = self.pop();
+
+impl[E] Transaction[E] {
+    fn enqueue[K: Send,T: Send](inout self,key: TxRef[K],inout q: Cursor,items: Slice[T],
+        policy: Overflow,capacity: usize,first: scoped fn(K) -> usize) -> Result[usize,TxError[E]] can(Alloc) {
+        if items.len() == 0 { return Ok(0usize); }
+        var accepted = items.len();
+        var skip = 0usize;
+        // A raw chunk write can exceed the admission bound. A sliding
+        // offer then drops one item per append, retaining the current size.
+        let size = q.tail -% q.head;
+        let bound = if policy == Overflow.Sliding { max(size,max(1usize,capacity)) } else { capacity };
+        if policy != Overflow.Unbounded {
+            let room = bound - min(size,bound);
+            if accepted > room {
+                if policy == Overflow.Backpressure { return Err(self.retry()); }
+                if policy == Overflow.Dropping { accepted = room; }
+                else if accepted > bound { skip = accepted - bound; }
+            }
+            if accepted == 0 { try self.rewrite(key); return Ok(0usize); }
+            let cell = try self.touch(key);
+            trust(RawPtr) {
+                let log = (*cell).log;
+                if !ptr_is_null(log) { (*log).compact::[T](inout q,bound); }
+            }
         }
-        self.items[(self.head + self.len) % N] = Some(value);
-        self.len += 1;
-        return true;
-    }
-    fn pop(inout self) -> Option[T] {
-        if self.len == 0usize { return None; }
-        let v = self.items[self.head];
-        self.items[self.head] = None;
-        self.head = (self.head + 1usize) % N;
-        self.len -= 1usize;
-        return v;
+        try self.append::[K,T](key,q.tail,items[skip..accepted],first);
+        q.tail = q.tail +% (accepted - skip);
+        if policy == Overflow.Sliding && (q.tail -% q.head) > bound { q.head = q.tail -% bound; }
+        return Ok(accepted);
     }
 }
 
-/// A single transaction sees its current cursor plus the committed
-/// version and number of blocked attempts on the same queue.
+/// The two cells can be observed independently. The aggregate version
+/// advances on either revision, and a waiter may observe both.
 pub struct QueueSnapshot[E] {
     pub info: QueueInfo, pub terminal: Option[TxError[E]], pub version: u64, pub waiting: usize,
 }
 
-struct Cursor[T: Send,E: Send] { head: usize, tail: usize, exit: Option[TxError[E]] }
-
-/// N is the capacity for bounded queues and the maximum returned batch
-/// for all strategies. Unbounded queues grow their storage on demand.
-pub struct TxQueue[T: Send, E: Send, const N: usize] {
-    buffer: TxRef[Cursor[T,E]], policy: Overflow,
+/// The queue's state has its own identity and never owns the item storage.
+pub struct QueueStatus[E: Send] {
+    id: OwnerKey, phase: QueueState, reason: Option[TxError[E]],
 }
-impl[T: Send, E: Send, const N: usize] TxQueue[T, E, N] {
-    pub fn new(db: Stm, policy: Overflow) -> Result[TxQueue[T, E, N], i32] can(Alloc, Block) {
-        ensure(N > 0usize, EINVAL);
-        let q = Cursor::[T,E] { head: 0usize, tail: 0usize, exit: None };
-        return Ok(TxQueue { buffer: try db.cell(q), policy: policy });
+impl[E: Send] QueueStatus[E] {
+    pub fn new(phase: QueueState,reason: Option[TxError[E]]) -> Result[QueueStatus[E],TxError[E]] {
+        ensure((phase == QueueState.Open) == (reason == None),TxError::[E].InvalidArgument);
+        if let Some(e) = reason {
+            match e {
+                TxError.Closed => {},
+                TxError.Interrupted(_) => {},
+                TxError.Aborted(_) => {},
+                _ => return Err(TxError::[E].InvalidArgument),
+            }
+        }
+        let id = OwnerKey.fresh() ?? return Err(TxError::[E].Capacity);
+        return Ok(QueueStatus { id, phase, reason });
     }
-    pub fn size(self, inout tx: Transaction[E]) -> Result[usize, TxError[E]] {
+    pub fn state(self) -> QueueState { return self.phase; }
+    pub fn terminal(self) -> Option[TxError[E]] { return self.reason; }
+}
+
+struct QueueBuffer[T: Send] { id: OwnerKey, span: Cursor }
+impl[T: Send] QueueBuffer[T] {
+    fn same_revision(self,other: QueueBuffer[T]) -> bool {
+        return self.id.same(other.id) || (self.span.head == self.span.tail && other.span.head == other.span.tail);
+    }
+}
+
+/// A queue's chunk can be replaced independently of its admission policy
+/// and terminal state. Ring positions stay private, even across a restore.
+pub struct QueueItems[T: Send] { buffer: TxRef[QueueBuffer[T]] }
+impl[T: Send] QueueItems[T] {
+    pub fn read[E](self,inout tx: Transaction[E]) -> Result[Reading[usize],TxError[E]] {
+        let r = try tx.read(self.buffer);
+        return Ok(Reading::[usize] { value: r.value.span.tail -% r.value.span.head, version: r.version, waiting: r.waiting });
+    }
+    pub fn checkpoint[E](self,inout tx: Transaction[E]) -> Result[ChunkCheckpoint[T],TxError[E]] can(Alloc) {
         let q = try tx.get(self.buffer);
+        let items = try tx.range::[QueueBuffer[T],T](self.buffer,q.span.head,q.span.tail -% q.span.head);
+        return Ok(ChunkCheckpoint { id: q.id, items: move items });
+    }
+    pub fn restore[E](self,inout tx: Transaction[E],saved: ChunkCheckpoint[T]) -> Result[(),TxError[E]] can(Alloc) {
+        return self.stage(inout tx,saved.id,saved.as_slice());
+    }
+    pub fn replace[E](self,inout tx: Transaction[E],items: Slice[T]) -> Result[(),TxError[E]] can(Alloc) {
+        return self.stage(inout tx,OwnerKey.fresh() ?? return Err(TxError::[E].Capacity),items);
+    }
+    fn stage[E](self,inout tx: Transaction[E],id: OwnerKey,items: Slice[T]) -> Result[(),TxError[E]] can(Alloc) {
+        let tail = (try tx.get(self.buffer)).span.tail;
+        try tx.append::[QueueBuffer[T],T](self.buffer,tail,items,|old| old.span.head);
+        let span = Cursor { head: tail, tail: tail +% items.len() };
+        return tx.set(self.buffer,QueueBuffer::[T] { id, span });
+    }
+}
+
+/// N is the default bounded capacity. Owned results grow independently.
+pub struct TxQueue[T: Send,E: Send,const N: usize] {
+    buffer: TxRef[QueueBuffer[T]], status: TxRef[QueueStatus[E]], policy: Overflow, bound: usize,
+}
+impl[T: Send,E: Send,const N: usize] TxQueue[T,E,N] {
+    pub fn new(db: Stm,policy: Overflow) -> Result[TxQueue[T,E,N],i32] can(Alloc,Block) {
+        return TxQueue::[T,E,N].configured(db,policy,N);
+    }
+    pub fn configured(db: Stm,policy: Overflow,capacity: usize) -> Result[TxQueue[T,E,N],i32] can(Alloc,Block) {
+        let id = OwnerKey.fresh() ?? return Err(EOVERFLOW);
+        let initial = try QueueStatus::[E].new(QueueState.Open,None) else |e| return Err(EOVERFLOW);
+        let status = try db.cell(initial);
+        errdefer db.retract(status);
+        let q = QueueBuffer::[T] { id, span: Cursor { head: 0usize, tail: 0usize } };
+        let bound = if policy == Overflow.Unbounded { usize.MAX } else { capacity };
+        return Ok(TxQueue { buffer: try db.cell(q), status, policy, bound });
+    }
+    pub fn as_enqueue(self) -> TxEnqueue[T,E,N] { return TxEnqueue { queue: self }; }
+    pub fn as_dequeue(self) -> TxDequeue[T,E,N] { return TxDequeue { queue: self }; }
+    pub fn items(self) -> QueueItems[T] { return QueueItems { buffer: self.buffer }; }
+    pub fn state_ref(self) -> TxRef[QueueStatus[E]] { return self.status; }
+    pub fn capacity(self) -> usize { return self.bound; }
+    pub fn size(self, inout tx: Transaction[E]) -> Result[usize, TxError[E]] {
+        let q = (try tx.get(self.buffer)).span;
+        try tx.rewrite(self.buffer);
         return Ok(q.tail -% q.head);
     }
-    pub fn snapshot(self, inout tx: Transaction[E]) -> Result[QueueSnapshot[E], TxError[E]] {
-        let reading = try tx.read(self.buffer);
-        let q = reading.value;
-        let size = q.tail -% q.head;
-        let state = if q.exit == None { QueueState.Open } else if size == 0 { QueueState.Done } else { QueueState.Closing };
-        let bound = if self.policy == Overflow.Unbounded { usize.MAX } else { N };
-        let info = QueueInfo { size, capacity: bound, policy: self.policy, state };
-        return Ok(QueueSnapshot::[E] { info, terminal: q.exit, version: reading.version, waiting: reading.waiting });
+    // Both lists are newest first. A retry that observed both cells
+    // registered the same waiter key on each.
+    fn waiting(self,inout tx: Transaction[E],items: usize,states: usize) -> Result[usize,TxError[E]] {
+        var count = items + states;
+        if items == 0 || states == 0 { return Ok(count); }
+        let buffer = try tx.touch(self.buffer);
+        let status = try tx.touch(self.status);
+        trust(RawPtr) {
+            var a = (*buffer).waiting;
+            var b = (*status).waiting;
+            while !ptr_is_null(a) && !ptr_is_null(b) {
+                let x = (*a).waiter.id.serial();
+                let y = (*b).waiter.id.serial();
+                if x == y { count -= 1usize; }
+                if x >= y { a = (*a).next; }
+                if y >= x { b = (*b).next; }
+            }
+        }
+        return Ok(count);
     }
-    /// Observe a bounded prefix without consuming or waiting for it.
-    /// The returned storage belongs to the caller, including after end.
+    pub fn snapshot(self, inout tx: Transaction[E]) -> Result[QueueSnapshot[E], TxError[E]] {
+        let reading = try self.items().read(inout tx);
+        let state = try tx.read(self.status);
+        let info = queue_info(self.policy,self.bound,reading.value,state.value.phase,true);
+        return Ok(QueueSnapshot::[E] { info, terminal: state.value.reason, version: reading.version +% state.version,
+            waiting: try self.waiting(inout tx,reading.waiting,state.waiting) });
+    }
     pub fn contents(self, inout tx: Transaction[E], limit: usize) -> Result[Vec[T],TxError[E]] can(Alloc) {
-        let q = try tx.get(self.buffer);
-        return tx.range::[Cursor[T,E],T](self.buffer, q.head, min(limit,q.tail -% q.head));
+        let q = (try tx.get(self.buffer)).span;
+        return tx.range::[QueueBuffer[T],T](self.buffer,q.head,min(limit,q.tail -% q.head));
     }
     pub fn info(self, inout tx: Transaction[E]) -> Result[QueueInfo, TxError[E]] {
         return Ok((try self.snapshot(inout tx)).info);
     }
     pub fn state(self, inout tx: Transaction[E]) -> Result[QueueState, TxError[E]] {
-        let info = try self.info(inout tx);
-        return Ok(info.state);
+        return Ok((try tx.get(self.status)).phase);
     }
     pub fn offer(self, inout tx: Transaction[E], item: T) -> Result[bool, TxError[E]] can(Alloc) {
         return Ok((try self.offer_all(inout tx, [item])) != 0usize);
     }
     pub fn offer_all(self, inout tx: Transaction[E], items: Slice[T]) -> Result[usize, TxError[E]] can(Alloc) {
-        var q = try tx.get(self.buffer);
-        if q.exit != None || items.len() == 0usize { return Ok(0usize); }
-        var accepted = items.len();
-        var skip = 0usize;
-        if self.policy != Overflow.Unbounded {
-            let room = N - (q.tail -% q.head);
-            if accepted > room {
-                if self.policy == Overflow.Backpressure { return Err(tx.retry()); }
-                if self.policy == Overflow.Dropping { accepted = room; }
-                else if accepted > N { skip = accepted - N; }
-            }
-        }
-        if accepted == 0usize { return Ok(0usize); }
-        if self.policy != Overflow.Unbounded { try tx.compact::[T](self.buffer, inout q, N); }
-        try tx.append::[Cursor[T,E],T](self.buffer, q.tail, items[skip..accepted], |base| base.head);
-        q.tail = q.tail +% (accepted - skip);
-        if self.policy == Overflow.Sliding && (q.tail -% q.head) > N { q.head = q.tail -% N; }
-        try tx.set(self.buffer, q);
+        return self.admit(inout tx,items);
+    }
+    fn admit[F](self,inout tx: Transaction[F],items: Slice[T]) -> Result[usize,TxError[F]] can(Alloc) {
+        if items.len() == 0 || (try tx.get(self.status)).phase != QueueState.Open { return Ok(0usize); }
+        var q = (try tx.get(self.buffer)).span;
+        let id = OwnerKey.fresh() ?? return Err(TxError::[F].Capacity);
+        let accepted = try tx.enqueue::[QueueBuffer[T],T](self.buffer,inout q,items,self.policy,self.bound,|base| base.span.head);
+        if accepted > 0 { try tx.set(self.buffer,QueueBuffer::[T] { id, span: q }); }
         return Ok(accepted);
     }
+    pub fn replace(self,inout tx: Transaction[E],items: Slice[T],terminal: Option[TxError[E]])
+        -> Result[(),TxError[E]] can(Alloc) {
+        let phase = if terminal == None { QueueState.Open } else if items.len() == 0 { QueueState.Done } else { QueueState.Closing };
+        let status = try QueueStatus::[E].new(phase,terminal);
+        let limit = if self.policy == Overflow.Sliding { max(self.bound,1usize) } else { self.bound };
+        ensure(items.len() <= limit,TxError::[E].Capacity);
+        let _ = try tx.get(self.status);
+        try self.items().replace(inout tx,items);
+        return tx.set(self.status,status);
+    }
+    fn consume(self,inout tx: Transaction[E],q: Cursor,n: usize,status: QueueStatus[E]) -> Result[(),TxError[E]] {
+        let span = Cursor { head: q.head +% n, tail: q.tail };
+        let id = OwnerKey.fresh() ?? return Err(TxError::[E].Capacity);
+        if status.phase == QueueState.Closing && span.head == span.tail {
+            try tx.set(self.status,try QueueStatus::[E].new(QueueState.Done,status.reason));
+        }
+        return tx.set(self.buffer,QueueBuffer::[T] { id, span });
+    }
     pub fn poll(self, inout tx: Transaction[E]) -> Result[Option[T], TxError[E]] {
-        var q = try tx.get(self.buffer);
+        let status = try tx.get(self.status);
+        if status.phase == QueueState.Done { return Ok(None); }
+        let q = (try tx.get(self.buffer)).span;
         if q.head == q.tail { return Ok(None); }
-        let value = try tx.item::[Cursor[T,E],T](self.buffer, q.head);
-        q.head = q.head +% 1usize;
-        try tx.set(self.buffer, q);
+        let value = try tx.item::[QueueBuffer[T],T](self.buffer,q.head);
+        try self.consume(inout tx,q,1,status);
         return Ok(Some(value));
     }
     pub fn peek(self, inout tx: Transaction[E]) -> Result[T, TxError[E]] {
-        let q = try tx.get(self.buffer);
-        if q.head != q.tail { return tx.item::[Cursor[T,E],T](self.buffer, q.head); }
-        if let Some(e) = q.exit { return Err(e); }
+        let status = try tx.get(self.status);
+        if status.phase == QueueState.Done { return Err(status.reason ?? TxError::[E].Closed); }
+        let q = (try tx.get(self.buffer)).span;
+        if q.head != q.tail { return tx.item::[QueueBuffer[T],T](self.buffer,q.head); }
         return Err(tx.retry());
     }
     pub fn take(self, inout tx: Transaction[E]) -> Result[T, TxError[E]] {
         if let Some(v) = try self.poll(inout tx) { return Ok(v); }
         return self.peek(inout tx);
     }
-    /// A closing queue returns its short final batch before reporting Closed.
-    pub fn take_between(self, inout tx: Transaction[E], lower: usize, upper: usize)
-        -> Result[Batch[T,N], TxError[E]] {
-        var q = try tx.get(self.buffer);
-        let size = q.tail -% q.head;
-        if size == 0usize { if let Some(e) = q.exit { return Err(e); } }
-        var out = Batch::[T,N].empty();
-        if lower == 0usize || lower > upper { return Ok(out); }
-        if self.policy == Overflow.Unbounded { ensure(lower <= N, TxError::[E].Capacity); }
-        if size < lower && q.exit == None { return Err(tx.retry()); }
-        for i in 0usize..min(N, min(upper, size)) {
-            let _ = out.push(try tx.item::[Cursor[T,E],T](self.buffer, q.head));
-            q.head = q.head +% 1usize;
+    pub fn take_between[L,U](self,inout tx: Transaction[E],min_count: L,max_count: U) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        let lower = queue_count(min_count);
+        let upper = queue_count(max_count);
+        if lower == 0 || lower > upper {
+            let status = try tx.get(self.status);
+            if status.phase == QueueState.Done { return Err(status.reason ?? TxError::[E].Closed); }
+            return Ok(Vec::[T].new());
         }
-        try tx.set(self.buffer, q);
-        return Ok(out);
+        return self.drain(inout tx,lower,upper);
     }
-    pub fn take_n(self, inout tx: Transaction[E], n: usize) -> Result[Batch[T,N], TxError[E]] {
-        let count = min(n, N);
-        return self.take_between(inout tx, count, count);
+    pub fn take_n[C](self,inout tx: Transaction[E],n: C) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        let count = min(queue_count(n),self.bound);
+        if count == 0 {
+            let status = try tx.get(self.status);
+            if status.phase == QueueState.Done { return Err(status.reason ?? TxError::[E].Closed); }
+            if try self.size(inout tx) == 0 && status.phase == QueueState.Closing {
+                try tx.set(self.status,try QueueStatus::[E].new(QueueState.Done,status.reason));
+            }
+            return Ok(Vec::[T].new());
+        }
+        return self.drain(inout tx,count,count);
     }
-
-    /// Return an owned batch with no static size limit. Zero minimum
-    /// clears immediately, including after normal end. A positive minimum
-    /// waits for enough input or a final short batch.
     pub fn drain(self, inout tx: Transaction[E], lower: usize, upper: usize)
         -> Result[Vec[T], TxError[E]] can(Alloc) {
-        var q = try tx.get(self.buffer);
-        let size = q.tail -% q.head;
-        if size == 0usize {
-            if let Some(e) = q.exit {
-                if lower == 0usize { if let TxError.Closed = e { return Ok(Vec::[T].new()); } }
-                return Err(e);
-            }
-        }
-        if lower > upper || upper == 0usize { return Ok(Vec::[T].new()); }
-        if size < lower && q.exit == None { return Err(tx.retry()); }
-        let count = min(size,upper);
-        let items = try tx.range::[Cursor[T,E],T](self.buffer, q.head, count);
-        errdefer (move items).dispose();
-        if count > 0usize {
-            q.head = q.head +% count;
-            try tx.set(self.buffer, q);
-        }
-        return Ok(move items);
-    }
-
-    /// Drain without waiting. Fail before any change if the backlog
-    /// exceeds a single returned batch. Use drain for larger queues.
-    pub fn clear(self, inout tx: Transaction[E]) -> Result[Batch[T,N], TxError[E]] {
-        let q = try tx.get(self.buffer);
-        ensure((q.tail -% q.head) <= N, TxError::[E].Capacity);
-        if q.tail != q.head { return self.take_between(inout tx, 1usize, N); }
-        if let Some(e) = q.exit {
-            if let TxError.Closed = e { return Ok(Batch::[T,N].empty()); }
+        let status = try tx.get(self.status);
+        if status.phase == QueueState.Done {
+            let e = status.reason ?? TxError::[E].Closed;
+            if lower == 0usize { if let TxError.Closed = e { return Ok(Vec::[T].new()); } }
             return Err(e);
         }
-        return Ok(Batch::[T,N].empty());
+        if lower > upper || upper == 0usize { return Ok(Vec::[T].new()); }
+        let q = (try tx.get(self.buffer)).span;
+        let size = q.tail -% q.head;
+        if size < lower && status.phase == QueueState.Open { return Err(tx.retry()); }
+        let count = min(size,upper);
+        let items = try tx.range::[QueueBuffer[T],T](self.buffer,q.head,count);
+        errdefer (move items).dispose();
+        try self.consume(inout tx,q,count,status);
+        return Ok(move items);
+    }
+    pub fn clear(self,inout tx: Transaction[E]) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        return self.drain(inout tx,0,usize.MAX);
     }
     fn terminate(self, inout tx: Transaction[E], reason: TxError[E], discard: bool) -> Result[bool, TxError[E]] {
-        var q = try tx.get(self.buffer);
-        if let Some(_) = q.exit { return Ok(false); }
-        if discard { q.head = q.tail; }
-        q.exit = Some(reason);
-        try tx.set(self.buffer, q);
+        if try self.state(inout tx) != QueueState.Open { return Ok(false); }
+        let done = discard || try self.size(inout tx) == 0;
+        let status = try QueueStatus::[E].new(if done { QueueState.Done } else { QueueState.Closing },Some(reason));
+        if discard {
+            let q = (try tx.get(self.buffer)).span;
+            try self.consume(inout tx,q,q.tail -% q.head,status);
+        }
+        try tx.set(self.status,status);
         return Ok(true);
     }
     pub fn close(self, inout tx: Transaction[E]) -> Result[bool, TxError[E]] {
@@ -887,12 +1250,18 @@ impl[T: Send, E: Send, const N: usize] TxQueue[T, E, N] {
         return self.terminate(inout tx, TxError::[E].Interrupted(by), false);
     }
     pub fn shutdown(self, inout tx: Transaction[E], by: Option[u64]) -> Result[bool, TxError[E]] {
-        var q = try tx.get(self.buffer);
-        let fresh = q.exit == None;
-        if !fresh && q.head == q.tail { return Ok(false); }
-        q.head = q.tail;
-        if fresh { q.exit = Some(TxError::[E].Interrupted(by)); }
-        try tx.set(self.buffer, q);
+        return self.stop(inout tx,by);
+    }
+    fn stop[F](self,inout tx: Transaction[F],by: Option[u64]) -> Result[bool,TxError[F]] {
+        let status = try tx.get(self.status);
+        if status.phase == QueueState.Done { return Ok(false); }
+        let fresh = status.phase == QueueState.Open;
+        let reason = status.reason ?? TxError::[E].Interrupted(by);
+        let done = try QueueStatus::[E].new(QueueState.Done,Some(reason)) else |e| return Err(TxError::[F].Capacity);
+        let tail = (try tx.get(self.buffer)).span.tail;
+        let id = OwnerKey.fresh() ?? return Err(TxError::[F].Capacity);
+        try tx.set(self.buffer,QueueBuffer::[T] { id, span: Cursor { head: tail, tail } });
+        try tx.set(self.status,done);
         return Ok(fresh);
     }
     pub fn await_completion(self, inout tx: Transaction[E]) -> Result[(), TxError[E]] {
@@ -903,715 +1272,1188 @@ impl[T: Send, E: Send, const N: usize] TxQueue[T, E, N] {
 
 pub struct TxDeferred[T: Send, F: Send] { value: TxRef[Option[Result[T, F]]] }
 impl[T: Send, F: Send] TxDeferred[T, F] {
+    pub fn ref(self) -> TxRef[Option[Result[T,F]]] { return self.value; }
     pub fn new(db: Stm) -> Result[TxDeferred[T, F], i32] can(Alloc, Block) {
         return Ok(TxDeferred { value: try db.cell::[Option[Result[T, F]]](None) });
     }
     pub fn complete[E](self, inout tx: Transaction[E], result: Result[T, F]) -> Result[bool, TxError[E]] {
-        if let Some(_) = try tx.get(self.value) { return Ok(false); }
+        if let Some(_) = try tx.get(self.value) {
+            try tx.rewrite(self.value);
+            return Ok(false);
+        }
         try tx.set(self.value, Some(result));
         return Ok(true);
     }
     pub fn poll[E](self, inout tx: Transaction[E]) -> Result[Option[Result[T, F]], TxError[E]] {
         return tx.get(self.value);
     }
-    pub fn wait[E](self, inout tx: Transaction[E]) -> Result[Result[T, F], TxError[E]] {
-        if let Some(value) = try self.poll(inout tx) { return Ok(value); }
-        return Err(tx.retry());
+    /// Propagating a failed completion aborts the caller's other writes.
+    /// Use poll to inspect a failure without raising it.
+    pub fn wait(self, inout tx: Transaction[F]) -> Result[T, TxError[F]] {
+        let result = (try self.poll(inout tx)) ?? return Err(tx.retry());
+        return match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(TxError::[F].Aborted(error)),
+        };
     }
 }
 
 /// Zero capacity is valid. An unavailable positive request retries until a
 /// release, deadline or cancellation. Try-acquire reports false immediately.
-pub struct TxSemaphore { permits: TxRef[usize], capacity: usize }
+pub struct TxSemaphore { permits: TxRef[i64], capacity: i64 }
 impl TxSemaphore {
-    pub fn new(db: Stm, capacity: usize) -> Result[TxSemaphore, i32] can(Alloc, Block) {
-        return Ok(TxSemaphore { permits: try db.cell(capacity), capacity: capacity });
+    pub fn permits_ref(self) -> TxRef[i64] { return self.permits; }
+    pub fn new(db: Stm, capacity: i64) -> Result[TxSemaphore,TxError[()]] can(Alloc, Block) {
+        ensure(capacity >= 0,TxError::[()].InvalidArgument);
+        let permits = try db.cell(capacity) else |e| return Err(TxError::[()].Wait(WaitError.System(e)));
+        return Ok(TxSemaphore { permits, capacity });
     }
-    pub fn capacity(self) -> usize { return self.capacity; }
-    pub fn available[E](self, inout tx: Transaction[E]) -> Result[usize, TxError[E]] {
+    pub fn capacity(self) -> i64 { return self.capacity; }
+    pub fn available[E](self, inout tx: Transaction[E]) -> Result[i64, TxError[E]] {
         return tx.get(self.permits);
     }
-    pub fn try_acquire[E](self, inout tx: Transaction[E], n: usize) -> Result[bool, TxError[E]] {
-        ensure(n > 0usize, TxError::[E].InvalidArgument);
+    pub fn try_acquire[E](self, inout tx: Transaction[E], n: i64) -> Result[bool, TxError[E]] {
+        ensure(n > 0i64, TxError::[E].InvalidArgument);
         let free = try tx.get(self.permits);
-        if free < n { return Ok(false); }
+        if free < n { try tx.rewrite(self.permits); return Ok(false); }
         try tx.set(self.permits, free - n);
         return Ok(true);
     }
-    pub fn acquire[E](self, inout tx: Transaction[E], n: usize) -> Result[(), TxError[E]] {
-        if !(try self.try_acquire(inout tx, n)) { return Err(tx.retry()); }
-        return Ok(());
-    }
-    pub fn release[E](self, inout tx: Transaction[E], n: usize) -> Result[(), TxError[E]] {
-        ensure(n > 0usize, TxError::[E].InvalidArgument);
+    pub fn acquire[E](self, inout tx: Transaction[E], n: i64) -> Result[(), TxError[E]] {
+        ensure(n > 0i64, TxError::[E].InvalidArgument);
         let free = try tx.get(self.permits);
-        return tx.set(self.permits, free + min(n, self.capacity - free));
+        if free < n { return Err(tx.retry()); }
+        return tx.set(self.permits, free - n);
+    }
+    /// Single release leaves a raw value above capacity untouched. The
+    /// counted form clamps such a value even for a request of one.
+    pub fn release_one[E](self, inout tx: Transaction[E]) -> Result[(), TxError[E]] {
+        let free = try tx.get(self.permits);
+        if free >= self.capacity { return tx.rewrite(self.permits); }
+        return tx.set(self.permits,free + 1i64);
+    }
+    pub fn release[E](self, inout tx: Transaction[E], n: i64) -> Result[(), TxError[E]] {
+        ensure(n > 0i64, TxError::[E].InvalidArgument);
+        let free = try tx.get(self.permits);
+        return tx.set(self.permits, min(checked_add(free,n) ?? self.capacity,self.capacity));
     }
 }
 
-/// Bounded, ordered sequence. Batch operations run in one journal entry.
-pub struct TxChunk[T: Send, const N: usize] { values: TxRef[Batch[T, N]] }
-impl[T: Send, const N: usize] TxChunk[T, N] {
-    pub fn new(db: Stm) -> Result[TxChunk[T, N], i32] can(Alloc, Block) {
-        return Ok(TxChunk { values: try db.cell(Batch::[T, N].empty()) });
-    }
-    /// The chunk and raw batch handle share one transaction cell and version.
-    pub fn from_ref(values: TxRef[Batch[T,N]]) -> TxChunk[T,N] { return TxChunk { values: values }; }
+// The cell holds small images inline. A large image contains an identity,
+// never an escaping address. Only the owning cell resolves that identity.
+// The phantom kind prevents a table from being opened as a mutable chunk.
+struct ChunkItems {}
+struct HashSlots {}
+pub struct CollectionState[T: Send,Kind,const N: usize] {
+    id: OwnerKey, count: usize, slots: usize, items: [Option[T];N],
+}
 
-    pub fn from_slice(db: Stm, initial: Slice[T]) -> Result[TxChunk[T,N], i32] can(Alloc, Block) {
-        ensure(initial.len() <= N, EOVERFLOW);
-        var batch = Batch::[T,N].empty();
-        for item in initial { let _ = batch.push(item); }
-        return Ok(TxChunk { values: try db.cell(batch) });
+impl[T: Send,Kind,const N: usize] CollectionState[T,Kind,N] {
+    pub fn len(self) -> usize { return self.count; }
+    fn spilled(self) -> bool { return self.slots > N; }
+    fn same_revision(self,other: CollectionState[T,Kind,N]) -> bool {
+        // Chunk.empty is shared. Clearing a map or set creates a fresh value.
+        comptime if is_same_type::[Kind,ChunkItems]() {
+            if self.count == 0 && other.count == 0 { return true; }
+        } else if is_same_type::[T,Option[Entry[u64,Hold]]]() {
+            // Locks share the pristine empty state. A release to zero
+            // retains allocated slots and produces a distinct revision.
+            if self.slots == 0 && other.slots == 0 { return true; }
+        }
+        return self.id.same(other.id);
     }
-    pub fn modify[E,A](self, inout tx: Transaction[E], change: scoped fn(inout Batch[T,N]) -> A) -> Result[A,TxError[E]] {
-        return tx.modify::[Batch[T,N],A](self.values, change);
+
+    fn freeze(id: OwnerKey,items: Slice[T],count: usize) -> Result[(CollectionState[T,Kind,N],*mut Page),i32] can(Alloc) {
+        var state = CollectionState::[T,Kind,N] { id, count, slots: items.len(), items: [None;N] };
+        if state.spilled() {
+            let storage = trust(RawPtr) { page::[T](id,items) } ?? return Err(ENOMEM);
+            return Ok((state,storage));
+        }
+        for i,v in items { state.items[i] = Some(v); }
+        return Ok((state,null_mut::[Page]()));
     }
-    pub fn snapshot[E](self, inout tx: Transaction[E]) -> Result[Batch[T, N], TxError[E]] {
-        return tx.get(self.values);
+}
+
+// Views are private to the locked phase. Traversals that invoke another
+// transaction operation must first own a copy of the entries they visit.
+struct Image[T: Send,Kind,const N: usize] { state: CollectionState[T,Kind,N], data: *T }
+impl[T: Send,Kind,const N: usize] Image[T,Kind,N] {
+    fn get(self,index: usize) -> Option[T] {
+        if index >= self.state.slots { return None; }
+        if self.state.spilled() { return Some(trust(RawPtr) { *ptr_add(self.data,index) }); }
+        return self.state.items[index];
     }
-    pub fn replace[E](self, inout tx: Transaction[E], values: Batch[T, N]) -> Result[(), TxError[E]] {
-        return tx.set(self.values, values);
+    fn copy[E](self) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        var result = try Vec::[T].with_capacity(self.state.slots) else |e| return Err(allocation::[E]());
+        errdefer (move result).dispose();
+        for i in 0usize..self.state.slots {
+            let item = self.get(i) ?? return Err(TxError::[E].InvalidRef);
+            try result.push(item) else |e| return Err(allocation::[E]());
+        }
+        return Ok(move result);
     }
-    pub fn splice[E](self, inout tx: Transaction[E], from: usize, remove: usize, insert: Slice[T]) -> Result[(), TxError[E]] {
-        let old = try self.snapshot(inout tx);
-        ensure(from <= old.count && remove <= old.count - from, TxError::[E].InvalidArgument);
-        ensure(insert.len() <= N - (old.count - remove), TxError::[E].Capacity);
-        var next = Batch::[T, N].empty();
-        for i in 0usize..from { if let Some(v) = old.get(i) { let _ = next.push(v); } }
-        for v in insert { let _ = next.push(v); }
-        for i in (from + remove)..old.count { if let Some(v) = old.get(i) { let _ = next.push(v); } }
-        return self.replace(inout tx, next);
+}
+
+impl Stm {
+    fn collection[T: Send,Kind,const N: usize](self,items: Slice[T],count: usize)
+        -> Result[TxRef[CollectionState[T,Kind,N]],i32] can(Alloc,Block) {
+        let id = OwnerKey.fresh() ?? return Err(EOVERFLOW);
+        let (state,payload) = try CollectionState::[T,Kind,N].freeze(id,items,count);
+        return self.register(state,payload);
     }
-    pub fn append[E](self, inout tx: Transaction[E], item: T) -> Result[(), TxError[E]] {
-        var next = try self.snapshot(inout tx);
-        ensure(next.push(item), TxError::[E].Capacity);
-        return self.replace(inout tx, next);
+}
+
+impl[E] Transaction[E] {
+    fn image[T: Send,Kind,const N: usize](inout self,key: TxRef[CollectionState[T,Kind,N]])
+        -> Result[Image[T,Kind,N],TxError[E]] {
+        let p = try self.touch(key);
+        trust(RawPtr) {
+            let slot = if (*p).current != (*p).draft { (*p).second } else { (*p).first };
+            let state = *(slot as *CollectionState[T,Kind,N]);
+            let data = if state.spilled() { (*p).drafts.data((*p).payload,(*p).draft) as *T } else { null_ptr::[T]() };
+            return Ok(Image::[T,Kind,N] { state, data });
+        }
     }
-    pub fn extend[E,const M: usize](self, inout tx: Transaction[E], other: TxChunk[T,M]) -> Result[(),TxError[E]] {
-        var result = try self.snapshot(inout tx);
+
+    fn publish[T: Send,Kind,const N: usize](inout self,key: TxRef[CollectionState[T,Kind,N]],items: Slice[T],count: usize)
+        -> Result[(),TxError[E]] can(Alloc) {
+        return self.stage(key,None,items,count);
+    }
+
+    fn stage[T: Send,Kind,const N: usize](inout self,key: TxRef[CollectionState[T,Kind,N]],revision: Option[OwnerKey],
+        items: Slice[T],count: usize) -> Result[(),TxError[E]] can(Alloc) {
+        let p = try self.touch(key);
+        // Keep the committed page stable for optimistic journals that
+        // selected it before unlocking. A new revision owns its own copy.
+        if let Some(saved) = revision {
+            let committed = try self.baseline(key);
+            if committed.id.same(saved) { return self.set(key,committed); }
+        }
+        let id = revision ?? (OwnerKey.fresh() ?? return Err(TxError::[E].Wait(WaitError.System(EOVERFLOW))));
+        let (state,payload) = try CollectionState::[T,Kind,N].freeze(id,items,count)
+            else |e| return Err(TxError::[E].Wait(WaitError.System(e)));
+        if !ptr_is_null(payload) { trust(RawPtr) { (*p).drafts.install(payload); } }
+        return self.set(key,state);
+    }
+}
+
+fn allocation[E]() -> TxError[E] { return TxError::[E].Wait(WaitError.System(ENOMEM)); }
+
+/// A reusable immutable revision. Its items survive removal of the source cell.
+pub linear struct ChunkCheckpoint[T: Send] { id: OwnerKey, items: Vec[T] }
+
+impl[T: Send] ChunkCheckpoint[T] {
+    pub fn as_slice(self) -> Slice[T] { return self.items.as_slice(); }
+    pub fn dispose(own self) can(Alloc) {
+        let ChunkCheckpoint { id: _, items } = move self;
+        (move items).dispose();
+    }
+}
+
+/// A callback either returns the original chunk or publishes its draft.
+/// Equal elements alone cannot distinguish the two operations.
+pub enum ChunkEdit { Keep, Replace }
+
+/// N is the inline length. Snapshots own every item, including the spill.
+pub struct TxChunk[T: Send,const N: usize] { values: TxRef[CollectionState[T,ChunkItems,N]] }
+impl[T: Send,const N: usize] TxChunk[T,N] {
+    pub fn ref(self) -> TxRef[CollectionState[T,ChunkItems,N]] { return self.values; }
+    pub fn from_ref(values: TxRef[CollectionState[T,ChunkItems,N]]) -> TxChunk[T,N] { return TxChunk { values }; }
+    pub fn new(db: Stm) -> Result[TxChunk[T,N],i32] can(Alloc,Block) {
+        return TxChunk::[T,N].from_slice(db,[]);
+    }
+    pub fn from_slice(db: Stm, initial: Slice[T]) -> Result[TxChunk[T,N],i32] can(Alloc,Block) {
+        return Ok(TxChunk { values: try db.collection::[T,ChunkItems,N](initial,initial.len()) });
+    }
+
+    pub fn snapshot[E](self,inout tx: Transaction[E]) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        return (try tx.image(self.values)).copy::[E]();
+    }
+    pub fn checkpoint[E](self,inout tx: Transaction[E]) -> Result[ChunkCheckpoint[T],TxError[E]] can(Alloc) {
+        let src = try tx.image(self.values);
+        return Ok(ChunkCheckpoint { id: src.state.id, items: try src.copy::[E]() });
+    }
+    pub fn restore[E](self,inout tx: Transaction[E],saved: ChunkCheckpoint[T]) -> Result[(),TxError[E]] can(Alloc) {
+        return tx.stage(self.values,Some(saved.id),saved.as_slice(),saved.items.len());
+    }
+    /// Size and emptiness are identity-preserving writes in Effect.
+    pub fn size[E](self, inout tx: Transaction[E]) -> Result[usize,TxError[E]] {
+        let src = try tx.image(self.values);
+        try tx.rewrite(self.values);
+        return Ok(src.state.count);
+    }
+    pub fn replace[E](self,inout tx: Transaction[E],values: Slice[T]) -> Result[(),TxError[E]] can(Alloc) {
+        return tx.publish(self.values,values,values.len());
+    }
+    pub fn modify[E,A](self,inout tx: Transaction[E],
+        change: scoped fn(inout Vec[T]) -> Result[(A,ChunkEdit),TxError[E]] can(Alloc))
+        -> Result[A,TxError[E]] can(Alloc) {
+        var draft = try self.snapshot(inout tx);
+        defer (move draft).dispose();
+        let (result,edit) = try change(inout draft);
+        if edit == ChunkEdit.Keep { try tx.rewrite(self.values); }
+        else { try self.replace(inout tx,draft.as_slice()); }
+        return Ok(result);
+    }
+    pub fn update[E](self,inout tx: Transaction[E],change: scoped fn(inout Vec[T]) -> Result[ChunkEdit,TxError[E]] can(Alloc))
+        -> Result[(),TxError[E]] can(Alloc) {
+        return self.modify::[E,()](inout tx,|inout draft| Ok(((),try change(inout draft))));
+    }
+    pub fn splice[E](self,inout tx: Transaction[E],from: usize,remove: usize,insert: Slice[T])
+        -> Result[(),TxError[E]] can(Alloc) {
+        let src = try tx.image(self.values);
+        let n = src.state.count;
+        ensure(from <= n && remove <= n - from,TxError::[E].InvalidArgument);
+        if remove == 0 && insert.len() == 0 { return tx.rewrite(self.values); }
+        let count = checked_add(n-remove,insert.len()) ?? return Err(TxError::[E].Capacity);
+        var next = try Vec::[T].with_capacity(count) else |e| return Err(allocation::[E]());
+        defer (move next).dispose();
+        for i in 0usize..from {
+            if let Some(v) = src.get(i) { try next.push(v) else |e| return Err(allocation::[E]()); }
+        }
+        try next.extend_from_slice(insert) else |e| return Err(allocation::[E]());
+        for i in (from+remove)..n {
+            if let Some(v) = src.get(i) { try next.push(v) else |e| return Err(allocation::[E]()); }
+        }
+        return self.replace(inout tx,next.as_slice());
+    }
+    pub fn append[E](self,inout tx: Transaction[E],item: T) -> Result[(),TxError[E]] can(Alloc) {
+        let n = (try tx.image(self.values)).state.count;
+        return self.splice(inout tx,n,0,[item]);
+    }
+    pub fn extend[E,const M: usize](self,inout tx: Transaction[E],other: TxChunk[T,M]) -> Result[(),TxError[E]] can(Alloc) {
+        let n = (try tx.image(self.values)).state.count;
         let right = try other.snapshot(inout tx);
-        ensure(right.count <= N - result.count, TxError::[E].Capacity);
-        for i in 0usize..right.count { if let Some(item) = right.get(i) { let _ = result.push(item); } }
-        return self.replace(inout tx, result);
+        defer (move right).dispose();
+        return self.splice(inout tx,n,0,right.as_slice());
     }
-    /// Keep a half-open range, clamping each endpoint to the current length.
-    pub fn slice[E](self, inout tx: Transaction[E], start: usize, end: usize) -> Result[(),TxError[E]] {
-        let old = try self.snapshot(inout tx);
-        var result = Batch::[T,N].empty();
-        for i in start..min(old.count, end) {
-            if let Some(value) = old.get(i) { let _ = result.push(value); }
+    /// Drop max(start,0), then take max(end-start,0). The positive
+    /// distance between signed endpoints fits in an unsigned word.
+    pub fn slice[E](self,inout tx: Transaction[E],start: isize,end: isize) -> Result[(),TxError[E]] can(Alloc) {
+        let old = try tx.image(self.values);
+        let n = old.state.count;
+        let first = min(n,max(start,0isize) as usize);
+        let width = if end > start { (end as usize) -% (start as usize) } else { 0usize };
+        let count = min(n-first,width);
+        if count == n { return tx.rewrite(self.values); }
+        var result = try Vec::[T].with_capacity(count) else |e| return Err(allocation::[E]());
+        defer (move result).dispose();
+        for i in first..(first+count) {
+            if let Some(v) = old.get(i) { try result.push(v) else |e| return Err(allocation::[E]()); }
         }
-        return self.replace(inout tx, result);
+        return self.replace(inout tx,result.as_slice());
     }
-    /// Returning None removes the item. Returning Some replaces it in place.
-    pub fn transform[E](self, inout tx: Transaction[E], f: scoped fn(T) -> Option[T]) -> Result[(), TxError[E]] {
-        let old = try self.snapshot(inout tx);
-        var next = Batch::[T, N].empty();
-        for i in 0usize..old.len() {
-            if let Some(v) = old.get(i) {
-                if let Some(out) = f(v) { let _ = next.push(out); }
-            }
+    pub fn transform[E](self,inout tx: Transaction[E],f: scoped fn(T) -> Option[T]) -> Result[(),TxError[E]] can(Alloc) {
+        let old = try tx.image(self.values);
+        if old.state.count == 0 { return tx.rewrite(self.values); }
+        var next = Vec::[T].new();
+        defer (move next).dispose();
+        for i in 0usize..old.state.count {
+            let v = old.get(i) ?? continue;
+            if let Some(out) = f(v) { try next.push(out) else |e| return Err(allocation::[E]()); }
         }
-        return self.replace(inout tx, next);
+        return self.replace(inout tx,next.as_slice());
     }
 }
 
-/// The rank breaks ties in insertion order, including across batch offers.
-/// A rollback restores the rank alongside the heap.
-struct Ranked[T] { item: T, rank: u64 }
-struct Heap[T: Send, const N: usize] {
-    items: Batch[Ranked[T],N], rank: u64,
+import std.linux.stm.priority.{merge,sorted};
+
+fn ordered[T: Send](n: usize,get: scoped fn(usize) -> Option[T],items: Slice[T],before: fn(T,T) -> bool)
+    -> Result[Vec[T],MemErr] can(Alloc) {
+    if sorted(items,before) { return merge::[T,T](n,get,items,|v| v,before); }
+    var batch = try Vec::[(T,usize)].with_capacity(items.len());
+    defer (move batch).dispose();
+    for i,value in items { try batch.push((value,i)); }
+    batch.sort_by(|a,b| before(a.0,b.0) || (a.1 < b.1 && !before(b.0,a.0)));
+    return merge::[T,(T,usize)](n,get,batch.as_slice(),|pair| pair.0,before);
 }
 
-/// A stable binary heap with a strict "before" comparator. peek and take wait
-/// on an empty heap. peek_option, poll and take_up_to are immediate. A batch
-/// larger than N fails Capacity. A fitting batch waits for enough free slots.
-pub struct TxPriorityQueue[T: Send, const N: usize] { heap: TxRef[Heap[T,N]], before: fn(T, T) -> bool }
-impl[T: Send, const N: usize] TxPriorityQueue[T, N] {
-    pub fn new(db: Stm, before: fn(T, T) -> bool) -> Result[TxPriorityQueue[T,N], i32] can(Alloc, Block) {
-        return TxPriorityQueue::[T,N].from_slice(db, before, []);
+/// N controls inline storage. The cell stores a stable, sorted chunk.
+pub struct TxPriorityQueue[T: Send,const N: usize] {
+    items: TxChunk[T,N], pub before: fn(T,T) -> bool,
+}
+impl[T: Send,const N: usize] TxPriorityQueue[T,N] {
+    pub fn ref(self) -> TxRef[CollectionState[T,ChunkItems,N]] { return self.items.ref(); }
+    pub fn new(db: Stm,before: fn(T,T) -> bool) -> Result[TxPriorityQueue[T,N],i32] can(Alloc,Block) {
+        return TxPriorityQueue::[T,N].from_slice(db,before,[]);
     }
-    pub fn from_slice(db: Stm, before: fn(T, T) -> bool, initial: Slice[T]) -> Result[TxPriorityQueue[T,N], i32] can(Alloc, Block) {
-        ensure(N > 0usize, EINVAL);
-        ensure(initial.len() <= N, EOVERFLOW);
-        var heap = Heap::[T,N] { items: Batch::[Ranked[T],N].empty(), rank: 0 };
-        for item in initial {
-            let _ = heap.items.push(Ranked::[T] { item: item, rank: heap.rank });
-            heap.rank += 1;
-        }
-        TxPriorityQueue::[T,N].build(inout heap.items, before);
-        return Ok(TxPriorityQueue { heap: try db.cell(heap), before: before });
+    pub fn from_slice(db: Stm,before: fn(T,T) -> bool,initial: Slice[T])
+        -> Result[TxPriorityQueue[T,N],i32] can(Alloc,Block) {
+        let values = try ordered::[T](0,|i| None,initial,before) else |e| return Err(ENOMEM);
+        defer (move values).dispose();
+        return Ok(TxPriorityQueue { items: try TxChunk::[T,N].from_slice(db,values.as_slice()), before });
     }
-    pub fn size[E](self, inout tx: Transaction[E]) -> Result[usize, TxError[E]] {
-        let q = try tx.get(self.heap);
-        return Ok(q.items.count);
+    pub fn size[E](self,inout tx: Transaction[E]) -> Result[usize,TxError[E]] {
+        return Ok((try tx.image(self.ref())).state.count);
     }
-    pub fn peek_option[E](self, inout tx: Transaction[E]) -> Result[Option[T], TxError[E]] {
-        let q = try tx.get(self.heap);
-        let head = q.items.get(0) ?? return Ok(None);
-        return Ok(Some(head.item));
+    pub fn peek_option[E](self,inout tx: Transaction[E]) -> Result[Option[T],TxError[E]] {
+        return Ok((try tx.image(self.ref())).get(0));
     }
-    pub fn peek[E](self, inout tx: Transaction[E]) -> Result[T, TxError[E]] {
+    pub fn peek[E](self,inout tx: Transaction[E]) -> Result[T,TxError[E]] {
         return Ok((try self.peek_option(inout tx)) ?? return Err(tx.retry()));
     }
-    fn earlier(a: Ranked[T], b: Ranked[T], before: fn(T,T) -> bool) -> bool {
-        return before(a.item, b.item) || (a.rank < b.rank && !before(b.item, a.item));
+    pub fn offer[E](self,inout tx: Transaction[E],item: T) -> Result[(),TxError[E]] can(Alloc) {
+        return self.offer_all(inout tx,[item]);
     }
-    fn down(inout q: Batch[Ranked[T],N], index: usize, item: Ranked[T], before: fn(T,T) -> bool) {
-        var i = index;
-        while i < q.count / 2 {
-            var j = i * 2 + 1;
-            var child = q.get(j) ?? break;
-            if let Some(right) = q.get(j + 1) {
-                if TxPriorityQueue::[T,N].earlier(right, child, before) {
-                    j += 1;
-                    child = right;
-                }
-            }
-            if !TxPriorityQueue::[T,N].earlier(child, item, before) { break; }
-            q.items[i] = Some(child);
-            i = j;
+    pub fn offer_all[E](self,inout tx: Transaction[E],items: Slice[T]) -> Result[(),TxError[E]] can(Alloc) {
+        let src = try tx.image(self.ref());
+        let count = checked_add(src.state.count,items.len()) ?? return Err(TxError::[E].Capacity);
+        if count == 0 { return tx.rewrite(self.ref()); }
+        let next = try ordered::[T](src.state.count,|i| src.get(i),items,self.before) else |e| return Err(allocation::[E]());
+        defer (move next).dispose();
+        return self.items.replace(inout tx,next.as_slice());
+    }
+    pub fn poll[E](self,inout tx: Transaction[E]) -> Result[Option[T],TxError[E]] can(Alloc) {
+        let head = try self.peek_option(inout tx);
+        try self.items.slice(inout tx,1,isize.MAX);
+        return Ok(head);
+    }
+    pub fn take[E](self,inout tx: Transaction[E]) -> Result[T,TxError[E]] can(Alloc) {
+        let head = try self.peek(inout tx);
+        try self.items.slice(inout tx,1,isize.MAX);
+        return Ok(head);
+    }
+    pub fn snapshot[E](self,inout tx: Transaction[E]) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        return self.items.snapshot(inout tx);
+    }
+    pub fn checkpoint[E](self,inout tx: Transaction[E]) -> Result[ChunkCheckpoint[T],TxError[E]] can(Alloc) {
+        return self.items.checkpoint(inout tx);
+    }
+    pub fn restore[E](self,inout tx: Transaction[E],saved: ChunkCheckpoint[T]) -> Result[(),TxError[E]] can(Alloc) {
+        let before = self.before;
+        let items = saved.as_slice();
+        for i in 1usize..items.len() {
+            ensure(!before(items[i],items[i-1]),TxError::[E].InvalidArgument);
         }
-        q.items[i] = Some(item);
+        return self.items.restore(inout tx,saved);
     }
-    fn build(inout q: Batch[Ranked[T],N], before: fn(T,T) -> bool) {
-        var i = q.count / 2;
-        while i > 0 {
-            i -= 1;
-            let item = q.get(i) ?? continue;
-            TxPriorityQueue::[T,N].down(inout q, i, item, before);
+    pub fn take_up_to[E](self,inout tx: Transaction[E],limit: isize) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        let src = try tx.image(self.ref());
+        let n = min(src.state.count,max(0isize,limit) as usize);
+        var out = try Vec::[T].with_capacity(n) else |e| return Err(allocation::[E]());
+        errdefer (move out).dispose();
+        for i in 0usize..n {
+            let item = src.get(i) ?? return Err(TxError::[E].InvalidRef);
+            try out.push(item) else |e| return Err(allocation::[E]());
         }
+        try self.items.slice(inout tx,n as isize,isize.MAX);
+        return Ok(move out);
     }
-    pub fn offer[E](self, inout tx: Transaction[E], item: T) -> Result[(), TxError[E]] {
-        var heap = try tx.get(self.heap);
-        if heap.items.count == N { return Err(tx.retry()); }
-        let entry = Ranked::[T] { item: item, rank: heap.rank };
-        heap.rank = checked_add(heap.rank, 1u64) ?? return Err(TxError::[E].Capacity);
-        var i = heap.items.count;
-        heap.items.count += 1;
-        while i != 0 {
-            let up = (i - 1) / 2;
-            let v = heap.items.items[up] ?? break;
-            if !TxPriorityQueue::[T,N].earlier(entry, v, self.before) { break; }
-            heap.items.items[i] = Some(v);
-            i = up;
+    pub fn retain[E](self,inout tx: Transaction[E],keep: inout scoped fn(T) -> bool) -> Result[(),TxError[E]] can(Alloc) {
+        var next = try self.snapshot(inout tx);
+        defer (move next).dispose();
+        if next.len() == 0 { return tx.rewrite(self.ref()); }
+        var n = 0usize;
+        for i in 0usize..next.len() {
+            let item = next.get(i) ?? return Err(TxError::[E].InvalidRef);
+            if keep(item) { next.as_mut_slice()[n] = item; n += 1usize; }
         }
-        heap.items.items[i] = Some(entry);
-        return tx.set(self.heap, heap);
-    }
-    pub fn offer_all[E](self, inout tx: Transaction[E], items: Slice[T]) -> Result[(),TxError[E]] {
-        var heap = try tx.get(self.heap);
-        if items.len() == 0 { return Ok(()); }
-        ensure(items.len() <= N, TxError::[E].Capacity);
-        if items.len() > N - heap.items.count { return Err(tx.retry()); }
-        for item in items {
-            let _ = heap.items.push(Ranked::[T] { item: item, rank: heap.rank });
-            heap.rank = checked_add(heap.rank, 1u64) ?? return Err(TxError::[E].Capacity);
-        }
-        TxPriorityQueue::[T,N].build(inout heap.items, self.before);
-        return tx.set(self.heap, heap);
-    }
-    fn pop(self, inout heap: Heap[T,N]) -> Option[T] {
-        let root = heap.items.get(0) ?? return None;
-        heap.items.count -= 1;
-        let last = heap.items.items[heap.items.count] ?? return None;
-        heap.items.items[heap.items.count] = None;
-        if heap.items.count != 0 { TxPriorityQueue::[T,N].down(inout heap.items, 0, last, self.before); }
-        else { heap.rank = 0; }
-        return Some(root.item);
-    }
-    pub fn poll[E](self, inout tx: Transaction[E]) -> Result[Option[T], TxError[E]] {
-        var heap = try tx.get(self.heap);
-        let head = self.pop(inout heap) ?? return Ok(None);
-        try tx.set(self.heap, heap);
-        return Ok(Some(head));
-    }
-    pub fn take[E](self, inout tx: Transaction[E]) -> Result[T, TxError[E]] {
-        return Ok((try self.poll(inout tx)) ?? return Err(tx.retry()));
-    }
-    fn drain(self, inout heap: Heap[T,N], limit: usize) -> Batch[T,N] {
-        var out = Batch::[T,N].empty();
-        while out.count < limit {
-            let value = self.pop(inout heap) ?? break;
-            let _ = out.push(value);
-        }
-        return out;
-    }
-    pub fn snapshot[E](self, inout tx: Transaction[E]) -> Result[Batch[T,N], TxError[E]] {
-        var heap = try tx.get(self.heap);
-        return Ok(self.drain(inout heap, N));
-    }
-    pub fn take_up_to[E](self, inout tx: Transaction[E], limit: usize) -> Result[Batch[T,N], TxError[E]] {
-        var heap = try tx.get(self.heap);
-        let batch = self.drain(inout heap, limit);
-        if batch.count > 0 { try tx.set(self.heap, heap); }
-        return Ok(batch);
-    }
-    pub fn retain[E](self, inout tx: Transaction[E], keep: scoped fn(T) -> bool) -> Result[(), TxError[E]] {
-        var heap = try tx.get(self.heap);
-        var next = Batch::[Ranked[T],N].empty();
-        for i in 0usize..heap.items.count {
-            if let Some(v) = heap.items.get(i) { if keep(v.item) { let _ = next.push(v); } }
-        }
-        if next.count == heap.items.count { return Ok(()); }
-        if next.count == 0 { heap.rank = 0; }
-        TxPriorityQueue::[T,N].build(inout next, self.before);
-        heap.items = next;
-        return tx.set(self.heap, heap);
+        return self.items.replace(inout tx,next.as_slice()[..n]);
     }
 }
 
-struct Entry[K,V] { key: K, value: V, hash: u64 }
-struct Entries[K: Send,V: Send,const N: usize] { slots: [Option[Entry[K,V]];N], len: usize }
+fn ordered_entry[K: Send,V: Send,const N: usize](src: Image[Option[Entry[K,V]],HashSlots,N],i: usize)
+    -> Option[Entry[K,V]] {
+    let slot = (src.get(i) ?? None) ?? return None;
+    return src.get(slot.order) ?? None;
+}
 
-impl[K: Send,V: Send,const N: usize] Entries[K,V,N] {
-    fn empty() -> Entries[K,V,N] { return Entries { slots: [None;N], len: 0 }; }
-
-    fn find(self, key: K, hash: u64, equal: fn(K,K) -> bool) -> Option[usize] {
-        var index = (hash as usize) % N;
-        for i in 0usize..N {
-            let item = self.slots[index] ?? return Some(index);
-            if hash == item.hash && equal(item.key, key) { return Some(index); }
-            index = (index + 1) % N;
-        }
-        return None;
+fn lookup[K,V](key: K,hash: u64,equal: fn(K,K) -> bool,n: usize,
+    slot: scoped fn(usize) -> Option[Entry[K,V]]) -> Option[V] {
+    if n == 0 { return None; }
+    var index = (hash as usize) % n;
+    for i in 0usize..n {
+        let item = slot(index) ?? return None;
+        if hash == item.hash && equal(item.key,key) { return Some(item.value); }
+        index = (index + 1) % n;
     }
+    return None;
+}
 
-    fn get(self, key: K, hash: u64, equal: fn(K,K) -> bool) -> Option[V] {
-        let index = try self.find(key, hash, equal);
-        let item = try self.slots[index];
-        return Some(item.value);
+/// Retains the complete probe and traversal order, including empty slots.
+pub linear struct HashCheckpoint[K: Send,V: Send] {
+    id: OwnerKey, count: usize, slots: Vec[Option[Entry[K,V]]], hash: fn(K) -> u64, equal: fn(K,K) -> bool,
+}
+impl[K: Send,V: Send] HashCheckpoint[K,V] {
+    pub fn len(self) -> usize { return self.count; }
+    pub fn get(self,key: K) -> Option[V] {
+        let hash = self.hash;
+        return lookup::[K,V](key,hash(key),self.equal,self.slots.len(),|i| self.slots.get_or(i,None));
     }
-
-    fn put(inout self, key: K, value: V, hash: u64, equal: fn(K,K) -> bool) -> bool {
-        let slot = self.find(key, hash, equal) ?? return false;
-        if self.slots[slot] == None { self.len += 1; }
-        self.slots[slot] = Some(Entry::[K,V] { key: key, value: value, hash: hash });
-        return true;
-    }
-
-    // Close a probe-chain hole in a single pass, including wrapped full tables.
-    // Move an entry only if lookup from its home would hit the hole first.
-    fn erase(inout self, key: K, hash: u64, equal: fn(K,K) -> bool) -> Option[V] {
-        var gap = try self.find(key, hash, equal);
-        let removed = try self.slots[gap];
-        self.slots[gap] = None;
-        self.len -= 1;
-        var index = (gap + 1) % N;
-        for i in 0usize..self.len {
-            let entry = self.slots[index] ?? break;
-            let home = (entry.hash as usize) % N;
-            if (gap + N - home) % N < (index + N - home) % N {
-                self.slots[gap] = Some(entry);
-                self.slots[index] = None;
-                gap = index;
-            }
-            index = (index + 1) % N;
-        }
-        return Some(removed.value);
+    pub fn dispose(own self) can(Alloc) {
+        let HashCheckpoint { id: _, count: _, slots, hash: _, equal: _ } = move self;
+        (move slots).dispose();
     }
 }
 
-/// Open addressing with cached hashes. Bulk operations build a private draft
-/// and publish once, even if a caller handles Capacity inside the transaction.
+/// Open addressing with cached hashes. Bulk operations build a private
+/// table and publish once, even when a caller handles an allocation error.
 pub struct TxHashMap[K: Send,V: Send,const N: usize] {
-    table: TxRef[Entries[K,V,N]], hash: fn(K) -> u64, equal: fn(K,K) -> bool,
+    table: TxRef[CollectionState[Option[Entry[K,V]],HashSlots,N]], hash: fn(K) -> u64, equal: fn(K,K) -> bool,
 }
+
 impl[K: Send,V: Send,const N: usize] TxHashMap[K,V,N] {
-    pub fn new(db: Stm, hash: fn(K) -> u64, equal: fn(K,K) -> bool) -> Result[TxHashMap[K,V,N],i32] can(Alloc,Block) {
-        return TxHashMap::[K,V,N].from_slice(db, hash, equal, []);
+    pub fn ref(self) -> TxRef[CollectionState[Option[Entry[K,V]],HashSlots,N]] { return self.table; }
+    pub fn new(db: Stm,hash: fn(K) -> u64,equal: fn(K,K) -> bool) -> Result[TxHashMap[K,V,N],i32] can(Alloc,Block) {
+        return TxHashMap::[K,V,N].from_slice(db,hash,equal,[]);
     }
-    pub fn from_slice(db: Stm, hash: fn(K) -> u64, equal: fn(K,K) -> bool, initial: Slice[(K,V)])
+    fn register(db: Stm,hash: fn(K) -> u64,equal: fn(K,K) -> bool,inout data: Table[K,V])
         -> Result[TxHashMap[K,V,N],i32] can(Alloc,Block) {
-        ensure(N > 0, EINVAL);
-        var data = Entries::[K,V,N].empty();
-        for pair in initial { ensure(data.put(pair.0, pair.1, hash(pair.0), equal), EOVERFLOW); }
-        return Ok(TxHashMap { table: try db.cell(data), hash: hash, equal: equal });
+        try data.index_traversal() else |e| return Err(ENOMEM);
+        let table = try db.collection::[Option[Entry[K,V]],HashSlots,N](data.items(),data.len());
+        return Ok(TxHashMap { table, hash, equal });
     }
-    pub fn size[E](self, inout tx: Transaction[E]) -> Result[usize,TxError[E]] {
-        return Ok((try tx.get(self.table)).len);
+    pub fn from_slice(db: Stm,hash: fn(K) -> u64,equal: fn(K,K) -> bool,initial: Slice[(K,V)])
+        -> Result[TxHashMap[K,V,N],i32] can(Alloc,Block) {
+        var data = try Table::[K,V].from_slice::[(K,V)](N,initial,|p| p,hash,equal,same_payload::[V])
+            else |e| return Err(ENOMEM);
+        defer (move data).dispose();
+        return TxHashMap::[K,V,N].register(db,hash,equal,inout data);
     }
-    pub fn get_hash[E](self, inout tx: Transaction[E], key: K, hash: u64) -> Result[Option[V],TxError[E]] {
-        let data = try tx.get(self.table);
-        return Ok(data.get(key, hash, self.equal));
+    fn fresh[E](inout tx: Transaction[E],hash: fn(K) -> u64,equal: fn(K,K) -> bool,inout data: Table[K,V])
+        -> Result[TxHashMap[K,V,N],TxError[E]] can(Alloc) {
+        try data.index_traversal() else |e| return Err(allocation::[E]());
+        let id = OwnerKey.fresh() ?? return Err(TxError::[E].Capacity);
+        let (state,payload) = try CollectionState::[Option[Entry[K,V]],HashSlots,N].freeze(id,data.items(),data.len())
+            else |e| return Err(allocation::[E]());
+        let table = try tx.provisional::[CollectionState[Option[Entry[K,V]],HashSlots,N]](state,payload);
+        return Ok(TxHashMap { table, hash, equal });
     }
-    pub fn get[E](self, inout tx: Transaction[E], key: K) -> Result[Option[V],TxError[E]] {
+    pub fn from_slice_in[E](inout tx: Transaction[E],hash: fn(K) -> u64,equal: fn(K,K) -> bool,initial: Slice[(K,V)])
+        -> Result[TxHashMap[K,V,N],TxError[E]] can(Alloc) {
+        var data = try Table::[K,V].from_slice::[(K,V)](N,initial,|p| p,hash,equal,same_payload::[V])
+            else |e| return Err(allocation::[E]());
+        defer (move data).dispose();
+        return TxHashMap::[K,V,N].fresh(inout tx,hash,equal,inout data);
+    }
+
+    fn draft[E](self,inout tx: Transaction[E]) -> Result[Table[K,V],TxError[E]] can(Alloc) {
+        let src = try tx.image(self.table);
+        let capacity = if src.state.slots == 0 { N } else { src.state.slots };
+        var data = try Table::[K,V].empty(capacity) else |e| return Err(allocation::[E]());
+        errdefer (move data).dispose();
+        for i in 0usize..src.state.slots {
+            let slot = (src.get(i) ?? None) ?? continue;
+            let index = slot.order;
+            data.restore(index,(src.get(index) ?? None) ?? return Err(TxError::[E].InvalidRef));
+        }
+        return Ok(move data);
+    }
+    fn publish[E](self,inout tx: Transaction[E],inout data: Table[K,V]) -> Result[(),TxError[E]] can(Alloc) {
+        try data.index_traversal() else |e| return Err(allocation::[E]());
+        return tx.publish(self.table,data.items(),data.len());
+    }
+    pub fn size[E](self,inout tx: Transaction[E]) -> Result[usize,TxError[E]] {
+        return Ok((try tx.image(self.table)).state.count);
+    }
+    pub fn get_hash[E](self,inout tx: Transaction[E],key: K,hash: u64) -> Result[Option[V],TxError[E]] {
+        let src = try tx.image(self.table);
+        return Ok(lookup::[K,V](key,hash,self.equal,src.state.slots,|i| src.get(i) ?? None));
+    }
+    pub fn checkpoint[E](self,inout tx: Transaction[E]) -> Result[HashCheckpoint[K,V],TxError[E]] can(Alloc) {
+        let src = try tx.image(self.table);
+        return Ok(HashCheckpoint { id: src.state.id, count: src.state.count,
+            slots: try src.copy::[E](), hash: self.hash, equal: self.equal });
+    }
+    /// A frozen table is valid only under its original hash and equality functions.
+    pub fn restore[E](self,inout tx: Transaction[E],saved: HashCheckpoint[K,V]) -> Result[(),TxError[E]] can(Alloc) {
+        ensure(self.hash == saved.hash && self.equal == saved.equal,TxError::[E].InvalidArgument);
+        return tx.stage(self.table,Some(saved.id),saved.slots.as_slice(),saved.count);
+    }
+    pub fn get[E](self,inout tx: Transaction[E],key: K) -> Result[Option[V],TxError[E]] {
         let hash = self.hash;
-        return self.get_hash(inout tx, key, hash(key));
+        return self.get_hash(inout tx,key,hash(key));
     }
-    pub fn set[E](self, inout tx: Transaction[E], key: K, value: V) -> Result[Option[V],TxError[E]] {
-        var data = try tx.get(self.table);
-        let hasher = self.hash;
-        let hash = hasher(key);
-        let slot = data.find(key, hash, self.equal) ?? return Err(TxError::[E].Capacity);
-        let old = data.slots[slot];
-        data.slots[slot] = Some(Entry::[K,V] { key: key, value: value, hash: hash });
-        if old == None { data.len += 1; }
-        try tx.set(self.table, data);
-        return Ok(match old { Some(item) => Some(item.value), None => None });
-    }
-    pub fn set_many[E](self, inout tx: Transaction[E], items: Slice[(K,V)]) -> Result[(),TxError[E]] {
-        var data = try tx.get(self.table);
+    pub fn set[E](self,inout tx: Transaction[E],key: K,value: V) -> Result[Option[V],TxError[E]] can(Alloc) {
         let hash = self.hash;
-        for pair in items { ensure(data.put(pair.0, pair.1, hash(pair.0), self.equal), TxError::[E].Capacity); }
-        if items.len() > 0 { try tx.set(self.table, data); }
-        return Ok(());
+        let h = hash(key);
+        if let Some(value_before) = try self.get_hash(inout tx,key,h) {
+            if same_payload(value_before,value) {
+                try tx.rewrite(self.table);
+                return Ok(Some(value_before));
+            }
+        }
+        var data = try self.draft(inout tx);
+        defer (move data).dispose();
+        let put = try data.put(key,value,h,self.equal,same_payload::[V]) else |e| return Err(allocation::[E]());
+        try self.publish(inout tx,inout data);
+        return Ok(put.0);
+    }
+    pub fn set_many[E](self,inout tx: Transaction[E],items: Slice[(K,V)]) -> Result[(),TxError[E]] can(Alloc) {
+        var data = try self.draft(inout tx);
+        defer (move data).dispose();
+        let hash = self.hash;
+        var changed = false;
+        for pair in items {
+            let put = try data.put(pair.0,pair.1,hash(pair.0),self.equal,same_payload::[V]) else |e| return Err(allocation::[E]());
+            changed = changed || put.1;
+        }
+        if !changed { return tx.rewrite(self.table); }
+        return self.publish(inout tx,inout data);
     }
     /// Merge right-biased entries with the receiver's hash and equality.
-    pub fn union[E,const M: usize](self, inout tx: Transaction[E], other: TxHashMap[K,V,M]) -> Result[(),TxError[E]] {
-        var data = try tx.get(self.table);
-        let right = try tx.get(other.table);
-        let hash = self.hash;
-        for slot in right.slots {
-            if let Some(entry) = slot {
-                ensure(data.put(entry.key, entry.value, hash(entry.key), self.equal), TxError::[E].Capacity);
-            }
-        }
-        return tx.set(self.table, data);
+    pub fn union[E,const M: usize](self,inout tx: Transaction[E],other: TxHashMap[K,V,M]) -> Result[(),TxError[E]] can(Alloc) {
+        if self.table.handle == other.table.handle { return tx.rewrite(self.table); }
+        let right = try other.entries(inout tx);
+        defer (move right).dispose();
+        return self.set_many(inout tx,right.as_slice());
     }
-    pub fn remove[E](self, inout tx: Transaction[E], key: K) -> Result[Option[V],TxError[E]] {
-        var data = try tx.get(self.table);
+    pub fn remove[E](self,inout tx: Transaction[E],key: K) -> Result[Option[V],TxError[E]] can(Alloc) {
         let hash = self.hash;
-        let old = data.erase(key, hash(key), self.equal) ?? return Ok(None);
-        try tx.set(self.table, data);
+        let h = hash(key);
+        if (try self.get_hash(inout tx,key,h)) == None { return Ok(None); }
+        var data = try self.draft(inout tx);
+        defer (move data).dispose();
+        let old = data.erase(key,h,self.equal) ?? return Ok(None);
+        try self.publish(inout tx,inout data);
         return Ok(Some(old));
     }
-    pub fn remove_many[E](self, inout tx: Transaction[E], keys: Slice[K]) -> Result[usize,TxError[E]] {
-        var data = try tx.get(self.table);
-        let initial = data.len;
+    pub fn remove_many[E](self,inout tx: Transaction[E],keys: Slice[K]) -> Result[usize,TxError[E]] can(Alloc) {
+        var data = try self.draft(inout tx);
+        defer (move data).dispose();
+        let initial = data.len();
         let hash = self.hash;
-        for key in keys { let _ = data.erase(key, hash(key), self.equal); }
-        if initial > data.len { try tx.set(self.table, data); }
-        return Ok(initial - data.len);
+        for key in keys { let _ = data.erase(key,hash(key),self.equal); }
+        if initial > data.len() { try self.publish(inout tx,inout data); } else { try tx.rewrite(self.table); }
+        return Ok(initial - data.len());
     }
-    pub fn clear[E](self, inout tx: Transaction[E]) -> Result[(),TxError[E]] {
-        return tx.set(self.table, Entries::[K,V,N].empty());
+    pub fn clear[E](self,inout tx: Transaction[E]) -> Result[(),TxError[E]] can(Alloc) {
+        var empty = try Table::[K,V].empty(N) else |e| return Err(allocation::[E]());
+        defer (move empty).dispose();
+        return self.publish(inout tx,inout empty);
     }
-    pub fn modify[E](self, inout tx: Transaction[E], key: K, f: scoped fn(V) -> V) -> Result[Option[V],TxError[E]] {
-        let old = (try self.get(inout tx, key)) ?? return Ok(None);
-        return self.set(inout tx, key, f(old));
+    pub fn modify[E](self,inout tx: Transaction[E],key: K,f: scoped fn(V) -> V) -> Result[Option[V],TxError[E]] can(Alloc) {
+        let old = (try self.get(inout tx,key)) ?? return Ok(None);
+        return self.set(inout tx,key,f(old));
     }
-    pub fn modify_at[E](self, inout tx: Transaction[E], key: K, f: scoped fn(Option[V]) -> Option[V]) -> Result[(),TxError[E]] {
-        let next = f(try self.get(inout tx, key));
+    pub fn modify_at[E](self,inout tx: Transaction[E],key: K,f: scoped fn(Option[V]) -> Option[V]) -> Result[(),TxError[E]] can(Alloc) {
+        let next = f(try self.get(inout tx,key));
         match next {
-            Some(value) => { let _ = try self.set(inout tx, key, value); }
-            None => { let _ = try self.remove(inout tx, key); }
+            Some(value) => { let _ = try self.set(inout tx,key,value); }
+            None => { let _ = try self.remove(inout tx,key); }
         }
         return Ok(());
     }
-    pub fn keys[E](self, inout tx: Transaction[E]) -> Result[Batch[K,N],TxError[E]] {
-        let data = try tx.get(self.table);
-        var out = Batch::[K,N].empty();
-        for slot in data.slots { if let Some(entry) = slot { let _ = out.push(entry.key); } }
-        return Ok(out);
+    fn collect[E,A](self,inout tx: Transaction[E],select: scoped fn(K,V) -> A) -> Result[Vec[A],TxError[E]] can(Alloc) {
+        let src = try tx.image(self.table);
+        var out = try Vec::[A].with_capacity(src.state.count) else |e| return Err(allocation::[E]());
+        errdefer (move out).dispose();
+        for i in 0usize..src.state.slots {
+            let entry = ordered_entry(src,i) ?? continue;
+            try out.push(select(entry.key,entry.value)) else |e| return Err(allocation::[E]());
+        }
+        return Ok(move out);
     }
-    pub fn values[E](self, inout tx: Transaction[E]) -> Result[Batch[V,N],TxError[E]] {
-        let data = try tx.get(self.table);
-        var out = Batch::[V,N].empty();
-        for slot in data.slots { if let Some(entry) = slot { let _ = out.push(entry.value); } }
-        return Ok(out);
+    pub fn keys[E](self,inout tx: Transaction[E]) -> Result[Vec[K],TxError[E]] can(Alloc) {
+        return self.collect::[E,K](inout tx,|k,v| k);
     }
-    pub fn entries[E](self, inout tx: Transaction[E]) -> Result[Batch[(K,V),N],TxError[E]] {
-        let data = try tx.get(self.table);
-        var out = Batch::[(K,V),N].empty();
-        for slot in data.slots { if let Some(entry) = slot { let _ = out.push((entry.key, entry.value)); } }
-        return Ok(out);
+    pub fn values[E](self,inout tx: Transaction[E]) -> Result[Vec[V],TxError[E]] can(Alloc) {
+        return self.collect::[E,V](inout tx,|k,v| v);
     }
-    pub fn find_first[E](self, inout tx: Transaction[E], matches: scoped fn(V,K) -> bool) -> Result[Option[(K,V)],TxError[E]] {
-        let data = try tx.get(self.table);
-        for slot in data.slots {
-            if let Some(e) = slot { if matches(e.value, e.key) { return Ok(Some((e.key, e.value))); } }
+    pub fn entries[E](self,inout tx: Transaction[E]) -> Result[Vec[(K,V)],TxError[E]] can(Alloc) {
+        return self.collect::[E,(K,V)](inout tx,|k,v| (k,v));
+    }
+    pub fn find_first[E](self,inout tx: Transaction[E],matches: scoped fn(V,K) -> bool) -> Result[Option[(K,V)],TxError[E]] {
+        let src = try tx.image(self.table);
+        for i in 0usize..src.state.slots {
+            let e = ordered_entry(src,i) ?? continue;
+            if matches(e.value,e.key) { return Ok(Some((e.key,e.value))); }
         }
         return Ok(None);
     }
-    pub fn reduce[E,A](self, inout tx: Transaction[E], initial: A, step: scoped fn(A,V,K) -> A) -> Result[A,TxError[E]] {
-        let data = try tx.get(self.table);
+    pub fn reduce[E,A](self,inout tx: Transaction[E],initial: A,step: scoped fn(A,V,K) -> A) -> Result[A,TxError[E]] {
+        let src = try tx.image(self.table);
         var result = initial;
-        for slot in data.slots {
-            if let Some(e) = slot { result = step(result, e.value, e.key); }
+        for i in 0usize..src.state.slots {
+            let e = ordered_entry(src,i) ?? continue;
+            result = step(result,e.value,e.key);
         }
         return Ok(result);
     }
-    /// Iterate a single snapshot. The callback may update this map or other cells.
-    pub fn for_each[E](self, inout tx: Transaction[E],
-        visit: scoped fn(inout Transaction[E],V,K) -> Result[(),TxError[E]]) -> Result[(),TxError[E]] {
-        let data = try tx.get(self.table);
-        for slot in data.slots {
-            if let Some(e) = slot { try visit(inout tx, e.value, e.key); }
-        }
+    pub fn for_each[E](self,inout tx: Transaction[E],
+        visit: scoped fn(inout Transaction[E],V,K) -> Result[(),TxError[E]] can(Alloc)) -> Result[(),TxError[E]] can(Alloc) {
+        let entries = try self.entries(inout tx);
+        defer (move entries).dispose();
+        for pair in entries.as_slice() { try visit(inout tx,pair.1,pair.0); }
         return Ok(());
     }
-    /// Allocate the destination before entering the transaction. This permits
-    /// both type-changing transforms and explicit in-place updates.
-    pub fn filter_map[E,W: Send,const M: usize](self, inout tx: Transaction[E], dst: TxHashMap[K,W,M],
-        change: scoped fn(V,K) -> Option[W]) -> Result[(),TxError[E]] {
-        let src = try tx.get(self.table);
+    pub fn filter_map[E,W: Send,const M: usize](self,inout tx: Transaction[E],dst: TxHashMap[K,W,M],
+        change: scoped fn(V,K) -> Option[W]) -> Result[(),TxError[E]] can(Alloc) {
+        let src = try tx.image(self.table);
         let hash = dst.hash;
-        var result = Entries::[K,W,M].empty();
-        for slot in src.slots {
-            let e = slot ?? continue;
-            if let Some(value) = change(e.value, e.key) {
-                ensure(result.put(e.key, value, hash(e.key), dst.equal), TxError::[E].Capacity);
+        var result = try Table::[K,W].empty(M) else |e| return Err(allocation::[E]());
+        defer (move result).dispose();
+        for i in 0usize..src.state.slots {
+            let e = ordered_entry(src,i) ?? continue;
+            if let Some(value) = change(e.value,e.key) {
+                let _ = try result.put(e.key,value,hash(e.key),dst.equal,same_payload::[W]) else |err| return Err(allocation::[E]());
             }
         }
-        return tx.set(dst.table, result);
+        return dst.publish(inout tx,inout result);
     }
-    /// Run expansions in source slot order in the same journal. Last value
-    /// wins when expansions share keys. Publish the result after the last read.
-    pub fn flat_map[E,W: Send,const M: usize](self, inout tx: Transaction[E], dst: TxHashMap[K,W,M],
-        expand: scoped fn(inout Transaction[E],V,K) -> Result[TxHashMap[K,W,M],TxError[E]]) -> Result[(),TxError[E]] {
-        let src = try tx.get(self.table);
+    pub fn flat_map[E,W: Send,const M: usize](self,inout tx: Transaction[E],dst: TxHashMap[K,W,M],
+        expand: scoped fn(inout Transaction[E],V,K) -> Result[TxHashMap[K,W,M],TxError[E]] can(Alloc))
+        -> Result[(),TxError[E]] can(Alloc) {
+        let src = try self.entries(inout tx);
+        defer (move src).dispose();
         let hash = dst.hash;
-        var result = Entries::[K,W,M].empty();
-        for slot in src.slots {
-            let e = slot ?? continue;
-            let other: TxHashMap[K,W,M] = try expand(inout tx, e.value, e.key);
-            let data = try tx.get::[Entries[K,W,M]](other.table);
-            for item in data.slots {
-                let v = item ?? continue;
-                ensure(result.put(v.key, v.value, hash(v.key), dst.equal), TxError::[E].Capacity);
+        var result = try Table::[K,W].empty(M) else |e| return Err(allocation::[E]());
+        defer (move result).dispose();
+        for pair in src.as_slice() {
+            let other: TxHashMap[K,W,M] = try expand(inout tx,pair.1,pair.0);
+            let data = try tx.image(other.table);
+            for i in 0usize..data.state.slots {
+                let v = ordered_entry(data,i) ?? continue;
+                let _ = try result.put(v.key,v.value,hash(v.key),dst.equal,same_payload::[W]) else |e| return Err(allocation::[E]());
             }
         }
-        return tx.set(dst.table, result);
+        return dst.publish(inout tx,inout result);
     }
 }
 
 pub enum SetOp { Union, Intersection, Difference }
 pub struct TxHashSet[K: Send,const N: usize] { map: TxHashMap[K,bool,N] }
 impl[K: Send,const N: usize] TxHashSet[K,N] {
-    pub fn new(db: Stm, hash: fn(K) -> u64, equal: fn(K,K) -> bool) -> Result[TxHashSet[K,N],i32] can(Alloc,Block) {
-        return TxHashSet::[K,N].from_slice(db, hash, equal, []);
+    pub fn ref(self) -> TxRef[CollectionState[Option[Entry[K,bool]],HashSlots,N]] { return self.map.ref(); }
+    pub fn new(db: Stm,hash: fn(K) -> u64,equal: fn(K,K) -> bool) -> Result[TxHashSet[K,N],i32] can(Alloc,Block) {
+        return TxHashSet::[K,N].from_slice(db,hash,equal,[]);
     }
-    pub fn from_slice(db: Stm, hash: fn(K) -> u64, equal: fn(K,K) -> bool, initial: Slice[K])
+    pub fn from_slice(db: Stm,hash: fn(K) -> u64,equal: fn(K,K) -> bool,initial: Slice[K])
         -> Result[TxHashSet[K,N],i32] can(Alloc,Block) {
-        ensure(N > 0, EINVAL);
-        var data = Entries::[K,bool,N].empty();
-        for key in initial { ensure(data.put(key, true, hash(key), equal), EOVERFLOW); }
-        let map = TxHashMap::[K,bool,N] { table: try db.cell(data), hash: hash, equal: equal };
-        return Ok(TxHashSet { map: map });
+        var data = try Table::[K,bool].from_slice::[K](N,initial,|k| (k,true),hash,equal,same_payload::[bool])
+            else |e| return Err(ENOMEM);
+        defer (move data).dispose();
+        return Ok(TxHashSet { map: try TxHashMap::[K,bool,N].register(db,hash,equal,inout data) });
     }
-    pub fn add[E](self, inout tx: Transaction[E], value: K) -> Result[bool,TxError[E]] {
-        return Ok((try self.map.set(inout tx, value, true)) == None);
+    pub fn from_slice_in[E](inout tx: Transaction[E],hash: fn(K) -> u64,equal: fn(K,K) -> bool,initial: Slice[K])
+        -> Result[TxHashSet[K,N],TxError[E]] can(Alloc) {
+        var data = try Table::[K,bool].from_slice::[K](N,initial,|k| (k,true),hash,equal,same_payload::[bool])
+            else |e| return Err(allocation::[E]());
+        defer (move data).dispose();
+        return TxHashSet::[K,N].fresh(inout tx,hash,equal,inout data);
     }
-    pub fn remove[E](self, inout tx: Transaction[E], value: K) -> Result[bool,TxError[E]] {
-        return Ok((try self.map.remove(inout tx, value)) != None);
+    pub fn from_hash_set(db: Stm,initial: HashSet[K]) -> Result[TxHashSet[K,N],i32] can(Alloc,Block) {
+        let (hash,equal) = initial.strategy();
+        var data = try Table::[K,bool].empty(max(N,initial.len())) else |e| return Err(ENOMEM);
+        defer (move data).dispose();
+        var failed = false;
+        initial.for_each(|key| { if let Err(e) = data.put(key,true,hash(key),equal,same_payload::[bool]) { failed = true; } });
+        ensure(!failed,ENOMEM);
+        return Ok(TxHashSet { map: try TxHashMap::[K,bool,N].register(db,hash,equal,inout data) });
     }
-    pub fn has[E](self, inout tx: Transaction[E], value: K) -> Result[bool,TxError[E]] {
-        return Ok((try self.map.get(inout tx, value)) != None);
+    pub fn checkpoint[E](self,inout tx: Transaction[E]) -> Result[HashCheckpoint[K,bool],TxError[E]] can(Alloc) {
+        return self.map.checkpoint(inout tx);
     }
-    pub fn size[E](self, inout tx: Transaction[E]) -> Result[usize,TxError[E]] { return self.map.size(inout tx); }
-    pub fn clear[E](self, inout tx: Transaction[E]) -> Result[(),TxError[E]] { return self.map.clear(inout tx); }
-    pub fn values[E](self, inout tx: Transaction[E]) -> Result[Batch[K,N],TxError[E]] { return self.map.keys(inout tx); }
-    pub fn is_subset[E,const M: usize](self, inout tx: Transaction[E], other: TxHashSet[K,M]) -> Result[bool,TxError[E]] {
-        let left = try tx.get(self.map.table);
-        let right = try tx.get(other.map.table);
-        let hash = other.map.hash;
-        for slot in left.slots {
-            let item = slot ?? continue;
-            if right.get(item.key, hash(item.key), other.map.equal) == None { return Ok(false); }
+    pub fn restore[E](self,inout tx: Transaction[E],saved: HashCheckpoint[K,bool]) -> Result[(),TxError[E]] can(Alloc) {
+        // A bool map checkpoint may also reach this API. Every member
+        // must carry true so duplicate additions preserve identity.
+        for slot in saved.slots.as_slice() {
+            if let Some(item) = slot { ensure(item.value,TxError::[E].InvalidArgument); }
+        }
+        return self.map.restore(inout tx,saved);
+    }
+    pub fn to_hash_set[E](self,inout tx: Transaction[E]) -> Result[HashSet[K],TxError[E]] can(Alloc) {
+        let data = try tx.image(self.map.table);
+        var out = HashSet::[K].new(self.map.hash,self.map.equal);
+        errdefer (move out).dispose();
+        for i in 0usize..data.state.slots {
+            let item = ordered_entry(data,i) ?? continue;
+            let _ = try out.insert(item.key) else |e| return Err(allocation::[E]());
+        }
+        return Ok(move out);
+    }
+    pub fn add[E](self,inout tx: Transaction[E],value: K) -> Result[bool,TxError[E]] can(Alloc) {
+        return Ok((try self.map.set(inout tx,value,true)) == None);
+    }
+    pub fn remove[E](self,inout tx: Transaction[E],value: K) -> Result[bool,TxError[E]] can(Alloc) {
+        return Ok((try self.map.remove(inout tx,value)) != None);
+    }
+    pub fn has[E](self,inout tx: Transaction[E],value: K) -> Result[bool,TxError[E]] {
+        return Ok((try self.map.get(inout tx,value)) != None);
+    }
+    pub fn size[E](self,inout tx: Transaction[E]) -> Result[usize,TxError[E]] { return self.map.size(inout tx); }
+    pub fn clear[E](self,inout tx: Transaction[E]) -> Result[(),TxError[E]] can(Alloc) { return self.map.clear(inout tx); }
+    pub fn values[E](self,inout tx: Transaction[E]) -> Result[Vec[K],TxError[E]] can(Alloc) { return self.map.keys(inout tx); }
+    pub fn is_subset[E,const M: usize](self,inout tx: Transaction[E],other: TxHashSet[K,M]) -> Result[bool,TxError[E]] {
+        let left = try tx.image(self.map.table);
+        let _ = try tx.image(other.map.table);
+        for i in 0usize..left.state.slots {
+            let item = ordered_entry(left,i) ?? continue;
+            if !(try other.has(inout tx,item.key)) { return Ok(false); }
         }
         return Ok(true);
     }
-    /// Both inputs are read before replacing dst. Pass a separate destination
-    /// to retain the inputs or alias one deliberately for an in-place operation.
-    pub fn combine[E,const R: usize,const M: usize](self, inout tx: Transaction[E], op: SetOp, other: TxHashSet[K,R],
-        dst: TxHashSet[K,M]) -> Result[(),TxError[E]] {
-        let left = try tx.get(self.map.table);
-        let right = try tx.get(other.map.table);
-        let lookup = other.map.hash;
-        let hash = dst.map.hash;
-        var result = Entries::[K,bool,M].empty();
-        for slot in left.slots {
-            let item = slot ?? continue;
+    fn fresh[E](inout tx: Transaction[E],hash: fn(K) -> u64,equal: fn(K,K) -> bool,inout data: Table[K,bool])
+        -> Result[TxHashSet[K,N],TxError[E]] can(Alloc) {
+        return Ok(TxHashSet { map: try TxHashMap::[K,bool,N].fresh(inout tx,hash,equal,inout data) });
+    }
+    fn algebra[E,const R: usize](self,inout tx: Transaction[E],op: SetOp,other: TxHashSet[K,R],
+        capacity: usize,hash: fn(K) -> u64,equal: fn(K,K) -> bool) -> Result[Table[K,bool],TxError[E]] can(Alloc) {
+        let left = try tx.image(self.map.table);
+        let right = try tx.image(other.map.table);
+        var result = try Table::[K,bool].empty(capacity) else |e| return Err(allocation::[E]());
+        errdefer (move result).dispose();
+        for i in 0usize..left.state.slots {
+            let item = ordered_entry(left,i) ?? continue;
             if op != SetOp.Union {
-                let found = right.get(item.key, lookup(item.key), other.map.equal) != None;
+                let found = try other.has(inout tx,item.key);
                 if found != (op == SetOp.Intersection) { continue; }
             }
-            ensure(result.put(item.key, true, hash(item.key), dst.map.equal), TxError::[E].Capacity);
+            let _ = try result.put(item.key,true,hash(item.key),equal,same_payload::[bool]) else |e| return Err(allocation::[E]());
         }
         if op == SetOp.Union {
-            for slot in right.slots {
-                let item = slot ?? continue;
-                ensure(result.put(item.key, true, hash(item.key), dst.map.equal), TxError::[E].Capacity);
+            for i in 0usize..right.state.slots {
+                let item = ordered_entry(right,i) ?? continue;
+                let _ = try result.put(item.key,true,hash(item.key),equal,same_payload::[bool]) else |e| return Err(allocation::[E]());
             }
         }
-        return tx.set(dst.map.table, result);
+        return Ok(move result);
     }
-    pub fn filter_map[E,W: Send,const M: usize](self, inout tx: Transaction[E], dst: TxHashSet[W,M],
-        change: scoped fn(K) -> Option[W]) -> Result[(),TxError[E]] {
-        let src = try tx.get(self.map.table);
-        var result = Entries::[W,bool,M].empty();
-        let hash = dst.map.hash;
-        for slot in src.slots {
-            let item = slot ?? continue;
+    /// Fresh results preserve the left strategy and start at version zero.
+    pub fn combined[E,const R: usize](self,inout tx: Transaction[E],op: SetOp,other: TxHashSet[K,R])
+        -> Result[TxHashSet[K,N],TxError[E]] can(Alloc) {
+        var result = try self.algebra(inout tx,op,other,N,self.map.hash,self.map.equal);
+        defer (move result).dispose();
+        return TxHashSet::[K,N].fresh(inout tx,self.map.hash,self.map.equal,inout result);
+    }
+    /// Both operands remain readable until the final publish, even if dst aliases one.
+    pub fn combine[E,const R: usize,const M: usize](self,inout tx: Transaction[E],op: SetOp,other: TxHashSet[K,R],
+        dst: TxHashSet[K,M]) -> Result[(),TxError[E]] can(Alloc) {
+        var result = try self.algebra(inout tx,op,other,M,dst.map.hash,dst.map.equal);
+        defer (move result).dispose();
+        return dst.map.publish(inout tx,inout result);
+    }
+    fn projection[E,W: Send](self,inout tx: Transaction[E],capacity: usize,hash: fn(W) -> u64,equal: fn(W,W) -> bool,
+        change: scoped fn(K) -> Option[W]) -> Result[Table[W,bool],TxError[E]] can(Alloc) {
+        let src = try tx.image(self.map.table);
+        var result = try Table::[W,bool].empty(capacity) else |e| return Err(allocation::[E]());
+        errdefer (move result).dispose();
+        for i in 0usize..src.state.slots {
+            let item = ordered_entry(src,i) ?? continue;
             if let Some(value) = change(item.key) {
-                ensure(result.put(value, true, hash(value), dst.map.equal), TxError::[E].Capacity);
+                let _ = try result.put(value,true,hash(value),equal,same_payload::[bool]) else |e| return Err(allocation::[E]());
             }
         }
-        return tx.set(dst.map.table, result);
+        return Ok(move result);
     }
-    pub fn find_first[E](self, inout tx: Transaction[E], matches: scoped fn(K) -> bool) -> Result[Option[K],TxError[E]] {
-        let data = try tx.get(self.map.table);
-        for slot in data.slots {
-            if let Some(item) = slot { if matches(item.key) { return Ok(Some(item.key)); } }
-        }
-        return Ok(None);
+    pub fn project[E,W: Send](self,inout tx: Transaction[E],hash: fn(W) -> u64,equal: fn(W,W) -> bool,
+        change: scoped fn(K) -> Option[W]) -> Result[TxHashSet[W,N],TxError[E]] can(Alloc) {
+        var result = try self.projection::[E,W](inout tx,N,hash,equal,change);
+        defer (move result).dispose();
+        return TxHashSet::[W,N].fresh(inout tx,hash,equal,inout result);
     }
-    pub fn reduce[E,A](self, inout tx: Transaction[E], initial: A, step: scoped fn(A,K) -> A) -> Result[A,TxError[E]] {
-        let data = try tx.get(self.map.table);
-        var result = initial;
-        for slot in data.slots {
-            if let Some(item) = slot { result = step(result, item.key); }
-        }
-        return Ok(result);
+    pub fn filter[E](self,inout tx: Transaction[E],keep: scoped fn(K) -> bool) -> Result[TxHashSet[K,N],TxError[E]] can(Alloc) {
+        return self.project::[E,K](inout tx,self.map.hash,self.map.equal,|k| if keep(k) { Some(k) } else { None });
+    }
+    pub fn filter_map[E,W: Send,const M: usize](self,inout tx: Transaction[E],dst: TxHashSet[W,M],
+        change: scoped fn(K) -> Option[W]) -> Result[(),TxError[E]] can(Alloc) {
+        var result = try self.projection::[E,W](inout tx,M,dst.map.hash,dst.map.equal,change);
+        defer (move result).dispose();
+        return dst.map.publish(inout tx,inout result);
+    }
+    pub fn find_first[E](self,inout tx: Transaction[E],matches: scoped fn(K) -> bool) -> Result[Option[K],TxError[E]] {
+        let pair = (try self.map.find_first(inout tx,|v,k| matches(k))) ?? return Ok(None);
+        return Ok(Some(pair.0));
+    }
+    pub fn reduce[E,A](self,inout tx: Transaction[E],initial: A,step: scoped fn(A,K) -> A) -> Result[A,TxError[E]] {
+        return self.map.reduce::[E,A](inout tx,initial,|a,v,k| step(a,k));
     }
 }
 
-struct Listener[T: Send, const N: usize] { id: OwnerKey, next: usize, queue: Queue[T, (), N] }
-struct Topic[T: Send, const N: usize, const S: usize] {
-    slots: [Option[Listener[T, N]]; S], closed: bool, current: Option[T], tail: usize, shared: bool,
+// Membership, shared publication and each reader have separate journal
+// entries. A reader's private FIFO precedes its unread shared suffix.
+struct Listener[T: Send] {
+    id: Option[OwnerKey], next: usize, exit: Option[TxError[()]], queue: Cursor, ends: Option[TxRef[usize]],
 }
-impl[T: Send, const N: usize, const S: usize] Topic[T,N,S] {
-    fn size(self) -> usize {
-        var largest = 0usize;
-        for slot in self.slots {
-            if let Some(item) = slot {
-                let pending = if self.shared { self.tail -% item.next } else { item.queue.len };
-                largest = max(largest, pending);
+struct Registration[T: Send] { id: OwnerKey, reader: TxRef[Listener[T]], index: usize }
+
+pub struct TxPubSub[T: Send,const N: usize,const S: usize] {
+    topic: TypedHandle[Cell], flag: TxRef[bool], policy: Overflow, bound: usize, tail: Option[TxRef[usize]],
+}
+pub struct TxSubscriber[T: Send,const N: usize,const S: usize] {
+    bus: TxPubSub[T,N,S], entry: Registration[T],
+}
+
+struct SubscriberList {}
+pub enum TxDestination[T: Send,const N: usize,const S: usize] {
+    Subscriber(TxSubscriber[T,N,S]), Queue(TxQueue[T,(),N]),
+}
+impl[T: Send,const N: usize,const S: usize] TxDestination[T,N,S] {
+    fn send[E](self,inout tx: Transaction[E],values: Slice[T]) -> Result[usize,TxError[E]] can(Alloc) {
+        match self {
+            TxDestination.Subscriber(value) => {
+                let sub: TxSubscriber[T,N,S] = value;
+                return sub.offer_all(inout tx,values);
+            }
+            TxDestination.Queue(value) => {
+                let q: TxQueue[T,(),N] = value;
+                return q.admit(inout tx,values);
             }
         }
-        return largest;
+    }
+    fn measure[E](self,inout tx: Transaction[E]) -> Result[(usize,usize),TxError[E]] {
+        match self {
+            TxDestination.Subscriber(value) => {
+                let sub: TxSubscriber[T,N,S] = value;
+                return Ok((try sub.size(inout tx),sub.capacity()));
+            }
+            TxDestination.Queue(value) => {
+                let q: TxQueue[T,(),N] = value;
+                let r = try q.items().read(inout tx);
+                try tx.rewrite(q.buffer);
+                return Ok((r.value,q.capacity()));
+            }
+        }
     }
 }
 
-/// N queued events per subscriber, S subscribers per topic. Dropping applies
-/// independently to each queue, so a fast subscriber still receives events.
-pub struct TxPubSub[T: Send, const N: usize, const S: usize] {
-    topic: TxRef[Topic[T, N, S]], policy: Overflow,
-}
-pub struct TxSubscriber[T: Send, const N: usize, const S: usize] {
-    topic: TxRef[Topic[T, N, S]], slot: usize, id: OwnerKey,
-}
-impl[T: Send, const N: usize, const S: usize] TxPubSub[T, N, S] {
-    fn create(db: Stm, policy: Overflow, initial: Option[T]) -> Result[TxPubSub[T, N, S], i32] can(Alloc, Block) {
-        ensure(N > 0usize && S > 0usize, EINVAL);
-        let state = Topic::[T, N, S] { slots: [None; S], closed: false, current: initial, tail: 0usize, shared: policy == Overflow.Unbounded };
-        return Ok(TxPubSub { topic: try db.cell(state), policy: policy });
+impl[T: Send,const N: usize,const S: usize] TxPubSub[T,N,S] {
+    pub fn new(db: Stm,policy: Overflow) -> Result[TxPubSub[T,N,S],i32] can(Alloc,Block) {
+        return TxPubSub::[T,N,S].configured(db,policy,N);
     }
-    pub fn new(db: Stm, policy: Overflow) -> Result[TxPubSub[T, N, S], i32] can(Alloc, Block) {
-        return TxPubSub::[T, N, S].create(db, policy, None);
+    pub fn configured(db: Stm,policy: Overflow,capacity: usize) -> Result[TxPubSub[T,N,S],i32] can(Alloc,Block) {
+        let flag = try db.cell(false);
+        errdefer db.retract(flag);
+        var tail: Option[TxRef[usize]] = None;
+        if policy == Overflow.Unbounded { tail = Some(try db.cell(0usize)); }
+        errdefer { if let Some(key) = tail { db.retract(key); } }
+        let bound = if policy == Overflow.Unbounded { usize.MAX } else { capacity };
+        let topic = try db.collection::[TxDestination[T,N,S],SubscriberList,S]([],0);
+        return Ok(TxPubSub { topic: topic.handle, flag, policy, bound, tail });
     }
-    pub fn subscribe[E](self, inout tx: Transaction[E]) -> Result[TxSubscriber[T, N, S], TxError[E]] {
-        var state = try tx.get(self.topic);
-        ensure(!state.closed, TxError::[E].Closed);
-        for i in 0usize..S {
-            if state.slots[i] != None { continue; }
-            let id = OwnerKey.fresh() ?? return Err(TxError::[E].Capacity);
-            var q = Queue::[T, (), N] { items: [None; N], head: 0usize, len: 0usize, exit: None };
-            if let Some(current) = state.current { q.items[0] = Some(current); q.len = 1usize; }
-            state.slots[i] = Some(Listener::[T, N] { id: id, next: state.tail, queue: q });
-            try tx.set(self.topic, state);
-            return Ok(TxSubscriber::[T, N, S] { topic: self.topic, slot: i, id: id });
+    pub fn shutdown_ref(self) -> TxRef[bool] { return self.flag; }
+    pub fn capacity(self) -> usize { return self.bound; }
+
+    pub fn subscribers_ref(self) -> TxRef[CollectionState[TxDestination[T,N,S],SubscriberList,S]] {
+        return TxRef::[CollectionState[TxDestination[T,N,S],SubscriberList,S]] { handle: self.topic };
+    }
+    pub fn subscribers[E](self,inout tx: Transaction[E]) -> Result[Vec[TxDestination[T,N,S]],TxError[E]] can(Alloc) {
+        return (try tx.image(self.subscribers_ref())).copy::[E]();
+    }
+    pub fn checkpoint[E](self,inout tx: Transaction[E]) -> Result[ChunkCheckpoint[TxDestination[T,N,S]],TxError[E]] can(Alloc) {
+        let src = try tx.image(self.subscribers_ref());
+        return Ok(ChunkCheckpoint::[TxDestination[T,N,S]] { id: src.state.id, items: try src.copy::[E]() });
+    }
+    pub fn restore[E](self,inout tx: Transaction[E],saved: ChunkCheckpoint[TxDestination[T,N,S]]) -> Result[(),TxError[E]] can(Alloc) {
+        return self.membership(inout tx,Some(saved.id),saved.as_slice());
+    }
+    pub fn replace_subscribers[E](self,inout tx: Transaction[E],destinations: Slice[TxDestination[T,N,S]])
+        -> Result[(),TxError[E]] can(Alloc) {
+        return self.membership(inout tx,None,destinations);
+    }
+    fn membership[E](self,inout tx: Transaction[E],revision: Option[OwnerKey],destinations: Slice[TxDestination[T,N,S]])
+        -> Result[(),TxError[E]] can(Alloc) {
+        for dest in destinations {
+            match dest {
+                TxDestination.Subscriber(sub) => { let _ = try tx.committed::[Listener[T]](sub.entry.reader); }
+                TxDestination.Queue(q) => { let _ = try tx.committed::[QueueBuffer[T]](q.buffer); let _ = try tx.committed::[QueueStatus[()]](q.status); }
+            }
         }
-        return Err(TxError::[E].Capacity);
+        return tx.stage(self.subscribers_ref(),revision,destinations,destinations.len());
     }
-    pub fn publish[E](self, inout tx: Transaction[E], value: T) -> Result[bool, TxError[E]] can(Alloc) {
-        return self.publish_all(inout tx, [value]);
+
+    // Only storage is cached outside the journal. Empty slots left by
+    // rollback are reusable. Every acquisition receives a fresh identity.
+    fn reserve[E](self,inout tx: Transaction[E]) -> Result[TxRef[Listener[T]],TxError[E]] can(Alloc) {
+        var cell = try tx.touch(self.subscribers_ref());
+        trust(RawPtr) {
+            while let Some(handle) = (*cell).next_reader {
+                let key = TxRef::[Listener[T]] { handle };
+                if (try tx.get(key)).id == None { return Ok(key); }
+                cell = try tx.touch(key);
+            }
+            let empty = Listener::[T] { id: None, next: 0usize, exit: None, ends: None, queue: Cursor { head: 0usize, tail: 0usize } };
+            let key = try register_locked::[Listener[T]](tx.cells,empty,null_mut::[Page]()) else |e| return Err(allocation::[E]());
+            (*cell).next_reader = Some(key.handle);
+            return Ok(key);
+        }
     }
-    /// Backpressure rolls back every subscriber together. A dropping topic
-    /// publishes each admissible prefix and reports false if any item was lost.
-    pub fn publish_all[E](self, inout tx: Transaction[E], values: Slice[T]) -> Result[bool, TxError[E]] can(Alloc) {
-        var state = try tx.get(self.topic);
-        if state.closed { return Ok(false); }
+    pub fn subscribe[E](self,inout tx: Transaction[E]) -> Result[TxSubscriber[T,N,S],TxError[E]] can(Alloc) {
+        return self.listen(inout tx,None);
+    }
+    fn listen[E](self,inout tx: Transaction[E],initial: Option[T]) -> Result[TxSubscriber[T,N,S],TxError[E]] can(Alloc) {
+        let reader = try self.reserve(inout tx);
+        let id = OwnerKey.fresh() ?? return Err(TxError::[E].Capacity);
+        var item = try tx.get(reader);
+        item.id = Some(id);
+        item.queue.head = item.queue.tail;
+        item.exit = None;
+        if let Some(key) = self.tail { item.next = try tx.get(key); }
+        if let Some(value) = initial {
+            let _ = try tx.enqueue::[Listener[T],T](reader,inout item.queue,[value],self.policy,self.bound,|old| old.queue.head);
+        }
+        var index = 0usize;
+        if let Some(key) = item.ends { index = try tx.get::[usize](key); }
+        let entry = Registration::[T] { id, reader, index };
+        let sub = TxSubscriber::[T,N,S] { bus: self, entry };
+        var all = try self.subscribers(inout tx);
+        defer (move all).dispose();
+        try all.push(TxDestination::[T,N,S].Subscriber(sub)) else |e| return Err(allocation::[E]());
+        try tx.publish(self.subscribers_ref(),all.as_slice(),all.len());
+        try tx.set(reader,item);
+        return Ok(sub);
+    }
+    pub fn publish[E](self,inout tx: Transaction[E],value: T) -> Result[bool,TxError[E]] can(Alloc) {
+        return self.publish_all(inout tx,[value]);
+    }
+    pub fn publish_all[E](self,inout tx: Transaction[E],values: Slice[T]) -> Result[bool,TxError[E]] can(Alloc) {
+        if try tx.get(self.flag) { return Ok(false); }
         if values.len() == 0 { return Ok(true); }
-        if state.shared {
-            // One append per publication, regardless of subscriber count.
-            // Each subscriber has an independent cursor. Retain everything
-            // needed by the oldest committed reader until commit.
-            for slot in state.slots {
-                if let Some(_) = slot {
-                    try tx.append::[Topic[T,N,S],T](self.topic, state.tail, values, |base| base.tail -% base.size());
-                    state.tail = state.tail +% values.len();
-                    try tx.set(self.topic, state);
-                    break;
+        let src = try tx.image(self.subscribers_ref());
+        if src.state.count == 0 { return Ok(true); }
+        var accepted = true;
+        if let Some(key) = self.tail {
+            // Share a single append only if the list still covers every
+            // live local reader exactly once. Otherwise a removed reader
+            // would observe broadcasts through its retained cursor.
+            let base = try tx.baseline(key);
+            var held = 0usize;
+            var count = 0usize;
+            var shared = true;
+            var live = false;
+            var cell = try tx.touch(self.subscribers_ref());
+            trust(RawPtr) {
+                while let Some(handle) = (*cell).next_reader {
+                    let reader = TxRef::[Listener[T]] { handle };
+                    let old = try tx.baseline(reader);
+                    if old.id != None && old.exit == None { held = max(held,base -% old.next); }
+                    cell = try tx.touch(reader);
+                    let item = try tx.get(reader);
+                    let id = item.id ?? continue;
+                    let dest = src.get(count) ?? { shared = false; break; };
+                    if let TxDestination.Subscriber(sub) = dest {
+                        if !sub.entry.id.same(id) { break; }
+                    } else { break; }
+                    count += 1usize;
+                    if item.exit != None { accepted = false; } else { live = true; }
                 }
             }
-            return Ok(true);
-        }
-        var accepted = true;
-        if state.current != None { state.current = Some(values[values.len() - 1]); }
-        for i in 0usize..S {
-            var item = state.slots[i] ?? continue;
-            if self.policy == Overflow.Backpressure && values.len() > N - item.queue.len { return Err(tx.retry()); }
-            for value in values {
-                if !item.queue.push(value, self.policy) { accepted = false; break; }
+            if shared && count == src.state.count {
+                if live {
+                    let tail = try tx.get(key);
+                    let first = base -% held;
+                    try tx.append::[usize,T](key,tail,values,|unused| first);
+                    try tx.set(key,tail +% values.len());
+                }
+                return Ok(accepted);
             }
-            state.slots[i] = Some(item);
         }
-        try tx.set(self.topic, state);
+        // Effect publishes value-major, including repeated destinations.
+        accepted = true;
+        for value in values {
+            for i in 0usize..src.state.count {
+                let dest = src.get(i) ?? return Err(TxError::[E].InvalidRef);
+                if try dest.send(inout tx,[value]) != 1 { accepted = false; }
+            }
+        }
         return Ok(accepted);
     }
-    pub fn info[E](self, inout tx: Transaction[E]) -> Result[QueueInfo, TxError[E]] {
-        let state = try tx.get(self.topic);
-        let bound = if state.shared { usize.MAX } else { N };
-        return Ok(QueueInfo { size: state.size(), capacity: bound, policy: self.policy,
-            state: if state.closed { QueueState.Done } else { QueueState.Open } });
+    fn measure[E](self,inout tx: Transaction[E]) -> Result[(usize,bool),TxError[E]] {
+        let src = try tx.image(self.subscribers_ref());
+        var largest = 0usize;
+        var full = false;
+        for i in 0usize..src.state.count {
+            let dest = src.get(i) ?? return Err(TxError::[E].InvalidRef);
+            let (n,capacity) = try dest.measure(inout tx);
+            largest = max(largest,n);
+            if self.policy != Overflow.Unbounded && n >= capacity { full = true; }
+        }
+        return Ok((largest,full));
     }
-    pub fn size[E](self, inout tx: Transaction[E]) -> Result[usize, TxError[E]] {
-        return Ok((try self.info(inout tx)).size);
+    pub fn info[E](self,inout tx: Transaction[E]) -> Result[QueueInfo,TxError[E]] {
+        let state = if try tx.get(self.flag) { QueueState.Done } else { QueueState.Open };
+        let (largest,full) = try self.measure(inout tx);
+        return Ok(QueueInfo { policy: self.policy,capacity: self.bound,size: largest,state,full });
     }
-    pub fn shutdown[E](self, inout tx: Transaction[E]) -> Result[(), TxError[E]] {
-        return tx.set(self.topic, Topic::[T, N, S] { slots: [None; S], current: None, closed: true, tail: 0usize, shared: self.policy == Overflow.Unbounded });
+    pub fn size[E](self,inout tx: Transaction[E]) -> Result[usize,TxError[E]] {
+        return Ok((try self.measure(inout tx)).0);
     }
-    pub fn await_shutdown[E](self, inout tx: Transaction[E]) -> Result[(), TxError[E]] {
-        let state = try tx.get(self.topic);
-        if !state.closed { return Err(tx.retry()); }
+    pub fn shutdown[E](self,inout tx: Transaction[E]) -> Result[(),TxError[E]] {
+        if try tx.get(self.flag) { return Ok(()); }
+        try tx.set(self.flag,true);
+        let src = try tx.image(self.subscribers_ref());
+        for i in 0usize..src.state.count {
+            let dest = src.get(i) ?? return Err(TxError::[E].InvalidRef);
+            match dest {
+                TxDestination.Subscriber(value) => { let sub: TxSubscriber[T,N,S] = value; let _ = try sub.shutdown(inout tx); }
+                TxDestination.Queue(value) => { let q: TxQueue[T,(),N] = value; let _ = try q.stop(inout tx,None); }
+            }
+        }
+        return Ok(());
+    }
+    pub fn await_shutdown[E](self,inout tx: Transaction[E]) -> Result[(),TxError[E]] {
+        if !(try tx.get(self.flag)) { return Err(tx.retry()); }
         return Ok(());
     }
 }
 
-impl[T: Send, const N: usize, const S: usize] TxSubscriber[T, N, S] {
-    pub fn poll[E](self, inout tx: Transaction[E]) -> Result[Option[T], TxError[E]] {
-        var state = try tx.get(self.topic);
-        var item = state.slots[self.slot] ?? return Err(TxError::[E].Closed);
-        ensure(item.id.same(self.id), TxError::[E].Closed);
-        let value = if state.shared {
-            if item.next == state.tail { return Ok(None); }
-            let v = try tx.item::[Topic[T,N,S],T](self.topic, item.next);
-            item.next = item.next +% 1usize;
-            v
-        } else { item.queue.pop() ?? return Ok(None) };
-        state.slots[self.slot] = Some(item);
-        try tx.set(self.topic, state);
-        return Ok(Some(value));
-    }
-    pub fn take[E](self, inout tx: Transaction[E]) -> Result[T, TxError[E]] {
-        return Ok((try self.poll(inout tx)) ?? return Err(tx.retry()));
-    }
-    pub fn take_between[E](self, inout tx: Transaction[E], lower: usize, upper: usize) -> Result[Batch[T,N], TxError[E]] {
-        var state = try tx.get(self.topic);
-        var item = state.slots[self.slot] ?? return Err(TxError::[E].Closed);
-        ensure(item.id.same(self.id), TxError::[E].Closed);
-        var out = Batch::[T,N].empty();
-        if lower == 0 || lower > upper { return Ok(out); }
-        if state.shared {
-            ensure(lower <= N, TxError::[E].Capacity);
-            let remaining = state.tail -% item.next;
-            if remaining < lower { return Err(tx.retry()); }
-            for i in 0usize..min(remaining, min(upper,N)) {
-                let _ = out.push(try tx.item::[Topic[T,N,S],T](self.topic, item.next));
-                item.next = item.next +% 1usize;
-            }
-        } else {
-            if item.queue.len < lower { return Err(tx.retry()); }
-            for i in 0usize..min(upper, item.queue.len) {
-                if let Some(value) = item.queue.pop() { let _ = out.push(value); }
+impl[T: Send,const N: usize,const S: usize] TxSubscriber[T,N,S] {
+    fn current[E](self,inout tx: Transaction[E]) -> Result[Listener[T],TxError[E]] {
+        let item = try tx.get(self.entry.reader);
+        if let Some(id) = item.id { if id.same(self.entry.id) { return Ok(item); } }
+        // Releasing an open queue interrupts it. Only normal ends need
+        // storage after reuse. Registrations between ends share an index,
+        // so match the identity too, including after a rolled-back close.
+        var reason = TxError::[()].Interrupted(None);
+        if let Some(key) = item.ends {
+            if self.entry.index < try tx.get::[usize](key) && (try tx.item::[usize,OwnerKey](key,self.entry.index)).same(self.entry.id) {
+                reason = TxError::[()].Closed;
             }
         }
-        state.slots[self.slot] = Some(item);
-        try tx.set(self.topic, state);
-        return Ok(out);
+        return Ok(Listener::[T] { id: None, next: 0usize, exit: Some(reason), ends: None,
+            queue: Cursor { head: 0usize, tail: 0usize } });
+    }
+    fn pending[E](self,inout tx: Transaction[E],item: Listener[T]) -> Result[usize,TxError[E]] {
+        let own_count = item.queue.tail -% item.queue.head;
+        if item.exit != None { return Ok(own_count); }
+        let key = self.bus.tail ?? return Ok(own_count);
+        return Ok(own_count + ((try tx.get(key)) -% item.next));
+    }
+    pub fn capacity(self) -> usize { return self.bus.bound; }
+    pub fn info[E](self,inout tx: Transaction[E]) -> Result[QueueInfo,TxError[E]] {
+        let item = try self.current(inout tx);
+        let n = try self.pending(inout tx,item);
+        let state = if item.exit == None { QueueState.Open } else if n == 0 { QueueState.Done } else { QueueState.Closing };
+        return Ok(queue_info(self.bus.policy,self.capacity(),n,state,true));
+    }
+    pub fn size[E](self,inout tx: Transaction[E]) -> Result[usize,TxError[E]] {
+        let item = try self.current(inout tx);
+        if item.id != None { try tx.rewrite(self.entry.reader); }
+        return self.pending(inout tx,item);
+    }
+    pub fn is_shutdown[E](self,inout tx: Transaction[E]) -> Result[bool,TxError[E]] {
+        return Ok((try self.info(inout tx)).state == QueueState.Done);
+    }
+    pub fn shutdown[E](self,inout tx: Transaction[E]) -> Result[bool,TxError[E]] {
+        var item = try self.current(inout tx);
+        let fresh = item.exit == None;
+        if !fresh && item.queue.head == item.queue.tail { return Ok(false); }
+        item.queue.head = item.queue.tail;
+        if fresh { item.exit = Some(TxError::[()].Interrupted(None)); }
+        try tx.set(self.entry.reader,item);
+        return Ok(fresh);
+    }
+    pub fn await_shutdown[E](self,inout tx: Transaction[E]) -> Result[(),TxError[E]] {
+        if !(try self.is_shutdown(inout tx)) { return Err(tx.retry()); }
+        return Ok(());
+    }
+    // A direct offer must follow every earlier broadcast. Move only this
+    // reader's unread shared suffix into its private FIFO before appending.
+    fn detach[E](self,inout tx: Transaction[E],inout item: Listener[T]) -> Result[(),TxError[E]] can(Alloc) {
+        let key = self.bus.tail ?? return Ok(());
+        let end = try tx.get(key);
+        if end == item.next { return Ok(()); }
+        let suffix = try tx.range::[usize,T](key,item.next,end -% item.next);
+        defer (move suffix).dispose();
+        let _ = try tx.enqueue::[Listener[T],T](self.entry.reader,inout item.queue,suffix.as_slice(),
+            self.bus.policy,self.capacity(),|old| old.queue.head);
+        item.next = end;
+        return Ok(());
+    }
+    pub fn close[E](self,inout tx: Transaction[E]) -> Result[bool,TxError[E]] can(Alloc) {
+        var item = try self.current(inout tx);
+        if item.exit != None { return Ok(false); }
+        try self.detach(inout tx,inout item);
+        let key = item.ends ?? (try tx.provisional(0usize,null_mut::[Page]()));
+        try tx.append::[usize,OwnerKey](key,self.entry.index,[self.entry.id],|unused| 0usize);
+        try tx.set(key,self.entry.index+1usize);
+        item.ends = Some(key);
+        item.exit = Some(TxError::[()].Closed);
+        try tx.set(self.entry.reader,item);
+        return Ok(true);
+    }
+    pub fn offer[E](self,inout tx: Transaction[E],value: T) -> Result[bool,TxError[E]] can(Alloc) {
+        return Ok((try self.offer_all(inout tx,[value])) != 0);
+    }
+    pub fn offer_all[E](self,inout tx: Transaction[E],values: Slice[T]) -> Result[usize,TxError[E]] can(Alloc) {
+        var item = try self.current(inout tx);
+        if item.exit != None || values.len() == 0 { return Ok(0usize); }
+        try self.detach(inout tx,inout item);
+        let n = try tx.enqueue::[Listener[T],T](self.entry.reader,inout item.queue,values,
+            self.bus.policy,self.capacity(),|old| old.queue.head);
+        if n > 0 { try tx.set(self.entry.reader,item); }
+        return Ok(n);
+    }
+    fn pop[E](self,inout tx: Transaction[E],inout item: Listener[T]) -> Result[Option[T],TxError[E]] {
+        if item.queue.head != item.queue.tail {
+            let value = try tx.item::[Listener[T],T](self.entry.reader,item.queue.head);
+            item.queue.head = item.queue.head +% 1usize;
+            return Ok(Some(value));
+        }
+        if item.exit != None { return Ok(None); }
+        let key = self.bus.tail ?? return Ok(None);
+        if (try tx.get(key)) == item.next { return Ok(None); }
+        let value = try tx.item::[usize,T](key,item.next);
+        item.next = item.next +% 1usize;
+        return Ok(Some(value));
+    }
+    fn terminal[E](self,item: Listener[T]) -> TxError[E] {
+        if let Some(TxError.Interrupted(by)) = item.exit { return TxError::[E].Interrupted(by); }
+        return TxError::[E].Closed;
+    }
+    pub fn peek[E](self,inout tx: Transaction[E]) -> Result[T,TxError[E]] {
+        var item = try self.current(inout tx);
+        if let Some(value) = try self.pop(inout tx,inout item) { return Ok(value); }
+        if item.exit != None { return Err(self.terminal::[E](item)); }
+        return Err(tx.retry());
+    }
+    pub fn poll[E](self,inout tx: Transaction[E]) -> Result[Option[T],TxError[E]] {
+        var item = try self.current(inout tx);
+        let value = (try self.pop(inout tx,inout item)) ?? return Ok(None);
+        try tx.set(self.entry.reader,item);
+        return Ok(Some(value));
+    }
+    pub fn take[E](self,inout tx: Transaction[E]) -> Result[T,TxError[E]] {
+        if let Some(value) = try self.poll(inout tx) { return Ok(value); }
+        return self.peek(inout tx);
+    }
+    pub fn take_n[E,C](self,inout tx: Transaction[E],n: C) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        let count = min(queue_count(n),self.capacity());
+        if count == 0 {
+            let item = try self.current(inout tx);
+            if item.exit != None && item.queue.head == item.queue.tail { return Err(self.terminal::[E](item)); }
+            let _ = try self.size(inout tx);
+            return Ok(Vec::[T].new());
+        }
+        return self.drain(inout tx,count,count);
+    }
+    pub fn take_between[E,L,U](self,inout tx: Transaction[E],min_count: L,max_count: U) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        let lower = queue_count(min_count);
+        let upper = queue_count(max_count);
+        if lower == 0 || lower > upper {
+            let item = try self.current(inout tx);
+            if item.exit != None && item.queue.head == item.queue.tail { return Err(self.terminal::[E](item)); }
+            return Ok(Vec::[T].new());
+        }
+        return self.drain(inout tx,lower,upper);
+    }
+    pub fn clear[E](self,inout tx: Transaction[E]) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        return self.drain(inout tx,0,usize.MAX);
+    }
+    pub fn contents[E](self,inout tx: Transaction[E],limit: usize) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        return self.batch(inout tx,0,limit,false);
+    }
+    pub fn drain[E](self,inout tx: Transaction[E],lower: usize,upper: usize) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        return self.batch(inout tx,lower,upper,true);
+    }
+    fn batch[E](self,inout tx: Transaction[E],lower: usize,upper: usize,consume: bool) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        var item = try self.current(inout tx);
+        let pending = try self.pending(inout tx,item);
+        if consume && pending == 0 && item.exit != None {
+            if lower > 0 || item.exit != Some(TxError::[()].Closed) { return Err(self.terminal::[E](item)); }
+        }
+        if lower > upper || upper == 0 { return Ok(Vec::[T].new()); }
+        if pending < lower && item.exit == None { return Err(tx.retry()); }
+        let count = min(pending,upper);
+        var out = try Vec::[T].with_capacity(count) else |e| return Err(allocation::[E]());
+        errdefer (move out).dispose();
+        for i in 0usize..count {
+            let value = (try self.pop(inout tx,inout item)) ?? return Err(TxError::[E].InvalidRef);
+            try out.push(value) else |e| return Err(allocation::[E]());
+        }
+        if consume && count > 0 { try tx.set(self.entry.reader,item); }
+        else if consume && item.exit == None { try tx.rewrite(self.entry.reader); }
+        return Ok(move out);
     }
     /// One committed read per downstream request. Bind with_subscription
     /// or with_changes around Stream.run to release the listener on exit.
@@ -1623,29 +2465,53 @@ impl[T: Send, const N: usize, const S: usize] TxSubscriber[T, N, S] {
             Err(error) => Err(error),
         };
     }
-    pub fn unsubscribe[E](self, inout tx: Transaction[E]) -> Result[(), TxError[E]] {
-        var state = try tx.get(self.topic);
-        let item = state.slots[self.slot] ?? return Err(TxError::[E].Closed);
-        ensure(item.id.same(self.id), TxError::[E].Closed);
-        state.slots[self.slot] = None;
-        return tx.set(self.topic, state);
+    pub fn unsubscribe[E](self,inout tx: Transaction[E]) -> Result[(),TxError[E]] can(Alloc) {
+        // A membership restore can reintroduce a released handle. Filter
+        // every occurrence even if the storage now belongs to a new reader.
+        var item = try self.current(inout tx);
+        let src = try tx.image(self.bus.subscribers_ref());
+        var kept = Vec::[TxDestination[T,N,S]].new();
+        defer (move kept).dispose();
+        for i in 0usize..src.state.count {
+            let dest = src.get(i) ?? return Err(TxError::[E].InvalidRef);
+            if let TxDestination.Subscriber(sub) = dest {
+                if sub.entry.id.same(self.entry.id) { continue; }
+            }
+            try kept.push(dest) else |e| return Err(allocation::[E]());
+        }
+        try tx.publish(self.bus.subscribers_ref(),kept.as_slice(),kept.len());
+        if item.id == None { return Ok(()); }
+        item.id = None;
+        item.queue.head = item.queue.tail;
+        if item.exit == None { item.exit = Some(TxError::[()].Interrupted(None)); }
+        return tx.set(self.entry.reader,item);
     }
 }
 
-/// A changes subscription starts with the current value in its queue.
-/// Updates apply backpressure until every active subscriber has space.
-pub struct TxSubscriptionRef[T: Send, const N: usize, const S: usize] { bus: TxPubSub[T, N, S] }
+/// The value and the topic commit together. Only changes subscriptions
+/// receive a private initial element. Published updates share the log.
+pub struct TxSubscriptionRef[T: Send, const N: usize, const S: usize] {
+    value: TxRef[T], bus: TxPubSub[T,N,S],
+}
 impl[T: Send, const N: usize, const S: usize] TxSubscriptionRef[T, N, S] {
     pub fn new(db: Stm, initial: T) -> Result[TxSubscriptionRef[T, N, S], i32] can(Alloc, Block) {
-        return Ok(TxSubscriptionRef { bus: try TxPubSub::[T, N, S].create(db, Overflow.Backpressure, Some(initial)) });
+        let value = try db.cell(initial);
+        errdefer db.retract(value);
+        return Ok(TxSubscriptionRef { value,bus: try TxPubSub::[T,N,S].new(db,Overflow.Unbounded) });
     }
+    pub fn ref(self) -> TxRef[T] { return self.value; }
+    pub fn pubsub(self) -> TxPubSub[T,N,S] { return self.bus; }
     pub fn get[E](self, inout tx: Transaction[E]) -> Result[T, TxError[E]] {
-        let topic = try tx.get(self.bus.topic);
-        return Ok(topic.current ?? return Err(TxError::[E].Closed));
+        return tx.get(self.value);
     }
     pub fn set[E](self, inout tx: Transaction[E], value: T) -> Result[(), TxError[E]] can(Alloc) {
-        ensure(try self.bus.publish(inout tx, value), TxError::[E].Closed);
+        try tx.set(self.value,value);
+        let _ = try self.bus.publish(inout tx,value);
         return Ok(());
+    }
+    pub fn update[E](self,inout tx: Transaction[E],change: scoped fn(T) -> T) -> Result[(),TxError[E]] can(Alloc) {
+        let next = change(try tx.get(self.value));
+        return self.set(inout tx,next);
     }
     pub fn modify[E, A](self, inout tx: Transaction[E], f: scoped fn(inout T) -> A) -> Result[A, TxError[E]] can(Alloc) {
         var draft = try self.get(inout tx);
@@ -1668,84 +2534,101 @@ impl[T: Send, const N: usize, const S: usize] TxSubscriptionRef[T, N, S] {
         try self.set(inout tx, value);
         return Ok(value);
     }
-    pub fn changes[E](self, inout tx: Transaction[E]) -> Result[TxSubscriber[T, N, S], TxError[E]] {
-        return self.bus.subscribe(inout tx);
+    /// Manual transactional acquisition. Pair with unsubscribe, or use changes_scoped.
+    pub fn acquire_changes[E](self, inout tx: Transaction[E]) -> Result[TxSubscriber[T, N, S], TxError[E]] can(Alloc) {
+        let initial = try tx.get(self.value);
+        return self.bus.listen(inout tx,Some(initial));
     }
 }
 
-/// Explicit task identity replaces the implicit FiberId of an async runtime.
+/// Standalone transactions can mint an owner. Runtime fibers reuse their
+/// existing process-wide identity, including through nested policy regions.
 @not_send
 @not_sync
-pub struct TxOwner { id: OwnerKey }
+pub struct TxOwner { id: u64 }
 impl TxOwner {
-    pub fn new() -> Option[TxOwner] { return Some(TxOwner { id: try OwnerKey.fresh() }); }
+    pub fn new() -> Option[TxOwner] { return Some(TxOwner { id: (try OwnerKey.fresh()).serial() }); }
+    pub fn from_runtime(runtime: Runtime) -> TxOwner { return TxOwner { id: runtime.id }; }
 }
 pub enum LockMode { Read, Write }
-struct Hold { id: OwnerKey, reads: usize, writes: usize }
-struct Holds[const N: usize] { owners: [Option[Hold]; N] }
+struct Hold { reads: usize, writes: usize }
+fn owner_hash(id: u64) -> u64 { return id; }
+fn same_owner(a: u64,b: u64) -> bool { return a == b; }
 
-pub struct TxReentrantLock[const N: usize] { holds: TxRef[Holds[N]] }
-impl[const N: usize] TxReentrantLock[N] {
-    pub fn new(db: Stm) -> Result[TxReentrantLock[N], i32] can(Alloc, Block) {
-        ensure(N > 0usize, EINVAL);
-        return Ok(TxReentrantLock { holds: try db.cell(Holds::[N] { owners: [None; N] }) });
+/// An owned lock revision can outlive the source lock and its domain.
+pub linear struct LockCheckpoint { holds: HashCheckpoint[u64,Hold] }
+impl LockCheckpoint {
+    pub fn len(self) -> usize { return self.holds.len(); }
+    pub fn depth(self,owner: TxOwner,mode: LockMode) -> usize {
+        let hold = self.holds.get(owner.id) ?? return 0usize;
+        return if mode == LockMode.Read { hold.reads } else { hold.writes };
     }
-    /// The sole reader may upgrade its lock. An existing writer can also read.
-    pub fn acquire[E](self, inout tx: Transaction[E], owner: TxOwner, mode: LockMode) -> Result[usize, TxError[E]] {
-        var data = try tx.get(self.holds);
-        var free: Option[usize] = None;
-        var held: Option[usize] = None;
-        for i in 0usize..N {
-            if let Some(h) = data.owners[i] {
-                if owner.id.same(h.id) { held = Some(i); }
-                else if h.writes != 0usize || mode == LockMode.Write { return Err(tx.retry()); }
-            } else { free = Some(i); }
+    pub fn dispose(own self) can(Alloc) {
+        let LockCheckpoint { holds } = move self;
+        (move holds).dispose();
+    }
+}
+
+/// N is the inline owner table size. Both modes share one journal entry.
+/// A writer is always the only owner and can keep its own read depth.
+pub struct TxReentrantLock[const N: usize] { holds: TxHashMap[u64,Hold,N] }
+impl[const N: usize] TxReentrantLock[N] {
+    pub fn state_ref(self) -> TxRef[CollectionState[Option[Entry[u64,Hold]],HashSlots,N]] { return self.holds.ref(); }
+    pub fn checkpoint[E](self,inout tx: Transaction[E]) -> Result[LockCheckpoint,TxError[E]] can(Alloc) {
+        return Ok(LockCheckpoint { holds: try self.holds.checkpoint(inout tx) });
+    }
+    pub fn restore[E](self,inout tx: Transaction[E],saved: LockCheckpoint) -> Result[(),TxError[E]] can(Alloc) {
+        return self.holds.restore(inout tx,saved.holds);
+    }
+    pub fn new(db: Stm) -> Result[TxReentrantLock[N], i32] can(Alloc, Block) {
+        let table = try db.collection::[Option[Entry[u64,Hold]],HashSlots,N]([],0);
+        return Ok(TxReentrantLock { holds: TxHashMap::[u64,Hold,N] { table,hash: owner_hash,equal: same_owner } });
+    }
+    pub fn acquire[E](self, inout tx: Transaction[E], owner: TxOwner, mode: LockMode)
+        -> Result[usize, TxError[E]] can(Alloc) {
+        let existing = try self.holds.get(inout tx,owner.id);
+        let owners = try self.holds.size(inout tx);
+        if mode == LockMode.Write {
+            if owners > 1 || (owners == 1 && existing == None) { return Err(tx.retry()); }
+        } else if owners == 1 && existing == None {
+            if (try self.holds.find_first(inout tx,|h,id| h.writes != 0)) != None { return Err(tx.retry()); }
         }
-        let slot = held ?? (free ?? return Err(tx.retry()));
-        var state = data.owners[slot] ?? Hold { id: owner.id, reads: 0usize, writes: 0usize };
+        var state = existing ?? Hold { reads: 0usize, writes: 0usize };
         if mode == LockMode.Read {
-            state.reads = checked_add(state.reads, 1usize) ?? return Err(TxError::[E].Capacity);
+            state.reads = checked_add(state.reads,1usize) ?? return Err(TxError::[E].Capacity);
         } else {
-            state.writes = checked_add(state.writes, 1usize) ?? return Err(TxError::[E].Capacity);
+            state.writes = checked_add(state.writes,1usize) ?? return Err(TxError::[E].Capacity);
         }
-        data.owners[slot] = Some(state);
-        try tx.set(self.holds, data);
+        let _ = try self.holds.set(inout tx,owner.id,state);
         return Ok(if mode == LockMode.Read { state.reads } else { state.writes });
     }
-    /// A release by a non-owner is a no-op returning zero.
-    pub fn release[E](self, inout tx: Transaction[E], owner: TxOwner, mode: LockMode) -> Result[usize, TxError[E]] {
-        var data = try tx.get(self.holds);
-        for i in 0usize..N {
-            var state = data.owners[i] ?? continue;
-            if !owner.id.same(state.id) { continue; }
-            if mode == LockMode.Read {
-                if state.reads == 0 { return Ok(0); }
-                state.reads -= 1usize;
-            } else {
-                if state.writes == 0 { return Ok(0); }
-                state.writes -= 1usize;
-            }
-            data.owners[i] = if state.reads == 0usize && state.writes == 0usize { None } else { Some(state) };
-            try tx.set(self.holds, data);
-            return Ok(if mode == LockMode.Read { state.reads } else { state.writes });
+    /// A release by a non-owner is a read-only transaction.
+    pub fn release[E](self, inout tx: Transaction[E], owner: TxOwner, mode: LockMode)
+        -> Result[usize, TxError[E]] can(Alloc) {
+        var state = (try self.holds.get(inout tx,owner.id)) ?? return Ok(0usize);
+        if mode == LockMode.Read {
+            if state.reads == 0 { return Ok(0usize); }
+            state.reads -= 1usize;
+        } else {
+            if state.writes == 0 { return Ok(0usize); }
+            state.writes -= 1usize;
         }
-        return Ok(0);
+        if state.reads == 0 && state.writes == 0 {
+            let _ = try self.holds.remove(inout tx,owner.id);
+        } else {
+            let _ = try self.holds.set(inout tx,owner.id,state);
+        }
+        return Ok(if mode == LockMode.Read { state.reads } else { state.writes });
     }
     pub fn locked[E](self, inout tx: Transaction[E]) -> Result[bool, TxError[E]] {
-        let data = try tx.get(self.holds);
-        for slot in data.owners { if slot != None { return Ok(true); } }
-        return Ok(false);
+        return Ok(try self.holds.size(inout tx) != 0);
     }
     pub fn count[E](self, inout tx: Transaction[E], mode: LockMode) -> Result[usize, TxError[E]] {
-        let data = try tx.get(self.holds);
-        var total = 0usize;
-        for slot in data.owners {
-            if let Some(h) = slot {
-                let n = if mode == LockMode.Read { h.reads } else { h.writes };
-                total = checked_add(total, n) ?? return Err(TxError::[E].Capacity);
-            }
-        }
-        return Ok(total);
+        let total = try self.holds.reduce::[E,Option[usize]](inout tx,Some(0usize),|acc,h,id| {
+            let n = if mode == LockMode.Read { h.reads } else { h.writes };
+            return checked_add(try acc,n);
+        });
+        return Ok(total ?? return Err(TxError::[E].Capacity));
     }
 }
 
@@ -1777,7 +2660,7 @@ impl Stm {
         let stack = ResourceScope::[TxReceipt[H],M].new()
             ?? return Exit::[R,TxError[()],TxError[()],1 + M].fail(TxError::[()].Capacity);
         let scope = TxScope::[H,M] { domain: self.cells.get(), stack: move stack };
-        let result = Exit::[R,TxError[()],TxError[()],1].from_result(body(scope));
+        let result = tx_exit::[R,()](body(scope));
         let TxScope { domain: _, stack: entries } = move scope;
         let finalizers: ResourceScope[TxReceipt[H],M] = move entries;
         return (move finalizers).close::[R,TxError[()],TxError[()],1,1](move result, scope_defect,
@@ -1802,9 +2685,17 @@ impl[H, const M: usize] TxScope[H,M] {
         start: scoped fn(inout Transaction[()]) -> Result[H,TxError[()]] can(Alloc),
         release: fn(inout Transaction[()], H) -> Result[(),TxError[()]] can(Alloc))
         -> Result[H,TxError[()]] can(Alloc,Block,Ffi) {
+        return self.acquire_with(db,deadline,TxWait.Token(stop),start,release);
+    }
+
+    fn acquire_with(self, db: Stm, deadline: Option[Instant], wait: TxWait,
+        start: scoped fn(inout Transaction[()]) -> Result[H,TxError[()]] can(Alloc),
+        release: fn(inout Transaction[()], H) -> Result[(),TxError[()]] can(Alloc))
+        -> Result[H,TxError[()]] can(Alloc,Block,Ffi) {
         ensure(self.domain == db.cells.get(), TxError::[()].InvalidRef);
         ensure(self.len() < M, TxError::[()].Capacity);
-        let handle = try db.atomically::[H,()](deadline, stop, start);
+        with Clock = SystemClock {};
+        let handle = try db.drive::[H,()](deadline,wait,|inout tx| start(inout tx));
         if let Err(_) = self.stack.register(TxReceipt::[H] { handle, release }) {
             try db.atomically::[(),()](None, Cancellation.none(), |inout tx| release(inout tx, handle));
             return Err(TxError::[()].Capacity);
@@ -1813,16 +2704,27 @@ impl[H, const M: usize] TxScope[H,M] {
     }
 }
 
-pub struct TxPermits { semaphore: TxSemaphore, count: usize }
+pub struct TxPermits { semaphore: TxSemaphore, count: i64 }
 
 fn return_permits(inout tx: Transaction[()], grant: TxPermits) -> Result[(),TxError[()]] can(Alloc) {
+    if grant.count == 1 { return grant.semaphore.release_one(inout tx); }
     return grant.semaphore.release(inout tx, grant.count);
 }
 
 impl TxSemaphore {
-    pub fn acquire_scoped[const M: usize](self, db: Stm, scope: TxScope[TxPermits,M], count: usize,
+    pub fn acquire_scoped[const M: usize](self, db: Stm, scope: TxScope[TxPermits,M], count: i64,
         deadline: Option[Instant], stop: Cancellation) -> Result[(),TxError[()]] can(Alloc,Block,Ffi) {
-        let _ = try scope.acquire(db, deadline, stop, |inout tx| {
+        return self.register_permits::[M](db,scope,count,deadline,TxWait.Token(stop));
+    }
+
+    pub fn acquire_scoped_in[const M: usize](self, db: Stm, scope: TxScope[TxPermits,M], runtime: Runtime,
+        count: i64, deadline: Option[Instant]) -> Result[(),TxError[()]] can(Alloc,Block,Ffi) {
+        return self.register_permits::[M](db,scope,count,deadline,TxWait.Fiber(runtime));
+    }
+
+    fn register_permits[const M: usize](self, db: Stm, scope: TxScope[TxPermits,M], count: i64,
+        deadline: Option[Instant], wait: TxWait) -> Result[(),TxError[()]] can(Alloc,Block,Ffi) {
+        let _ = try scope.acquire_with(db, deadline, wait, |inout tx| {
             try self.acquire(inout tx, count);
             return Ok(TxPermits { semaphore: self, count });
         }, return_permits);
@@ -1842,7 +2744,20 @@ fn return_lock[const N: usize](inout tx: Transaction[()], grant: TxLockGrant[N])
 impl[const N: usize] TxReentrantLock[N] {
     pub fn acquire_scoped[const M: usize](self, db: Stm, scope: TxScope[TxLockGrant[N],M], owner: TxOwner,
         mode: LockMode, deadline: Option[Instant], stop: Cancellation) -> Result[usize,TxError[()]] can(Alloc,Block,Ffi) {
-        let grant = try scope.acquire(db, deadline, stop, |inout tx| {
+        return self.register_grant::[M](db,scope,owner,mode,deadline,TxWait.Token(stop));
+    }
+
+    /// The scope may outlive this runtime region. Only the acquiring ID
+    /// and mode cross the registration boundary.
+    pub fn acquire_scoped_in[const M: usize](self, db: Stm, scope: TxScope[TxLockGrant[N],M], runtime: Runtime,
+        mode: LockMode, deadline: Option[Instant]) -> Result[usize,TxError[()]] can(Alloc,Block,Ffi) {
+        return self.register_grant::[M](db,scope,TxOwner.from_runtime(runtime),mode,deadline,TxWait.Fiber(runtime));
+    }
+
+    fn register_grant[const M: usize](self, db: Stm, scope: TxScope[TxLockGrant[N],M], owner: TxOwner,
+        mode: LockMode, deadline: Option[Instant], wait: TxWait)
+        -> Result[usize,TxError[()]] can(Alloc,Block,Ffi) {
+        let grant = try scope.acquire_with(db, deadline, wait, |inout tx| {
             let depth = try self.acquire(inout tx, owner, mode);
             return Ok(TxLockGrant::[N] { lock: self, owner, mode, depth });
         }, return_lock::[N]);
@@ -1851,10 +2766,8 @@ impl[const N: usize] TxReentrantLock[N] {
 }
 
 fn return_subscription[T: Send,const N: usize,const S: usize](inout tx: Transaction[()], handle: TxSubscriber[T,N,S])
-    -> Result[(),TxError[()]] {
-    let out = handle.unsubscribe(inout tx);
-    if out == Err(TxError::[()].Closed) { return Ok(()); }
-    return out;
+    -> Result[(),TxError[()]] can(Alloc) {
+    return handle.unsubscribe(inout tx);
 }
 
 impl[T: Send, const N: usize, const S: usize] TxPubSub[T,N,S] {
@@ -1867,19 +2780,20 @@ impl[T: Send, const N: usize, const S: usize] TxPubSub[T,N,S] {
 impl[T: Send, const N: usize, const S: usize] TxSubscriptionRef[T,N,S] {
     pub fn changes_scoped[const M: usize](self, db: Stm, scope: TxScope[TxSubscriber[T,N,S],M],
         deadline: Option[Instant], stop: Cancellation) -> Result[TxSubscriber[T,N,S],TxError[()]] can(Alloc,Block,Ffi) {
-        return self.bus.subscribe_scoped::[M](db, scope, deadline, stop);
+        return scope.acquire(db,deadline,stop,|inout tx| self.acquire_changes(inout tx),return_subscription::[T,N,S]);
     }
 }
 
 // Acquisition and cleanup are short transactions. User work runs outside the
 // domain mutex. Cancellation applies only to acquisition, never to cleanup.
 impl Stm {
-    fn scoped_resource[A, linear R, cap F](self, deadline: Option[Instant], stop: Cancellation,
-        acquire: scoped fn(inout Transaction[()]) -> Result[A, TxError[()]],
-        release: scoped fn(inout Transaction[()], A) -> Result[(), TxError[()]],
+    fn scoped_resource[A, linear R, cap F](self, deadline: Option[Instant], wait: TxWait,
+        acquire: scoped fn(inout Transaction[()]) -> Result[A, TxError[()]] can(Alloc),
+        release: scoped fn(inout Transaction[()], A) -> Result[(), TxError[()]] can(Alloc),
         body: inout scoped fn(A) -> R can(F))
         -> Result[R, TxError[()]] can(Alloc, Block, Ffi, F, R.dispose) {
-        let handle = try self.atomically::[A, ()](deadline, stop, acquire);
+        with Clock = SystemClock {};
+        let handle = try self.drive::[A,()](deadline,wait,|inout tx| acquire(inout tx));
         let result = body(handle);
         errdefer (move result).dispose();
         try self.atomically::[(), ()](None, Cancellation.none(), |inout tx| release(inout tx, handle));
@@ -1888,19 +2802,65 @@ impl Stm {
 }
 
 impl TxSemaphore {
-    pub fn with_permits[linear R, cap F](self, db: Stm, n: usize, deadline: Option[Instant], stop: Cancellation,
+    pub fn with_permit[linear R, cap F](self, db: Stm, deadline: Option[Instant], stop: Cancellation,
         body: inout scoped fn() -> R can(F)) -> Result[R, TxError[()]] can(Alloc, Block, Ffi, F, R.dispose) {
-        return db.scoped_resource::[usize, R](deadline, stop,
+        return db.scoped_resource::[(),R](deadline,TxWait.Token(stop),
+            |inout tx| self.acquire(inout tx,1), |inout tx,token| self.release_one(inout tx), |token| body());
+    }
+
+    pub fn with_permits[linear R, cap F](self, db: Stm, n: i64, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn() -> R can(F)) -> Result[R, TxError[()]] can(Alloc, Block, Ffi, F, R.dispose) {
+        return db.scoped_resource::[i64, R](deadline, TxWait.Token(stop),
             |inout tx| { try self.acquire(inout tx, n); return Ok(n); },
             |inout tx, count| self.release(inout tx, count),
             |token| body());
+    }
+
+    pub fn with_permit_in[linear R, cap F](self, db: Stm, runtime: Runtime, deadline: Option[Instant],
+        body: inout scoped fn() -> R can(F)) -> Result[R,TxError[()]] can(Alloc,Block,Ffi,F,R.dispose) {
+        return self.runtime_permits::[R](db,runtime,1,deadline,|inout tx| self.release_one(inout tx),body);
+    }
+
+    pub fn with_permits_in[linear R, cap F](self, db: Stm, runtime: Runtime, n: i64, deadline: Option[Instant],
+        body: inout scoped fn() -> R can(F)) -> Result[R,TxError[()]] can(Alloc,Block,Ffi,F,R.dispose) {
+        return self.runtime_permits::[R](db,runtime,n,deadline,|inout tx| self.release(inout tx,n),body);
+    }
+
+    // Cancellation after a successful reservation must pass through release.
+    // The body can suspend cooperatively using the caller's runtime.
+    fn runtime_permits[linear R, cap F](self, db: Stm, runtime: Runtime, n: i64, deadline: Option[Instant],
+        release: scoped fn(inout Transaction[()]) -> Result[(),TxError[()]] can(Alloc),
+        body: inout scoped fn() -> R can(F)) -> Result[R,TxError[()]] can(Alloc,Block,Ffi,F,R.dispose) {
+        let cancelled = TxError::[()].Wait(WaitError.Cancelled);
+        with Clock = SystemClock {};
+        try db.drive::[(),()](deadline,TxWait.Fiber(runtime),|inout tx| self.acquire(inout tx,n));
+        if let Err(_) = runtime.checkpoint::[()]() {
+            try db.atomically::[(),()](None,Cancellation.none(),|inout tx| release(inout tx));
+            return Err(cancelled);
+        }
+        let result = body();
+        errdefer (move result).dispose();
+        try db.atomically::[(),()](None,Cancellation.none(),|inout tx| release(inout tx));
+        try runtime.checkpoint::[()]() else |e| return Err(cancelled);
+        return Ok(move result);
     }
 }
 
 impl[const N: usize] TxReentrantLock[N] {
     pub fn with_lock[linear R, cap F](self, db: Stm, owner: TxOwner, mode: LockMode, deadline: Option[Instant], stop: Cancellation,
         body: inout scoped fn() -> R can(F)) -> Result[R, TxError[()]] can(Alloc, Block, Ffi, F, R.dispose) {
-        return db.scoped_resource::[usize, R](deadline, stop,
+        return self.bracket::[R](db,owner,mode,deadline,TxWait.Token(stop),body);
+    }
+
+    pub fn with_lock_in[linear R, cap F](self, db: Stm, runtime: Runtime, mode: LockMode, deadline: Option[Instant],
+        body: inout scoped fn() -> R can(F)) -> Result[R, TxError[()]] can(Alloc, Block, Ffi, F, R.dispose) {
+        return self.bracket::[R](db,TxOwner.from_runtime(runtime),mode,deadline,TxWait.Fiber(runtime),body);
+    }
+
+    fn bracket[linear R, cap F](self, db: Stm, owner: TxOwner, mode: LockMode, deadline: Option[Instant],
+        wait: TxWait, body: inout scoped fn() -> R can(F))
+        -> Result[R, TxError[()]] can(Alloc, Block, Ffi, F, R.dispose) {
+        return db.scoped_resource::[usize, R](deadline, wait,
             |inout tx| self.acquire(inout tx, owner, mode),
             |inout tx, depth| { let _ = try self.release(inout tx, owner, mode); return Ok(()); },
             |depth| body());
@@ -1911,16 +2871,26 @@ impl[T: Send, const N: usize, const S: usize] TxPubSub[T, N, S] {
     pub fn with_subscription[linear R, cap F](self, db: Stm, deadline: Option[Instant], stop: Cancellation,
         body: inout scoped fn(TxSubscriber[T, N, S]) -> R can(F))
         -> Result[R, TxError[()]] can(Alloc, Block, Ffi, F, R.dispose) {
-        return db.scoped_resource::[TxSubscriber[T, N, S], R](deadline, stop,
+        return db.scoped_resource::[TxSubscriber[T, N, S], R](deadline, TxWait.Token(stop),
             |inout tx| self.subscribe(inout tx),
             |inout tx, handle| return_subscription::[T,N,S](inout tx,handle), body);
     }
 }
 impl[T: Send, const N: usize, const S: usize] TxSubscriptionRef[T, N, S] {
+    /// Each run lends a fresh pull source. Returning from the consumer
+    /// releases the listener even on early stop, interruption or error.
+    pub fn changes_stream[linear R, cap F](self, db: Stm, deadline: Option[Instant], stop: Cancellation,
+        consume: inout scoped fn(scoped fn() -> Result[Pull[T],TxError[()]] can(Alloc,Block,Ffi)) -> R can(F))
+        -> Result[R,TxError[()]] can(Alloc,Block,Ffi,F,R.dispose) {
+        return self.with_changes::[R](db,deadline,stop,|sub| consume(|| sub.pull(db,deadline,stop)));
+    }
+
     pub fn with_changes[linear R, cap F](self, db: Stm, deadline: Option[Instant], stop: Cancellation,
         body: inout scoped fn(TxSubscriber[T, N, S]) -> R can(F))
         -> Result[R, TxError[()]] can(Alloc, Block, Ffi, F, R.dispose) {
-        return self.bus.with_subscription::[R](db, deadline, stop, body);
+        return db.scoped_resource::[TxSubscriber[T,N,S],R](deadline,TxWait.Token(stop),
+            |inout tx| self.acquire_changes(inout tx),
+            |inout tx,handle| return_subscription::[T,N,S](inout tx,handle),body);
     }
 }
 
@@ -1929,18 +2899,20 @@ impl[T: Send, const N: usize, const S: usize] TxSubscriptionRef[T, N, S] {
 pub struct TxEnqueue[T: Send,E: Send,const N: usize] { queue: TxQueue[T,E,N] }
 pub struct TxDequeue[T: Send,E: Send,const N: usize] { queue: TxQueue[T,E,N] }
 
-impl[T: Send,E: Send,const N: usize] TxQueue[T,E,N] {
-    pub fn as_enqueue(self) -> TxEnqueue[T,E,N] { return TxEnqueue { queue: self }; }
-    pub fn as_dequeue(self) -> TxDequeue[T,E,N] { return TxDequeue { queue: self }; }
-}
-
 impl[T: Send,E: Send,const N: usize] TxEnqueue[T,E,N] {
     pub fn info(self,inout tx: Transaction[E]) -> Result[QueueInfo,TxError[E]] { return self.queue.info(inout tx); }
-    pub fn offer(self,inout tx: Transaction[E], item: T) -> Result[bool,TxError[E]] can(Alloc) {
-        return self.queue.offer(inout tx,item);
-    }
+    pub fn capacity(self) -> usize { return self.queue.capacity(); }
+    pub fn size(self,inout tx: Transaction[E]) -> Result[usize,TxError[E]] { return self.queue.size(inout tx); }
+    pub fn snapshot(self,inout tx: Transaction[E]) -> Result[QueueSnapshot[E],TxError[E]] { return self.queue.snapshot(inout tx); }
+    pub fn await_completion(self,inout tx: Transaction[E]) -> Result[(),TxError[E]] { return self.queue.await_completion(inout tx); }
+    pub fn offer(self,inout tx: Transaction[E], item: T) -> Result[bool,TxError[E]] can(Alloc) { return self.queue.offer(inout tx,item); }
     pub fn offer_all(self,inout tx: Transaction[E], items: Slice[T]) -> Result[usize,TxError[E]] can(Alloc) {
         return self.queue.offer_all(inout tx,items);
+    }
+    pub fn clear(self,inout tx: Transaction[E]) -> Result[Vec[T],TxError[E]] can(Alloc) { return self.queue.clear(inout tx); }
+    pub fn replace(self,inout tx: Transaction[E],items: Slice[T],terminal: Option[TxError[E]])
+        -> Result[(),TxError[E]] can(Alloc) {
+        return self.queue.replace(inout tx,items,terminal);
     }
     pub fn close(self,inout tx: Transaction[E]) -> Result[bool,TxError[E]] { return self.queue.close(inout tx); }
     pub fn interrupt(self,inout tx: Transaction[E], by: Option[u64]) -> Result[bool,TxError[E]] {
@@ -1949,9 +2921,7 @@ impl[T: Send,E: Send,const N: usize] TxEnqueue[T,E,N] {
     pub fn shutdown(self,inout tx: Transaction[E], by: Option[u64]) -> Result[bool,TxError[E]] {
         return self.queue.shutdown(inout tx,by);
     }
-    pub fn fail(self,inout tx: Transaction[E], error: E) -> Result[bool,TxError[E]] {
-        return self.queue.fail(inout tx,error);
-    }
+    pub fn fail(self,inout tx: Transaction[E], error: E) -> Result[bool,TxError[E]] { return self.queue.fail(inout tx,error); }
     pub fn fail_after_drain(self,inout tx: Transaction[E], error: E) -> Result[bool,TxError[E]] {
         return self.queue.fail_after_drain(inout tx,error);
     }
@@ -1959,10 +2929,20 @@ impl[T: Send,E: Send,const N: usize] TxEnqueue[T,E,N] {
 
 impl[T: Send,E: Send,const N: usize] TxDequeue[T,E,N] {
     pub fn info(self,inout tx: Transaction[E]) -> Result[QueueInfo,TxError[E]] { return self.queue.info(inout tx); }
+    pub fn capacity(self) -> usize { return self.queue.capacity(); }
+    pub fn size(self,inout tx: Transaction[E]) -> Result[usize,TxError[E]] { return self.queue.size(inout tx); }
+    pub fn snapshot(self,inout tx: Transaction[E]) -> Result[QueueSnapshot[E],TxError[E]] { return self.queue.snapshot(inout tx); }
+    pub fn await_completion(self,inout tx: Transaction[E]) -> Result[(),TxError[E]] { return self.queue.await_completion(inout tx); }
     pub fn take(self,inout tx: Transaction[E]) -> Result[T,TxError[E]] { return self.queue.take(inout tx); }
     pub fn peek(self,inout tx: Transaction[E]) -> Result[T,TxError[E]] { return self.queue.peek(inout tx); }
     pub fn poll(self,inout tx: Transaction[E]) -> Result[Option[T],TxError[E]] { return self.queue.poll(inout tx); }
-    pub fn take_between(self,inout tx: Transaction[E], lower: usize, upper: usize) -> Result[Batch[T,N],TxError[E]] {
+    pub fn contents(self,inout tx: Transaction[E],limit: usize) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        return self.queue.contents(inout tx,limit);
+    }
+    pub fn take_n[C](self,inout tx: Transaction[E],n: C) -> Result[Vec[T],TxError[E]] can(Alloc) {
+        return self.queue.take_n(inout tx,n);
+    }
+    pub fn take_between[L,U](self,inout tx: Transaction[E],lower: L,upper: U) -> Result[Vec[T],TxError[E]] can(Alloc) {
         return self.queue.take_between(inout tx,lower,upper);
     }
     pub fn drain(self,inout tx: Transaction[E], lower: usize, upper: usize) -> Result[Vec[T],TxError[E]] can(Alloc) {
@@ -2007,4 +2987,13 @@ pub fn take_frame[T: Send,E: Send,D: Send,const M: usize,const N: usize](
         Err(TxError.Aborted(cause)) => Ok(Frame::[T,(),Cause[E,D,M]].Failed(cause)),
         Err(error) => Err(error),
     };
+}
+
+/// Capabilities available on the supplied type. A narrowed endpoint
+/// never grants access to the opposite side.
+pub comptime fn is_tx_enqueue[linear T]() -> bool {
+    return is_instance_of::[T,TxQueue]() || is_instance_of::[T,TxEnqueue]() || is_instance_of::[T,TxSubscriber]();
+}
+pub comptime fn is_tx_dequeue[linear T]() -> bool {
+    return is_instance_of::[T,TxQueue]() || is_instance_of::[T,TxDequeue]() || is_instance_of::[T,TxSubscriber]();
 }

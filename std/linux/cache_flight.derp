@@ -1,0 +1,560 @@
+// One publication and its subscribers, independent of cache membership.
+import std.alloc.arc.{Arc};
+import std.alloc.vec.{LinearVec};
+import std.linux.cache_parallel.{dispatch_parallel};
+import std.core.fixed.{FixedVec};
+import std.core.storage.{replace};
+import std.core.sync.{LinearSpinMutex};
+import std.core.time.{Instant};
+import std.core.identity.{OwnerKey};
+import std.linux.cache_keys.{retain_key};
+import std.linux.cache_policy.{allocated,CacheError,EntryInfo,LoaderMode};
+import std.linux.cache_resources.{Generation,close_detached,interrupt_scope,pin_scope,unpin_scope,drop_scope_owner};
+import std.linux.coordination.{Deferred,CompletionError};
+import std.linux.posix.{EOVERFLOW};
+import std.linux.rc_state.{Idle,EntryState,EntryUpdate,EntryLifetime,MapScope};
+import std.linux.rc_map.{Acquired};
+import std.linux.mutex.{RawMutex,OnceLock};
+import std.linux.reactor.{Cancellation,CancelToken,WaitError,Interest};
+
+enum Cleanup { Report, Joined, Failure(i32) }
+
+// One table owner, distinct from the worker and any deferred observers.
+// Extraction is atomic with respect to a queued worker attaching its scope.
+linear struct PendingScope[linear V: Send + Sync] { removed: bool, owner: Option[Arc[V]], cleanup: Cleanup }
+
+pub linear struct Flight[linear V: Send + Sync, E: Send + Sync] {
+    pending: LinearSpinMutex[PendingScope[V]],
+    lifetime: EntryLifetime, acquired: OnceLock[Arc[V]], awaiting_worker: AtomicBool,
+    pub idle: Idle, pub direct: bool, pub interrupted: AtomicBool,
+    pub done: Deferred[Result[Arc[V], CacheError[E]]], pub stop: CancelToken,
+    pub waiters: AtomicUsize, pub dispatched: AtomicUsize, pub pinned: AtomicBool, pub evicting: AtomicBool,
+}
+
+impl[linear V: Send + Sync, E: Send + Sync] Flight[V, E] {
+    pub fn attach(self,owner: Arc[V],refreshing: bool,capacity: usize) -> Result[(),WaitError] can(Alloc,Block,Ffi,V.dispose) {
+        if self.direct || refreshing { return Ok(()); }
+        let installed = try self.pending.with::[Result[Option[Arc[V]],WaitError]](|inout state| {
+            if state.removed || capacity == 0usize { return Err(WaitError.Closed); }
+            let held = owner.clone() ?? return Err(WaitError.System(EOVERFLOW));
+            return Ok(replace(inout state.owner,Some(move held)));
+        }) else |error| {
+            if error != WaitError.Closed { return Err(error); }
+            close_detached::[V](owner,|code| false);
+            return Ok(());
+        };
+        if let Some(extra) = move installed { (move extra).dispose(); }
+        return Ok(());
+    }
+
+    // Only the last withdrawing subscriber joins the interrupted worker.
+    // Additional release failures still go to the configured reporter.
+    pub fn join_cleanup(self) {
+        self.pending.with::[()](|inout state| { state.cleanup = Cleanup.Joined; });
+    }
+
+    pub fn collect_abandoned(self,code: i32) -> bool {
+        return self.pending.with::[bool](|inout state| {
+            if state.cleanup != Cleanup.Joined { return false; }
+            state.cleanup = Cleanup.Failure(code);
+            return true;
+        });
+    }
+
+    pub fn abandonment_defect(self) -> Option[i32] {
+        return self.pending.with::[Option[i32]](|inout state| match state.cleanup {
+            Cleanup.Failure(code) => Some(code), _ => None,
+        });
+    }
+
+    fn take_pending(self) -> Option[Arc[V]] {
+        return self.pending.with::[Option[Arc[V]]](|inout state| {
+            state.removed = true;
+            return replace(inout state.owner,None);
+        });
+    }
+
+    fn registrations(self) -> usize {
+        comptime if is_instance_of::[V,Generation]() {
+            return self.pending.with::[usize](|inout state| {
+                if let Some(owner) = state.owner {
+                    return Flight::[V,E].visit::[usize](owner,|entry| entry.resources.registrations());
+                }
+                return 0usize;
+            });
+        } else { return 0usize; }
+    }
+
+    pub fn cancel(flight: Arc[Flight[V,E]],interrupt: bool) can(Ffi) {
+        flight.with::[()](|f| {
+            if interrupt { f.interrupted.store(true,Ordering.Release); }
+            let _ = f.stop.cancel();
+        });
+    }
+
+    pub fn queued(flight: Arc[Flight[V,E]]) -> bool {
+        return flight.with::[bool](|f| f.pinned.load(Ordering.Acquire) ||
+            (!f.done.is_done() && f.waiters.load(Ordering.Acquire) != 0));
+    }
+
+    pub fn register(flight: Arc[Flight[V,E]], worker: usize, dispatched_request: bool) -> bool {
+        if !Flight::[V,E].queued(flight) { return false; }
+        return flight.with::[bool](|f| {
+            // After runAll starts the request has left the pending batch.
+            // Keep its result even when the sole caller stops waiting.
+            // This is independent of protection acquired by a duplicate.
+            if dispatched_request { let _ = f.waiters.fetch_add(1usize,Ordering.AcqRel); }
+            f.dispatched.store(worker+1usize,Ordering.Release);
+            return true;
+        });
+    }
+
+    pub fn evicting(f: Arc[Flight[V,E]]) -> bool {
+        return f.with::[bool](|state| state.evicting.load(Ordering.Acquire));
+    }
+
+    pub fn completed(f: Arc[Flight[V,E]]) -> bool {
+        return f.with::[bool](|state| state.done.is_done());
+    }
+
+    pub fn with_interest[linear B,cap C](flight: Arc[Flight[V,E]],
+        call: inout scoped fn(Option[Interest]) -> B can(C)) -> B can(C) {
+        return flight.with::[B](|f| f.done.with_interest::[B](call));
+    }
+
+    pub fn wait_shared(flight: Arc[Flight[V,E]], deadline: Option[Instant], stop: Cancellation)
+        -> Result[Arc[V],CacheError[E]] can(Alloc,Block,Ffi,V.dispose) {
+        return flight.with::[Result[Arc[V],CacheError[E]]](|f| f.wait(deadline,stop));
+    }
+
+    pub fn on_flight[linear B,cap C](held: Arc[Flight[V,E]],call: inout scoped fn(Flight[V,E]) -> B can(C)) -> B can(C) {
+        return held.with::[B](call);
+    }
+
+    pub fn visit[linear B,cap C](owner: Arc[V], visit: inout scoped fn(V) -> B can(C)) -> B can(C) {
+        return owner.with::[B](visit);
+    }
+
+    pub fn pinned(flight: Arc[Flight[V,E]]) -> bool {
+        return flight.with::[bool](|f| f.pinned.load(Ordering.Acquire));
+    }
+
+    pub fn dispatched(f: Arc[Flight[V,E]]) -> bool {
+        return f.with::[bool](|v| v.dispatched.load(Ordering.Acquire) != 0);
+    }
+
+    pub fn watchers(f: Arc[Flight[V, E]], join: bool) -> usize {
+        return f.with::[usize](|v| {
+            if join { return v.waiters.fetch_add(1usize, Ordering.AcqRel); }
+            return v.waiters.load(Ordering.Acquire);
+        });
+    }
+
+    /// Abandonment and interruption cannot be undone by restoring an
+    /// earlier open table. Both this check and installation hold its gate.
+    pub fn placement(flight: Arc[Flight[V,E]],time: u64) -> Option[Option[u64]] {
+        return flight.with::[Option[Option[u64]]](|f| {
+            let count = f.waiters.load(Ordering.Acquire);
+            if f.interrupted.load(Ordering.Acquire) { return None; }
+            let valid = f.done.poll::[bool](|answer| match answer { Err(e) => !e.bypasses_cache(), _ => true });
+            if !(valid ?? (count > 0usize)) { return None; }
+            return f.idle.placement(count,time);
+        });
+    }
+
+    /// A published Acquired already owns its scope. Plain values and
+    /// failed deferreds use the generation itself as the owner.
+    pub fn scope(self,map: OwnerKey) -> Option[MapScope] can(Alloc,Block,Ffi) {
+        if !self.idle.belongs(map) { return None; }
+        comptime if is_instance_of::[V,Acquired]() {
+            return try self.done.poll::[Option[MapScope]](|answer| match answer {
+                Ok(owner) => owner.with::[Option[MapScope]](|item| item.scope()),
+                Err(_) => self.lifetime.scope(),
+            });
+        }
+        return self.lifetime.scope();
+    }
+
+    // Only interrupt while the table is locked. The caller pins the flight
+    // through finish_scope so callbacks can safely reenter the map.
+    pub fn close_scope(flight: Arc[Flight[V,E]]) can(Ffi) {
+        Flight::[V,E].cancel(flight,true);
+    }
+
+    pub fn finish_scope(self,change: EntryUpdate) can(Alloc,Block,Ffi) {
+        let status = change.closing() ?? return;
+        self.lifetime.close(status);
+        comptime if is_instance_of::[V,Acquired]() {
+            let _ = self.done.poll::[()](|answer| {
+                if let Ok(owner) = answer { owner.with::[()](|item| item.request_close(status)); }
+            });
+            let _ = self.acquired.with_ref(|owner| owner.with::[()](|item| item.request_close(status)));
+        }
+    }
+
+    // A settled lease can retire synchronously once the publishing worker
+    // drops its references. Never join an abandoned or manually completed
+    // acquisition here. Its loader may depend on the caller returning.
+    pub fn joins_worker(flight: Arc[Flight[V,E]],mode: LoaderMode) -> bool {
+        return flight.with::[bool](|f| {
+            if mode.retained() { return f.done.is_done() && !f.awaiting_worker.load(Ordering.Acquire); }
+            return (mode == LoaderMode.Scoped && f.done.is_done()) || f.waiters.load(Ordering.Acquire) == 0usize;
+        });
+    }
+
+    pub fn transferable(self) -> bool {
+        return self.done.is_done() && self.waiters.load(Ordering.Acquire) == 0usize &&
+            !self.awaiting_worker.load(Ordering.Acquire);
+    }
+
+    pub fn snapshot(f: Arc[Flight[V,E]]) -> EntryState {
+        return f.with::[EntryState](|v| v.idle.snapshot(v.waiters.load(Ordering.Acquire),v.done.is_done()));
+    }
+
+    /// The caller reserves one outstanding job under its admission gate.
+    /// A losing payload must be disposed after unlocking.
+    pub fn answer(flight: Arc[Flight[V,E]],own value: Result[V,E],gate: RawMutex,reserve: scoped fn() -> bool)
+        -> Result[bool,WaitError] can(Alloc,Block,Ffi,V.dispose) {
+        var input: Option[Result[Arc[V],CacheError[E]]] = Some(match move value {
+            Ok(v) => Ok(try allocated::[V](move v)), Err(e) => Err(CacheError::[E].Failed(e)),
+        });
+        let accepted = flight.with::[bool](|f| {
+            gate.lock();
+            defer gate.unlock();
+            if f.done.is_done() || f.waiters.load(Ordering.Acquire) == 0usize ||
+                f.interrupted.load(Ordering.Acquire) || !reserve() { return false; }
+            let answer = replace(inout input,None) ?? return false;
+            f.awaiting_worker.store(true,Ordering.Release);
+            f.publish(move answer);
+            return true;
+        });
+        if let Some(Ok(owner)) = move input { (move owner).dispose(); }
+        return Ok(accepted);
+    }
+
+    /// Completing an entry's deferred does not close its acquisition
+    /// scope. Keep the worker's own resource until the same last release.
+    pub fn retire_delivery(flight: Arc[Flight[V,E]],own result: Result[Arc[V],CacheError[E]],
+        late: bool,abandoned: bool) can(Alloc,Block,Ffi,V.dispose) {
+        defer { if late { flight.with::[()](|f| f.awaiting_worker.store(false,Ordering.Release)); } }
+        if let Ok(value) = move result {
+            if late {
+                flight.apply::[Arc[V],()](move value,|f,own owner| {
+                    if let Err(extra) = f.acquired.set(move owner) { (move extra).dispose(); }
+                    comptime if is_instance_of::[V,Acquired]() {
+                        if let Some(status) = f.lifetime.status() {
+                            let _ = f.acquired.with_ref(|held| held.with::[()](|item| item.request_close(status)));
+                        }
+                    }
+                });
+                return;
+            }
+            comptime if is_instance_of::[V,Generation]() {
+                // Cancellation can arrive after acquisition checked its token
+                // but before publication acquired the gate.
+                if abandoned {
+                    flight.with::[()](|f| interrupt_scope::[V](value,|code| f.collect_abandoned(code)));
+                    (move value).dispose();
+                    return;
+                }
+                // Failed replacement cleanup can publish an error while the
+                // new value remains resident. No reader inherits delivery.
+                let delivered = flight.with::[bool](|f| f.done.poll::[bool](|out|
+                    match out { Ok(_) => true, Err(_) => false }) ?? false);
+                if !delivered { unpin_scope::[V](value,|code| false); }
+            }
+            (move value).dispose();
+        }
+    }
+
+    // The deferred itself can outlive every subscriber through with_entry.
+    // The last get waiter releases delivery after transferring its own pin.
+    pub fn release_delivery(flight: Arc[Flight[V,E]]) can(Alloc,Block,Ffi) {
+        comptime if is_instance_of::[V,Generation]() {
+            flight.with::[()](|f| {
+                let _ = f.done.poll::[()](|result| {
+                    if let Ok(owner) = result { unpin_scope::[V](owner,|code| false); }
+                });
+            });
+        }
+    }
+
+    pub fn depart(flight: Arc[Flight[V,E]],retire: scoped fn(usize)) -> bool {
+        return flight.with::[bool](|f| {
+            let live = f.waiters.load(Ordering.Acquire) != 0usize;
+            if live { retire(f.dispatched.load(Ordering.Acquire)); }
+            f.dispatched.store(0usize,Ordering.Release);
+            return live;
+        });
+    }
+
+    pub fn deliver(flight: Arc[Flight[V,E]],result: Result[Arc[V],CacheError[E]]) can(Alloc,Block,Ffi,V.dispose) {
+        flight.with::[()](|f| {
+            let out: Result[Arc[V], CacheError[E]] = match result {
+                Ok(a) => match a.clone() {
+                    Some(owner) => Ok(move owner), None => Err(CacheError::[E].Wait(WaitError.System(EOVERFLOW)))
+                },
+                Err(e) => Err(e)
+            };
+            f.publish(move out);
+        });
+    }
+
+    pub fn new(direct: bool,idle: Option[u64]) -> Result[Arc[Flight[V, E]], WaitError] can(Alloc, Ffi, Block, V.dispose) {
+        let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+        let done = try Deferred::[Result[Arc[V], CacheError[E]]].new() else |e| {
+            let _ = (move stop).close();
+            return Err(WaitError.System(e));
+        };
+        return allocated::[Flight[V, E]](Flight::[V, E] {
+            pending: LinearSpinMutex::[PendingScope[V]].new(PendingScope::[V] { removed: false,owner: None,cleanup: Cleanup.Report }),
+            lifetime: EntryLifetime.new(),acquired: OnceLock::[Arc[V]].new(),awaiting_worker: AtomicBool.new(false),idle: Idle.new(idle),direct,interrupted: AtomicBool.new(false),
+            done: move done,stop: move stop,waiters: AtomicUsize.new(1usize),dispatched: AtomicUsize.new(0usize),
+            pinned: AtomicBool.new(false),evicting: AtomicBool.new(false),
+        });
+    }
+
+    pub fn wait(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Arc[V], CacheError[E]] can(Alloc, Ffi, Block, V.dispose) {
+        return try self.done.wait::[Result[Arc[V],CacheError[E]]](deadline,stop,|outcome| {
+            match outcome {
+                Err(e) => return Err(e),
+                Ok(value) => {
+                    let owner = value.clone() ?? return Err(CacheError::[E].Wait(WaitError.System(EOVERFLOW)));
+                    return Ok(move owner);
+                }
+            }
+        }) else |e| return Err(CacheError::[E].Wait(e));
+    }
+
+    pub fn publish(self, own result: Result[Arc[V], CacheError[E]]) can(Ffi, Block, Alloc, V.dispose) {
+        if let Err(CompletionError.AlreadyCompleted(rejected)) = self.done.complete(move result) {
+            if let Ok(value) = move rejected { (move value).dispose(); }
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc, Ffi, Block, V.dispose) {
+        let Flight { pending,lifetime,acquired,awaiting_worker: _,idle,direct: _, interrupted: _, done, stop, waiters: _, dispatched: _, pinned: _, evicting: _ } = move self;
+        let _ = (move stop).close();
+        (move idle).dispose();
+        (move lifetime).dispose();
+        let PendingScope { removed: _,owner,cleanup: _ } = (move pending).into_inner();
+        if let Some(held) = move owner { (move held).dispose(); }
+        let (value, _) = (move done).finish();
+        if let Some(resource) = (move acquired).into_inner() { (move resource).dispose(); }
+        if let Some(Ok(owner)) = move value { (move owner).dispose(); }
+    }
+}
+
+pub linear struct Job[linear K, linear V: Send + Sync, E: Send + Sync] {
+    pub key: K, pub flight: Arc[Flight[V, E]], pub refreshing: bool, pub generation: u64,
+}
+impl[linear K, linear V: Send + Sync, E: Send + Sync] Job[K, V, E] {
+    pub fn new(key: K,flight: Arc[Flight[V,E]],refreshing: bool,generation: u64) -> Result[Job[K,V,E],WaitError]
+        can(K.dispose) {
+        let held = try retain_key::[K](key,false);
+        errdefer (move held).dispose();
+        let worker = flight.clone() ?? return Err(WaitError.System(EOVERFLOW));
+        return Ok(Job::[K,V,E] { key: move held,refreshing,generation,flight: move worker });
+    }
+
+    pub fn dispose(own self) can(Alloc, Ffi, Block, K.dispose,V.dispose) {
+        let Job { key, flight, refreshing: _,generation: _ } = move self;
+        (move key).dispose();
+        (move flight).dispose();
+    }
+}
+
+// A marker in the same FIFO as the requests closes exactly the windows
+// that preceded it. Later arrivals cannot join the flushed batch.
+pub enum Admission[linear K,linear V: Send + Sync,E: Send + Sync] { Submit(Job[K,V,E],Option[K]), Flush }
+impl[linear K,linear V: Send + Sync,E: Send + Sync] Admission[K,V,E] {
+    pub fn dispose(own self) can(Alloc,Ffi,Block,K.dispose,V.dispose) {
+        if let Admission.Submit(job,input) = move self {
+            if let Some(key) = move input { (move key).dispose(); }
+            (move job).dispose();
+        }
+    }
+}
+
+pub enum Slot[linear V: Send + Sync, E: Send + Sync] {
+    Pending(Arc[Flight[V, E]]), Ready(Arc[V], Option[u64]), Failed(E, Option[u64]),
+}
+impl[linear V: Send + Sync, E: Send + Sync] Slot[V, E] {
+    pub fn dispose(own self) can(Alloc, Ffi, Block, V.dispose) {
+        (move self).finish(|code| false);
+    }
+
+    // Publication or abandonment consumes the table's pending owner.
+    // The worker still owns the generation and selects its exit.
+    pub fn transfer(own self) can(Alloc,Block,Ffi,V.dispose) {
+        comptime if is_instance_of::[V,Generation]() {
+            if let Slot.Pending(f) = self {
+                if let Some(held) = Flight::[V,E].on_flight::[Option[Arc[V]]](f,|flight| flight.take_pending()) {
+                    (move held).dispose();
+                }
+            }
+        }
+        (move self).drop_view();
+    }
+
+    pub fn drop_view(own self) can(Alloc,Block,Ffi,V.dispose) {
+        match move self {
+            Slot.Pending(f) => (move f).dispose(),
+            Slot.Ready(owner, _) => (move owner).dispose(),
+            Slot.Failed(_, _) => {}
+        }
+    }
+
+    pub fn finish(own self,collect: inout scoped fn(i32) -> bool) can(Alloc,Block,Ffi,V.dispose) {
+        match move self {
+            Slot.Ready(owner,_) => drop_scope_owner::[V](move owner,collect),
+            Slot.Pending(f) => {
+                comptime if is_instance_of::[V,Generation]() {
+                    if let Some(owner) = Flight::[V,E].on_flight::[Option[Arc[V]]](f,|flight| flight.take_pending()) {
+                        close_detached::[V](owner,collect);
+                        (move owner).dispose();
+                    }
+                }
+                (move f).dispose();
+            }
+            Slot.Failed(_,_) => {}
+        }
+    }
+
+    pub fn replacement(own self) -> Result[(),WaitError] can(Alloc,Block,Ffi,V.dispose) {
+        var failure: Option[i32] = None;
+        (move self).finish(|code| {
+            if failure != None { return false; }
+            failure = Some(code);
+            return true;
+        });
+        if let Some(code) = failure { return Err(WaitError.System(code)); }
+        return Ok(());
+    }
+
+    pub fn same(self, flight: Arc[Flight[V, E]]) -> bool {
+        return match self { Slot.Pending(f) => f.ptr_eq(flight), _ => false };
+    }
+
+    // Called under the dispatch gate before admission or when a second
+    // observer joins a cached request. The job owns one synthetic observer
+    // until publication, even if every real caller leaves in the meantime.
+    pub fn pin(flight: Arc[Flight[V,E]], count_observer: bool) {
+        flight.with::[()](|f| {
+            if !f.pinned.load(Ordering.Acquire) {
+                f.pinned.store(true,Ordering.Release);
+                if count_observer { let _ = f.waiters.fetch_add(1usize, Ordering.AcqRel); }
+            }
+        });
+    }
+
+    // A pending worker may still register resources during detachment.
+    pub fn needs_release(self) -> bool {
+        comptime if is_instance_of::[V,Generation]() {
+            if let Slot.Ready(owner,_) = self {
+                return Flight::[V,E].visit::[bool](owner,|entry| entry.resources.registrations() != 0);
+            }
+        }
+        return true;
+    }
+
+    pub fn describe(self) -> EntryInfo {
+        return match self {
+            Slot.Pending(f) => EntryInfo { ready: false, failed: false, expires_ns: None,
+                waiting: Flight::[V, E].watchers(f, false),
+                registrations: Flight::[V,E].on_flight::[usize](f,|flight| flight.registrations()), ..default },
+            Slot.Ready(owner, until) => {
+                var info = EntryInfo { ready: true, failed: false, expires_ns: until, waiting: 0usize, ..default };
+                comptime if is_instance_of::[V,Generation]() {
+                    Flight::[V,E].visit::[()](owner,|entry| {
+                        info.failed = match entry.result_error() { Some(e) => true, None => false };
+                        info.registrations = entry.resources.registrations();
+                        info.ttl_defect = entry.ttl_defect();
+                    });
+                }
+                info
+            },
+            Slot.Failed(_, until) => EntryInfo { ready: true, failed: true, expires_ns: until, waiting: 0usize, ..default }
+        };
+    }
+
+    pub fn copy_slot(self,join: bool) -> Result[Slot[V, E], WaitError] {
+        return match self {
+            Slot.Ready(a, until) => {
+                let held = a.clone() ?? return Err(WaitError.System(EOVERFLOW));
+                if join { pin_scope::[V](held); }
+                Ok(Slot::[V,E].Ready(move held,until))
+            },
+            Slot.Failed(e, until) => Ok(Slot::[V, E].Failed(e, until)),
+            Slot.Pending(f) => {
+                let held = f.clone() ?? return Err(WaitError.System(EOVERFLOW));
+                if join { let _ = Flight::[V,E].watchers(f,true); }
+                Ok(Slot::[V, E].Pending(move held))
+            }
+        };
+    }
+}
+
+pub linear struct Row[linear K, linear V: Send + Sync] { pub key: K, pub value: Arc[V] }
+impl[linear K, linear V: Send + Sync] Row[K, V] {
+    pub fn dispose(own self) can(Alloc,Block,Ffi,K.dispose,V.dispose) {
+        let Row { key, value } = move self;
+        (move key).dispose();
+        drop_scope_owner::[V](move value,|code| false);
+    }
+}
+
+pub fn snapshot_row[linear K,linear V: Send + Sync,E: Send + Sync](key: K,slot: Slot[V,E])
+    -> Result[Option[Row[K,V]],WaitError] can(Alloc,K.dispose) {
+    if let Slot.Ready(owner,_) = slot {
+        let stored = try retain_key::[K](key,true);
+        let held = owner.clone() ?? { (move stored).dispose(); return Err(WaitError.System(EOVERFLOW)); };
+        pin_scope::[V](held);
+        return Ok(Some(Row::[K,V] { key: move stored,value: move held }));
+    }
+    return Ok(None);
+}
+
+pub fn retire_slot[S: Send + Sync,linear V: Send + Sync,E: Send + Sync,linear R: Send,const M: usize](
+    own slot: Slot[Generation[S,V,E,R,M],E]) -> Option[(S,FixedVec[i32,M])]
+    can(Alloc,Block,Ffi,V.dispose) {
+    let services = match slot {
+        Slot.Ready(owner,_) => Flight::[Generation[S,V,E,R,M],E].visit::[S](owner,|entry| entry.resources.services),
+        Slot.Pending(f) => {
+            var codes = FixedVec::[i32,M].new(0);
+            let pending = Flight::[Generation[S,V,E,R,M],E].on_flight::[Option[Arc[Generation[S,V,E,R,M]]]](f,
+                |flight| flight.take_pending());
+            (move slot).drop_view();
+            let held = (move pending) ?? return None;
+            let services = held.with::[S](|entry| entry.resources.services);
+            close_detached::[Generation[S,V,E,R,M]](held,|code| codes.push(code) == Ok(()));
+            (move held).dispose();
+            return Some((services,codes));
+        }
+        _ => { (move slot).dispose(); return None; }
+    };
+    var codes = FixedVec::[i32,M].new(0);
+    (move slot).finish(|code| codes.push(code) == Ok(()));
+    return Some((services,codes));
+}
+
+// Expiry can close several independent scopes. Detach the entire
+// snapshot before starting cleanup, then join before visiting rows.
+pub fn retire_expired[linear V: Send + Sync,E: Send + Sync](own expired: LinearVec[Slot[V,E]]) can(Alloc,Block,Ffi,V.dispose) {
+    comptime if is_instance_of::[V,Generation]() {
+        let count = expired.len();
+        var workers = 0usize;
+        for i in 0usize..count { if expired.at[i].needs_release() { workers += 1; } }
+        let retired = LinearSpinMutex::[LinearVec[Slot[V,E]]].new(move expired);
+        if workers > 1 {
+            let _ = dispatch_parallel(workers,|i| {
+                while let Some(slot) = retired.with::[Option[Slot[V,E]]](|inout items| items.pop()) {
+                    (move slot).dispose();
+                }
+            },|| {});
+        }
+        // A failed launch leaves every owner for local disposal.
+        (move retired).into_inner().dispose();
+    } else { (move expired).dispose(); }
+}

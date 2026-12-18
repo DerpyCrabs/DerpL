@@ -1,28 +1,54 @@
-// Hosted coordination. No task body or result visitor runs under a monitor.
+// Hosted coordination. Task bodies run outside monitors. Locked strategy
+// hooks and read projections are synchronous and cannot block.
 import std.core.io.{IoError};
+import std.core.sync.{SpinMutex};
+import std.core.identity.{OwnerKey};
+import std.linux.effect_runtime.{Runtime};
+import std.linux.supervisor_hooks.{Blocked};
 import std.core.time.{Instant};
 import std.linux.fd.{Event, BorrowedFd};
-import std.linux.reactor.{Cancellation, Interest, WaitError, wait_for};
+import std.linux.reactor.{Cancellation, OwnedCancellation, Interest, WaitError, wait_for};
 import std.linux.mutex.{RawMutex, Condvar, OnceLock};
 import std.linux.time.{monotonic};
 import std.linux.posix.{EINVAL, EOVERFLOW};
 
 pub enum CompletionError[linear T] { AlreadyCompleted(T), Notify(i32) }
 
+// Both pointers borrow the registering frame. It either unlinks the
+// node itself or waits for the publisher's final store before returning.
+@trusted_send
+struct Resume[linear T] { callback: *sync scoped fn(T), returned: *AtomicBool }
+
 /// A single immutable result shared by any number of waiters. Use
 /// Deferred[Result[A,E]] to publish a typed failure as an ordinary outcome.
-pub linear struct Deferred[linear T: Send + Sync] { value: OnceLock[T], done: Event, observers: AtomicUsize }
+pub linear struct Deferred[linear T: Send + Sync] {
+    owner: OwnerKey, value: OnceLock[T], done: Event, observers: AtomicUsize, resumes: SpinMutex[Waiters[Resume[T]]],
+}
 
 impl[linear T: Send + Sync] Deferred[T] {
     pub fn new() -> Result[Deferred[T], i32] can(Ffi) {
+        let owner = OwnerKey.fresh() ?? return Err(EOVERFLOW);
         let signal = try Event.new();
-        return Ok(Deferred { value: OnceLock::[T].new(), done: move signal, observers: AtomicUsize.new(0usize) });
+        return Ok(Deferred { owner, value: OnceLock::[T].new(), done: move signal, observers: AtomicUsize.new(0usize),
+            resumes: SpinMutex::[Waiters[Resume[T]]].new(Waiters::[Resume[T]].new()) });
     }
 
     /// The first producer publishes before waking readers. A failed
     /// notification leaves that value installed. A losing writer keeps T.
     pub fn complete(self, own item: T) -> Result[(), CompletionError[T]] can(Ffi, Block) {
         try self.value.set(move item) else |left| return Err(CompletionError::[T].AlreadyCompleted(move left));
+        // Detach the entire batch before invoking any callback. Callbacks
+        // may inspect the value or register another observer reentrantly.
+        var pending = self.resumes.with::[Waiters[Resume[T]]](|inout list| {
+            return replace(inout list, Waiters::[Resume[T]].new());
+        });
+        while pending.count != 0usize {
+            let node = pending.head;
+            pending.unlink(node);
+            let observer = trust(RawPtr) { (*node).value };
+            let _ = self.value.with_ref(|value| { trust(RawPtr) { (*observer.callback)(value); } });
+            trust(RawPtr) { (*observer.returned).store(true, Ordering.Release); }
+        }
         try self.done.signal() else |e| return Err(CompletionError::[T].Notify(e));
         return Ok(());
     }
@@ -54,6 +80,42 @@ impl[linear T: Send + Sync] Deferred[T] {
         return if self.is_done() { 0usize } else { count };
     }
 
+    /// Register a short synchronous callback for the duration of body.
+    /// Returning early withdraws just this observer. Publication invokes
+    /// active callbacks in registration order outside the registry lock.
+    /// Late registrations run inline before body and receive no interest.
+    pub fn with_resume[linear R, cap C](self, resume: sync scoped fn(T),
+        body: inout scoped fn(Option[Interest]) -> R can(C)) -> R can(C) {
+        let returned = AtomicBool.new(false);
+        var entry = Waiter::[Resume[T]] {
+            prev: null_mut::[Waiter[Resume[T]]](), next: null_mut::[Waiter[Resume[T]]](),
+            value: Resume::[T] { callback: trust(RawPtr) { raw_ptr(resume) }, returned: trust(RawPtr) { raw_ptr(returned) } },
+        };
+        let node = trust(RawPtr) { raw_mut(inout entry) };
+        let registered = self.resumes.with::[bool](|inout list| {
+            if self.is_done() { return false; }
+            list.push(node);
+            let _ = self.observers.fetch_add(1usize, Ordering.AcqRel);
+            return true;
+        });
+        if !registered {
+            let _ = self.value.with_ref(|value| resume(value));
+            return body(None);
+        }
+        defer {
+            let committed = self.resumes.with::[bool](|inout list| {
+                if self.is_done() { return true; }
+                list.unlink(node);
+                return false;
+            });
+            if committed {
+                while !returned.load(Ordering.Acquire) { spin_loop_hint(); }
+            }
+            let _ = self.observers.fetch_sub(1usize, Ordering.AcqRel);
+        }
+        return body(Some(Interest.read(self.readable())));
+    }
+
     /// Registration borrows the descriptor. A completed value skips the
     /// reactor and passes None. On early return only this observer leaves.
     pub fn with_interest[linear R, cap C](self,
@@ -78,9 +140,23 @@ impl[linear T: Send + Sync] Deferred[T] {
         return Ok(move value);
     }
 
+    pub fn owner(self) -> OwnerKey { return self.owner; }
+
+    /// Keep a ready read inline. Only the suspended generation reports a resource.
+    pub fn wait_in[linear R,cap C](self,rt: Runtime,deadline: Option[Instant],read: inout scoped fn(T) -> R can(C))
+        -> Result[R,WaitError] can(Ffi,Block,C) {
+        try check(deadline,rt.token());
+        try self.with_interest::[Result[(),WaitError]](|source| {
+            if let Some(fd) = source { return rt.wait(Some(fd),deadline,Blocked.Resource(self.owner.serial())); }
+            return Ok(());
+        });
+        let value = self.poll::[R](read) ?? return Err(WaitError.System(EINVAL));
+        return Ok(move value);
+    }
+
     /// Recover the original owner even when close fails.
     pub fn finish(own self) -> (Option[T], Result[(), IoError]) can(Ffi, Block) {
-        let Deferred { value, done, observers: _ } = move self;
+        let Deferred { owner: _, value, done, observers: _, resumes: _ } = move self;
         return ((move value).into_inner(), (move done).close());
     }
 }
@@ -109,8 +185,9 @@ impl Monitor {
     }
 }
 
-import std.core.effect.{Clock};
-import std.core.telemetry.{Tracer, ActiveSpan, with_span};
+import std.core.effect.{Clock, Union, channel_fits};
+import std.core.telemetry.{Tracer, ActiveSpan, SpanOptions};
+import std.core.cause.{Exit, Reason};
 
 /// FirstFit admits the oldest request that fits and ignores the key.
 /// Partitioned rotates in order of active partition creation, FIFO per key.
@@ -119,55 +196,102 @@ pub enum Admission { FirstFit, Partitioned }
 /// After a shrink, outstanding permits may exceed capacity. Available
 /// stays at zero until that debt is paid by releases or a larger capacity.
 pub struct PermitStats {
-    pub capacity: usize, pub available: usize, pub debt: usize, pub manual: usize,
-    pub scoped: usize, pub reserved: usize, pub waiting: usize,
+    pub unbounded: bool, pub capacity: usize, pub available: usize, pub debt: usize, pub manual: usize,
+    pub scoped: usize, pub reserved: usize, pub waiting: usize, pub credit: usize,
 }
 
 enum Acquisition { Manual, Scoped, TryManual, TryScoped, TraceProbe }
 
-struct Ticket { key: u64, group: u64, seq: u64, requested: usize, granted: usize }
+struct Ticket {
+    key: u64, group: u64, requested: usize, granted: usize,
+    pending: Option[PendingWait], failure: Option[WaitError],
+}
 
 struct Permits[const N: usize] {
-    policy: Admission, capacity: usize, manual: usize, scoped: usize, reserved: usize,
-    last: u64, seq: u64, count: usize, line: [Option[Ticket]; N],
+    policy: Admission, capacity: usize, manual: usize, scoped: usize, reserved: usize, credit: usize,
+    last: u64, seq: u64, count: usize, watched: usize, line: [Waiters[Ticket]; N],
 }
 
 impl[const N: usize] Permits[N] {
+    // Credit changes admission, never the number owed by a live guard.
+    fn limit(self) -> usize { return saturating_add(self.capacity, self.credit); }
+
+    // Cancel common terms before adding. A reset during a large scope
+    // can make capacity + credit overflow even with a small net balance.
+    fn availability(self, used: usize, credit: usize) -> usize {
+        if used > credit {
+            let taken = used - credit;
+            return self.capacity - min(self.capacity, taken);
+        }
+        return saturating_add(self.capacity, credit - used);
+    }
+
     fn free(self) -> usize {
         let used = self.manual + self.scoped + self.reserved;
-        return if self.capacity > used { self.capacity - used } else { 0usize };
+        if self.policy == Admission.FirstFit { return self.availability(used, self.credit); }
+        let limit = self.limit();
+        return if limit > used { limit - used } else { 0usize };
     }
 
-    fn account(inout self, n: usize, scoped_take: bool) {
+    fn account(inout self, n: usize, scoped_take: bool) -> Result[(),WaitError] {
+        ensure(n <= usize.MAX - (self.manual + self.scoped), WaitError.System(EOVERFLOW));
         if scoped_take { self.scoped += n; } else { self.manual += n; }
+        return Ok(());
     }
 
-    fn fitting(self) -> Option[usize] {
+    // FirstFit compares against signed availability. A zero request
+    // fits exactly at capacity, but cannot bypass debt after a shrink.
+    fn in_debt(self) -> bool { return self.manual + self.scoped > self.limit(); }
+
+    fn admits(self, n: usize) -> bool {
+        if self.policy == Admission.Partitioned && n == 0usize { return true; }
+        return !self.in_debt() && self.free() >= n;
+    }
+
+    fn fitting(self) -> Option[*mut Waiter[Ticket]] {
+        if self.in_debt() { return None; }
         let free = self.free();
-        var oldest = u64.MAX;
-        var selected: Option[usize] = None;
-        for i in 0usize..N {
-            if let Some(t) = self.line[i] {
-                if t.requested <= free && t.seq < oldest { selected = Some(i); oldest = t.seq; }
+        var node = self.line[0usize].head;
+        trust(RawPtr) {
+            for i in 0usize..self.line[0usize].count {
+                if (*node).value.requested <= free { return Some(node); }
+                node = (*node).next;
             }
         }
-        return selected;
+        return None;
     }
 
-    fn partition(self) -> Option[usize] {
-        var selected: Option[usize] = None;
-        var distance = 0u64;
-        var seq = 0u64;
-        for i in 0usize..N {
-            if let Some(t) = self.line[i] {
-                if t.requested == t.granted || t.requested > self.capacity { continue; }
-                if t.granted != 0usize { return Some(i); }
-                let d = t.group -% self.last -% 1u64;
-                if selected == None || d < distance || (distance == d && t.seq < seq) {
-                    selected = Some(i);
-                    distance = d;
-                    seq = t.seq;
+    // One key always falls in the same FIFO. Strict comparison leaves
+    // the oldest eligible waiter in front, even with bucket collisions.
+    fn partition(self) -> Option[*mut Waiter[Ticket]] {
+        // A queue of distinct partitions usually has the next turn at
+        // a bucket head. No other key can beat an exact successor unless
+        // a partially funded request already owns the turn.
+        if self.reserved == 0usize {
+            let successor = self.last +% 1u64;
+            for bucket in self.line {
+                if bucket.count == 0usize { continue; }
+                let t = trust(RawPtr) { (*bucket.head).value };
+                if t.group == successor && t.requested > 0usize && t.requested <= self.capacity {
+                    return Some(bucket.head);
                 }
+            }
+        }
+        var selected: Option[*mut Waiter[Ticket]] = None;
+        var distance = 0u64;
+        for bucket in self.line {
+            var node = bucket.head;
+            for i in 0usize..bucket.count {
+                let t = trust(RawPtr) { (*node).value };
+                if t.requested <= self.capacity && t.requested != t.granted {
+                    if t.granted != 0usize { return Some(node); }
+                    let d = t.group -% self.last -% 1u64;
+                    if selected == None || d < distance {
+                        selected = Some(node);
+                        distance = d;
+                    }
+                }
+                node = trust(RawPtr) { (*node).next };
             }
         }
         return selected;
@@ -177,51 +301,104 @@ impl[const N: usize] Permits[N] {
     // partially filled request keeps its turn across successive releases.
     fn distribute(inout self) {
         if self.policy != Admission.Partitioned { return; }
+        // Surplus releases go to queued requests before the unused
+        // balance is capped. Cancellation can return such a grant too.
+        defer { self.credit = min(self.credit, self.manual + self.scoped + self.reserved); }
         while self.count > 0usize && self.free() > 0usize {
-            let slot = self.partition() ?? return;
-            var t = self.line[slot] ?? return;
-            let n = min(t.requested - t.granted, self.free());
-            t.granted += n;
-            self.reserved += n;
-            self.last = t.group;
-            self.line[slot] = Some(t);
+            let node = self.partition() ?? return;
+            trust(RawPtr) {
+                let t = (*node).value;
+                let n = min(t.requested - t.granted, self.free());
+                (*node).value.granted += n;
+                self.reserved += n;
+                self.last = t.group;
+            }
         }
     }
 
-    fn enqueue(inout self, key: u64, n: usize) -> Result[usize, WaitError] {
-        if self.count == 0usize { self.seq = 0u64; self.last = u64.MAX; }
-        ensure(self.seq != u64.MAX, WaitError.System(EOVERFLOW));
-        var slot: Option[usize] = None;
-        var group = self.seq;
-        for i in 0usize..N {
-            if let Some(t) = self.line[i] {
-                if t.key == key && t.granted < t.requested { group = t.group; }
-            } else if slot == None { slot = Some(i); }
+    fn enqueue(inout self, node: *mut Waiter[Ticket]) -> Result[usize, WaitError] {
+        let key = trust(RawPtr) { (*node).value.key };
+        let n = trust(RawPtr) { (*node).value.requested };
+        let partitioned = self.policy == Admission.Partitioned;
+        let slot = if partitioned { (key % N as u64) as usize } else { 0usize };
+        var group = 0u64;
+        var prefix = 0usize;
+        if partitioned {
+            if self.count == 0usize { self.seq = 0u64; self.last = u64.MAX; }
+            ensure(self.seq != u64.MAX, WaitError.System(EOVERFLOW));
+            group = self.seq;
+            self.seq += 1u64;
+            // An oversized request waits for resize without creating
+            // an active partition or advancing the rotation.
+            if n <= self.capacity {
+                var cursor = self.line[slot].head;
+                for i in 0usize..self.line[slot].count {
+                    let t = trust(RawPtr) { (*cursor).value };
+                    if t.key == key && t.requested <= self.capacity && t.granted < t.requested {
+                        group = t.group;
+                        break;
+                    }
+                    cursor = trust(RawPtr) { (*cursor).next };
+                }
+                // Reserving an initial prefix does not spend the turn.
+                prefix = min(self.free(), n);
+                self.reserved += prefix;
+            }
         }
-        let index = slot ?? return Err(WaitError.WouldBlock);
-        self.line[index] = Some(Ticket { key: key, group: group, seq: self.seq, requested: n, granted: 0usize });
-        self.seq += 1u64;
+        trust(RawPtr) {
+            (*node).value.group = group;
+            (*node).value.granted = prefix;
+        }
+        if trust(RawPtr) { (*node).value.pending != None } { self.watched += 1usize; }
+        self.line[slot].push(node);
         self.count += 1usize;
-        self.distribute();
-        return Ok(index);
+        return Ok(slot);
     }
 
-    fn remove(inout self, slot: usize) {
-        let t = self.line[slot] ?? return;
-        self.reserved -= t.granted;
-        self.line[slot] = None;
+    // A caller can observe a cancelled take before its thread next runs.
+    // Withdraw the ticket once under the same lock as its grant. Remove
+    // all retired tickets before giving a returned prefix to a successor.
+    fn reclaim(inout self) -> bool {
+        let before = self.count;
+        if self.watched == 0usize { return false; }
+        for slot in 0usize..N {
+            var node = self.line[slot].head;
+            let size = self.line[slot].count;
+            trust(RawPtr) {
+                for i in 0usize..size {
+                    let next = (*node).next;
+                    if let Some(watch) = (*node).value.pending {
+                        if let Some(e) = watch.failure() {
+                            (*node).value.failure = Some(e);
+                            self.remove(slot,node);
+                        }
+                    }
+                    node = next;
+                }
+            }
+        }
+        if before == self.count { return false; }
+        self.distribute();
+        return true;
+    }
+
+    fn remove(inout self, slot: usize, node: *mut Waiter[Ticket]) {
+        if trust(RawPtr) { (*node).value.pending != None } { self.watched -= 1usize; }
+        self.reserved -= trust(RawPtr) { (*node).value.granted };
+        self.line[slot].unlink(node);
         self.count -= 1usize;
     }
 
     fn resize(inout self, capacity: usize) {
         if capacity < self.capacity && self.reserved != 0usize {
             // A shrink can revoke pending grants, never acquired permits.
-            // Recompute from the first still-active group.
-            for i in 0usize..N {
-                let prior = self.line[i];
-                if let Some(t) = prior {
-                    self.line[i] = Some(Ticket { key: t.key, group: t.group, seq: t.seq,
-                        requested: t.requested, granted: 0usize });
+            for bucket in self.line {
+                var node = bucket.head;
+                for i in 0usize..bucket.count {
+                    trust(RawPtr) {
+                        (*node).value.granted = 0usize;
+                        node = (*node).next;
+                    }
                 }
             }
             self.reserved = 0usize;
@@ -232,11 +409,12 @@ impl[const N: usize] Permits[N] {
     }
 }
 
-/// One pool with at most N waiting operations. Capacity may start at zero.
+/// N sizes the partition index. Each waiter supplies its own queue
+/// node, so neither admission policy limits the number of sleepers.
 /// A request above the current capacity can wait for a later resize.
 @trusted_sync
 pub linear struct Semaphore[const N: usize] {
-    gate: Monitor, state: UnsafeCell[Permits[N]],
+    gate: Monitor, state: UnsafeCell[Permits[N]], unbounded: bool,
 }
 
 @scoped_guard
@@ -249,7 +427,7 @@ impl[const N: usize] Permit[N] {
     pub fn take(inout self, key: u64, n: usize, deadline: Option[Instant], stop: Cancellation)
         -> Result[(), WaitError] can(Block, Ffi) {
         try trust(RawPtr) { (*self.owner).acquire(key, n, deadline, stop, Acquisition.Scoped) };
-        self.count += n;
+        if !trust(RawPtr) { (*self.owner).unbounded } { self.count += n; }
         return Ok(());
     }
 
@@ -261,28 +439,52 @@ impl[const N: usize] Permit[N] {
 
 impl[const N: usize] Semaphore[N] {
     pub fn new(capacity: usize, policy: Admission) -> Result[Semaphore[N], i32] can(Alloc) {
+        return Semaphore::[N].create(capacity,policy,false);
+    }
+
+    /// The non-finite partitioned policy has no counter and cannot be resized.
+    pub fn unbounded() -> Result[Semaphore[N], i32] can(Alloc) {
+        return Semaphore::[N].create(usize.MAX,Admission.Partitioned,true);
+    }
+
+    fn create(capacity: usize, policy: Admission, unbounded: bool) -> Result[Semaphore[N], i32] can(Alloc) {
         ensure(N > 0usize, EINVAL);
         let gate = try Monitor.new();
-        let state = Permits::[N] { capacity: capacity, policy: policy, manual: 0usize, scoped: 0usize, reserved: 0usize,
-            last: u64.MAX, seq: 0u64, count: 0usize, line: [None; N] };
-        return Ok(Semaphore { gate: move gate, state: UnsafeCell::[Permits[N]].new(state) });
+        let state = Permits::[N] { capacity: capacity, policy: policy, manual: 0usize, scoped: 0usize, reserved: 0usize, credit: 0usize,
+            last: u64.MAX, seq: 0u64, count: 0usize, watched: 0usize, line: [Waiters::[Ticket].new(); N] };
+        return Ok(Semaphore { unbounded, gate: move gate, state: UnsafeCell::[Permits[N]].new(state) });
+    }
+
+    pub fn admission(self) -> Admission can(Block) {
+        self.gate.mutex.lock();
+        defer self.gate.mutex.unlock();
+        return trust(RawPtr) { (*self.state.get()).policy };
+    }
+
+    // Called with the monitor held. Already unlinked sleepers keep
+    // their stack node and cancellation subscription through wakeup.
+    fn reconcile(self) {
+        if trust(RawPtr) { (*self.state.get()).reclaim() } { self.gate.changed.notify_all(); }
     }
 
     pub fn stats(self) -> PermitStats can(Block) {
         self.gate.mutex.lock();
         defer self.gate.mutex.unlock();
+        self.reconcile();
         let p = self.state.get();
         return trust(RawPtr) {
             let used = (*p).manual + (*p).scoped;
-            PermitStats { capacity: (*p).capacity, available: (*p).free(),
-                debt: if used > (*p).capacity { used - (*p).capacity } else { 0usize },
+            PermitStats { unbounded: self.unbounded, capacity: (*p).capacity, available: (*p).free(),
+                debt: if used > (*p).limit() { used - (*p).limit() } else { 0usize }, credit: (*p).credit,
                 manual: (*p).manual, scoped: (*p).scoped, reserved: (*p).reserved, waiting: (*p).count }
         };
     }
 
     pub fn resize(self, capacity: usize) can(Block) {
+        if self.unbounded { return; }
         self.gate.mutex.lock();
         defer self.gate.mutex.unlock();
+        self.reconcile();
         let p = self.state.get();
         trust(RawPtr) {
             (*p).resize(capacity);
@@ -292,43 +494,51 @@ impl[const N: usize] Semaphore[N] {
 
     fn acquire(self, key: u64, n: usize, deadline: Option[Instant], stop: Cancellation,
         mode: Acquisition) -> Result[(), WaitError] can(Block, Ffi) {
+        if self.unbounded { return check(deadline,stop); }
         let block = mode == Acquisition.Manual || mode == Acquisition.Scoped;
         let fair = block || mode == Acquisition.TraceProbe;
         let scoped_take = mode != Acquisition.Manual && mode != Acquisition.TryManual;
         var guard = try self.gate.mutex.guard() else |e| return Err(WaitError.System(e));
         defer (move guard).unlock();
         try check(deadline, stop);
-        if n == 0usize { return Ok(()); }
+        self.reconcile();
         let p = self.state.get();
         trust(RawPtr) {
-            if (*p).free() >= n && (!fair || (*p).count == 0usize ||
+            if (*p).admits(n) && (!fair || (*p).count == 0usize ||
                 (*p).policy == Admission.Partitioned || (*p).fitting() == None) {
-                (*p).account(n, scoped_take);
-                return Ok(());
+                return (*p).account(n, scoped_take);
             }
         }
         ensure(block, WaitError.WouldBlock);
-        let slot = try trust(RawPtr) { (*p).enqueue(key, n) };
+        let watch = try stop.duplicate() else |e| return Err(WaitError.System(e));
+        defer { let _ = (move watch).close(); }
+        let pending = PendingWait { stop: trust(RawPtr) { raw_ptr(watch) }, deadline };
+        var entry = Waiter::[Ticket] { prev: null_mut::[Waiter[Ticket]](), next: null_mut::[Waiter[Ticket]](),
+            value: Ticket { key, group: 0u64, requested: n, granted: 0usize, pending: Some(pending), failure: None } };
+        let node = trust(RawPtr) { raw_mut(inout entry) };
+        let slot = try trust(RawPtr) { (*p).enqueue(node) };
         defer {
             trust(RawPtr) {
-                // Refund any reserved subset on cancellation. A successful
-                // claimant has already converted its grant into a holding.
-                (*p).remove(slot);
-                (*p).distribute();
-                if (*p).count != 0usize { self.gate.changed.notify_all(); }
+                // Unlink while the stack node is still live. On success
+                // account() has converted the reservation to a holding.
+                if (*node).value.failure == None {
+                    (*p).remove(slot, node);
+                    (*p).distribute();
+                    if (*p).count != 0usize { self.gate.changed.notify_all(); }
+                }
             }
         }
         loop {
             trust(RawPtr) {
-                let t = (*p).line[slot] ?? return Err(WaitError.System(EINVAL));
-                let ready = if (*p).policy == Admission.Partitioned { t.granted == n } else { (*p).fitting() == Some(slot) };
+                let ready = if (*p).policy == Admission.Partitioned { (*node).value.granted == n }
+                    else { (*p).fitting() == Some(node) };
                 if ready {
-                    (*p).remove(slot);
-                    (*p).account(n, scoped_take);
-                    return Ok(());
+                    return (*p).account(n, scoped_take);
                 }
             }
-            try self.gate.changed.wait_until(inout guard, deadline, stop);
+            let waited = self.gate.changed.wait_until(inout guard, deadline, stop);
+            if let Some(e) = trust(RawPtr) { (*node).value.failure } { return Err(e); }
+            try waited;
             try check(deadline, stop);
         }
     }
@@ -344,28 +554,63 @@ impl[const N: usize] Semaphore[N] {
         return self.acquire(0u64, n, None, Cancellation.none(), Acquisition.TryManual);
     }
 
-    /// A manual release cannot steal a live scoped permit or overfill the pool.
-    pub fn release(self, n: usize) -> Result[usize, WaitError] can(Block) {
+    /// FirstFit reports a signed balance, including shrink debt. Excess
+    /// returns credit future acquisitions, even inside a live scope.
+    /// Guard finalizers still return their full count. Partitioned caps
+    /// unused returns only after crediting waiting requests.
+    pub fn release(self, n: usize) -> Result[isize, WaitError] can(Block) {
+        if self.unbounded { return Ok(isize.MAX); }
         self.gate.mutex.lock();
         defer self.gate.mutex.unlock();
+        self.reconcile();
         let p = self.state.get();
         trust(RawPtr) {
-            ensure(n <= (*p).manual, WaitError.System(EINVAL));
-            (*p).manual -= n;
-            return Ok(self.redistribute());
+            let paid = min(n, (*p).manual);
+            let extra = n - paid;
+            let manual = (*p).manual - paid;
+            let used = manual + (*p).scoped;
+            let credit = if (*p).policy == Admission.Partitioned {
+                saturating_add((*p).credit, extra)
+            } else {
+                checked_add((*p).credit, extra) ?? return Err(WaitError.System(EOVERFLOW))
+            };
+            let limit = if (*p).policy == Admission.Partitioned { (*p).capacity }
+                else { saturating_add((*p).capacity, credit) };
+            let debt = if used > limit { used - limit } else { 0usize };
+            let free = if (*p).policy == Admission.FirstFit { (*p).availability(used, credit) }
+                else { min(limit,(*p).availability(used,credit)) };
+            let negative_limit = isize.MAX as usize + 1usize;
+            ensure(debt <= negative_limit && free <= isize.MAX as usize, WaitError.System(EOVERFLOW));
+            (*p).manual = manual;
+            (*p).credit = credit;
+            let available = self.redistribute();
+            if (*p).policy == Admission.FirstFit && debt != 0usize {
+                return Ok(if debt == negative_limit { isize.MIN } else { -(debt as isize) });
+            }
+            return Ok(available as isize);
         }
     }
 
+    /// Reset FirstFit's net taken count. Offset live guards with credit
+    /// so their eventual releases still increase availability once each.
     pub fn release_all(self) -> usize can(Block) {
+        if self.unbounded { return usize.MAX; }
         self.gate.mutex.lock();
         defer self.gate.mutex.unlock();
-        trust(RawPtr) { (*self.state.get()).manual = 0usize; }
+        self.reconcile();
+        trust(RawPtr) {
+            let p = self.state.get();
+            (*p).manual = 0usize;
+            (*p).credit = if (*p).policy == Admission.FirstFit { (*p).scoped } else { 0usize };
+        }
         return self.redistribute();
     }
 
     fn restore(self, n: usize) -> usize can(Block) {
+        if self.unbounded { return usize.MAX; }
         self.gate.mutex.lock();
         defer self.gate.mutex.unlock();
+        self.reconcile();
         trust(RawPtr) { (*self.state.get()).scoped -= n; }
         return self.redistribute();
     }
@@ -374,10 +619,8 @@ impl[const N: usize] Semaphore[N] {
     fn redistribute(self) -> usize {
         let p = self.state.get();
         trust(RawPtr) {
-            if (*p).count != 0usize {
-                (*p).distribute();
-                self.gate.changed.notify_all();
-            }
+            (*p).distribute();
+            if (*p).count != 0usize { self.gate.changed.notify_all(); }
             return (*p).free();
         }
     }
@@ -401,7 +644,19 @@ impl[const N: usize] Semaphore[N] {
         match self.acquire(key, n, deadline, stop, Acquisition.TraceProbe) {
             Ok(_) => {}
             Err(WaitError.WouldBlock) => {
-                try with_span::[(), WaitError](name, |id| self.acquire(key, n, deadline, stop, Acquisition.Scoped));
+                let options = SpanOptions { ..default };
+                let exit = options.trace_exit::[(),WaitError,(),1](name,|id| {
+                    let result = self.acquire(key,n,deadline,stop,Acquisition.Scoped);
+                    if result == Err(WaitError.Cancelled) {
+                        return Exit::[(),WaitError,(),1].from_reason(Err(Reason::[WaitError,()].Interrupt(None)));
+                    }
+                    if let Err(e) = result { return Exit::[(),WaitError,(),1].fail(e); }
+                    return Exit::[(),WaitError,(),1].Success(());
+                });
+                match move exit {
+                    Exit.Success(_) => {}
+                    Exit.Failure(cause) => return Err(cause.find_error() ?? WaitError.Cancelled)
+                }
             }
             Err(e) => return Err(e)
         }
@@ -416,13 +671,150 @@ impl[const N: usize] Semaphore[N] {
         return Ok(body());
     }
 
+    /// Cooperative schedulers can hold pending requests across turns
+    /// without parking a worker. Each slot belongs to one admission.
+    pub fn with_dispatcher[linear R,cap E](self, capacity: usize,
+        body: inout scoped fn(PermitDispatcher[N]) -> R can(E)) -> Result[R,WaitError] can(Alloc,Block,E) {
+        var slots = Vec::[DispatchSlot].new();
+        defer (move slots).dispose();
+        try slots.reserve(capacity) else |e| return Err(WaitError.System(ENOMEM));
+        let empty = DispatchSlot { state: DispatchState.Empty, node: Waiter::[Ticket] { prev: null_mut::[Waiter[Ticket]](),
+            next: null_mut::[Waiter[Ticket]](), value: Ticket { key: 0u64,group: 0u64,requested: 0usize,
+                granted: 0usize,pending: None,failure: None } } };
+        for i in 0usize..capacity {
+            try slots.push(empty) else |e| return Err(WaitError.System(ENOMEM));
+        }
+        let dispatcher = PermitDispatcher::[N] { owner: trust(RawPtr) { raw_ptr(self) },
+            items: slots.as_mut_ptr(),capacity };
+        defer (move dispatcher).close();
+        return Ok(body(dispatcher));
+    }
+
     pub fn dispose(own self) can(Alloc) {
-        let Semaphore { gate, state: _ } = move self;
+        let Semaphore { gate, state: _, unbounded: _ } = move self;
         (move gate).dispose();
     }
 }
 
-import std.core.stream.{Overflow};
+// Registered nodes never move. The dispatcher is borrowed only while
+// its fixed allocation and semaphore are both live. No callbacks run
+// while linked state is being edited under the semaphore monitor.
+enum DispatchState { Empty, Ready, Queued(usize) }
+struct DispatchSlot { state: DispatchState, node: Waiter[Ticket] }
+
+@not_send
+@not_sync
+pub linear struct PermitDispatcher[const N: usize] {
+    owner: *Semaphore[N], items: *mut DispatchSlot, capacity: usize,
+}
+
+impl[const N: usize] PermitDispatcher[N] {
+    /// A slot can be reused after it has run or been cancelled.
+    pub fn submit(self, index: usize, key: u64, n: usize) -> Result[(),WaitError] can(Block) {
+        ensure(index < self.capacity,WaitError.System(EINVAL));
+        trust(RawPtr) {
+            (*self.owner).gate.mutex.lock();
+            defer (*self.owner).gate.mutex.unlock();
+            let item = ptr_add(self.items,index);
+            ensure((*item).state == DispatchState.Empty,WaitError.WouldBlock);
+            (*self.owner).reconcile();
+            let p = (*self.owner).state.get();
+            let node = raw_mut(inout (*item).node);
+            (*node).value.key = key;
+            (*node).value.requested = if (*self.owner).unbounded { 0usize } else { n };
+            (*item).state = DispatchState.Queued(try (*p).enqueue(node));
+        }
+        return Ok(());
+    }
+
+    /// Reserve only when immediately available. No queue position is taken.
+    /// The dispatcher owns the grant across the yield before callback entry.
+    pub fn try_submit(self,index: usize,n: usize) -> Result[(),WaitError] can(Block) {
+        ensure(index < self.capacity,WaitError.System(EINVAL));
+        trust(RawPtr) {
+            (*self.owner).gate.mutex.lock();
+            defer (*self.owner).gate.mutex.unlock();
+            let item = ptr_add(self.items,index);
+            ensure((*item).state == DispatchState.Empty,WaitError.WouldBlock);
+            (*self.owner).reconcile();
+            let p = (*self.owner).state.get();
+            let count = if (*self.owner).unbounded { 0usize } else { n };
+            ensure((*p).admits(count),WaitError.WouldBlock);
+            try (*p).account(count,true);
+            (*item).node.value.requested = count;
+            (*item).state = DispatchState.Ready;
+        }
+        return Ok(());
+    }
+
+    fn finish(self, index: usize, cancel: bool) -> Result[usize,WaitError] can(Block) {
+        ensure(index < self.capacity,WaitError.System(EINVAL));
+        trust(RawPtr) {
+            (*self.owner).gate.mutex.lock();
+            defer (*self.owner).gate.mutex.unlock();
+            let item = ptr_add(self.items,index);
+            (*self.owner).reconcile();
+            let p = (*self.owner).state.get();
+            let node = raw_mut(inout (*item).node);
+            let n = (*node).value.requested;
+            if (*item).state == DispatchState.Ready {
+                (*item).state = DispatchState.Empty;
+                if cancel {
+                    (*p).scoped -= n;
+                    let _ = (*self.owner).redistribute();
+                }
+                return Ok(n);
+            }
+            let slot = match (*item).state {
+                DispatchState.Queued(bucket) => bucket,
+                _ => return Err(WaitError.Closed),
+            };
+            if !cancel {
+                let ready = if (*p).policy == Admission.Partitioned { (*node).value.granted == n }
+                    else { (*p).fitting() == Some(node) };
+                ensure(ready,WaitError.WouldBlock);
+                try (*p).account(n,true);
+            }
+            (*p).remove(slot,node);
+            (*item).state = DispatchState.Empty;
+            let _ = (*self.owner).redistribute();
+            return Ok(n);
+        }
+    }
+
+    pub fn cancel(self, index: usize) -> Result[(),WaitError] can(Block) {
+        let _ = try self.finish(index,true);
+        return Ok(());
+    }
+
+    /// WouldBlock leaves the registration intact. Once accepted, the
+    /// callback owns the turn and cleanup returns the grant on exit.
+    pub fn try_run[linear R,cap E](self,index: usize,body: inout scoped fn() -> R can(E))
+        -> Result[R,WaitError] can(Block,E) {
+        let n = try self.finish(index,false);
+        defer { let _ = trust(RawPtr) { (*self.owner).restore(n) }; }
+        return Ok(body());
+    }
+
+    fn close(own self) can(Block) {
+        let PermitDispatcher { owner,items,capacity } = move self;
+        trust(RawPtr) {
+            (*owner).gate.mutex.lock();
+            defer (*owner).gate.mutex.unlock();
+            let p = (*owner).state.get();
+            for i in 0usize..capacity {
+                let item = ptr_add(items,i);
+                if let DispatchState.Queued(slot) = (*item).state { (*p).remove(slot,raw_mut(inout (*item).node)); }
+                if (*item).state == DispatchState.Ready { (*p).scoped -= (*item).node.value.requested; }
+            }
+            let _ = (*owner).redistribute();
+        }
+    }
+}
+
+import std.core.stream.{Overflow,element_count};
+import std.core.math.{ceil_f64};
+import std.core.float.{is_infinite};
 import std.core.storage.{replace};
 import std.alloc.vec.{Vec};
 import std.linux.posix.{ENOMEM};
@@ -437,20 +829,24 @@ pub struct PubSubStats {
     pub closed: bool, pub shutdown: bool,
 }
 
-// A sleeping reader lends its stack slot to exactly one FIFO. Every
-// link, unlink and delivery occurs under the same topic mutex. The
-// stack remains live until the reader reacquires the lock and detaches.
-struct Poller[T] { prev: *mut Poller[T], next: *mut Poller[T], value: Option[T] }
+/// End is shared by the topic and every subscription, including
+/// detached ones. Shutdown is local to the handle being inspected.
+pub struct PubSubLifecycle[T] { pub ended: Option[T], pub shutdown: bool }
+
+// A sleeping operation lends its stack slot to exactly one FIFO. Every
+// link, unlink and delivery occurs under the same monitor. The
+// stack remains live until the caller reacquires the lock and detaches.
+struct Waiter[T] { prev: *mut Waiter[T], next: *mut Waiter[T], value: T }
 
 @trusted_send
-struct Pollers[T] { head: *mut Poller[T], tail: *mut Poller[T], count: usize }
+struct Waiters[T] { head: *mut Waiter[T], tail: *mut Waiter[T], count: usize }
 
-impl[T] Pollers[T] {
-    fn new() -> Pollers[T] {
-        return Pollers::[T] { head: null_mut::[Poller[T]](), tail: null_mut::[Poller[T]](), count: 0usize };
+impl[T] Waiters[T] {
+    fn new() -> Waiters[T] {
+        return Waiters::[T] { head: null_mut::[Waiter[T]](), tail: null_mut::[Waiter[T]](), count: 0usize };
     }
 
-    fn push(inout self, p: *mut Poller[T]) {
+    fn push(inout self, p: *mut Waiter[T]) {
         trust(RawPtr) {
             (*p).prev = self.tail;
             if self.count == 0usize { self.head = p; }
@@ -460,7 +856,7 @@ impl[T] Pollers[T] {
         self.count += 1usize;
     }
 
-    fn unlink(inout self, p: *mut Poller[T]) {
+    fn unlink(inout self, p: *mut Waiter[T]) {
         trust(RawPtr) {
             if self.head == p { self.head = (*p).next; }
             else { (*(*p).prev).next = (*p).next; }
@@ -471,16 +867,201 @@ impl[T] Pollers[T] {
     }
 }
 
+// A suspended operation owns the subscription until it reclaims the
+// monitor. Only linked nodes may read this pointer. The monitor may be
+// entered by a synchronous strategy or by subscription cleanup.
+@trusted_send
+struct PendingWait { stop: *OwnedCancellation, deadline: Option[Instant] }
+
+impl PendingWait {
+    fn failure(self) -> Option[WaitError] {
+        // Only a zero-time readiness probe and a monotonic clock read.
+        let result = trust(Ffi,RawPtr) { check(self.deadline,(*self.stop).watch()) };
+        if let Err(e) = result { return Some(e); }
+        return None;
+    }
+}
+
+struct Poller[T] { pending: PendingWait, result: Option[Result[T,WaitError]] }
+
+// The source slice stays borrowed by offer until the node is unlinked.
+// A consumer may commit the suffix and its fan-out before the writer runs.
+@trusted_send
+struct Publication[T] {
+    pending: PendingWait,
+    completion: OwnerKey, source: *T, length: usize, done: usize, result: Option[Result[usize, WaitError]],
+}
+
+/// The remaining elements of one suspended batch share a completion.
+/// This identity never refers to the publisher's borrowed stack storage.
+pub struct Publisher[T] { pub value: T, pub completion: OwnerKey, pub last: bool }
+
 // [read, live) is this subscriber's remaining replay snapshot. [live, next)
 // is its live backlog. Only the latter exerts backpressure.
 struct Cursor { read: u64, live: u64, stopped: bool }
-linear struct Broadcast[T, const N: usize, const S: usize] {
-    items: Vec[T], capacity: usize, slots: usize, next: u64, replay: usize, overflow: Overflow,
-    cursors: [Option[Cursor]; S], pollers: [Pollers[T]; S], count: usize, readers: usize, reserved: usize,
-    writers: Vec[u64], serial: u64, closed: bool, shutdown: bool, terminal: Option[T],
+
+/// A custom handler can publish its own replacement values or delegate the
+/// entire suffix to a built-in policy. Errors count only the handled suffix.
+pub enum Surplus { Handled, Delegate(Overflow) }
+
+/// Returning true replaces the standard operation for this notification.
+/// A false result runs it after the handler has inspected or changed the queues.
+pub enum Dispatch { CompleteSubscribers, CompletePollers(usize), EmptySpace }
+
+// All three callbacks are borrowed by PubSub.scoped. The topic cannot
+// escape its body and shuts down before the callbacks leave scope.
+@trusted_send
+struct Strategy { surplus: *u8, dispatch: *u8, shutdown: *u8 }
+
+pub struct AtomicStats { pub size: usize, pub full: bool, pub replay: usize }
+pub struct Backlog { pub live: usize, pub replay: usize }
+
+// A detached window cannot pin the live ring. Its stack registration
+// lasts only through with_replay. Access and slide share the topic lock.
+@trusted_send
+struct RegisteredReplay[T] { data: *mut Replay[T] }
+
+linear struct Replay[T] { pub items: Vec[Option[T]], head: usize, left: usize, newest: Option[u64] }
+
+impl[T] Replay[T] {
+    fn slide(inout self, index: u64, value: T) {
+        if self.left == 0usize { return; }
+        if let Some(last) = self.newest { if index <= last { return; } }
+        self.newest = Some(index);
+        let _ = self.items.set(self.head, None);
+        self.head = (self.head + 1usize) % self.items.len();
+        let _ = self.items.set((self.head + self.left - 1usize) % self.items.len(),Some(value));
+    }
+    fn take(inout self) -> Option[T] {
+        if self.left == 0usize { return None; }
+        let value = try self.items.get(self.head);
+        let _ = self.items.set(self.head, None);
+        self.head = (self.head + 1usize) % self.items.len();
+        self.left -= 1usize;
+        return value;
+    }
 }
 
-impl[T, const N: usize, const S: usize] Broadcast[T, N, S] {
+@not_send
+@not_sync
+pub linear struct ReplayWindow[T] { gate: *RawMutex, data: UnsafeCell[Replay[T]] }
+
+impl[T] ReplayWindow[T] {
+    pub fn remaining(self) -> usize can(Block) {
+        trust(RawPtr) {
+            (*self.gate).lock();
+            defer (*self.gate).unlock();
+            return (*self.data.get()).left;
+        }
+    }
+
+    pub fn take(self) -> Option[T] can(Block) {
+        trust(RawPtr) {
+            (*self.gate).lock();
+            defer (*self.gate).unlock();
+            return (*self.data.get()).take();
+        }
+    }
+
+    /// The destination bounds the batch. A buffer of remaining() slots
+    /// drains the whole snapshot, including any intervening slides.
+    pub fn take_into(self,inout dst: MutSlice[T]) -> usize can(Block) {
+        trust(RawPtr) {
+            (*self.gate).lock();
+            defer (*self.gate).unlock();
+            let p = self.data.get();
+            let count = min(dst.len(),(*p).left);
+            for i in 0usize..count { dst[i] = (*p).take() ?? return i; }
+            return count;
+        }
+    }
+
+    pub fn close(self) can(Block) {
+        trust(RawPtr) {
+            (*self.gate).lock();
+            (*self.data.get()).items.clear();
+            (*self.data.get()).left = 0usize;
+            (*self.gate).unlock();
+        }
+    }
+
+    fn dispose(own self) can(Alloc) {
+        let ReplayWindow { gate: _, data } = move self;
+        let Replay { items, head: _, left: _, newest: _ } = (move data).into_inner();
+        (move items).dispose();
+    }
+}
+
+/// Storage for PubSub.make. Operations are serialized by the topic.
+/// publish_all returns the accepted prefix. Each successful subscribe
+/// opens a live cursor and a replay snapshot, both closed by unsubscribe.
+/// poll consumes one reported item from the selected window.
+pub interface AtomicPubSub[T] {
+    fn capacity(self) -> Option[usize];
+    fn stats(self) -> AtomicStats;
+    fn publish(inout self, value: T) -> bool;
+    fn publish_all(inout self, values: Slice[T]) -> usize;
+    // History is oldest first. Use the same increasing publication
+    // index for retained values and for the value evicted by slide.
+    fn replay_at(self, offset: usize) -> Option[(u64,T)];
+    fn slide(inout self) -> Option[(u64,T)];
+    fn subscribe(inout self, slot: usize) -> bool;
+    fn backlog(self, slot: usize) -> Backlog;
+    fn poll(inout self, slot: usize, replay: bool) -> Option[T];
+    fn close_replay(inout self, slot: usize);
+    fn unsubscribe(inout self, slot: usize);
+}
+
+// The exclusive borrow lasts through strategy shutdown. Only make builds
+// this table, pairing the erased address with operations for the same A.
+@trusted_send
+struct AtomicStore[T] {
+    data: *mut u8, inspect: fn(*mut u8) -> AtomicStats,
+    offer: fn(*mut u8,T) -> bool, batch: fn(*mut u8,Slice[T]) -> usize,
+    replay_at: fn(*mut u8,usize) -> Option[(u64,T)], slide: fn(*mut u8) -> Option[(u64,T)],
+    open: fn(*mut u8,usize) -> bool, backlog: fn(*mut u8,usize) -> Backlog,
+    poll: fn(*mut u8,usize,bool) -> Option[T], discard: fn(*mut u8,usize), close: fn(*mut u8,usize),
+}
+
+fn borrow_storage[T,linear A: Send + AtomicPubSub[T]](inout store: A) -> AtomicStore[T] {
+    return AtomicStore::[T] {
+        data: trust(RawPtr) { raw_mut(inout store) as *mut u8 },
+        inspect: |p| trust(RawPtr) { (*(p as *mut A)).stats() },
+        offer: |p,v| trust(RawPtr) { (*(p as *mut A)).publish(v) },
+        batch: |p,vs| trust(RawPtr) { (*(p as *mut A)).publish_all(vs) },
+        replay_at: |p,i| trust(RawPtr) { (*(p as *mut A)).replay_at(i) },
+        slide: |p| trust(RawPtr) { (*(p as *mut A)).slide() },
+        open: |p,i| trust(RawPtr) { (*(p as *mut A)).subscribe(i) },
+        backlog: |p,i| trust(RawPtr) { (*(p as *mut A)).backlog(i) },
+        poll: |p,i,r| trust(RawPtr) { (*(p as *mut A)).poll(i,r) },
+        discard: |p,i| { trust(RawPtr) { (*(p as *mut A)).close_replay(i); } },
+        close: |p,i| { trust(RawPtr) { (*(p as *mut A)).unsubscribe(i); } },
+    };
+}
+
+impl[T] AtomicStore[T] {
+    fn stats(self) -> AtomicStats {
+        let inspect = self.inspect;
+        return inspect(self.data);
+    }
+
+    fn publish(self, value: T) -> bool {
+        let offer = self.offer;
+        return offer(self.data,value);
+    }
+}
+
+/// Exclusive access to the topic under its monitor. Slots identify live
+/// subscriptions only for this call. Waiter addresses never leave the FIFO.
+pub linear struct Subscribers[T, const N: usize, const S: usize] {
+    items: Vec[Option[T]], capacity: usize, slots: usize, oldest: u64, next: u64, replay: usize, overflow: Overflow,
+    cursors: [Option[Cursor]; S], pollers: [Waiters[Poller[T]]; S], count: usize, readers: usize, reserved: usize,
+    windows: Waiters[RegisteredReplay[T]], writers: Waiters[Publication[T]], strategy: Option[fn(PubSubStats, Slice[T]) -> Overflow],
+    custom: Option[Strategy], storage: Option[AtomicStore[T]], order: [usize; S], registered: usize, refilling: bool,
+    closed: bool, shutdown: bool, terminal: Option[T],
+}
+
+impl[T, const N: usize, const S: usize] Subscribers[T, N, S] {
     fn first(self) -> u64 {
         var first = self.next;
         if self.count > 0usize {
@@ -493,84 +1074,439 @@ impl[T, const N: usize, const S: usize] Broadcast[T, N, S] {
 
     fn history(self) -> usize { return min(self.next, self.replay as u64) as usize; }
 
+    fn backlog(self, slot: usize, c: Cursor) -> Backlog {
+        if let Some(store) = self.storage {
+            let backlog = store.backlog;
+            return backlog(store.data,slot);
+        }
+        return Backlog { live: (self.next - c.live) as usize, replay: (c.live - c.read) as usize };
+    }
+
+    fn unsubscribe(inout self, slot: usize) {
+        if let Some(store) = self.storage {
+            let close = store.close;
+            close(store.data,slot);
+        }
+        self.count -= 1usize;
+        self.reclaim();
+    }
+
+    // Only the history and each cursor's unread interval keep values alive.
+    // Detached windows own their copies and never pin a ring slot.
+    fn reclaim(inout self) {
+        var end = self.next - self.history() as u64;
+        if end <= self.oldest { return; }
+        if self.count > 0usize {
+            for i in 0usize..S {
+                if let Some(c) = self.cursors[i] {
+                    if !c.stopped { end = min(end, c.read); }
+                }
+            }
+        }
+        while self.oldest < end {
+            let _ = self.items.set((self.oldest % self.slots as u64) as usize, None);
+            self.oldest += 1u64;
+        }
+    }
+
     fn append(inout self, value: T, first: u64, slide: bool) -> Result[(), WaitError] can(Alloc) {
         if self.count == 0usize && self.replay == 0usize { return Ok(()); }
         ensure(self.next != u64.MAX, WaitError.System(EOVERFLOW));
         if self.capacity == 0usize && self.next - first >= (self.slots - self.replay) as u64 {
             let doubled = checked_mul(self.slots, 2usize) ?? return Err(WaitError.System(EOVERFLOW));
             try self.items.reserve(doubled - self.items.len()) else |e| return Err(WaitError.System(ENOMEM));
-            // Once wrapped, old index i can become i or i+slots under
-            // the doubled modulus. Both copies are valid until overwritten.
+            // Move wrapped slots to their new indices without leaving copies.
             if self.items.len() == self.slots {
-                for i in 0usize..self.slots {
-                    let item = self.items.get(i) ?? return Err(WaitError.System(EINVAL));
-                    try self.items.push(item) else |e| return Err(WaitError.System(ENOMEM));
+                for i in self.slots..doubled {
+                    try self.items.push(None) else |e| return Err(WaitError.System(ENOMEM));
+                }
+                for seq in self.oldest..self.next {
+                    let dst = (seq % doubled as u64) as usize;
+                    if dst >= self.slots {
+                        let src = dst - self.slots;
+                        let item = self.items.get(src) ?? return Err(WaitError.System(EINVAL));
+                        let _ = self.items.set(dst,item);
+                        let _ = self.items.set(src,None);
+                    }
                 }
             }
             self.slots = doubled;
         }
+        // When the ring is full the replacement reuses the oldest slot.
+        // Retire that slot before installing the new publication.
+        if slide { self.evict(first); self.reclaim(); }
         let index = (self.next % (self.slots as u64)) as usize;
         if index == self.items.len() {
-            try self.items.push(value) else |e| return Err(WaitError.System(ENOMEM));
+            try self.items.push(Some(value)) else |e| return Err(WaitError.System(ENOMEM));
         } else {
-            ensure(self.items.set(index, value), WaitError.System(EINVAL));
-        }
-        if slide {
-            for i in 0usize..S {
-                let prior = self.cursors[i];
-                if let Some(c) = prior {
-                    // Slide the unread replay window by the same amount.
-                    // Subscriptions newer than the evicted value stay put.
-                    if !c.stopped && c.live == first {
-                        self.cursors[i] = Some(Cursor { read: c.read + 1u64, live: c.live + 1u64, stopped: false });
-                    }
-                }
-            }
+            ensure(self.items.set(index, Some(value)), WaitError.System(EINVAL));
         }
         self.next += 1u64;
+        if self.replay > 0usize { self.reclaim(); }
         return Ok(());
     }
 
-    // A handoff reserves one item before a later publication can
-    // evict it. Pending readers of one cursor compete for this copy.
-    // Other cursors independently receive their own copies.
-    fn deliver(inout self) {
-        for i in 0usize..S {
-            if self.pollers[i].count == 0usize { continue; }
-            let mut_cursor = self.cursors[i] ?? continue;
-            if mut_cursor.stopped { continue; }
-            var c = mut_cursor;
-            while c.read < self.next && self.pollers[i].count > 0usize {
-                let item = self.items.get((c.read % self.slots as u64) as usize) ?? break;
-                let next = self.pollers[i].head;
-                self.pollers[i].unlink(next);
-                trust(RawPtr) { (*next).value = Some(item); }
-                c.read += 1u64;
-                c.live = c.read;
+    fn slide_windows(inout self,index: u64,item: T) {
+        var node = self.windows.head;
+        trust(RawPtr) {
+            while !ptr_is_null(node) {
+                (*(*node).value.data).slide(index,item);
+                node = (*node).next;
             }
-            self.cursors[i] = Some(c);
         }
     }
 
-    fn enqueue(inout self) -> Result[u64, WaitError] can(Alloc) {
-        if self.writers.is_empty() { self.serial = 0u64; }
-        ensure(self.serial != u64.MAX, WaitError.System(EOVERFLOW));
-        let id = self.serial;
-        try self.writers.push(id) else |e| return Err(WaitError.System(ENOMEM));
-        self.serial += 1u64;
-        return Ok(id);
+    fn evict(inout self, first: u64) {
+        if first == self.next { return; }
+        if self.windows.count > 0usize {
+            let item = (self.items.get((first % self.slots as u64) as usize) ?? None) ?? return;
+            self.slide_windows(first,item);
+        }
+        for i in 0usize..S {
+            let prior = self.cursors[i];
+            if let Some(c) = prior {
+                if !c.stopped && c.live == first {
+                    self.cursors[i] = Some(Cursor { read: c.read + 1u64, live: c.live + 1u64, stopped: false });
+                }
+            }
+        }
     }
 
-    fn remove(inout self, id: u64) {
-        for i in 0usize..self.writers.len() {
-            if self.writers.get(i) == Some(id) { let _ = self.writers.remove(i); return; }
+    /// Evict the oldest live publication without publishing a replacement.
+    pub fn slide(inout self) {
+        if self.closed { return; }
+        if let Some(store) = self.storage {
+            let slide = store.slide;
+            if let Some(pair) = slide(store.data) { self.slide_windows(pair.0,pair.1); }
+        } else { self.evict(self.first()); self.reclaim(); }
+    }
+
+    /// Poller queues in registration order. A drained or cancelled queue
+    /// stays registered until the next live value or explicit detach.
+    pub fn registered(self) -> Slice[usize] { return self.order[..self.registered]; }
+
+    fn register(inout self, slot: usize) {
+        for i in 0usize..self.registered { if self.order[i] == slot { return; } }
+        self.order[self.registered] = slot;
+        self.registered += 1usize;
+    }
+
+    fn detach(inout self, slot: usize) {
+        for i in 0usize..self.registered {
+            if self.order[i] != slot { continue; }
+            self.registered -= 1usize;
+            for j in i..self.registered { self.order[j] = self.order[j + 1usize]; }
+            return;
+        }
+    }
+
+    pub fn subscription(self, slot: usize) -> Option[SubscriptionStats] {
+        if slot >= S { return None; }
+        let c = try self.cursors[slot];
+        if c.stopped { return None; }
+        let pending = self.backlog(slot,c);
+        return Some(SubscriptionStats { remaining: pending.live + pending.replay, replay: pending.replay,
+            waiting: self.pollers[slot].count, overflow: self.overflow });
+    }
+
+    /// Atomic publication from a surplus handler. As in the backing ring,
+    /// completing pollers is a distinct step after the batch is installed.
+    pub fn publish(inout self, value: T, slide: bool) -> Result[(), WaitError] can(Alloc) {
+        ensure(!self.closed, WaitError.Closed);
+        if let Some(store) = self.storage {
+            if slide { self.slide(); }
+            ensure(store.publish(value), WaitError.WouldBlock);
+            return Ok(());
+        }
+        let first = self.first();
+        ensure(slide || self.capacity == 0usize || self.next - first < self.capacity as u64, WaitError.WouldBlock);
+        return self.append(value, first, slide && first < self.next);
+    }
+
+    /// Admit only the available prefix, leaving values[accepted..] to
+    /// the strategy. Pollers are completed separately after publication.
+    pub fn publish_all(inout self, values: Slice[T]) -> Result[usize,BatchFailure] can(Alloc) {
+        ensure(!self.closed, BatchFailure { completed: 0usize, reason: WaitError.Closed });
+        if let Some(store) = self.storage {
+            let batch = store.batch;
+            let accepted = batch(store.data,values);
+            ensure(accepted <= values.len(), BatchFailure { completed: 0usize, reason: WaitError.System(EINVAL) });
+            return Ok(accepted);
+        }
+        let first = self.first();
+        let free = if self.capacity == 0usize || self.count == 0usize { usize.MAX }
+            else { self.capacity - (self.next - first) as usize };
+        let count = min(free, values.len());
+        for i in 0usize..count {
+            let start = if self.count == 0usize { self.next } else { first };
+            try self.append(values[i], start, false) else |e| return Err(BatchFailure { completed: i, reason: e });
+        }
+        return Ok(count);
+    }
+
+    // A strategy may inspect or settle any ticket, including one in the
+    // middle of a batch. Give it a live snapshot before invoking user code.
+    fn prune_publishers(inout self) -> bool {
+        let before = self.writers.count;
+        var node = self.writers.head;
+        trust(RawPtr) {
+            while !ptr_is_null(node) {
+                let next = (*node).next;
+                if let Some(e) = (*node).value.pending.failure() {
+                    self.writers.unlink(node);
+                    (*node).value.result = Some(Err(e));
+                }
+                node = next;
+            }
+        }
+        return before != self.writers.count;
+    }
+
+    fn prepare_strategy(inout self) {
+        let _ = self.prune_publishers();
+        if self.readers == 0usize { return; }
+        for i in 0usize..self.registered {
+            let slot = self.order[i];
+            var node = self.pollers[slot].head;
+            trust(RawPtr) {
+                while !ptr_is_null(node) {
+                    let next = (*node).next;
+                    if let Some(e) = (*node).value.pending.failure() {
+                        self.pollers[slot].unlink(node);
+                        self.readers -= 1usize;
+                        (*node).value.result = Some(Err(e));
+                    }
+                    node = next;
+                }
+            }
+        }
+    }
+
+    fn dispatch(inout self, event: Dispatch) -> bool {
+        let custom = self.custom ?? return false;
+        // The outer subscribers pass already prepared all its cursors.
+        match event { Dispatch.CompletePollers(_) => {}, _ => self.prepare_strategy(), }
+        trust(RawPtr) {
+            let handler = custom.dispatch as *sync scoped fn(inout Subscribers[T,N,S], Dispatch) -> bool;
+            return (*handler)(inout self, event);
+        }
+    }
+
+    fn finish_reader(inout self, slot: usize, result: Result[T,WaitError]) {
+        let head = self.pollers[slot].head;
+        self.pollers[slot].unlink(head);
+        self.readers -= 1usize;
+        trust(RawPtr) { (*head).value.result = Some(result); }
+    }
+
+    // Cancellation may be visible before the waiting thread reacquires
+    // the monitor. Skip withdrawn tickets before advancing the cursor.
+    fn has_reader(inout self, slot: usize) -> bool {
+        if slot >= S { return false; }
+        while self.pollers[slot].count != 0usize {
+            let head = self.pollers[slot].head;
+            let failure = trust(RawPtr) { (*head).value.pending.failure() };
+            if let Some(e) = failure { self.finish_reader(slot,Err(e)); }
+            else { return true; }
+        }
+        return false;
+    }
+
+    /// Assign a custom result to the oldest pending take without polling
+    /// the backing ring. A cancelled or already completed take is absent.
+    pub fn resume(inout self, slot: usize, value: T) -> bool {
+        if !self.has_reader(slot) { return false; }
+        self.finish_reader(slot,Ok(value));
+        return true;
+    }
+
+    /// Reserve exactly one live value and complete its waiting reader
+    /// before signalling freed space. Other cursors retain their copies.
+    pub fn complete_one(inout self, slot: usize, map: scoped fn(T) -> T) -> bool {
+        if !self.has_reader(slot) { return false; }
+        var c = self.cursors[slot] ?? return false;
+        if c.stopped { return false; }
+        let item = if let Some(store) = self.storage {
+            let poll = store.poll;
+            poll(store.data,slot,false) ?? return false
+        } else {
+            if c.live == self.next { return false; }
+            let value = (self.items.get((c.live % self.slots as u64) as usize) ?? None) ?? return false;
+            c.live += 1u64;
+            c.read = c.live;
+            self.cursors[slot] = Some(c);
+            self.reclaim();
+            value
+        };
+        self.finish_reader(slot,Ok(map(item)));
+        if self.custom != None { self.refill(); }
+        return true;
+    }
+
+    pub fn complete_pollers(inout self, slot: usize) {
+        if slot >= S || self.dispatch(Dispatch.CompletePollers(slot)) { return; }
+        while self.complete_one(slot, |v| v) {}
+        if let Some(c) = self.cursors[slot] {
+            if !c.stopped && self.backlog(slot,c).live != 0usize { self.detach(slot); }
+        }
+    }
+
+    /// Run per-cursor completion in the same order as the poller registry.
+    /// Completion may remove the current entry or refill another queue.
+    pub fn complete_subscribers(inout self) {
+        var i = 0usize;
+        while i < self.registered {
+            let slot = self.order[i];
+            self.complete_pollers(slot);
+            if i < self.registered && self.order[i] == slot { i += 1usize; }
+        }
+    }
+
+    fn deliver(inout self) {
+        if self.custom != None {
+            if !self.dispatch(Dispatch.CompleteSubscribers) { self.complete_subscribers(); }
+            return;
+        }
+        for i in 0usize..S {
+            while self.complete_one(i, |v| v) {}
+        }
+    }
+
+    fn stop_readers(inout self, slot: usize, terminal: Option[T]) {
+        self.detach(slot);
+        while self.has_reader(slot) {
+            self.finish_reader(slot,if let Some(value) = terminal { Ok(value) } else { Err(WaitError.Closed) });
+        }
+    }
+
+    pub fn stats(self) -> PubSubStats {
+        let data = if self.shutdown { AtomicStats { size: 0usize, full: false, replay: 0usize } }
+            else if let Some(store) = self.storage { store.stats() }
+            else {
+                let size = (self.next - self.first()) as usize;
+                AtomicStats { size, full: self.capacity > 0usize && size == self.capacity, replay: self.history() }
+            };
+        return PubSubStats { capacity: if self.capacity == 0usize { None } else { Some(self.capacity) }, size: data.size,
+            full: data.full, replay: data.replay,
+            subscribers: self.count, writers: self.writers.count, readers: self.readers,
+            closed: self.closed, shutdown: self.shutdown };
+    }
+
+    /// Snapshot the uncommitted FIFO prefix. The flag marks the final
+    /// value of a batch, whose admission completes the publisher.
+    pub fn publishers(self, inout dst: MutSlice[(T, bool)]) -> usize {
+        var count = 0usize;
+        var node = self.writers.head;
+        for i in 0usize..self.writers.count {
+            trust(RawPtr) {
+                let pending = (*node).value;
+                for j in pending.done..pending.length {
+                    if count == dst.len() { return count; }
+                    dst[count] = (*ptr_add(pending.source, j), j + 1usize == pending.length);
+                    count += 1usize;
+                }
+                node = (*node).next;
+            }
+        }
+        return count;
+    }
+
+    /// Index the pending suffixes as one FIFO of individual messages.
+    pub fn publisher(self, index: usize) -> Option[Publisher[T]] {
+        var offset = index;
+        var node = self.writers.head;
+        for i in 0usize..self.writers.count {
+            trust(RawPtr) {
+                let pending = (*node).value;
+                let left = pending.length - pending.done;
+                if offset < left {
+                    return Some(Publisher::[T] { value: *ptr_add(pending.source, pending.done + offset),
+                        completion: pending.completion, last: offset + 1usize == left });
+                }
+                offset -= left;
+                node = (*node).next;
+            }
+        }
+        return None;
+    }
+
+    /// Settle the uncommitted suffix after custom handling. The committed
+    /// prefix survives rejection. Foreign and already detached keys miss.
+    pub fn resolve_publisher(inout self, completion: OwnerKey, result: Result[(),WaitError]) -> bool {
+        var node = self.writers.head;
+        for i in 0usize..self.writers.count {
+            trust(RawPtr) {
+                if (*node).value.completion.same(completion) {
+                    self.writers.unlink(node);
+                    (*node).value.result = Some(match result { Ok(_) => Ok(self.count), Err(e) => Err(e) });
+                    return true;
+                }
+                node = (*node).next;
+            }
+        }
+        return false;
+    }
+
+    fn finish_writer(inout self, result: Result[usize, WaitError]) {
+        let p = self.writers.head;
+        self.writers.unlink(p);
+        trust(RawPtr) { (*p).value.result = Some(result); }
+    }
+
+    fn reject_writers(inout self) {
+        while self.writers.count > 0usize {
+            let head = self.writers.head;
+            let reason = trust(RawPtr) { (*head).value.pending.failure() } ?? WaitError.Closed;
+            self.finish_writer(Err(reason));
+        }
+    }
+
+    // Only bounded topics queue publishers. The publisher prepares all
+    // ring slots its suffix could need, so no reader or unsubscribe path
+    // allocates. Deliver each admitted copy before completing its writer.
+    fn refill(inout self) {
+        if self.dispatch(Dispatch.EmptySpace) || self.refilling { return; }
+        self.refilling = true;
+        defer { self.refilling = false; }
+        while self.writers.count > 0usize {
+            let p = self.writers.head;
+            trust(RawPtr) {
+                if let Some(e) = (*p).value.pending.failure() {
+                    self.finish_writer(Err(e));
+                    continue;
+                }
+                let value = *ptr_add((*p).value.source, (*p).value.done);
+                if let Some(store) = self.storage {
+                    if store.stats().full || !store.publish(value) { return; }
+                } else if self.count > 0usize || self.replay > 0usize {
+                    if self.next - self.first() == self.capacity as u64 { return; }
+                    if self.next == u64.MAX {
+                        self.finish_writer(Err(WaitError.System(EOVERFLOW)));
+                        continue;
+                    }
+                    if !self.items.set((self.next % self.slots as u64) as usize, Some(value)) {
+                        self.finish_writer(Err(WaitError.System(EINVAL)));
+                        continue;
+                    }
+                    self.next += 1u64;
+                    if self.replay > 0usize { self.reclaim(); }
+                }
+                // Remove the admitted element before reentrant strategy
+                // dispatch. A callback can settle this or another suffix.
+                (*p).value.done += 1usize;
+                let last = (*p).value.done == (*p).value.length;
+                if last { self.writers.unlink(p); }
+                if self.custom != None || self.readers != 0usize {
+                    self.deliver();
+                }
+                if last { (*p).value.result = Some(Ok(self.count)); }
+            }
         }
     }
 
     fn dispose(own self) can(Alloc) {
-        let Broadcast { items, writers, pollers: _, capacity: _, slots: _, next: _, replay: _, overflow: _, cursors: _, count: _,
-            readers: _, reserved: _, serial: _, closed: _, shutdown: _, terminal: _ } = move self;
-        (move writers).dispose();
+        let Subscribers { items, windows: _, writers: _, pollers: _, capacity: _, slots: _, oldest: _, next: _, replay: _, overflow: _, cursors: _, count: _,
+            readers: _, reserved: _, strategy: _, custom: _, storage: _, order: _, registered: _, refilling: _, closed: _, shutdown: _, terminal: _ } = move self;
         (move items).dispose();
     }
 }
@@ -579,7 +1515,7 @@ impl[T, const N: usize, const S: usize] Broadcast[T, N, S] {
 /// selects a growable ring. Bounded rings reserve N + replay slots up front.
 @trusted_sync
 pub linear struct PubSub[T: Send, const N: usize, const S: usize] {
-    gate: Monitor, state: UnsafeCell[Broadcast[T, N, S]],
+    owner: OwnerKey, gate: Monitor, state: UnsafeCell[Subscribers[T, N, S]],
 }
 
 @scoped_guard
@@ -603,42 +1539,193 @@ impl[T: Send, const N: usize, const S: usize] PubSub[T, N, S] {
         return PubSub::[T, N, S].configured(if N == 0usize { None } else { Some(N) }, overflow, replay, subscribers);
     }
 
+    /// Convert external numeric configuration before allocating a ring.
+    /// Positive infinity selects the growable form. A positive replay
+    /// request includes its last partial entry.
+    pub fn from_numbers(capacity: f64, overflow: Overflow, replay: f64, subscribers: usize)
+        -> Result[PubSub[T,N,S],i32] can(Alloc) {
+        ensure(capacity > 0.0f64 && ceil_f64(capacity) == capacity, EINVAL);
+        var bound: Option[usize] = None;
+        if !is_infinite(capacity) {
+            ensure(capacity < (usize.MAX as f64), EOVERFLOW);
+            bound = Some(capacity as usize);
+        }
+        let history = element_count(ceil_f64(replay));
+        return PubSub::[T,N,S].configured(bound,overflow,history,subscribers);
+    }
+
     /// Runtime capacity may not exceed a nonzero static bound. N=0
     /// allows either a dynamic limit or an unbounded live ring (None).
+    /// An unbounded ring never invokes its overflow policy.
     pub fn configured(bound: Option[usize], overflow: Overflow, replay: usize, subscribers: usize)
+        -> Result[PubSub[T, N, S], i32] can(Alloc) {
+        return PubSub::[T,N,S].init(bound,overflow,replay,subscribers,None);
+    }
+
+    fn init(bound: Option[usize], overflow: Overflow, replay: usize, subscribers: usize, storage: Option[AtomicStore[T]])
         -> Result[PubSub[T, N, S], i32] can(Alloc) {
         ensure(S > 0usize && subscribers <= S && bound != Some(0usize), EINVAL);
         let capacity = bound ?? 0usize;
         ensure(N == 0usize || (capacity > 0usize && capacity <= N), EINVAL);
-        ensure(capacity != 0usize || overflow == Overflow.Backpressure, EINVAL);
-        let slots = checked_add(if capacity == 0usize { 4usize } else { capacity }, replay) ?? return Err(EOVERFLOW);
+        let owner = OwnerKey.fresh() ?? return Err(EOVERFLOW);
+        let slots = if storage != None { 0usize }
+            else { checked_add(if capacity == 0usize { 4usize } else { capacity }, replay) ?? return Err(EOVERFLOW) };
         let gate = try Monitor.new();
         errdefer (move gate).dispose();
-        let items = try Vec::[T].with_capacity(slots) else |e| return Err(ENOMEM);
+        let items = if slots == 0usize { Vec::[Option[T]].new() }
+            else { try Vec::[Option[T]].with_capacity(slots) else |e| return Err(ENOMEM) };
         errdefer (move items).dispose();
         var cursors: [Option[Cursor]; S] = [None; S];
         for i in 0usize..subscribers {
             cursors[i] = Some(Cursor { read: 0u64, live: 0u64, stopped: false });
         }
-        let state = Broadcast::[T, N, S] {
-            items: move items, capacity: capacity, slots: slots, next: 0u64, replay: replay, overflow: overflow,
-            cursors: cursors, pollers: [Pollers::[T].new(); S], count: subscribers, readers: 0usize, reserved: subscribers, writers: Vec::[u64].new(),
-            serial: 0u64, closed: false, shutdown: false, terminal: None,
+        let state = Subscribers::[T, N, S] {
+            items: move items, capacity: capacity, slots: slots, oldest: 0u64, next: 0u64, replay: replay, overflow: overflow,
+            cursors: cursors, pollers: [Waiters::[Poller[T]].new(); S], count: subscribers, readers: 0usize, reserved: subscribers,
+            windows: Waiters::[RegisteredReplay[T]].new(), writers: Waiters::[Publication[T]].new(), strategy: None, custom: None, storage,
+            order: [0usize; S], registered: 0usize, refilling: false, closed: false, shutdown: false, terminal: None,
         };
-        return Ok(PubSub { gate: move gate, state: UnsafeCell::[Broadcast[T, N, S]].new(move state) });
+        return Ok(PubSub { owner, gate: move gate, state: UnsafeCell::[Subscribers[T, N, S]].new(move state) });
+    }
+
+    /// Decide how to handle the original surplus after assigning pending
+    /// readers. The pure hook receives a locked snapshot and the suffix.
+    /// Probes skip the hook. Older suspended batches retain FIFO priority.
+    pub fn with_strategy(capacity: usize, replay: usize, subscribers: usize,
+        strategy: fn(PubSubStats, Slice[T]) -> Overflow) -> Result[PubSub[T, N, S], i32] can(Alloc) {
+        let bus = try PubSub::[T, N, S].configured(Some(capacity), Overflow.Backpressure, replay, subscribers);
+        trust(RawPtr) { (*bus.state.get()).strategy = Some(strategy); }
+        return Ok(move bus);
+    }
+
+    /// Run a topic with stateful strategy callbacks. Hooks run under the
+    /// monitor and cannot block. Shutdown runs once after detaching all
+    /// readers, even if the body returns early without explicit shutdown.
+    pub fn scoped[linear R, cap E](bound: Option[usize], replay: usize, subscribers: usize,
+        surplus: sync scoped fn(inout Subscribers[T,N,S], Slice[T], OwnerKey) -> Result[Surplus, BatchFailure] can(Alloc),
+        dispatch: sync scoped fn(inout Subscribers[T,N,S], Dispatch) -> bool,
+        shutdown: sync scoped fn() can(Alloc),
+        body: inout scoped fn(PubSub[T,N,S]) -> R can(E)) -> Result[R, i32] can(Alloc, Block, E) {
+        let bus = try PubSub::[T,N,S].configured(bound, Overflow.Backpressure, replay, subscribers);
+        return (move bus).run_strategy::[R](surplus,dispatch,shutdown,body);
+    }
+
+    /// Borrow an independent backing store until all cursors and the
+    /// strategy have closed. The caller retains ownership of its storage.
+    pub fn make[linear A: Send, linear R, cap E](inout store: A,
+        surplus: sync scoped fn(inout Subscribers[T,N,S], Slice[T], OwnerKey) -> Result[Surplus, BatchFailure] can(Alloc),
+        dispatch: sync scoped fn(inout Subscribers[T,N,S], Dispatch) -> bool,
+        shutdown: sync scoped fn() can(Alloc),
+        body: inout scoped fn(PubSub[T,N,S]) -> R can(E)) -> Result[R, i32] can(Alloc, Block, E) {
+        let bound = store.capacity();
+        let storage = borrow_storage::[T,A](inout store);
+        let bus = try PubSub::[T,N,S].init(bound,Overflow.Backpressure,0usize,0usize,Some(storage));
+        return (move bus).run_strategy::[R](surplus,dispatch,shutdown,body);
+    }
+
+    fn run_strategy[linear R, cap E](own self,
+        surplus: sync scoped fn(inout Subscribers[T,N,S], Slice[T], OwnerKey) -> Result[Surplus, BatchFailure] can(Alloc),
+        dispatch: sync scoped fn(inout Subscribers[T,N,S], Dispatch) -> bool,
+        shutdown: sync scoped fn() can(Alloc),
+        body: inout scoped fn(PubSub[T,N,S]) -> R can(E)) -> Result[R, i32] can(Alloc, Block, E) {
+        let bus = move self;
+        defer (move bus).dispose();
+        trust(RawPtr) {
+            (*bus.state.get()).custom = Some(Strategy { surplus: raw_ptr(surplus) as *u8,
+                dispatch: raw_ptr(dispatch) as *u8, shutdown: raw_ptr(shutdown) as *u8 });
+        }
+        defer { let _ = bus.shutdown(); }
+        return Ok(body(bus));
     }
 
     pub fn stats(self) -> PubSubStats can(Block) {
         self.gate.mutex.lock();
         defer self.gate.mutex.unlock();
+        return trust(RawPtr) { (*self.state.get()).stats() };
+    }
+
+    pub fn lifecycle(self) -> PubSubLifecycle[T] can(Block) {
+        self.gate.mutex.lock();
+        defer self.gate.mutex.unlock();
+        let p = self.state.get();
+        return trust(RawPtr) { PubSubLifecycle::[T] { ended: (*p).terminal, shutdown: (*p).shutdown } };
+    }
+
+    pub fn publishers(self, inout dst: MutSlice[(T, bool)]) -> usize can(Block) {
+        self.gate.mutex.lock();
+        defer self.gate.mutex.unlock();
         let p = self.state.get();
         trust(RawPtr) {
-            let size = if (*p).shutdown { 0usize } else { ((*p).next - (*p).first()) as usize };
-            return PubSubStats { capacity: if (*p).capacity == 0usize { None } else { Some((*p).capacity) }, size: size,
-                full: (*p).capacity > 0usize && size == (*p).capacity, replay: if (*p).shutdown { 0usize } else { (*p).history() },
-                subscribers: (*p).count, writers: (*p).writers.len(), readers: (*p).readers,
-                closed: (*p).closed, shutdown: (*p).shutdown };
+            if (*p).prune_publishers() { self.gate.changed.notify_all(); }
+            return (*p).publishers(inout dst);
         }
+    }
+
+    /// A scoped strategy may suspend on a worker between dispatches.
+    /// Recheck the completion under the monitor before publishing a
+    /// replacement. No borrower of the live registry escapes this call.
+    pub fn dispatch[linear R](self, apply: inout scoped fn(inout Subscribers[T,N,S]) -> R can(Alloc))
+        -> Result[R,WaitError] can(Block,Alloc) {
+        self.gate.mutex.lock();
+        defer self.gate.mutex.unlock();
+        let p = self.state.get();
+        trust(RawPtr) {
+            ensure(!(*p).closed, WaitError.Closed);
+            ensure((*p).custom != None, WaitError.System(EINVAL));
+            (*p).prepare_strategy();
+            let result = apply(inout *p);
+            self.gate.changed.notify_all();
+            return Ok(move result);
+        }
+    }
+
+    fn snapshot(self) -> Result[ReplayWindow[T],WaitError] can(Alloc) {
+        let p = self.state.get();
+        trust(RawPtr) {
+            ensure(!(*p).shutdown,WaitError.Closed);
+            let left = if let Some(store) = (*p).storage { store.stats().replay } else { (*p).history() };
+            var newest: Option[u64] = None;
+            var items = Vec::[Option[T]].new();
+            errdefer (move items).dispose();
+            try items.reserve(left) else |e| return Err(WaitError.System(ENOMEM));
+            for i in 0usize..left {
+                let pair = if let Some(store) = (*p).storage {
+                    let replay_at = store.replay_at;
+                    replay_at(store.data,i) ?? return Err(WaitError.System(EINVAL))
+                } else {
+                    let index = (*p).next - left as u64 + i as u64;
+                    let slot = (index % (*p).slots as u64) as usize;
+                    (index,((*p).items.get(slot) ?? None) ?? return Err(WaitError.System(EINVAL)))
+                };
+                if let Some(last) = newest { ensure(pair.0 > last,WaitError.System(EINVAL)); }
+                newest = Some(pair.0);
+                try items.push(Some(pair.1)) else |e| return Err(WaitError.System(ENOMEM));
+            }
+            return Ok(ReplayWindow::[T] { gate: raw_ptr(self.gate.mutex), data: UnsafeCell::[Replay[T]].new(
+                Replay::[T] { items: move items, head: 0usize, left, newest }) });
+        }
+    }
+
+    /// Snapshot publication history without claiming a subscription slot or
+    /// applying backpressure. Only evictions newer than the snapshot can
+    /// advance its unread suffix.
+    pub fn with_replay[linear R,cap E](self,body: inout scoped fn(ReplayWindow[T]) -> R can(E))
+        -> Result[R,WaitError] can(Alloc,Block,E) {
+        let p = self.state.get();
+        self.gate.mutex.lock();
+        let window = try self.snapshot() else |e| { self.gate.mutex.unlock(); return Err(e); };
+        defer (move window).dispose();
+        var entry = Waiter::[RegisteredReplay[T]] { prev: null_mut::[Waiter[RegisteredReplay[T]]](),
+            next: null_mut::[Waiter[RegisteredReplay[T]]](), value: RegisteredReplay::[T] { data: window.data.get() } };
+        let node = trust(RawPtr) { raw_mut(inout entry) };
+        trust(RawPtr) { (*p).windows.push(node); }
+        self.gate.mutex.unlock();
+        defer {
+            self.gate.mutex.lock();
+            trust(RawPtr) { (*p).windows.unlink(node); }
+            self.gate.mutex.unlock();
+        }
+        return Ok(body(window));
     }
 
     pub fn subscribe(self) -> Result[Subscription[T, N, S], WaitError] can(Block) {
@@ -646,6 +1733,7 @@ impl[T: Send, const N: usize, const S: usize] PubSub[T, N, S] {
         defer self.gate.mutex.unlock();
         let p = self.state.get();
         trust(RawPtr) {
+            ensure(!(*p).shutdown, WaitError.Closed);
             if (*p).reserved > 0usize {
                 (*p).reserved -= 1usize;
                 return Ok(Subscription::[T, N, S] { readers: Readers::[T, N, S] { bus: raw_ptr(self), slot: (*p).reserved } });
@@ -653,6 +1741,10 @@ impl[T: Send, const N: usize, const S: usize] PubSub[T, N, S] {
             if (*p).closed { if let None = (*p).terminal { return Err(WaitError.Closed); } }
             for i in 0usize..S {
                 if (*p).cursors[i] == None {
+                    if let Some(store) = (*p).storage {
+                        let open = store.open;
+                        ensure(open(store.data,i), WaitError.WouldBlock);
+                    }
                     let next = (*p).next;
                     let start = next - (*p).history() as u64;
                     (*p).cursors[i] = Some(Cursor { read: start, live: next, stopped: false });
@@ -671,79 +1763,134 @@ impl[T: Send, const N: usize, const S: usize] PubSub[T, N, S] {
         return Ok(body(sub));
     }
 
-    fn offer(self, values: Slice[T], deadline: Option[Instant], stop: Cancellation, block: bool)
+    fn offer(self, values: Slice[T], deadline: Option[Instant], stop: Cancellation, mode: PublishMode, runtime: Option[Runtime])
         -> Result[usize, BatchFailure] can(Alloc, Block, Ffi) {
         var guard = try self.gate.mutex.guard() else |e| return Err(BatchFailure { completed: 0usize, reason: WaitError.System(e) });
         defer (move guard).unlock();
         let p = self.state.get();
-        var ticket: Option[u64] = None;
-        var done = 0usize;
-        defer {
-            trust(RawPtr) {
-                if let Some(id) = ticket { (*p).remove(id); }
-                if (done > 0usize && (*p).readers > 0usize) || (ticket != None && !(*p).writers.is_empty()) {
-                    self.gate.changed.notify_all();
+        try check(deadline, stop) else |e| return Err(BatchFailure { completed: 0usize, reason: e });
+        trust(RawPtr) {
+            ensure(!(*p).closed, BatchFailure { completed: 0usize, reason: WaitError.Closed });
+            var done = 0usize;
+            // Atomic publication admits the initial prefix, then delivers
+            // pending reads before the strategy sees the original surplus.
+            if mode == PublishMode.Batch {
+                done = try (*p).publish_all(values) else |e| {
+                    if e.completed > 0usize && (*p).readers > 0usize { (*p).deliver(); self.gate.changed.notify_all(); }
+                    return Err(e);
+                };
+            } else {
+                match (*p).publish(values[0usize],false) {
+                    Ok(_) => { done = 1usize; }
+                    Err(WaitError.WouldBlock) => {}
+                    Err(e) => return Err(BatchFailure { completed: 0usize, reason: e }),
+                }
+            }
+            if (done > 0usize && (*p).readers > 0usize) || ((*p).custom != None && (mode == PublishMode.Batch || done > 0usize)) {
+                (*p).deliver();
+                self.gate.changed.notify_all();
+            }
+            if done == values.len() { return Ok((*p).count); }
+            ensure(mode != PublishMode.Probe, BatchFailure { completed: done, reason: WaitError.WouldBlock });
+            if let Some(custom) = (*p).custom {
+                (*p).prepare_strategy();
+                let handle = custom.surplus as *sync scoped fn(inout Subscribers[T,N,S], Slice[T], OwnerKey) -> Result[Surplus, BatchFailure] can(Alloc);
+                let action = (*handle)(inout *p, values[done..], self.owner);
+                self.gate.changed.notify_all();
+                match action {
+                    Err(e) => return Err(BatchFailure { completed: done + min(e.completed, values.len() - done), reason: e.reason }),
+                    Ok(Surplus.Handled) => return Ok((*p).count),
+                    Ok(Surplus.Delegate(policy)) => { (*p).overflow = policy; }
+                }
+            } else if let Some(decide) = (*p).strategy {
+                (*p).overflow = decide((*p).stats(), values[done..]);
+            }
+            ensure((*p).overflow != Overflow.Dropping, BatchFailure { completed: done, reason: WaitError.WouldBlock });
+            if (*p).overflow == Overflow.Sliding && (*p).writers.count == 0usize {
+                // Delivering the prefix may have freed slots. Fill those
+                // before evicting any unread values for the suffix.
+                var full = (*p).stats().full;
+                while done < values.len() {
+                    try (*p).publish(values[done],full)
+                        else |e| return Err(BatchFailure { completed: done, reason: e });
+                    done += 1usize;
+                    if !full { full = (*p).stats().full; }
+                }
+                if (*p).readers > 0usize || (*p).custom != None { (*p).deliver(); self.gate.changed.notify_all(); }
+                return Ok((*p).count);
+            }
+
+            // Initialize only unused slots, without advancing the sequence
+            // or exposing the suffix to live or replay readers.
+            let prepare = min((*p).slots - (*p).items.len(), values.len() - done);
+            for i in 0usize..prepare {
+                try (*p).items.push(None) else |e| return Err(BatchFailure { completed: done, reason: WaitError.System(ENOMEM) });
+            }
+            let completion = OwnerKey.fresh() ??
+                return Err(BatchFailure { completed: done, reason: WaitError.System(EOVERFLOW) });
+            let watch = try stop.duplicate() else |e| return Err(BatchFailure { completed: done, reason: WaitError.System(e) });
+            defer { let _ = (move watch).close(); }
+            let pending = PendingWait { stop: raw_ptr(watch),deadline };
+            var entry = Waiter::[Publication[T]] {
+                prev: null_mut::[Waiter[Publication[T]]](), next: null_mut::[Waiter[Publication[T]]](),
+                value: Publication::[T] { pending, completion, source: raw_ptr(values[0usize]), length: values.len(), done: done, result: None },
+            };
+            let node = raw_mut(inout entry);
+            (*p).writers.push(node);
+            if done > 0usize || (*p).custom != None {
+                (*p).refill();
+                if (*p).custom != None { (*p).deliver(); }
+                self.gate.changed.notify_all();
+            }
+            // The refill above may have completed inline. A suspended suffix
+            // gets one block/unblock pair across spurious monitor wakeups.
+            let waiting = if (*node).value.result == None { runtime } else { None };
+            if let Some(rt) = waiting { rt.cache().supervisor.on_block(rt.id,Blocked.Resource(self.owner.serial())); }
+            defer { if let Some(rt) = waiting { rt.cache().supervisor.on_unblock(rt.id); } }
+            loop {
+                if let Some(result) = (*node).value.result {
+                    return Ok(try result else |e| return Err(BatchFailure { completed: (*node).value.done, reason: e }));
+                }
+                if let Err(e) = self.gate.changed.wait_until(inout guard, deadline, stop) {
+                    if (*node).value.result != None { continue; }
+                    (*p).writers.unlink(node);
+                    return Err(BatchFailure { completed: (*node).value.done, reason: e });
                 }
             }
         }
-        loop {
-            try check(deadline, stop) else |e| return Err(BatchFailure { completed: done, reason: e });
-            trust(RawPtr) {
-                ensure(!(*p).closed, BatchFailure { completed: done, reason: WaitError.Closed });
-                if done == values.len() { return Ok((*p).count); }
-                if (*p).writers.get(0usize) == ticket {
-                    let before = done;
-                    var first = (*p).first();
-                    // Atomic publishAll first fills the ring, completes
-                    // pending takes, then applies the strategy to surplus.
-                    // Dropping and sliding must use that initial surplus.
-                    let capacity = (*p).capacity;
-                    let free = if capacity == 0usize { usize.MAX } else { capacity - ((*p).next - first) as usize };
-                    while done < values.len() {
-                        let surplus = (*p).count > 0usize && done - before >= free;
-                        let full = capacity != 0usize && (*p).next - first == capacity as u64;
-                        if surplus && (!block || (*p).overflow == Overflow.Dropping) { break; }
-                        if full && (*p).overflow == Overflow.Backpressure { break; }
-                        let slide = surplus && (*p).overflow == Overflow.Sliding && first < (*p).next;
-                        try (*p).append(values[done], first, slide) else |e| return Err(BatchFailure { completed: done, reason: e });
-                        if (*p).count == 0usize { first = (*p).next; }
-                        else if (*p).readers != 0usize &&
-                            (!surplus || (*p).overflow != Overflow.Sliding || done + 1usize == values.len()) {
-                            (*p).deliver();
-                            first = (*p).first();
-                        } else if slide { first += 1u64; }
-                        done += 1usize;
-                    }
-                    if done == values.len() { return Ok((*p).count); }
-                    if before != done && (*p).readers > 0usize { self.gate.changed.notify_all(); }
-                }
-                ensure(block && (*p).overflow == Overflow.Backpressure, BatchFailure { completed: done, reason: WaitError.WouldBlock });
-                if ticket == None {
-                    ticket = Some(try (*p).enqueue() else |e| return Err(BatchFailure { completed: done, reason: e }));
-                }
-            }
-            try self.gate.changed.wait_until(inout guard, deadline, stop) else |e| return Err(BatchFailure { completed: done, reason: e });
-        }
+    }
+
+    pub fn owner(self) -> OwnerKey { return self.owner; }
+
+    pub fn publish_in(self,rt: Runtime,value: T,deadline: Option[Instant])
+        -> Result[usize,WaitError] can(Alloc,Block,Ffi) {
+        return Ok(try self.offer([value],deadline,rt.token(),PublishMode.One,Some(rt)) else |e| return Err(e.reason));
+    }
+
+    pub fn publish_all_in(self,rt: Runtime,values: Slice[T],deadline: Option[Instant])
+        -> Result[(),BatchFailure] can(Alloc,Block,Ffi) {
+        let _ = try self.offer(values,deadline,rt.token(),PublishMode.Batch,Some(rt));
+        return Ok(());
     }
 
     /// Probe free space without applying a surplus strategy, even on a
     /// sliding bus. Successful publication returns the current fan-out.
     pub fn try_publish(self, value: T) -> Result[usize, WaitError] can(Alloc, Block, Ffi) {
         let one = [value];
-        return Ok(try self.offer(one[..], None, Cancellation.none(), false) else |e| return Err(e.reason));
+        return Ok(try self.offer(one[..], None, Cancellation.none(), PublishMode.Probe,None) else |e| return Err(e.reason));
     }
 
     pub fn publish(self, value: T, deadline: Option[Instant], stop: Cancellation)
         -> Result[usize, WaitError] can(Alloc, Block, Ffi) {
         let one = [value];
-        return Ok(try self.offer(one[..], deadline, stop, true) else |e| return Err(e.reason));
+        return Ok(try self.offer(one[..], deadline, stop, PublishMode.One,None) else |e| return Err(e.reason));
     }
 
     /// A blocked batch retains its turn until completion or cancellation.
     /// Dropping accepts the prefix that fits and reports WouldBlock.
     pub fn publish_all(self, values: Slice[T], deadline: Option[Instant], stop: Cancellation)
         -> Result[(), BatchFailure] can(Alloc, Block, Ffi) {
-        let _ = try self.offer(values, deadline, stop, true);
+        let _ = try self.offer(values, deadline, stop, PublishMode.Batch,None);
         return Ok(());
     }
 
@@ -754,7 +1901,9 @@ impl[T: Send, const N: usize, const S: usize] PubSub[T, N, S] {
         trust(RawPtr) {
             if (*p).closed { return false; }
             (*p).closed = true;
+            (*p).reject_writers();
             (*p).terminal = final_value;
+            for i in 0usize..S { (*p).stop_readers(i, final_value); }
         }
         self.gate.changed.notify_all();
         return true;
@@ -775,11 +1924,25 @@ impl[T: Send, const N: usize, const S: usize] PubSub[T, N, S] {
             if (*p).shutdown { self.gate.mutex.unlock(); return false; }
             (*p).closed = true;
             (*p).shutdown = true;
-            (*p).terminal = None;
-            (*p).count = 0usize;
+            (*p).reject_writers();
+            for i in 0usize..S {
+                (*p).stop_readers(i, None);
+                if let Some(c) = (*p).cursors[i] {
+                    (*p).cursors[i] = None;
+                    if !c.stopped {
+                        (*p).unsubscribe(i);
+                        let _ = (*p).dispatch(Dispatch.EmptySpace);
+                    }
+                }
+            }
+            // The end value is shared lifecycle metadata. Shutdown
+            // invalidates all reads, but does not erase an earlier end.
             (*p).reserved = 0usize;
-            (*p).cursors = [None; S];
-            replace(inout (*p).items, Vec::[T].new())
+            if let Some(custom) = (*p).custom {
+                let finalize = custom.shutdown as *sync scoped fn() can(Alloc);
+                (*finalize)();
+            }
+            replace(inout (*p).items, Vec::[Option[T]].new())
         };
         self.gate.changed.notify_all();
         self.gate.mutex.unlock();
@@ -799,7 +1962,7 @@ impl[T: Send, const N: usize, const S: usize] PubSub[T, N, S] {
     }
 
     pub fn dispose(own self) can(Alloc) {
-        let PubSub { gate, state } = move self;
+        let PubSub { owner: _, gate, state } = move self;
         ((move state).into_inner()).dispose();
         (move gate).dispose();
     }
@@ -813,17 +1976,86 @@ pub linear struct Readers[T: Send, const N: usize, const S: usize] {
     bus: *PubSub[T, N, S], slot: usize,
 }
 
-pub struct SubscriptionStats { pub remaining: usize, pub waiting: usize, pub overflow: Overflow }
+pub struct SubscriptionStats { pub remaining: usize, pub replay: usize, pub waiting: usize, pub overflow: Overflow }
 
-enum TakeMode { Probe, Between, All }
+enum PublishMode { Probe, One, Batch }
+enum TakeMode { Probe, One, Between, All, Replay }
+
+/// Covariance applies only to the read side. The view borrows the same
+/// cursor and never grants publication rights or a second unsubscribe.
+@view
+pub struct SubscriptionView[U,T: Send,const N: usize,const S: usize] {
+    source: Slice[Readers[T,N,S]],
+}
+
+/// Move a message into a compatible closed union. Exact channels keep
+/// their original tags, even when two alternatives share a payload type.
+pub fn widen_message[linear T,linear U](own value: T) -> U {
+    static_assert(channel_fits::[T,U](),"Message outside destination channel");
+    comptime if is_same_type::[T,U]() { return move value; }
+    else comptime if is_instance_of::[T,Union]() {
+        return match move value {
+            Union.Left(a) => widen_message::[T.type_arg[0],U](move a),
+            Union.Right(b) => widen_message::[T.type_arg[1],U](move b),
+        };
+    } else comptime if is_instance_of::[U,Union]() {
+        comptime if channel_fits::[T,U.type_arg[0]]() {
+            return Union::[U.type_arg[0],U.type_arg[1]].Left(widen_message::[T,U.type_arg[0]](move value));
+        } else {
+            return Union::[U.type_arg[0],U.type_arg[1]].Right(widen_message::[T,U.type_arg[1]](move value));
+        }
+    } else { return move value; }
+}
+
+impl[U,T: Send,const N: usize,const S: usize] SubscriptionView[U,T,N,S] {
+    pub fn stats(self) -> Option[SubscriptionStats] can(Block) { return self.source[0usize].stats(); }
+    pub fn remaining(self) -> Option[usize] can(Block) { return self.source[0usize].remaining(); }
+    pub fn lifecycle(self) -> PubSubLifecycle[U] can(Block) {
+        let state = self.source[0usize].lifecycle();
+        let ended = if let Some(value) = state.ended { Some(widen_message::[T,U](value)) } else { None };
+        return PubSubLifecycle::[U] { ended, shutdown: state.shutdown };
+    }
+    pub fn try_recv(self) -> Result[U,WaitError] can(Block,Ffi) {
+        return Ok(widen_message::[T,U](try self.source[0usize].try_recv()));
+    }
+    pub fn recv(self, deadline: Option[Instant], stop: Cancellation) -> Result[U,WaitError] can(Block,Ffi) {
+        return Ok(widen_message::[T,U](try self.source[0usize].recv(deadline,stop)));
+    }
+    pub fn take_between(self, inout dst: MutSlice[U], minimum: usize, deadline: Option[Instant], stop: Cancellation)
+        -> Result[usize,BatchFailure] can(Block,Ffi) {
+        return self.source[0usize].take_into::[U](inout dst,minimum,deadline,stop,|v| widen_message::[T,U](v));
+    }
+    pub fn take_all(self, deadline: Option[Instant], stop: Cancellation) -> Result[Vec[U],WaitError] can(Alloc,Block,Ffi) {
+        return self.source[0usize].collect_into::[U](deadline,stop,|v| widen_message::[T,U](v));
+    }
+    pub fn take_replay(self, inout dst: MutSlice[U]) -> Result[usize,WaitError] can(Block,Ffi) {
+        return Ok(try self.source[0usize].consume(0usize,dst.len(),TakeMode.Replay,None,Cancellation.none(),
+            |i,span,reserve| {
+                for j in 0usize..span.len() { dst[i+j] = widen_message::[T,U](span[j] ?? return false); }
+                return true;
+            }) else |e| return Err(e.reason));
+    }
+    pub fn close_replay(self) -> usize can(Block) { return self.source[0usize].close_replay(); }
+    pub fn shutdown(self) -> bool can(Block) { return self.source[0usize].shutdown(); }
+    pub fn await_shutdown(self, deadline: Option[Instant], stop: Cancellation) -> Result[(),WaitError] can(Block,Ffi) {
+        return self.source[0usize].await_shutdown(deadline,stop);
+    }
+}
 
 impl[T: Send, const N: usize, const S: usize] Subscription[T, N, S] {
+    pub fn widen[U](self) -> SubscriptionView[U,T,N,S] { return self.readers.widen::[U](); }
+
     /// Lend the same cursor to a group of workers. Each item satisfies
     /// exactly one pending read on this subscription, in registration order.
     pub fn with_readers[linear R, cap E](self, body: inout scoped fn(Readers[T, N, S]) -> R can(E)) -> R can(E) {
         return body(self.readers);
     }
     pub fn stats(self) -> Option[SubscriptionStats] can(Block) { return self.readers.stats(); }
+    pub fn lifecycle(self) -> PubSubLifecycle[T] can(Block) { return self.readers.lifecycle(); }
+    pub fn take_replay(self, inout dst: MutSlice[T]) -> Result[usize, WaitError] can(Block, Ffi) {
+        return self.readers.take_replay(inout dst);
+    }
+    pub fn close_replay(self) -> usize can(Block) { return self.readers.close_replay(); }
     pub fn remaining(self) -> Option[usize] can(Block) { return self.readers.remaining(); }
     pub fn try_recv(self) -> Result[T, WaitError] can(Block, Ffi) { return self.readers.try_recv(); }
     pub fn recv(self, deadline: Option[Instant], stop: Cancellation) -> Result[T, WaitError] can(Block, Ffi) {
@@ -835,6 +2067,10 @@ impl[T: Send, const N: usize, const S: usize] Subscription[T, N, S] {
     pub fn take_between(self, inout dst: MutSlice[T], minimum: usize, deadline: Option[Instant], stop: Cancellation)
         -> Result[usize, BatchFailure] can(Block, Ffi) {
         return self.readers.take_between(inout dst, minimum, deadline, stop);
+    }
+    pub fn take_into[U](self, inout dst: MutSlice[U], minimum: usize, deadline: Option[Instant],
+        stop: Cancellation, project: scoped fn(T) -> U) -> Result[usize,BatchFailure] can(Block,Ffi) {
+        return self.readers.take_into::[U](inout dst,minimum,deadline,stop,project);
     }
     pub fn shutdown(self) -> bool can(Block) { return self.readers.shutdown(); }
     pub fn await_shutdown(self, deadline: Option[Instant], stop: Cancellation) -> Result[(), WaitError] can(Block, Ffi) {
@@ -848,28 +2084,72 @@ impl[T: Send, const N: usize, const S: usize] Subscription[T, N, S] {
 }
 
 impl[T: Send, const N: usize, const S: usize] Readers[T, N, S] {
+    pub fn widen[U](self) -> SubscriptionView[U,T,N,S] {
+        static_assert(channel_fits::[T,U](),"Subscription payload outside widened channel");
+        return SubscriptionView::[U,T,N,S] { source: trust(RawPtr) { slice_from_raw(raw_ptr(self),1usize) } };
+    }
+
     /// Includes replay. Reserved deliveries are no longer available.
     pub fn stats(self) -> Option[SubscriptionStats] can(Block) {
         trust(RawPtr) {
             (*self.bus).gate.mutex.lock();
             defer (*self.bus).gate.mutex.unlock();
             let p = (*self.bus).state.get();
-            let c = try (*p).cursors[self.slot];
-            if c.stopped { return None; }
-            return Some(SubscriptionStats { remaining: ((*p).next - c.read) as usize,
-                waiting: (*p).pollers[self.slot].count, overflow: (*p).overflow });
+            return (*p).subscription(self.slot);
         }
     }
 
     pub fn remaining(self) -> Option[usize] can(Block) { return Some((try self.stats()).remaining); }
 
-    // Reserve all output storage before advancing across either span of
-    // the ring. A waiting take_all preallocates its handoff slot. On a
+    pub fn lifecycle(self) -> PubSubLifecycle[T] can(Block) {
+        trust(RawPtr) {
+            (*self.bus).gate.mutex.lock();
+            defer (*self.bus).gate.mutex.unlock();
+            let p = (*self.bus).state.get();
+            let stopped = if let Some(c) = (*p).cursors[self.slot] { c.stopped } else { true };
+            return PubSubLifecycle::[T] { ended: (*p).terminal, shutdown: stopped };
+        }
+    }
+
+    /// Discard just the unread replay snapshot. Live backlog and
+    /// backpressure are unaffected, even on a full topic.
+    pub fn close_replay(self) -> usize can(Block) {
+        trust(RawPtr) {
+            (*self.bus).gate.mutex.lock();
+            defer (*self.bus).gate.mutex.unlock();
+            let p = (*self.bus).state.get();
+            var c = (*p).cursors[self.slot] ?? return 0usize;
+            if c.stopped { return 0usize; }
+            if let Some(store) = (*p).storage {
+                let count = (*p).backlog(self.slot,c).replay;
+                let discard = store.discard;
+                discard(store.data,self.slot);
+                return count;
+            }
+            let count = (c.live - c.read) as usize;
+            c.read = c.live;
+            (*p).cursors[self.slot] = Some(c);
+            (*p).reclaim();
+            return count;
+        }
+    }
+
+    /// Consume at most the replay window, without polling live values.
+    pub fn take_replay(self, inout dst: MutSlice[T]) -> Result[usize, WaitError] can(Block, Ffi) {
+        return Ok(try self.consume(0usize, dst.len(), TakeMode.Replay, None, Cancellation.none(), |i, span, reserve| {
+            for j in 0usize..span.len() { dst[i + j] = span[j] ?? return false; }
+            return true;
+        }) else |e| return Err(e.reason));
+    }
+
+    // Reserve all output storage before advancing the cursor.
+    // A waiting take_all preallocates its handoff slot. On a
     // later reserve failure it still returns that item, leaving the rest.
     fn consume[cap E](self, minimum: usize, maximum: usize, mode: TakeMode, deadline: Option[Instant], stop: Cancellation,
-        put: inout scoped fn(usize, Slice[T], usize) -> bool can(E)) -> Result[usize, BatchFailure] can(Block, Ffi, E) {
+        put: inout scoped fn(usize, Slice[Option[T]], usize) -> bool can(E)) -> Result[usize, BatchFailure] can(Block, Ffi, E) {
         var done = 0usize;
         var limit = maximum;
+        var take_one = false;
         trust(RawPtr) {
             var guard = try (*self.bus).gate.mutex.guard() else |e| return Err(BatchFailure { completed: 0usize, reason: WaitError.System(e) });
             defer (move guard).unlock();
@@ -881,29 +2161,69 @@ impl[T: Send, const N: usize, const S: usize] Readers[T, N, S] {
                 if done < minimum || done == 0usize {
                     try check(deadline, stop) else |e| return Err(BatchFailure { completed: done, reason: e });
                 }
-                let first = c.live;
-                let available = min(limit - done, ((*p).next - c.read) as usize);
+                let pending = (*p).backlog(self.slot,c);
+                let replay = pending.replay;
+                let wanted = if take_one { 1usize } else { limit - done };
+                let available = min(wanted, if mode != TakeMode.Replay && (*p).pollers[self.slot].count == 0usize {
+                    pending.live + replay
+                } else { replay });
                 var copied = 0usize;
-                while copied < available {
-                    let index = (c.read % ((*p).slots as u64)) as usize;
-                    let count = min(available - copied, (*p).slots - index);
-                    if !put(done + copied, (*p).items.as_slice()[index..index + count], available - copied) {
-                        if mode == TakeMode.All && done > 0usize { return Ok(done); }
+                if let Some(store) = (*p).storage {
+                    // A destructive poll must never precede a fallible reserve.
+                    if available > 0usize && mode == TakeMode.All && !put(done, [], available) {
+                        if done > 0usize { return Ok(done); }
                         return Err(BatchFailure { completed: done, reason: WaitError.System(ENOMEM) });
                     }
-                    copied += count;
-                    c.read += count as u64;
+                    let poll = store.poll;
+                    while copied < available {
+                        let value = poll(store.data,self.slot,copied < replay) ??
+                            return Err(BatchFailure { completed: done + copied, reason: WaitError.System(EINVAL) });
+                        let one = [Some(value)];
+                        ensure(put(done + copied,one[..],1usize),
+                            BatchFailure { completed: done + copied, reason: WaitError.System(ENOMEM) });
+                        copied += 1usize;
+                    }
+                } else {
+                    while copied < available {
+                        let index = (c.read % ((*p).slots as u64)) as usize;
+                        let count = min(available - copied, (*p).slots - index);
+                        if !put(done + copied, (*p).items.as_slice()[index..index + count], available - copied) {
+                            if mode == TakeMode.All && done > 0usize { return Ok(done); }
+                            return Err(BatchFailure { completed: done, reason: WaitError.System(ENOMEM) });
+                        }
+                        copied += count;
+                        c.read += count as u64;
+                    }
+                    if copied > 0usize {
+                        c.live = max(c.live, c.read);
+                        (*p).cursors[self.slot] = Some(c);
+                        (*p).reclaim();
+                    }
                 }
                 done += copied;
-                c.live = max(c.live, c.read);
-                (*p).cursors[self.slot] = Some(c);
-                if first != c.live && !(*p).writers.is_empty() { (*self.bus).gate.changed.notify_all(); }
+                let polled = copied > replay || mode == TakeMode.All ||
+                    (mode == TakeMode.Between && !take_one && wanted > replay);
+                if (copied > replay && (*p).writers.count > 0usize) || ((*p).custom != None && polled) {
+                    (*p).refill();
+                    (*self.bus).gate.changed.notify_all();
+                }
                 if mode == TakeMode.Probe && done == 0usize {
                     return Err(BatchFailure { completed: 0usize, reason: if (*p).closed { WaitError.Closed } else { WaitError.WouldBlock } });
                 }
                 if done >= minimum { return Ok(done); }
+                // After a short snapshot, take one before the next snapshot.
+                // This single take can itself refill the ring synchronously.
+                if take_one {
+                    take_one = false;
+                    continue;
+                }
+                if mode == TakeMode.Between && minimum - done == 1usize { limit = minimum; }
+                if (*p).pollers[self.slot].count == 0usize && (*p).backlog(self.slot,c).live != 0usize {
+                    take_one = true;
+                    continue;
+                }
                 if let Some(value) = (*p).terminal {
-                    let one = [value];
+                    let one = [Some(value)];
                     while done < minimum {
                         ensure(put(done, one[..], 1usize), BatchFailure { completed: done, reason: WaitError.System(ENOMEM) });
                         done += 1usize;
@@ -911,31 +2231,39 @@ impl[T: Send, const N: usize, const S: usize] Readers[T, N, S] {
                     return Ok(done);
                 }
                 ensure(!(*p).closed, BatchFailure { completed: done, reason: WaitError.Closed });
-                if mode == TakeMode.Between && minimum - done == 1usize { limit = minimum; }
                 if mode == TakeMode.All {
-                    ensure(put(done, (*p).items.as_slice()[..0usize], 1usize),
+                    ensure(put(done, [], 1usize),
                         BatchFailure { completed: done, reason: WaitError.System(ENOMEM) });
                 }
-                var entry = Poller::[T] { prev: null_mut::[Poller[T]](), next: null_mut::[Poller[T]](), value: None };
+                let watch = try stop.duplicate() else |e| return Err(BatchFailure { completed: done, reason: WaitError.System(e) });
+                defer { let _ = (move watch).close(); }
+                let pending = PendingWait { stop: raw_ptr(watch),deadline };
+                var entry = Waiter::[Poller[T]] { prev: null_mut::[Waiter[Poller[T]]](), next: null_mut::[Waiter[Poller[T]]](),
+                    value: Poller::[T] { pending,result: None } };
                 let node = raw_mut(inout entry);
                 (*p).pollers[self.slot].push(node);
                 (*p).readers += 1usize;
+                if (*p).custom != None {
+                    (*p).register(self.slot);
+                    (*p).prepare_strategy();
+                    (*p).complete_pollers(self.slot);
+                    (*self.bus).gate.changed.notify_all();
+                }
                 loop {
-                    let waited = (*self.bus).gate.changed.wait_until(inout guard, deadline, stop);
-                    if let Some(value) = (*node).value {
-                        (*p).readers -= 1usize;
-                        let one = [value];
+                    let waited = if (*node).value.result == None { (*self.bus).gate.changed.wait_until(inout guard, deadline, stop) }
+                        else { Ok(()) };
+                    if let Some(result) = (*node).value.result {
+                        let value = try result else |e| return Err(BatchFailure { completed: done, reason: e });
+                        let one = [Some(value)];
                         ensure(put(done, one[..], 1usize), BatchFailure { completed: done, reason: WaitError.System(ENOMEM) });
                         done += 1usize;
                         if done == limit { return Ok(done); }
                         break;
                     }
-                    let stopped = (*p).closed || if let Some(cur) = (*p).cursors[self.slot] { cur.stopped } else { true };
-                    if stopped || waited != Ok(()) {
+                    if let Err(e) = waited {
                         (*p).pollers[self.slot].unlink(node);
                         (*p).readers -= 1usize;
-                        try waited else |e| return Err(BatchFailure { completed: done, reason: e });
-                        break;
+                        return Err(BatchFailure { completed: done, reason: e });
                     }
                 }
             }
@@ -944,10 +2272,19 @@ impl[T: Send, const N: usize, const S: usize] Readers[T, N, S] {
 
     /// Wait for a nonempty snapshot. On allocation failure nothing is read.
     pub fn take_all(self, deadline: Option[Instant], stop: Cancellation) -> Result[Vec[T], WaitError] can(Alloc, Block, Ffi) {
-        var items = Vec::[T].new();
+        return self.collect_into::[T](deadline,stop,|v| v);
+    }
+
+    fn collect_into[U](self, deadline: Option[Instant], stop: Cancellation, project: scoped fn(T) -> U)
+        -> Result[Vec[U],WaitError] can(Alloc,Block,Ffi) {
+        var items = Vec::[U].new();
         errdefer (move items).dispose();
         let _ = try self.consume(1usize, usize.MAX, TakeMode.All, deadline, stop, |i, span, reserve| {
-            return items.reserve(reserve) == Ok(()) && items.extend_from_slice(span) == Ok(());
+            if items.reserve(reserve) != Ok(()) { return false; }
+            for value in span {
+                if items.push(project(value ?? return false)) != Ok(()) { return false; }
+            }
+            return true;
         }) else |e| return Err(e.reason);
         return Ok(move items);
     }
@@ -956,8 +2293,15 @@ impl[T: Send, const N: usize, const S: usize] Readers[T, N, S] {
     /// may span multiple wakeups. A minimum above the buffer size reads zero.
     pub fn take_between(self, inout dst: MutSlice[T], minimum: usize, deadline: Option[Instant], stop: Cancellation)
         -> Result[usize, BatchFailure] can(Block, Ffi) {
+        return self.take_into::[T](inout dst, minimum, deadline, stop, |value| value);
+    }
+
+    /// Widen values at the read boundary without changing the topic's
+    /// accepted type. Project replay, live values and sticky end alike.
+    pub fn take_into[U](self, inout dst: MutSlice[U], minimum: usize, deadline: Option[Instant],
+        stop: Cancellation, project: scoped fn(T) -> U) -> Result[usize,BatchFailure] can(Block,Ffi) {
         return self.consume(minimum, dst.len(), TakeMode.Between, deadline, stop, |i, span, reserve| {
-            for j in 0usize..span.len() { dst[i + j] = span[j]; }
+            for j in 0usize..span.len() { dst[i + j] = project(span[j] ?? return false); }
             return true;
         });
     }
@@ -965,7 +2309,7 @@ impl[T: Send, const N: usize, const S: usize] Readers[T, N, S] {
     fn single(self, mode: TakeMode, deadline: Option[Instant], stop: Cancellation) -> Result[T, WaitError] can(Block, Ffi) {
         var item: Option[T] = None;
         let _ = try self.consume(1usize, 1usize, mode, deadline, stop, |i, span, reserve| {
-            item = Some(span[0usize]);
+            item = span[0usize];
             return true;
         }) else |e| return Err(e.reason);
         return Ok(item ?? return Err(WaitError.System(EINVAL)));
@@ -976,7 +2320,7 @@ impl[T: Send, const N: usize, const S: usize] Readers[T, N, S] {
     }
 
     pub fn recv(self, deadline: Option[Instant], stop: Cancellation) -> Result[T, WaitError] can(Block, Ffi) {
-        return self.single(TakeMode.Between, deadline, stop);
+        return self.single(TakeMode.One, deadline, stop);
     }
 
     /// Cancel all waiting readers of this subscription. The slot stays
@@ -990,8 +2334,10 @@ impl[T: Send, const N: usize, const S: usize] Readers[T, N, S] {
             var c = (*p).cursors[self.slot] ?? return false;
             if c.stopped { return false; }
             c.stopped = true;
+            (*p).stop_readers(self.slot, None);
             (*p).cursors[self.slot] = Some(c);
-            (*p).count -= 1usize;
+            (*p).unsubscribe(self.slot);
+            (*p).refill();
             (*self.bus).gate.changed.notify_all();
             return true;
         }
@@ -1016,9 +2362,13 @@ impl[T: Send, const N: usize, const S: usize] Readers[T, N, S] {
             (*bus).gate.mutex.lock();
             let p = (*bus).state.get();
             if let Some(c) = (*p).cursors[slot] {
+                (*p).detach(slot);
                 (*p).cursors[slot] = None;
-                if !c.stopped { (*p).count -= 1usize; }
-                if !(*p).writers.is_empty() { (*bus).gate.changed.notify_all(); }
+                if !c.stopped { (*p).unsubscribe(slot); }
+                if !c.stopped && ((*p).writers.count > 0usize || (*p).custom != None) {
+                    (*p).refill();
+                    (*bus).gate.changed.notify_all();
+                }
             }
             (*bus).gate.mutex.unlock();
         }
@@ -1053,7 +2403,60 @@ impl LatchPhase {
     }
 }
 
-linear struct LatchState { opened: bool, phase: Option[Arc[LatchPhase]] }
+import std.alloc.deque.{Deque};
+import std.linux.scheduler.{Scheduler};
+
+// A scheduled wake owns only admitted generations. It cannot keep a
+// closed gate alive, and a stale task cannot drain a newer batch.
+linear struct LatchBatch { phases: Mutex[Deque[Arc[LatchPhase]]] }
+
+impl LatchBatch {
+    fn new() -> Result[Arc[LatchBatch], i32] can(Alloc, Block, Ffi) {
+        let phases = try Mutex::[Deque[Arc[LatchPhase]]].new(Deque::[Arc[LatchPhase]].new()) else |err| {
+            let Rejected { item, code } = move err;
+            (move item).dispose();
+            return Err(code);
+        };
+        return Ok(try Arc::[LatchBatch].new(LatchBatch { phases: move phases }) else |err| {
+            let Unstored { item, reason: _ } = move err;
+            (move item).dispose();
+            return Err(ENOMEM);
+        });
+    }
+
+    fn flush(self) -> Result[(), i32] can(Alloc, Block, Ffi) {
+        return self.phases.with::[Result[(), i32]](|inout phases| {
+            var result: Result[(), i32] = Ok(());
+            while let Some(phase) = phases.pop() {
+                if let Err(code) = LatchState.flush(Some(move phase), true) { result = Err(code); }
+            }
+            return result;
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let LatchBatch { phases } = move self;
+        (move phases).dispose();
+    }
+}
+
+pub linear struct LatchRelease { batch: Arc[LatchBatch] }
+pub effect LatchScheduler = Scheduler[LatchRelease];
+
+impl LatchRelease {
+    pub fn run(own self) -> Result[(), i32] can(Alloc, Block, Ffi) {
+        let LatchRelease { batch } = move self;
+        defer (move batch).dispose();
+        return batch.with::[Result[(), i32]](|b| b.flush());
+    }
+
+    /// Dropping a dispatcher cannot strand already admitted waiters.
+    pub fn dispose(own self) can(Alloc, Block, Ffi) { let _ = (move self).run(); }
+}
+
+linear struct LatchState {
+    opened: bool, phase: Option[Arc[LatchPhase]], pending: Option[Arc[LatchBatch]],
+}
 
 impl LatchState {
     fn arrive(inout self) -> Result[LatchTicket, i32] can(Alloc, Block, Ffi) {
@@ -1082,8 +2485,44 @@ impl LatchState {
         });
     }
 
+    fn waiting(self) -> usize {
+        if let Some(phase) = self.phase { return phase.strong_count() - 1usize; }
+        return 0usize;
+    }
+
+    fn batch(self) -> Result[Arc[LatchBatch], i32] {
+        if let Some(active) = self.pending { return Ok(active.clone() ?? return Err(EOVERFLOW)); }
+        return Err(EINVAL);
+    }
+
+    // Reserve all fallible storage before the transition. The queue
+    // moves the phase out of the gate only on success.
+    fn stage(inout self) -> Result[Option[LatchRelease], i32] can(Alloc, Block, Ffi) {
+        if self.waiting() == 0usize {
+            if let Some(empty) = replace(inout self.phase, None) { (move empty).dispose(); }
+            return Ok(None);
+        }
+        if let None = self.pending {
+            let fresh = try LatchBatch.new();
+            if let Some(old) = replace(inout self.pending, Some(move fresh)) { (move old).dispose(); }
+        }
+        let job = try self.batch();
+        errdefer (move job).dispose();
+        let first = try job.with::[Result[bool, i32]](|b| {
+            return b.phases.with::[Result[bool, i32]](|inout phases| {
+                let empty = phases.len() == 0usize;
+                try phases.push_from(inout self.phase) else |e| return Err(ENOMEM);
+                return Ok(empty);
+            });
+        });
+        if first { return Ok(Some(LatchRelease { batch: move job })); }
+        (move job).dispose();
+        return Ok(None);
+    }
+
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let LatchState { opened: _, phase } = move self;
+        let LatchState { opened: _, phase, pending } = move self;
+        if let Some(batch) = move pending { (move batch).dispose(); }
         let _ = LatchState.flush(move phase, false);
     }
 }
@@ -1134,7 +2573,7 @@ pub linear struct Latch { state: Mutex[LatchState] }
 
 impl Latch {
     pub fn new(opened: bool) -> Result[Latch, i32] can(Alloc, Block, Ffi) {
-        let initial = LatchState { opened: opened, phase: None };
+        let initial = LatchState { opened: opened, phase: None, pending: None };
         let state = try Mutex::[LatchState].new(move initial) else |rejected| {
             let Rejected { item, code } = move rejected;
             (move item).dispose();
@@ -1148,10 +2587,7 @@ impl Latch {
     }
 
     pub fn waiting(self) -> usize can(Block) {
-        return self.state.with::[usize](|inout state| {
-            if let Some(phase) = state.phase { return phase.strong_count() - 1usize; }
-            return 0usize;
-        });
+        return self.state.with::[usize](|inout state| state.waiting());
     }
 
     fn admit(self, opened: bool) -> Result[bool, i32] can(Alloc, Block, Ffi) {
@@ -1159,13 +2595,46 @@ impl Latch {
             if state.opened { return Ok(false); }
             state.opened = opened;
             let phase = replace::[Option[Arc[LatchPhase]]](inout state.phase, None);
+            let pending = replace::[Option[Arc[LatchBatch]]](inout state.pending, None);
+            var prior: Result[(), i32] = Ok(());
+            if let Some(batch) = move pending {
+                prior = (move LatchRelease { batch: move batch }).run();
+            }
             try LatchState.flush(move phase, true);
+            try prior;
             return Ok(true);
         });
     }
 
     pub fn open(self) -> Result[bool, i32] can(Alloc, Block, Ffi) { return self.admit(true); }
     pub fn release(self) -> Result[bool, i32] can(Alloc, Block, Ffi) { return self.admit(false); }
+
+    fn schedule(self, opened: bool) -> Result[bool, i32] can(Alloc, Block, Ffi, LatchScheduler) {
+        let result = try self.state.with::[Result[(bool, Option[LatchRelease]), i32]](|inout state| {
+            if state.opened { return Ok((false, None)); }
+            let job = try state.stage();
+            state.opened = opened;
+            return Ok((true, move job));
+        });
+        let (changed, task) = move result;
+        if let Some(job) = move task {
+            // Posting runs outside the gate. If rejected, the admission
+            // has committed and this caller must complete it inline.
+            if let Err(err) = LatchScheduler.set_immediate(move job) {
+                let Rejected { item, code: _ } = move err;
+                try (move item).run();
+            }
+        }
+        return Ok(changed);
+    }
+
+    pub fn open_scheduled(self) -> Result[bool, i32] can(Alloc, Block, Ffi, LatchScheduler) {
+        return self.schedule(true);
+    }
+
+    pub fn release_scheduled(self) -> Result[bool, i32] can(Alloc, Block, Ffi, LatchScheduler) {
+        return self.schedule(false);
+    }
 
     /// Only future arrivals block. No already admitted ticket is revoked.
     pub fn close(self) -> bool can(Block) {

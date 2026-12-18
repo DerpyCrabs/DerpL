@@ -1,0 +1,717 @@
+// One lazy LayerMemo observation, shared by every invocation. The runtime
+// owns the observation and the workers. The caller owns its returned handles.
+import std.alloc.arc.{Arc};
+import std.alloc.vec.{LinearVec};
+import std.core.cause.{StackTrace,Annotations,Cause,Exit,Reason,Squashed,StackTrace};
+import std.core.layer.{BuildError};
+import std.core.storage.{replace,Unstored};
+import std.linux.coordination.{Deferred,CompletionError};
+import std.linux.effect_runtime.{Runtime,RunOptions,Program,ChildObserver,ChildSlot,Children,RunPromise,run_sync_exit as sync_region,run_worker_exit,result,recover_await};
+import std.linux.supervisor_hooks.{Blocked};
+import std.linux.layer.{LayerContext,LayerMemo,satisfies_services};
+import std.linux.mutex.{Mutex,Condvar};
+import std.linux.posix.{ENOMEM,EOVERFLOW,Rejected};
+import std.linux.reactor.{Cancellation,WaitError,Interest};
+import std.linux.task.{Fiber,FiberContext};
+import std.core.time.{Instant};
+import std.linux.scheduler.{Execution};
+
+@extern("C") fn pthread_self() -> usize;
+
+pub enum Failure[ER,E,F] { Layer(ER), Action(E), Defect(BuildError[F]), Disposed, Host(WaitError) }
+
+linear struct Member { id: u64, parent: Option[u64], thread: Option[usize], worker: Option[ChildObserver], exempt: bool }
+impl Member {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Member { id: _,parent: _,thread: _,worker,exempt: _ } = move self;
+        if let Some(handle) = move worker { (move handle).dispose(); }
+    }
+}
+
+linear struct Registry {
+    closing: bool, closer: Option[usize], builder: Option[u64], jobs: LinearVec[Member],
+}
+
+impl Registry {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Registry { closing: _,closer: _,builder: _,jobs } = move self;
+        (move jobs).dispose();
+    }
+
+    fn find(self,id: Option[u64]) -> Option[usize] {
+        let target = id ?? return None;
+        for i in 0usize..self.jobs.len() {
+            if self.jobs.with::[bool](i,|job| job.id == target) == Some(true) { return Some(i); }
+        }
+        return None;
+    }
+
+    fn prune(inout self) can(Alloc,Block,Ffi) {
+        var i = self.jobs.len();
+        while i > 0usize {
+            i -= 1usize;
+            if self.jobs.with::[bool](i,|job| {
+                if let Some(w) = job.worker { return w.done(); }
+                return false;
+            }) == Some(true) {
+                if let Some(done) = self.jobs.swap_remove(i) { (move done).dispose(); }
+            }
+        }
+    }
+
+    // Admission and shutdown serialize under one lock. User code never
+    // runs on this thread while the registry is locked.
+    fn start[linear S: Send,A: Send + Sync,E: Send + Sync](inout self,own program: S,
+        options: RunOptions,signal: Cancellation) -> Result[Fiber[A,E],i32] can(Alloc,Block,Ffi,S.dispose) {
+        if self.closing {
+            // Fresh lookups fail. A prefix that closed this runtime has
+            // already been admitted and resumes outside the closed group.
+            return try_start::[S,A,E](move program,options,signal);
+        }
+        self.prune();
+        try self.jobs.reserve(1usize) else |e| { (move program).dispose(); return Err(ENOMEM); }
+        let slot = try ChildSlot::[A,E].new() else |e| { (move program).dispose(); return Err(e); };
+        let fiber = try try_start::[S,A,E](move program,options,signal) else |e| {
+            (move slot).dispose();
+            return Err(e);
+        };
+        let w = try (move slot).retain(fiber) else |e| {
+            let _ = fiber.interrupt_fork(None);
+            (move fiber).dispose();
+            return Err(e);
+        };
+        let member = Member { id: fiber.id(),parent: options.parent,thread: None,worker: Some(move w),exempt: false };
+        // Capacity was reserved before starting the thread.
+        let _ = self.jobs.push_or_dispose(move member);
+        return Ok(move fiber);
+    }
+
+    fn mark_thread(inout self,id: u64) can(Ffi) {
+        if let Some(i) = self.find(Some(id)) {
+            let _ = self.jobs.with_mut::[()](i,|inout member| { member.thread = Some(pthread_self()); });
+        }
+    }
+
+    fn begin_close(inout self,id: Option[u64],parent: Option[u64]) -> Close can(Alloc,Block,Ffi) {
+        let thread = Some(pthread_self());
+        if !self.closing { self.prune(); }
+        let already_closing = self.closing;
+        // Synchronous calls can nest on one thread. All those frames
+        // participate in the close and must be able to unwind afterwards.
+        for i in 0usize..self.jobs.len() {
+            if self.jobs.with_mut::[bool](i,|inout member| {
+                if member.thread != thread { return false; }
+                if !already_closing { member.exempt = true; }
+                return true;
+            }) == Some(true) && self.closing { return Close.Skip; }
+        }
+        if self.closing {
+            if self.closer == thread || self.find(id) != None || self.find(parent) != None {
+                return Close.Skip;
+            }
+            return Close.Wait;
+        }
+        self.closing = true;
+        self.closer = thread;
+        var current = self.find(id);
+        if current == None { current = self.find(parent); }
+        for depth in 0usize..self.jobs.len() {
+            let i = current ?? break;
+            let next = self.jobs.with_mut::[Option[u64]](i,|inout job| {
+                job.exempt = true;
+                return job.parent;
+            }) ?? None;
+            current = self.find(next);
+        }
+        return if self.exempt(self.builder) { Close.Builder } else { Close.Owner };
+    }
+
+    fn exempt(self,id: Option[u64]) -> bool {
+        let i = self.find(id) ?? return false;
+        return self.jobs.with::[bool](i,|job| job.exempt) == Some(true);
+    }
+
+    fn pending_sync(self) -> bool {
+        for i in 0usize..self.jobs.len() {
+            if self.jobs.with::[bool](i,|job| {
+                if let Some(_) = job.worker { return false; }
+                return !job.exempt;
+            }) == Some(true) { return true; }
+        }
+        return false;
+    }
+}
+
+fn try_start[linear S: Send,A: Send + Sync,E: Send + Sync](own program: S,
+    options: RunOptions,signal: Cancellation) -> Result[Fiber[A,E],i32] can(Alloc,Block,Ffi,S.dispose) {
+    return Ok(try (move program).start(options,signal) else |e| {
+        let Rejected { code,item } = move e;
+        (move item).dispose();
+        return Err(code);
+    });
+}
+
+enum Close { Owner, Builder, Wait, Skip }
+pub linear struct RuntimeScope {
+    registry: Mutex[Registry], changed: Condvar, closed: Deferred[()],
+}
+
+impl RuntimeScope {
+    fn new() -> Result[RuntimeScope,i32] can(Alloc,Block,Ffi) {
+        let changed = try Condvar.new();
+        errdefer (move changed).dispose();
+        let registry = try Mutex::[Registry].new(Registry {
+            closing: false,closer: None,builder: None,jobs: LinearVec::[Member].new(),
+        }) else |e| {
+            let Rejected { item,code } = move e;
+            (move item).dispose();
+            return Err(code);
+        };
+        errdefer (move registry).dispose();
+        let closed = try Deferred::[()].new();
+        return Ok(RuntimeScope { registry: move registry,changed: move changed,closed: move closed });
+    }
+
+    pub fn is_closed(self) -> bool can(Block) {
+        return self.registry.with::[bool](|inout r| r.closing);
+    }
+
+    fn enter(self,rt: Runtime) -> Result[bool,i32] can(Alloc,Block,Ffi) {
+        return self.registry.with::[Result[bool,i32]](|inout r| {
+            if r.closing || r.find(Some(rt.id)) != None { return Ok(false); }
+            let member = Member { id: rt.id,parent: rt.parent(),thread: Some(pthread_self()),worker: None,exempt: false };
+            try r.jobs.push_or_dispose(move member) else |e| return Err(ENOMEM);
+            return Ok(true);
+        });
+    }
+
+    fn leave(self,id: u64) can(Alloc,Block,Ffi) {
+        self.registry.with::[()](|inout r| {
+            if let Some(i) = r.find(Some(id)) {
+                if let Some(job) = r.jobs.swap_remove(i) { (move job).dispose(); }
+                self.changed.notify_all();
+            }
+        });
+    }
+
+    // Signal all jobs before joining any. Keep their IDs in the registry
+    // so a child or finalizer joining an active disposal cannot wait on itself.
+    fn drain(self,by: Option[u64]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        var problem: Option[WaitError] = None;
+        self.registry.with::[()](|inout r| {
+            for i in 0usize..r.jobs.len() {
+                let _ = r.jobs.with::[()](i,|job| {
+                    // A disposing build cannot join itself, but must still
+                    // interrupt its own acquisition. Requests keep running.
+                    if !job.exempt || r.builder == Some(job.id) {
+                        if let Some(worker) = job.worker {
+                            if let Err(e) = worker.signal(by,StackTrace.empty()) { problem = Some(e); }
+                        }
+                    }
+                });
+            }
+        });
+        self.registry.wait_while::[()](self.changed,|inout r| r.pending_sync(),|inout r| {});
+        loop {
+            let next = self.registry.with::[Option[ChildObserver]](|inout r| {
+                for i in 0usize..r.jobs.len() {
+                    let found = r.jobs.with_mut::[Option[ChildObserver]](i,|inout job| {
+                        if job.exempt { return None; }
+                        return replace::[Option[ChildObserver]](inout job.worker,None);
+                    }) ?? None;
+                    if let Some(worker) = move found { return Some(move worker); }
+                }
+                return None;
+            });
+            let job = (move next) ?? break;
+            if let Err(e) = job.join() { problem = Some(e); }
+            (move job).dispose();
+        }
+        if let Some(e) = problem { return Err(e); }
+        return Ok(());
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RuntimeScope { registry,changed,closed } = move self;
+        (move registry).dispose();
+        (move changed).dispose();
+        let _ = (move closed).finish();
+    }
+}
+
+pub enum CloseError[F,const D: usize] { Wait(WaitError), Release(Cause[(),BuildError[F],D]) }
+
+/// The memo graph sets service, owner, finalizer, node and scope bounds.
+/// Include every intermediate output and error of a composed recipe in V,F.
+pub struct Storage[V: Send + Sync,F: Send + Sync,linear T: Send + Sync,const B: usize,const N: usize,const C: usize] {}
+
+fn retain[linear T: Send + Sync](own item: T) -> Result[Arc[T],i32] can(Alloc,T.dispose) {
+    return Ok(try Arc::[T].new(move item) else |e| {
+        let Unstored { item: rejected,reason: _ } = move e;
+        (move rejected).dispose();
+        return Err(ENOMEM);
+    });
+}
+
+impl[V: Send + Sync,F: Send + Sync,linear T: Send + Sync,const B: usize,const N: usize,const C: usize]
+    Storage[V,F,T,B,N,C] {
+    /// Construct a lazy runtime. Pass None for an independent memo graph
+    /// or use another runtime's memo_map() to share acquisitions. Reserve
+    /// a node per live observer in addition to the layer and its root.
+    pub fn make[L: Send + Sync](layer: L,own shared: Option[Arc[LayerMemo[V,F,T,B,N,C]]])
+        -> Result[ManagedRuntime[L.type_arg[1],L.type_arg[2],F,LayerMemo[V,F,T,B,N,C],L,N+1+N*(B+1),N*(B+1)],i32]
+        can(Alloc,Block,Ffi) {
+        static_assert(satisfies_services::[L,()](),"managed runtime requires a closed layer");
+        let memo = (move shared) ?? try retain(LayerMemo::[V,F,T,B,N,C].new() ?? return Err(ENOMEM));
+        let scope = try RuntimeScope.new() else |e| { (move memo).dispose(); return Err(e); };
+        let built = try Deferred::[Result[LayerContext[L.type_arg[1]],Cause[L.type_arg[2],BuildError[F],N+1+N*(B+1)]]].new() else |e| {
+            (move scope).dispose();
+            (move memo).dispose();
+            return Err(e);
+        };
+        let state = Session::[L.type_arg[1],L.type_arg[2],F,LayerMemo[V,F,T,B,N,C],L,N+1+N*(B+1),N*(B+1)] {
+            memo: move memo,scope: move scope,layer,built: move built,
+        };
+        return Ok(ManagedRuntime::[L.type_arg[1],L.type_arg[2],F,LayerMemo[V,F,T,B,N,C],L,N+1+N*(B+1),N*(B+1)] {
+            state: try retain(move state),
+        });
+    }
+}
+
+linear struct Session[R: Send + Sync,ER: Send + Sync,F: Send + Sync,linear M: Send + Sync,L: Send + Sync,
+    const K: usize,const D: usize] {
+    memo: Arc[M], layer: L, scope: RuntimeScope,
+    built: Deferred[Result[LayerContext[R],Cause[ER,BuildError[F],K]]],
+}
+
+impl[R: Send + Sync,ER: Send + Sync,F: Send + Sync,linear M: Send + Sync,L: Send + Sync,const K: usize,const D: usize]
+    Session[R,ER,F,M,L,K,D] {
+    pub fn dispose(own self) can(Alloc,Block,Ffi,M.dispose) {
+        let Session { memo,layer: _,scope,built } = move self;
+        let _ = (move built).finish();
+        (move scope).dispose();
+        (move memo).dispose();
+    }
+
+    fn build(self,rt: Runtime) can(Alloc,Block,Ffi) {
+        self.scope.registry.with::[()](|inout r| r.mark_thread(rt.id));
+        let outcome = self.memo.with::[Result[LayerContext[R],Cause[ER,BuildError[F],K]]](|memo|
+            memo.build_with_memo(self.layer,memo.root(()),rt));
+        // A self-disposing inline build can still return a live observation
+        // after close has already notified its waiters.
+        if let Err(CompletionError.AlreadyCompleted(Ok(context))) = self.built.complete(outcome) {
+            let _ = self.memo.with::[Result[(),Cause[(),BuildError[F],D]]](|memo|
+                memo.release::[R](context,Err(BuildError::[F].Interrupted)));
+        }
+        self.scope.registry.with::[()](|inout r| { r.builder = None; });
+    }
+
+    fn cached(self) -> Option[R] can(Block) {
+        if self.scope.is_closed() { return None; }
+        return self.built.poll::[Option[R]](|outcome| {
+            if let Ok(context) = outcome { return Some(context.services); }
+            return None;
+        }) ?? None;
+    }
+
+    // Only the synchronous entry point evaluates a fresh recipe inline.
+    // A worker waiting for the build may be interrupted independently.
+    fn get[E](self,owner: Arc[Session[R,ER,F,M,L,K,D]],rt: Runtime,inline: bool)
+        -> Result[R,Cause[Failure[ER,E,F],Failure[ER,E,F],K]] can(Alloc,Block,Ffi,M.dispose) {
+        let start = self.scope.registry.with::[Result[bool,i32]](|inout reg| {
+            reg.mark_thread(rt.id);
+            if reg.closing || reg.builder != None || self.built.is_done() { return Ok(false); }
+            if !inline {
+                let state = owner.clone() ?? return Err(EOVERFLOW);
+                let program = Program::[Arc[Session[R,ER,F,M,L,K,D]],(),WaitError] {
+                    state: move state,
+                    run: build_context::[Session[R,ER,F,M,L,K,D]],
+                    finalize: |inout handle,exit| Ok(()),
+                    on_exit: finish_build::[Session[R,ER,F,M,L,K,D],ER,F,K],
+                    defect: |error| error,
+                };
+                var options = RunOptions.root();
+                options.scheduler = rt.cache().scheduler;
+                options.cooperation = rt.cache().cooperation;
+                let worker = try reg.start::[Program[Arc[Session[R,ER,F,M,L,K,D]],(),WaitError],(),WaitError](move program,options,Cancellation.none());
+                reg.builder = Some(worker.id());
+                (move worker).dispose();
+            } else { reg.builder = Some(rt.id); }
+            return Ok(inline);
+        });
+        let run_here = try start else |code| return Err(Cause::[Failure[ER,E,F],Failure[ER,E,F],K].one(
+            Reason::[Failure[ER,E,F],Failure[ER,E,F]].Die(Failure::[ER,E,F].Host(WaitError.System(code)))));
+        if run_here { self.build(rt); }
+        let disposed = Reason::[Failure[ER,E,F],Failure[ER,E,F]].Die(Failure::[ER,E,F].Disposed);
+        if self.scope.is_closed() { return Err(Cause::[Failure[ER,E,F],Failure[ER,E,F],K].one(disposed)); }
+        if !self.built.is_done() {
+            try rt.wait(Some(Interest.read(self.built.readable())),None,Blocked.External) else |e| {
+                try rt.checkpoint::[Failure[ER,E,F]]() else |reason| return Err(Cause::[Failure[ER,E,F],Failure[ER,E,F],K].one(reason));
+                return Err(Cause::[Failure[ER,E,F],Failure[ER,E,F],K].one(Reason::[Failure[ER,E,F],Failure[ER,E,F]].Die(Failure::[ER,E,F].Host(e))));
+            }
+        }
+        let outcome = self.built.poll::[Result[LayerContext[R],Cause[ER,BuildError[F],K]]](|v| v)
+            ?? return Err(Cause::[Failure[ER,E,F],Failure[ER,E,F],K].one(disposed));
+        let context = try outcome else |cause| {
+            let failure: Cause[ER,BuildError[F],K] = cause;
+            return Err(failure.filter_map::[Failure[ER,E,F],Failure[ER,E,F]](|reason| Some(match reason {
+                Reason.Fail(error) => Reason::[Failure[ER,E,F],Failure[ER,E,F]].Fail(Failure::[ER,E,F].Layer(error)),
+                Reason.Die(defect) => Reason::[Failure[ER,E,F],Failure[ER,E,F]].Die(Failure::[ER,E,F].Defect(defect)),
+                Reason.Interrupt(by) => Reason::[Failure[ER,E,F],Failure[ER,E,F]].Interrupt(by),
+            })));
+        };
+        return Ok(context.services);
+    }
+
+    fn close(self,id: Option[u64],parent: Option[u64],stop: Cancellation)
+        -> Result[(),CloseError[F,D]] can(Alloc,Block,Ffi) {
+        let action = self.scope.registry.with::[Close](|inout r| r.begin_close(id,parent));
+        if action == Close.Skip { return Ok(()); }
+        if action == Close.Wait {
+            if self.scope.closed.is_done() { return Ok(()); }
+            try self.scope.closed.wait::[()](None,stop,|v| ()) else |e| return Err(CloseError::[F,D].Wait(e));
+            return Ok(());
+        }
+        // The owner always completes disposal, even if its own caller was
+        // cancelled or a release failed. A waiter's token affects only its wait.
+        defer { let _ = self.scope.closed.complete(()); }
+        if action == Close.Builder {
+            // External context_effect callers can be waiting on this build.
+            // Wake them before draining, since the build is inside close.
+            let _ = self.built.complete(Err(Cause::[ER,BuildError[F],K].one(Reason::[ER,BuildError[F]].Interrupt(id))));
+        }
+        let drained = self.scope.drain(id);
+        if let Some(Ok(context)) = self.built.poll::[Result[LayerContext[R],Cause[ER,BuildError[F],K]]](|v| v) {
+            let released = self.memo.with::[Result[(),Cause[(),BuildError[F],D]]](|memo| memo.release::[R](context,Ok(())));
+            try released else |cause| return Err(CloseError::[F,D].Release(cause));
+        }
+        try drained else |e| return Err(CloseError::[F,D].Wait(e));
+        return Ok(());
+    }
+}
+
+pub linear struct ManagedRuntime[R: Send + Sync,ER: Send + Sync,F: Send + Sync,linear M: Send + Sync,L: Send + Sync,
+    const K: usize,const D: usize] {
+    state: Arc[Session[R,ER,F,M,L,K,D]],
+}
+
+pub comptime fn is_managed_runtime[linear H]() -> bool { return is_instance_of::[H,ManagedRuntime](); }
+
+/// The worker transports a complete exit. Its payload capacity is set by
+/// the layer graph, independently of the scheduler's three host reasons.
+pub linear struct Invocation[A: Send + Sync,E: Send + Sync,const N: usize] {
+    delivery: RunPromise[Exit[A,E,E,N],E],
+}
+
+impl[A: Send + Sync,E: Send + Sync,const N: usize] Invocation[A,E,N] {
+    fn ready(exit: Exit[A,E,E,N]) -> Invocation[A,E,N] {
+        let value = Exit::[Exit[A,E,E,N],E,E,3].Success(exit);
+        return Invocation::[A,E,N] { delivery: RunPromise::[Exit[A,E,E,N],E].Ready(value) };
+    }
+
+    fn unpack(delivery: Exit[Exit[A,E,E,N],E,E,3]) -> Exit[A,E,E,N] {
+        return match delivery {
+            Exit.Success(value) => value,
+            Exit.Failure(cause) => {
+                let raw: Cause[E,E,3] = cause;
+                Exit::[A,E,E,N].Failure(raw.widen::[N]())
+            },
+        };
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Invocation { delivery } = move self;
+        (move delivery).dispose();
+    }
+
+    pub fn share(self) -> Result[Invocation[A,E,N],i32] {
+        return Ok(Invocation::[A,E,N] { delivery: try self.delivery.share() });
+    }
+
+    pub fn id(self) -> Option[u64] {
+        if let RunPromise.Pending(child) = self.delivery { return Some(child.id()); }
+        return None;
+    }
+
+    pub fn interrupt_fork(self,by: Option[u64]) -> Result[(),i32] can(Alloc,Block,Ffi) {
+        if let RunPromise.Pending(child) = self.delivery { return child.interrupt_fork(by); }
+        return Ok(());
+    }
+
+    pub fn interrupt_annotated(self,by: Option[u64],stack: StackTrace,fields: Annotations[u32,u32,2])
+        -> Result[(),i32] can(Alloc,Block,Ffi) {
+        if let RunPromise.Pending(child) = self.delivery { return child.interrupt_annotated(by,stack,fields); }
+        return Ok(());
+    }
+
+    pub fn interrupt(self,by: Option[u64]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        if let RunPromise.Pending(child) = self.delivery { return child.interrupt(by); }
+        return Ok(());
+    }
+
+    pub fn poll(self) -> Option[Exit[A,E,E,N]] {
+        return Some(Invocation::[A,E,N].unpack(try self.delivery.poll()));
+    }
+
+    pub fn await_exit(self,deadline: Option[Instant],stop: Cancellation) -> Result[Exit[A,E,E,N],WaitError] can(Block,Ffi) {
+        return Ok(Invocation::[A,E,N].unpack(try self.delivery.await_exit(deadline,stop)));
+    }
+
+    pub fn await_result(self,deadline: Option[Instant],stop: Cancellation) -> Result[Result[A,Squashed[E,E]],WaitError] can(Block,Ffi) {
+        return Ok(result::[A,E,N](try self.await_exit(deadline,stop)));
+    }
+
+    pub fn await_in(self,rt: Runtime,deadline: Option[Instant]) -> Result[Result[A,Squashed[E,E]],WaitError] can(Block,Ffi) {
+        let reply = try self.delivery.await_in(rt,deadline);
+        return Ok(result::[A,E,N](try reply else |e| return Ok(Err(e))));
+    }
+
+    pub fn try_await[X,cap C](self,rt: Runtime,deadline: Option[Instant],defect: fn(WaitError) -> X,
+        recover: inout scoped fn(Squashed[E,E]) -> Result[X,X] can(C)) -> Exit[A,X,X,1] can(Block,Ffi,C) {
+        return recover_await::[A,E,X](rt,self.await_in(rt,deadline),defect,recover);
+    }
+}
+
+enum RequestStart[linear S,R,A,E] {
+    Lookup(Option[fn(inout S,R) -> Option[Result[A,Reason[E,E]]] can(Alloc,Block,Ffi)]),
+    Resume(R),
+}
+
+linear struct Request[linear H: Send + Sync,linear S: Send,R: Send + Sync,A: Send + Sync,ER: Send + Sync,E: Send + Sync,F: Send + Sync,const K: usize] {
+    owner: Arc[H], input: S, begin: RequestStart[S,R,A,E],
+    action: fn(inout S,R,Runtime,inout Children) -> Result[A,Reason[E,E]] can(Alloc,Block,Ffi),
+    callback: Option[fn(Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2]) can(Alloc,Block,Ffi)],
+}
+
+fn lift[ER,E,F](reason: Reason[E,E]) -> Reason[Failure[ER,E,F],Failure[ER,E,F]] {
+    return match reason {
+        Reason.Fail(e) => Reason::[Failure[ER,E,F],Failure[ER,E,F]].Fail(Failure::[ER,E,F].Action(e)),
+        Reason.Die(e) => Reason::[Failure[ER,E,F],Failure[ER,E,F]].Die(Failure::[ER,E,F].Action(e)),
+        Reason.Interrupt(by) => Reason::[Failure[ER,E,F],Failure[ER,E,F]].Interrupt(by),
+    };
+}
+
+impl[linear H: Send + Sync,linear S: Send,R: Send + Sync,A: Send + Sync,ER: Send + Sync,E: Send + Sync,F: Send + Sync,const K: usize]
+    Request[H,S,R,A,ER,E,F,K] {
+    pub fn dispose(own self) can(Alloc,H.dispose,S.dispose) {
+        let Request { owner,input,begin: _,action: _,callback: _ } = move self;
+        (move input).dispose();
+        (move owner).dispose();
+    }
+
+    pub fn start(own self,options: RunOptions,signal: Cancellation)
+        -> Result[Fiber[Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2],Failure[ER,E,F]],Rejected[Request[H,S,R,A,ER,E,F,K]]] can(Alloc,Block,Ffi) {
+        let job = WorkerInput::[Request[H,S,R,A,ER,E,F,K]] { request: move self,options };
+        return Ok(try Fiber::[Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2],Failure[ER,E,F]].start_at::[WorkerInput[Request[H,S,R,A,ER,E,F,K]]](
+            move job,options.stack ?? StackTrace.empty(),signal,execute::[H,S,R,A,ER,E,F,K],Some((options.supervisor,options.parent))) else |reject| {
+            let Rejected { code,item } = move reject;
+            let WorkerInput { request,options: _ } = move item;
+            return Err(Rejected::[Request[H,S,R,A,ER,E,F,K]] { code,item: move request });
+        });
+    }
+}
+
+linear struct WorkerInput[linear T: Send] {
+    request: T, options: RunOptions,
+}
+
+fn execute[linear H: Send + Sync,linear S: Send,R: Send + Sync,A: Send + Sync,ER: Send + Sync,E: Send + Sync,F: Send + Sync,const K: usize](
+    own job: WorkerInput[Request[H,S,R,A,ER,E,F,K]],context: FiberContext)
+    -> Exit[Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2],Failure[ER,E,F],Failure[ER,E,F],3] can(Alloc,Block,Ffi) {
+    let WorkerInput { request,options } = move job;
+    var req = move request;
+    let exit = run_worker_exit::[A,Failure[ER,E,F],K](options,context,
+        |error| Failure::[ER,E,F].Host(error),|rt,inout children| {
+            return apply_request::[H,S,R,A,ER,E,F,K](inout req,rt,inout children);
+        });
+    let notify = req.callback;
+    (move req).dispose();
+    if let Some(done) = notify { done(exit); }
+    return Exit::[Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2],Failure[ER,E,F],Failure[ER,E,F],3].Success(exit);
+}
+
+fn from_action[linear A,ER,E,F,const K: usize](own outcome: Result[A,Reason[E,E]]) -> Exit[A,Failure[ER,E,F],Failure[ER,E,F],K] {
+    let value = try move outcome else |reason| return Exit::[A,Failure[ER,E,F],Failure[ER,E,F],K].from_reason(Err(lift::[ER,E,F](reason)));
+    return Exit::[A,Failure[ER,E,F],Failure[ER,E,F],K].Success(move value);
+}
+
+impl[R: Send + Sync,ER: Send + Sync,F: Send + Sync,linear M: Send + Sync,L: Send + Sync,const K: usize,const D: usize]
+    ManagedRuntime[R,ER,F,M,L,K,D] {
+    pub fn type_id(self) -> Slice[u8] { return "~effect/ManagedRuntime"; }
+
+    pub fn memo_map(self) -> Option[Arc[M]] {
+        return self.state.with::[Option[Arc[M]]](|s| s.memo.clone());
+    }
+
+    pub fn scope[linear A,cap C](self,visit: inout scoped fn(RuntimeScope) -> A can(C)) -> A can(C) {
+        return self.state.with::[A](|s| visit(s.scope));
+    }
+
+    pub fn cached_context(self) -> Option[R] can(Block) {
+        return self.state.with::[Option[R]](|s| s.cached());
+    }
+
+    /// Resolve services in the current execution. A synchronous first
+    /// caller builds inline. An asynchronous caller can stop waiting
+    /// independently of the runtime's build worker.
+    pub fn context_effect(self,rt: Runtime) -> Result[R,Cause[Failure[ER,(),F],Failure[ER,(),F],K]]
+        can(Alloc,Block,Ffi,M.dispose) {
+        return self.state.with::[Result[R,Cause[Failure[ER,(),F],Failure[ER,(),F],K]]](
+            |s| {
+                let inline = rt.cache().policy().execution == Execution.Sync;
+                let entered = try s.scope.enter(rt) else |code| return Err(Cause::[Failure[ER,(),F],Failure[ER,(),F],K].one(
+                    Reason::[Failure[ER,(),F],Failure[ER,(),F]].Die(
+                    Failure::[ER,(),F].Host(WaitError.System(code)))));
+                defer { if entered { s.scope.leave(rt.id); } }
+                return s.get::[()](self.state,rt,inline);
+            });
+    }
+
+    pub fn context(self) -> Result[Invocation[R,Failure[ER,(),F],K+2],i32] can(Alloc,Block,Ffi,M.dispose) {
+        if let Some(value) = self.cached_context() {
+            return Ok(Invocation::[R,Failure[ER,(),F],K+2].ready(Exit::[R,Failure[ER,(),F],Failure[ER,(),F],K+2].Success(value)));
+        }
+        return self.run_promise::[(),R,()]((),RunOptions.root(),Cancellation.none(),None,|inout input,services,rt,inout children| Ok(services));
+    }
+
+    pub fn run_sync_exit[linear A,E,cap C](self,action: inout scoped fn(R,Runtime) -> Result[A,Reason[E,E]] can(C))
+        -> Result[Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+1],i32] can(Alloc,Block,Ffi,C,A.dispose,M.dispose) {
+        return sync_region::[A,Failure[ER,E,F],K](RunOptions.root(),Cancellation.none(),|rt| {
+            return self.state.with::[Exit[A,Failure[ER,E,F],Failure[ER,E,F],K]](|s| {
+                let entered = try s.scope.enter(rt) else |code| return Exit::[A,Failure[ER,E,F],Failure[ER,E,F],K].die(
+                    Failure::[ER,E,F].Host(WaitError.System(code)));
+                defer { if entered { s.scope.leave(rt.id); } }
+                let services = try s.get::[E](self.state,rt,true) else |cause| return Exit::[A,Failure[ER,E,F],Failure[ER,E,F],K].Failure(cause);
+                return from_action::[A,ER,E,F,K](action(services,rt));
+            });
+        });
+    }
+
+    pub fn run_sync[linear A,E,cap C](self,action: inout scoped fn(R,Runtime) -> Result[A,Reason[E,E]] can(C))
+        -> Result[Result[A,Squashed[Failure[ER,E,F],Failure[ER,E,F]]],i32] can(Alloc,Block,Ffi,C,A.dispose,M.dispose) {
+        return Ok(result::[A,Failure[ER,E,F],K+1](try self.run_sync_exit::[A,E](action)));
+    }
+
+    /// The optional callback runs once after child shutdown and before
+    /// publication. The invocation also controls cancellation of the worker.
+    pub fn run_fork[linear S: Send,A: Send + Sync,E: Send + Sync](self,own input: S,options: RunOptions,signal: Cancellation,
+        action: fn(inout S,R,Runtime,inout Children) -> Result[A,Reason[E,E]] can(Alloc,Block,Ffi),
+        callback: Option[fn(Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2]) can(Alloc,Block,Ffi)])
+        -> Result[Invocation[A,Failure[ER,E,F],K+2],i32] can(Alloc,Block,Ffi,S.dispose,M.dispose) {
+        return self.launch::[S,A,E](move input,options,signal,RequestStart::[S,R,A,E].Lookup(None),action,callback);
+    }
+
+    fn launch[linear S: Send,A: Send + Sync,E: Send + Sync](self,own input: S,options: RunOptions,signal: Cancellation,
+        begin: RequestStart[S,R,A,E],
+        action: fn(inout S,R,Runtime,inout Children) -> Result[A,Reason[E,E]] can(Alloc,Block,Ffi),
+        callback: Option[fn(Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2]) can(Alloc,Block,Ffi)])
+        -> Result[Invocation[A,Failure[ER,E,F],K+2],i32] can(Alloc,Block,Ffi,S.dispose,M.dispose) {
+        let owner = self.state.clone() ?? { (move input).dispose(); return Err(EOVERFLOW); };
+        let request = Request::[Session[R,ER,F,M,L,K,D],S,R,A,ER,E,F,K] { owner: move owner,input: move input,begin,action,callback };
+        var pending = Some(move request);
+        defer { if let Some(unused) = move pending { (move unused).dispose(); } }
+        let worker = try self.state.with::[Result[Fiber[Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2],Failure[ER,E,F]],i32]](|s| {
+            return s.scope.registry.with::[Result[Fiber[Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2],Failure[ER,E,F]],i32]](|inout reg| {
+                let work = replace::[Option[Request[Session[R,ER,F,M,L,K,D],S,R,A,ER,E,F,K]]](
+                    inout pending,None) ?? return Err(EOVERFLOW);
+                return reg.start::[Request[Session[R,ER,F,M,L,K,D],S,R,A,ER,E,F,K],Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2],Failure[ER,E,F]](move work,options,signal);
+            });
+        });
+        return Ok(Invocation::[A,Failure[ER,E,F],K+2] { delivery: RunPromise::[Exit[A,Failure[ER,E,F],Failure[ER,E,F],K+2],Failure[ER,E,F]].Pending(move worker) });
+    }
+
+    /// A single promise supports independent await_result and await_exit
+    /// observations without starting the effect twice. With a warm context
+    /// an optional prefix can settle inline before signal and start hooks.
+    /// Returning None transfers its updated input to the worker exactly once.
+    pub fn run_promise[linear S: Send,A: Send + Sync,E: Send + Sync](self,own input: S,options: RunOptions,signal: Cancellation,
+        begin: Option[fn(inout S,R) -> Option[Result[A,Reason[E,E]]] can(Alloc,Block,Ffi)],
+        action: fn(inout S,R,Runtime,inout Children) -> Result[A,Reason[E,E]] can(Alloc,Block,Ffi))
+        -> Result[Invocation[A,Failure[ER,E,F],K+2],i32] can(Alloc,Block,Ffi,S.dispose,M.dispose) {
+        var state = move input;
+        var prefix = RequestStart::[S,R,A,E].Lookup(begin);
+        if let Some(first) = begin {
+            if let Some(_) = self.cached_context() {
+                prefix = RequestStart::[S,R,A,E].Lookup(None);
+                let ready = try self.run_sync_exit::[Option[A],E](|services,rt| {
+                    if let Some(step) = first(inout state,services) { return Ok(Some(try step)); }
+                    // Only the disposing request keeps its original services.
+                    // An unrelated close still denies the worker's lookup.
+                    if self.scope::[bool](|scope| scope.registry.with::[bool](|inout r| r.closing && r.exempt(Some(rt.id)))) {
+                        prefix = RequestStart::[S,R,A,E].Resume(services);
+                    }
+                    return Ok(None);
+                }) else |code| { (move state).dispose(); return Err(code); };
+                match ready {
+                    Exit.Success(None) => {},
+                    Exit.Success(Some(value)) => {
+                        (move state).dispose();
+                        return Ok(Invocation::[A,Failure[ER,E,F],K+2].ready(Exit::[A,Failure[ER,E,F],Failure[ER,E,F],K+2].Success(value)));
+                    }
+                    Exit.Failure(cause) => {
+                        (move state).dispose();
+                        let prior: Cause[Failure[ER,E,F],Failure[ER,E,F],K+1] = cause;
+                        return Ok(Invocation::[A,Failure[ER,E,F],K+2].ready(Exit::[A,Failure[ER,E,F],Failure[ER,E,F],K+2].Failure(prior.widen::[K+2]())));
+                    }
+                }
+            }
+        }
+        return self.launch::[S,A,E](move state,options,signal,prefix,action,None);
+    }
+
+    /// Use from a managed action to exclude the disposing fiber and its
+    /// registered ancestors. Cancellation can stop a concurrent wait.
+    pub fn dispose_effect(self,rt: Runtime) -> Result[(),CloseError[F,D]] can(Alloc,Block,Ffi) {
+        return self.state.with::[Result[(),CloseError[F,D]]](|s| s.close(Some(rt.id),rt.parent(),rt.token()));
+    }
+
+    /// Invalidate cached services, drain workers, then release the layer.
+    /// Call close explicitly to observe release errors. The consuming
+    /// dispose used by defer always drops the handle, even after failure.
+    pub fn close(self) -> Result[(),CloseError[F,D]] can(Alloc,Block,Ffi) {
+        return self.state.with::[Result[(),CloseError[F,D]]](|s| s.close(None,None,Cancellation.none()));
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi,M.dispose) {
+        let _ = self.close();
+        let ManagedRuntime { state } = move self;
+        (move state).dispose();
+    }
+}
+
+fn build_context[linear H: Send + Sync](inout handle: Arc[H],rt: Runtime,inout group: Children)
+    -> Result[(),Reason[WaitError,WaitError]] can(Alloc,Block,Ffi) {
+    handle.with::[()](|s| s.build(rt));
+    return Ok(());
+}
+
+fn finish_build[linear H: Send + Sync,ER,F,const K: usize](own handle: Arc[H],exit: Exit[(),WaitError,WaitError,3])
+    can(Alloc,Block,Ffi) {
+    handle.with::[()](|s| {
+        if !s.built.is_done() {
+            let interrupted = Reason::[ER,BuildError[F]].Interrupt(None);
+            let _ = s.built.complete(Err(Cause::[ER,BuildError[F],K].one(interrupted)));
+        }
+    });
+    (move handle).dispose();
+}
+
+fn apply_request[linear H: Send + Sync,linear S: Send,R: Send + Sync,A: Send + Sync,ER: Send + Sync,E: Send + Sync,F: Send + Sync,const K: usize](
+    inout req: Request[H,S,R,A,ER,E,F,K],rt: Runtime,inout children: Children)
+    -> Exit[A,Failure[ER,E,F],Failure[ER,E,F],K] can(Alloc,Block,Ffi) {
+    let services = match req.begin {
+        RequestStart.Resume(saved) => saved,
+        RequestStart.Lookup(prefix) => {
+            let context = try req.owner.with::[Result[R,Cause[Failure[ER,E,F],Failure[ER,E,F],K]]](
+                |s| s.get::[E](req.owner,rt,false)) else |cause| return Exit::[A,Failure[ER,E,F],Failure[ER,E,F],K].Failure(cause);
+            if let Some(first) = prefix {
+                if let Some(step) = first(inout req.input,context) {
+                    return from_action::[A,ER,E,F,K](step);
+                }
+            }
+            context
+        }
+    };
+    let action = req.action;
+    return from_action::[A,ER,E,F,K](action(inout req.input,services,rt,inout children));
+}

@@ -1,0 +1,403 @@
+// Hosted spans keep their creating tracer even when a nested operation
+// replaces the tracer used for new spans. Workers copy only values.
+import std.core.cause.{Exit,Reason};
+import std.core.effect.{Clock,Rng,SeededRng};
+import std.core.bytes.{ByteReader};
+import std.linux.rand.{fill_bytes_nonblock};
+import std.core.identity.{OwnerKey};
+import std.core.telemetry.{ActiveSpan,Attributes,OpenSpan,SpanAnnotations,SpanBinding,SpanContext,SpanEnd,SpanId,SpanLink,
+    SpanOptions,SpanRecord,SpanStatus,SpanUpdate,TracePhase,TraceSettings,Traceparent,Tracer,TracerIface};
+import std.core.sync.{SpinMutex,LinearSpinMutex};
+import std.alloc.vec.{Vec};
+import std.core.storage.{replace};
+import std.linux.effect.{SystemClock};
+import std.linux.effect_runtime.{Runtime};
+
+// A hosted tracer must be callable by pure custom backend callbacks too.
+// Seed its stream on the first hosted call, outside the recorder lock.
+static SEEDED: AtomicU64 = AtomicU64.new(0u64);
+static NUMBERS: SpinMutex[SeededRng] = SpinMutex::[SeededRng].new(SeededRng.new(0u64));
+
+fn seed_native() can(Ffi) {
+    if SEEDED.load(Ordering.Acquire) != 0u64 { return; }
+    var bytes = [0u8;8];
+    if let Err(_) = fill_bytes_nonblock(bytes.as_mut_slice()) { return; }
+    var reader = ByteReader.new(bytes[..]);
+    let seed = try reader.read_u64_be() else |e| return;
+    NUMBERS.with::[()](|inout rng| {
+        if SEEDED.load(Ordering.Relaxed) == 0u64 {
+            rng = SeededRng.new(seed);
+            SEEDED.store(1u64,Ordering.Release);
+        }
+    });
+}
+
+// Never evict an active parent to record a short-lived child. The cursor
+// advances past the chosen slot. Full identity checks reject stale handles.
+linear struct History { slots: [Option[SpanRecord];16], next: usize, active: Vec[SpanRecord] }
+static NATIVE: LinearSpinMutex[History] = LinearSpinMutex::[History].new(
+    History { slots: [None;16],next: 0usize,active: Vec::[SpanRecord].new() });
+
+impl History {
+    fn insert(inout self, record: SpanRecord) -> bool {
+        for offset in 0usize..16usize {
+            let index = (self.next + offset) % 16usize;
+            if let Some(old) = self.slots[index] {
+                if old.status == None { continue; }
+            }
+            self.slots[index] = Some(record);
+            self.next = (index + 1usize) % 16usize;
+            return true;
+        }
+        return false;
+    }
+
+    fn find(self,id: SpanId) -> Option[usize] {
+        for i in 0usize..16usize {
+            if let Some(item) = self.slots[i] {
+                if item.id == id { return Some(i); }
+            }
+        }
+        for i in 0usize..self.active.len() {
+            if self.active.as_slice()[i].id == id { return Some(i + 16usize); }
+        }
+        return None;
+    }
+
+    fn read(self,index: usize) -> Option[SpanRecord] {
+        if index < 16usize { return self.slots[index]; }
+        return self.active.get(index - 16usize);
+    }
+
+    fn write(inout self,index: usize,item: SpanRecord) {
+        if index < 16usize { self.slots[index] = Some(item); }
+        else { let _ = self.active.set(index - 16usize,item); }
+    }
+
+    fn apply(inout self,id: SpanId,update: SpanUpdate) -> Option[SpanRecord] {
+        let index = try self.find(id);
+        var item = try self.read(index);
+        let accepted = update.apply(inout item);
+        // Rejected events can still increment a drop counter.
+        self.write(index,item);
+        return if accepted { Some(item) } else { None };
+    }
+
+    // Only the linear owner retires an overflow slot. A manual end through
+    // a reference leaves the record available until the owner closes.
+    fn retire(inout self,id: SpanId) can(Alloc) {
+        if self.active.is_empty() { return; }
+        let index = self.find(id) ?? return;
+        if index < 16usize { return; }
+        let item = self.active.swap_remove(index - 16usize) ?? return;
+        let _ = self.insert(item);
+        if self.active.is_empty() {
+            let old = replace::[Vec[SpanRecord]](inout self.active,Vec::[SpanRecord].new());
+            (move old).dispose();
+        }
+    }
+}
+
+fn random_record(name: Slice[u8],options: SpanOptions) -> Option[SpanRecord] {
+    return NUMBERS.with::[Option[SpanRecord]](|inout rng| {
+        with Rng = inout rng;
+        return SpanRecord.randomized(name,options);
+    });
+}
+
+// The hosted owner can allocate and retire overflow records. A pure
+// backend callback has no such lifetime and uses only the history ring.
+struct HostedNative {}
+impl TracerIface for HostedNative {
+    fn start_span(self,name: Slice[u8],options: SpanOptions) -> SpanId can(Alloc) {
+        let record = random_record(name,options) ?? return options.identify(0);
+        let stored = NATIVE.with::[bool](|inout history| {
+            if history.insert(record) { return true; }
+            if let Err(_) = history.active.push(record) { return false; }
+            return true;
+        });
+        return if stored { record.id } else { options.identify(0) };
+    }
+
+    fn record(self,id: SpanId,update: SpanUpdate) -> bool {
+        return RuntimeTracer.Native.record(id,update);
+    }
+
+    fn end_span(self,id: SpanId,status: SpanStatus,duration: Result[u64,i32]) {
+        RuntimeTracer.Native.end_span(id,status,duration);
+    }
+}
+
+/// Callbacks can refer to a shared recorder but never borrow a caller's
+/// stack. A snapshot belongs to the requested identity or is absent.
+pub struct TraceBackend {
+    pub start: fn(Slice[u8],SpanOptions) -> SpanId,
+    pub update: fn(SpanId,SpanUpdate) -> bool,
+    pub read: fn(SpanId) -> Option[SpanRecord],
+    // Direct status-only closes and backends that decline a structured End.
+    pub end: fn(SpanId,SpanStatus,Result[u64,i32]) -> (),
+    pub context: Option[fn(SpanBinding,TracePhase)] = None,
+    pub intercept: Option[fn(Runtime,(inout scoped fn() -> bool can(Alloc,Block,Ffi))) -> () can(Alloc,Block,Ffi)] = None,
+}
+
+pub enum RuntimeTracer { Native, Custom(OwnerKey,TraceBackend) }
+
+impl RuntimeTracer {
+    pub fn make(backend: TraceBackend) -> Option[RuntimeTracer] {
+        return Some(RuntimeTracer.Custom(try OwnerKey.fresh(),backend));
+    }
+
+    pub fn same(self, other: RuntimeTracer) -> bool {
+        if let RuntimeTracer.Custom(key,_) = self {
+            if let RuntimeTracer.Custom(id,_) = other { return key.same(id); }
+            return false;
+        }
+        if let RuntimeTracer.Native = other { return true; }
+        return false;
+    }
+
+    pub fn hook(self) -> Option[fn(SpanBinding,TracePhase)] {
+        if let RuntimeTracer.Custom(_,backend) = self { return backend.context; }
+        return None;
+    }
+
+    pub fn snapshot(self, id: SpanId) -> Option[SpanRecord] {
+        if let RuntimeTracer.Custom(_,backend) = self {
+            let read = backend.read;
+            return read(id);
+        }
+        return NATIVE.with::[Option[SpanRecord]](|inout history| {
+            return history.read(try history.find(id));
+        });
+    }
+}
+
+impl TracerIface for RuntimeTracer {
+    fn start_span(self, name: Slice[u8], options: SpanOptions) -> SpanId {
+        if let RuntimeTracer.Custom(_,backend) = self {
+            let start = backend.start;
+            return start(name,options);
+        }
+        if options.disabled { return options.identify(0); }
+        let record = random_record(name,options) ?? return options.identify(0);
+        NATIVE.with::[()](|inout history| { let _ = history.insert(record); });
+        return record.id;
+    }
+
+    fn record(self, id: SpanId, update: SpanUpdate) -> bool {
+        if let RuntimeTracer.Custom(_,backend) = self {
+            if let SpanUpdate.End(_) = update {
+                if let Some(record) = self.snapshot(id) {
+                    if record.id == id && record.status != None { return false; }
+                }
+            }
+            let send = backend.update;
+            return send(id,update);
+        }
+        return NATIVE.with::[bool](|inout history| {
+            if let Some(_) = history.apply(id,update) { return true; }
+            return false;
+        });
+    }
+
+    fn end_span(self, id: SpanId, status: SpanStatus, duration: Result[u64,i32]) {
+        if let RuntimeTracer.Custom(_,backend) = self {
+            if let Some(record) = self.snapshot(id) {
+                if record.id == id && record.status != None { return; }
+            }
+            let close = backend.end;
+            close(id,status,duration);
+            return;
+        }
+        NATIVE.with::[()](|inout history| {
+            let index = history.find(id) ?? return;
+            var item = history.read(index) ?? return;
+            if item.status != None { return; }
+            item.status = Some(status);
+            item.duration_ns = duration;
+            history.write(index,item);
+        });
+    }
+}
+
+pub struct SpanRef { binding: SpanBinding, owner: RuntimeTracer }
+
+impl SpanRef {
+    pub fn external(header: Traceparent, annotations: SpanAnnotations) -> SpanRef {
+        return SpanRef { binding: SpanBinding.external(header,annotations),owner: RuntimeTracer.Native };
+    }
+
+    pub fn external_span(trace: Slice[u8],span: Slice[u8],sampled: Option[bool],
+        annotations: Option[SpanAnnotations]) -> Option[SpanRef] {
+        return Some(SpanRef { binding: try SpanBinding.external_span(trace,span,sampled,annotations),owner: RuntimeTracer.Native });
+    }
+
+    pub fn binding(self) -> SpanBinding { return self.binding; }
+
+    pub fn snapshot(self) -> Option[SpanRecord] {
+        let id = try self.binding.id;
+        if id.remote { return None; }
+        if self.binding.disabled { return SpanRecord.inert(self.binding); }
+        let record = try self.owner.snapshot(id);
+        if record.id != id { return None; }
+        return Some(record);
+    }
+
+    fn writable(self) -> Option[SpanId] {
+        let id = try self.binding.id;
+        if id.remote || self.binding.disabled { return None; }
+        if let RuntimeTracer.Custom(_,_) = self.owner {
+            if let Some(record) = self.snapshot() {
+                if record.status != None { return None; }
+            }
+        }
+        return Some(id);
+    }
+
+    pub fn annotate(self, fields: Attributes) -> bool {
+        let id = self.writable() ?? return false;
+        with Tracer = self.owner;
+        return id.annotate(fields);
+    }
+
+    pub fn event(self, name: Slice[u8], unix_ns: u64, fields: Attributes) -> bool {
+        let id = self.writable() ?? return false;
+        with Tracer = self.owner;
+        return id.event(name,unix_ns,fields);
+    }
+
+    pub fn add_links(self, links: Slice[SpanLink]) -> usize {
+        let id = self.writable() ?? return 0usize;
+        with Tracer = self.owner;
+        return id.add_links(links);
+    }
+
+    /// Commit the first explicit end. The scope still owns its cleanup.
+    pub fn end_at[linear A,E,D,const N: usize](self, unix_ns: u64, exit: Exit[A,E,D,N]) -> bool {
+        let record = self.snapshot() ?? return false;
+        if record.status != None { return false; }
+        let end = SpanEnd.at::[A,E,D,N](record.start_ns,unix_ns,exit);
+        return self.owner.record(record.id,SpanUpdate.End(end));
+    }
+}
+
+pub linear struct RuntimeSpan { open: OpenSpan, owner: RuntimeTracer }
+
+impl RuntimeSpan {
+    pub fn start(tracer: RuntimeTracer,parent: Option[SpanRef],settings: TraceSettings,
+        name: Slice[u8],options: SpanOptions) -> RuntimeSpan can(Alloc,Ffi) {
+        let local = SpanContext.new();
+        seed_native();
+        if let Some(span) = parent { let _ = local.install(span.binding()); }
+        let _ = local.configure(settings);
+        with Clock = SystemClock {}, ActiveSpan = local;
+        if let RuntimeTracer.Native = tracer {
+            with Tracer = HostedNative {};
+            return RuntimeSpan { open: options.start(name), owner: tracer };
+        }
+        with Tracer = tracer;
+        return RuntimeSpan { open: options.start(name), owner: tracer };
+    }
+
+    pub fn reference(self) -> SpanRef { return SpanRef { binding: self.open.binding(),owner: self.owner }; }
+
+    /// Commit and copy the native record in the same critical section.
+    /// The exact exit moves with the snapshot, independently of eviction.
+    /// A foreign backend or an earlier end returns both owners untouched.
+    pub fn complete_at[linear A,E,D,const N: usize](own self,unix_ns: u64,own exit: Exit[A,E,D,N])
+        -> Result[(SpanRecord,Exit[A,E,D,N]),(RuntimeSpan,Exit[A,E,D,N])] can(Alloc) {
+        if let RuntimeTracer.Custom(_,_) = self.owner { return Err((move self,move exit)); }
+        let id = self.open.id;
+        let end = SpanEnd.at::[A,E,D,N](self.open.start_ns,unix_ns,exit);
+        let RuntimeSpan { open,owner } = move self;
+        let record = try (move open).commit(end,|key,update| {
+            return NATIVE.with::[Option[SpanRecord]](|inout history| history.apply(key,update));
+        }) else |pending| return Err((RuntimeSpan { open: move pending,owner },move exit));
+        NATIVE.with::[()](|inout history| history.retire(id));
+        return Ok((record,move exit));
+    }
+
+    pub fn end[linear A,E,D,const N: usize](own self,exit: Exit[A,E,D,N]) can(Alloc,Ffi) {
+        let RuntimeSpan { open,owner } = move self;
+        let id = open.id;
+        with Clock = SystemClock {}, Tracer = owner;
+        (move open).end_exit::[A,E,D,N](exit);
+        if let RuntimeTracer.Native = owner { NATIVE.with::[()](|inout history| history.retire(id)); }
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi) {
+        (move self).end::[(),(),(),1](Exit::[(),(),(),1].from_reason(Err(Reason::[(),()].Interrupt(None))));
+    }
+}
+
+import std.alloc.arc.{Arc};
+import std.core.sync.{LinearSpinOnce};
+import std.core.storage.{Unstored};
+
+linear struct SpanResult[linear A,E,D,const N: usize] {
+    time: u64,
+    exit: Exit[A,E,D,N],
+}
+
+impl[linear A,E,D,const N: usize] SpanResult[A,E,D,N] {
+    pub fn dispose(own self) can(A.dispose) {
+        let SpanResult { time: _,exit } = move self;
+        (move exit).dispose();
+    }
+}
+
+/// A typed completion channel for an existing span. The scope or RuntimeSpan
+/// still owns cleanup. Only the accepting writer transfers the original exit.
+pub linear struct SharedSpan[linear A: Send + Sync,E: Send + Sync,D: Send + Sync,const N: usize] {
+    span: SpanRef,
+    start: Option[u64],
+    result: Arc[LinearSpinOnce[SpanResult[A,E,D,N]]],
+}
+
+impl[linear A: Send + Sync,E: Send + Sync,D: Send + Sync,const N: usize] SharedSpan[A,E,D,N] {
+    pub fn retain(span: SpanRef) -> Option[SharedSpan[A,E,D,N]] can(Alloc,A.dispose) {
+        let record = try span.snapshot();
+        if record.status != None { return None; }
+        let cell = LinearSpinOnce::[SpanResult[A,E,D,N]].new();
+        let result = try Arc::[LinearSpinOnce[SpanResult[A,E,D,N]]].new(move cell) else |rejected| {
+            let Unstored { item,reason: _ } = move rejected;
+            (move item).dispose();
+            return None;
+        };
+        return Some(SharedSpan::[A,E,D,N] { span,start: record.start_ns,result: move result });
+    }
+
+    pub fn clone(self) -> Option[SharedSpan[A,E,D,N]] {
+        return Some(SharedSpan::[A,E,D,N] { span: self.span,start: self.start,result: try self.result.clone() });
+    }
+
+    pub fn reference(self) -> SpanRef { return self.span; }
+    pub fn start_ns(self) -> Option[u64] { return self.start; }
+
+    /// The recorder arbitrates the first end, including races with scope
+    /// release or untyped end_at. Do not retain a rejected payload.
+    pub fn end_at(self,time: u64,own exit: Exit[A,E,D,N]) -> Result[(),Exit[A,E,D,N]] {
+        if !self.span.end_at::[A,E,D,N](time,exit) { return Err(move exit); }
+        let value = SpanResult::[A,E,D,N] { time,exit: move exit };
+        let stored = self.result.apply::[SpanResult[A,E,D,N],Result[(),SpanResult[A,E,D,N]]](
+            move value,|cell,own item| cell.try_init(move item));
+        try move stored else |rejected| {
+            let SpanResult { time: _,exit: original } = move rejected;
+            return Err(move original);
+        };
+        return Ok(());
+    }
+
+    /// The callback runs without the recorder lock. A retained completion
+    /// stays readable even when the recorder has recycled this identity.
+    pub fn inspect[cap C](self,read: inout scoped fn(Option[u64],u64,Exit[A,E,D,N]) can(C)) -> bool can(C) {
+        return self.result.with::[bool](|cell| {
+            return cell.with_ref(|item| read(self.start,item.time,item.exit));
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc,A.dispose) {
+        let SharedSpan { span: _,start: _,result } = move self;
+        (move result).dispose();
+    }
+}

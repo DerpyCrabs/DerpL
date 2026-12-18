@@ -1,80 +1,69 @@
 // Native effect execution. Jobs started outside a lexical worker pool
 // carry owned state and function pointers, never borrowed callbacks.
-import std.core.cause.{Cause, Exit, Reason, Squashed, ErrorKind, RuntimeError, StackTrace, StackFrame, AnnotatedCause, CauseError, StackKey};
+import std.core.cause.{source_frame,Cause, Exit, Reason, Squashed, ErrorKind, RuntimeError, StackTrace, StackFrame, AnnotatedCause, Annotations, CauseError, StackKey};
 import std.core.identity.{OwnerKey};
+import std.core.scope.{ResourceScope,Unregistered};
+import std.core.log.{Level};
+import std.core.effect.{Computation, YieldableError, Pair, Union, channel_fits, restore_interrupt, skip_recovery};
+import std.core.telemetry.{Attributes,FiberExit,SpanBinding,SpanId,SpanLink,SpanOptions,TraceOptions,TracePhase,TraceSettings};
+import std.linux.effect_tracing.{RuntimeTracer,RuntimeSpan,SpanRef};
+import std.linux.metric_group.{MetricGroup};
 import std.core.time.{Instant, Duration};
-import std.linux.task.{Fiber, FiberContext};
+import std.linux.scope.{ScopeTree, Scope, CurrentScope, ScopeIssue, Denied, Strategy};
+import std.linux.task.{Fiber, JoinError, join_fibers, FiberContext, Traversal, InterruptTag};
 import std.linux.scheduler.{Execution, MixedScheduler, Dispatcher};
-import std.linux.time.{monotonic, sleep};
-import std.linux.reactor.{Cancellation, OwnedCancellation, Interest, Selector, Selection, WaitError};
+import std.linux.time.{sleep};
+import std.linux.fiber_turn.{park_worker,release_turn,Admission};
+import std.linux.reactor.{Cancellation, Interest, WaitError};
 import std.linux.posix.{Rejected, EOVERFLOW, ENOMEM, EINVAL};
-import std.alloc.vec.{LinearVec};
+import std.alloc.vec.{LinearVec,Vec};
+
+import std.linux.fiber_wait.{FiberWaitList,WaitGroup};
 
 pub enum Mode { Interruptible, Uninterruptible }
-pub enum Blocked { External, Timer, Fiber(u64), Resource(u64) }
-pub enum Outcome { Success, Failure, Defect, Interrupt }
-pub enum Lifecycle { Start(Option[u64]), Block(Blocked), Unblock, End(Outcome) }
-
-/// A supervisor hook is synchronous and observational. Matching supervisor
-/// identities are called once in installation order, including for forks.
-pub struct Supervisor { id: OwnerKey, notify: fn(u64, Lifecycle) -> () }
-impl Supervisor {
-    pub fn new(notify: fn(u64, Lifecycle) -> ()) -> Option[Supervisor] {
-        return Some(Supervisor { id: try OwnerKey.fresh(), notify: notify });
-    }
-}
-pub struct Supervisors { entries: [Option[Supervisor]; 8] }
-impl Supervisors {
-    pub fn empty() -> Supervisors { return Supervisors { entries: [None; 8] }; }
-
-    /// The ninth distinct supervisor is rejected without changing the set.
-    pub fn add(self, observer: Supervisor) -> Option[Supervisors] {
-        var next = self;
-        for i in 0usize..8usize {
-            if let Some(old) = self.entries[i] {
-                if old.id.same(observer.id) { return Some(self); }
-            } else {
-                next.entries[i] = Some(observer);
-                return Some(next);
-            }
-        }
-        return None;
-    }
-
-    pub fn combine(self, inner: Supervisors) -> Option[Supervisors] {
-        var result = self;
-        for entry in inner.entries {
-            if let Some(observer) = entry { result = try result.add(observer); }
-            else { break; }
-        }
-        return Some(result);
-    }
-
-    fn emit(self, id: u64, event: Lifecycle) {
-        for entry in self.entries {
-            let item = entry ?? return;
-            let hook = item.notify;
-            hook(id, event);
-        }
-    }
-}
+import std.linux.supervisor_hooks.{Blocked,Supervisor,Supervisors};
 
 static FIBERS_STARTED: AtomicU64 = AtomicU64.new(0u64);
 static FIBERS_ACTIVE: AtomicU64 = AtomicU64.new(0u64);
 static FIBER_SUCCESSES: AtomicU64 = AtomicU64.new(0u64);
 static FIBER_FAILURES: AtomicU64 = AtomicU64.new(0u64);
 
-/// A hook never owns the job, its result or the worker's cancellation source.
+/// Both callbacks see the options inherited by this execution, including
+/// its parent, metric group, stack and scheduler. No cancellation token escapes.
 pub struct FiberMeasurement {
     pub id: u64,
-    pub parent: Option[u64],
-    pub end: Option[Outcome],
+    pub options: RunOptions,
+    pub synchronous: bool,
+}
+
+impl FiberMeasurement {
+    fn capture(runtime: Runtime) -> FiberMeasurement {
+        return FiberMeasurement { id: runtime.id,options: runtime.options[0],synchronous: runtime.synchronous };
+    }
+}
+
+/// A runner knows both its environment and the complete exit type. These
+/// hooks borrow the restored services and the final exit on this worker.
+/// The inherited observer in RunOptions also covers heterogeneous children.
+pub struct FiberObserver[K,V,const M: usize,linear A,E,const N: usize] {
+    pub start: fn(FiberMeasurement,Context[K,V,M]) -> (),
+    pub end: fn(FiberMeasurement,Context[K,V,M],Exit[A,E,E,N]) -> (),
 }
 
 pub enum RuntimeMetrics {
     Disabled,
     Builtin,
-    Custom(fn(FiberMeasurement) -> ()),
+    Custom(fn(FiberMeasurement) -> (), fn(FiberMeasurement, dyn FiberExit) -> ()),
+}
+
+/// Bind the metrics policy while preparing run options. Workers receive a
+/// copy of the selected observer without retaining the lexical service.
+pub interface FiberRuntimeMetrics {
+    fn observer(self) -> RuntimeMetrics;
+}
+
+impl FiberRuntimeMetrics for RuntimeMetrics {
+    fn observer(self) -> RuntimeMetrics { return self; }
 }
 
 impl RuntimeMetrics {
@@ -83,36 +72,70 @@ impl RuntimeMetrics {
     pub fn successes() -> u64 { return FIBER_SUCCESSES.load(Ordering.Relaxed); }
     pub fn failures() -> u64 { return FIBER_FAILURES.load(Ordering.Relaxed); }
 
-    fn emit(self, id: u64, parent: Option[u64], end: Option[Outcome]) {
+    pub fn start(self, fiber: FiberMeasurement) {
         match self {
             RuntimeMetrics.Disabled => {},
-            RuntimeMetrics.Custom(record) => record(FiberMeasurement { id, parent, end }),
+            RuntimeMetrics.Custom(record,_) => record(fiber),
             RuntimeMetrics.Builtin => {
-                if let Some(result) = end {
-                    let _ = FIBERS_ACTIVE.fetch_sub(1u64,Ordering.Relaxed);
-                    if result == Outcome.Success { let _ = FIBER_SUCCESSES.fetch_add(1u64,Ordering.Relaxed); }
-                    else { let _ = FIBER_FAILURES.fetch_add(1u64,Ordering.Relaxed); }
-                } else {
-                    let _ = FIBERS_STARTED.fetch_add(1u64,Ordering.Relaxed);
-                    let _ = FIBERS_ACTIVE.fetch_add(1u64,Ordering.Relaxed);
-                }
+                if let Some(target) = fiber.options.metric_group { target.record(None); }
+                let _ = FIBERS_STARTED.fetch_add(1u64,Ordering.Relaxed);
+                let _ = FIBERS_ACTIVE.fetch_add(1u64,Ordering.Relaxed);
+            }
+        }
+    }
+
+    pub fn end[linear A,E,const N: usize](self, fiber: FiberMeasurement, exit: Exit[A,E,E,N]) {
+        match self {
+            RuntimeMetrics.Disabled => {},
+            RuntimeMetrics.Custom(_,record) => record(fiber, exit as dyn FiberExit),
+            RuntimeMetrics.Builtin => {
+                let success = exit.is_success();
+                if let Some(target) = fiber.options.metric_group { target.record(Some(success)); }
+                let _ = FIBERS_ACTIVE.fetch_sub(1u64,Ordering.Relaxed);
+                if success { let _ = FIBER_SUCCESSES.fetch_add(1u64,Ordering.Relaxed); }
+                else { let _ = FIBER_FAILURES.fetch_add(1u64,Ordering.Relaxed); }
             }
         }
     }
 }
 
+/// Inline scheduling returns when execution may proceed. A queued scheduler
+/// owns a single continuation and can resume it from another thread.
+pub enum RunScheduler {
+    Inline(fn(u64,i32) -> Result[(),i32] can(Block,Ffi)),
+    Queued(fn(u64,i32,own YieldTask) -> Result[(),i32] can(Alloc,Block,Ffi)),
+}
+
 pub struct RunOptions {
+    pub tracer: RuntimeTracer = RuntimeTracer.Native,
+    pub span_intercept: Option[fn(SpanBinding,(inout scoped fn() -> bool can(Alloc,Block,Ffi))) can(Alloc,Block,Ffi)] = None,
+    pub span: Option[SpanRef] = None,
+    pub tracing: Option[TraceSettings] = None,
     pub metrics: RuntimeMetrics,
+    pub metric_group: Option[MetricGroup] = None,
     pub parent: Option[u64] = None,
     pub stack: Option[StackTrace] = None,
+    pub log_level: Level = Level.Info,
+    pub minimum_log_level: Level = Level.Info,
+    pub unhandled_log_level: Level = Level.Error,
     pub cooperation: Option[MixedScheduler] = None,
     pub mode: Mode,
     pub supervisor: Supervisors,
     pub started: Option[fn(u64) -> ()] = None,
-    pub scheduler: Option[fn(u64, i32) -> Result[(), i32] can(Block, Ffi)] = None,
+    pub scheduler: Option[RunScheduler] = None,
 }
 
 impl RunOptions {
+    pub fn policy(self) -> MixedScheduler {
+        return self.cooperation ?? MixedScheduler.standard();
+    }
+
+    pub fn instrumented(self) -> RunOptions can(FiberRuntimeMetrics) {
+        var next = self;
+        next.metrics = FiberRuntimeMetrics.observer();
+        return next;
+    }
+
     pub fn framed(self, describe: fn() -> StackFrame) -> RunOptions {
         var next = self;
         let parent = self.stack ?? StackTrace.empty();
@@ -123,13 +146,353 @@ impl RunOptions {
     pub fn root() -> RunOptions { return RunOptions { metrics: RuntimeMetrics.Disabled, mode: Mode.Interruptible, supervisor: Supervisors.empty(), ..default }; }
 }
 
+/// The application handle and the release payload are separate owners.
+/// A release payload can also carry services captured by the acquisition.
+pub struct Acquired[linear V, linear R] { pub value: V, pub resource: R }
+
+impl[linear V,linear R] Acquired[V,R] {
+    pub fn dispose(own self) can(V.dispose,R.dispose) {
+        let Acquired { value,resource } = move self;
+        (move value).dispose();
+        (move resource).dispose();
+    }
+}
+
+// A lexical scope can lend a linear result to cleanup. Only the payload
+// and copied options survive registration, never a borrowed Runtime.
+enum ReleaseState[linear R,D] { Resource(R), Child(ChildObserver,fn(WaitError) -> D) }
+linear struct Finalizer[linear R,linear A,E,D,const B: usize,const M: usize] {
+    state: ReleaseState[R,D],
+    // A scoped span ends in the closing context. Ordinary release effects
+    // reinstall the services captured at registration.
+    options: Option[RunOptions],
+    release: Option[fn(Runtime,own R,Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi)],
+}
+
+impl[linear R,linear A,E,D,const B: usize,const M: usize] Finalizer[R,A,E,D,B,M] {
+    fn run(own self, rt: Runtime, observed: Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi,R.dispose) {
+        let Finalizer { state: payload,options,release } = move self;
+        let state = match move payload {
+            ReleaseState.Resource(resource) => move resource,
+            ReleaseState.Child(child,convert) => {
+                defer (move child).dispose();
+                if child.id != rt.id && !child.done() {
+                    try child.signal(Some(rt.id),rt.stack()) else |err| return Exit::[(),E,D,M].die(convert(err));
+                    try child.join() else |err| return Exit::[(),E,D,M].die(convert(err));
+                }
+                return Exit::[(),E,D,M].Success(());
+            }
+        };
+        if let Some(close) = release {
+            let config = [options ?? rt.options[0]];
+            let masked = Runtime { id: rt.id,active_mode: Mode.Uninterruptible,options: config[..],
+                context: rt.context,signal: rt.signal,synchronous: rt.synchronous };
+            let result = masked.primitive_owned::[R,Exit[(),E,D,M]](move state,
+                |own resource| close(masked,move resource,observed));
+            return masked.evaluate::[(),E,D,M](result);
+        }
+        (move state).dispose();
+        return Exit::[(),E,D,M].Success(());
+    }
+}
+
+/// N owned registrations, B body reasons and M reasons per release.
+pub linear struct Resources[linear R,linear A,E,D,const N: usize,const B: usize,const M: usize] {
+    stack: ResourceScope[Finalizer[R,A,E,D,B,M],N],
+    unavailable: D,
+    defect: fn(E) -> D,
+}
+
+impl Runtime {
+    /// Drain all owners on the same borrowed exit before restoring the mask.
+    pub fn resource_scope[linear R,linear A,E,D,const N: usize,const B: usize,const M: usize,cap F](
+        self, unavailable: D, defect: fn(E) -> D,
+        body: inout scoped fn(Resources[R,A,E,D,N,B,M]) -> Exit[A,E,D,B] can(F))
+        -> Exit[A,E,D,B + 1 + N * M + 1] can(F,Alloc,Block,Ffi,A.dispose,R.dispose) {
+        if let Some(id) = self.pending_interrupt() {
+            return self.evaluate(Exit::[A,E,D,B + 1 + N * M + 1].from_reason(Err(Reason::[E,D].Interrupt(id))));
+        }
+        let stack = ResourceScope::[Finalizer[R,A,E,D,B,M],N].new() ??
+            return self.evaluate(Exit::[A,E,D,B + 1 + N * M + 1].die(unavailable));
+        let region = Resources::[R,A,E,D,N,B,M] { stack: move stack,unavailable,defect };
+        let initial = body(region);
+        return (move region).close(self,move initial,|inout state| {});
+    }
+}
+
+impl[linear R,linear A,E,D,const N: usize,const B: usize,const M: usize] Resources[R,A,E,D,N,B,M] {
+    fn close[cap F](own self,rt: Runtime,own initial: Exit[A,E,D,B],prepare: inout scoped fn(inout R) can(F))
+        -> Exit[A,E,D,B + 1 + N * M + 1] can(F,Alloc,Block,Ffi,A.dispose,R.dispose) {
+        let observed = rt.evaluate::[A,E,D,B + 1](restore_interrupt::[A,E,D,B](move initial,rt.pending_interrupt()));
+        let Resources { stack: actions,unavailable: _,defect } = move self;
+        let owned: ResourceScope[Finalizer[R,A,E,D,B,M],N] = move actions;
+        let closed = (move owned).close::[A,E,D,B + 1,M](move observed,defect,|own action,exit| {
+            var entry = move action;
+            if let ReleaseState.Resource(state) = inout entry.state { prepare(inout state); }
+            return (move entry).run(rt,exit);
+        });
+        return rt.evaluate(restore_interrupt::[A,E,D,B + 1 + N * M](move closed,rt.pending_interrupt()));
+    }
+
+    pub fn acquire_release[linear V,const K: usize,cap F](self, rt: Runtime, interruptible: bool,
+        acquire: inout scoped fn(Runtime) -> Exit[Acquired[V,R],E,D,K] can(F),
+        release: fn(Runtime,own R,Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi))
+        -> Exit[V,E,D,K + M + 1] can(F,Alloc,Block,Ffi,V.dispose,A.dispose,R.dispose) {
+        return self.acquire::[V,K](rt,interruptible,acquire,Some(rt.options[0]),Some(release));
+    }
+
+    fn acquire[linear V,const K: usize,cap F](self,rt: Runtime,interruptible: bool,
+        acquire: inout scoped fn(Runtime) -> Exit[Acquired[V,R],E,D,K] can(F),options: Option[RunOptions],
+        release: Option[fn(Runtime,own R,Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi)])
+        -> Exit[V,E,D,K + M + 1] can(F,Alloc,Block,Ffi,V.dispose,A.dispose,R.dispose) {
+        let inside = if interruptible { rt } else { rt.with_mode(Mode.Uninterruptible) };
+        if let Some(id) = rt.pending_interrupt() {
+            return rt.evaluate(Exit::[V,E,D,K + M + 1].from_reason(Err(Reason::[E,D].Interrupt(id))));
+        }
+        return self.install::[V,K](rt,acquire(inside),options,release);
+    }
+
+    pub fn acquire_disposable[linear V,const K: usize,cap F](self, rt: Runtime,
+        acquire: inout scoped fn(Runtime) -> Exit[Acquired[V,R],E,D,K] can(F))
+        -> Exit[V,E,D,K + M + 1] can(F,Alloc,Block,Ffi,V.dispose,A.dispose,R.dispose) {
+        return self.acquire::[V,K](rt,false,acquire,None,None);
+    }
+
+    /// The asynchronous protocol consumes the owner under the registration
+    /// policy. A rejected disposal is a defect. The ordinary dispose method
+    /// remains available for an owner discarded before registration.
+    pub fn acquire_async_disposable[linear V,const K: usize,cap F](self,rt: Runtime,
+        acquire: inout scoped fn(Runtime) -> Exit[Acquired[V,R],E,D,K] can(F))
+        -> Exit[V,E,D,K + M + 1] can(F,Alloc,Block,Ffi,V.dispose,A.dispose,R.dispose) {
+        return self.acquire_release::[V,K](rt,false,acquire,dispose_async::[R,A,E,D,B,M]);
+    }
+
+    /// Tie a running fiber to sequential cleanup. Each live registration
+    /// reserves a slot. The newest joins it and older entries see its exit.
+    pub fn run_in[T: Send + Sync,X: Send + Sync](self,child: Fiber[T,X],defect: fn(WaitError) -> D)
+        -> Result[(),D] can(Alloc,Block,Ffi,R.dispose) {
+        if child.is_done() { return Ok(()); }
+        let slot = try ChildSlot::[T,X].new() else |e| return Err(defect(WaitError.System(e)));
+        let handle = try (move slot).retain(child) else |e| return Err(defect(WaitError.System(e)));
+        let entry = Finalizer::[R,A,E,D,B,M] { state: ReleaseState::[R,D].Child(move handle,defect),
+            options: None,release: None };
+        try self.stack.register(move entry) else |rejected| {
+            let Unregistered { resource,reason: _ } = move rejected;
+            let Finalizer { state,options: _,release: _ } = move resource;
+            match move state {
+                ReleaseState.Child(observer,_) => { (move observer).dispose(); }
+                ReleaseState.Resource(owner) => { (move owner).dispose(); }
+            }
+            return Err(self.unavailable);
+        };
+        return Ok(());
+    }
+
+    pub fn add_finalizer(self, rt: Runtime, own state: R,
+        release: fn(Runtime,own R,Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi))
+        -> Exit[(),E,D,1 + M + 1] can(Alloc,Block,Ffi,A.dispose,R.dispose) {
+        let item = Acquired::[(),R] { value: (),resource: move state };
+        return self.install::[(),1](rt,Exit::[Acquired[(),R],E,D,1].Success(move item),Some(rt.options[0]),Some(release));
+    }
+
+    fn install[linear V,const K: usize](self, rt: Runtime, own opened: Exit[Acquired[V,R],E,D,K],options: Option[RunOptions],
+        release: Option[fn(Runtime,own R,Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi)])
+        -> Exit[V,E,D,K + M + 1] can(Alloc,Block,Ffi,V.dispose,A.dispose,R.dispose) {
+        let item = try (move opened).filter_value() else |cause| {
+            let failed: Cause[E,D,K] = cause;
+            let failure = Exit::[V,E,D,K + M].Failure(failed.widen::[K + M]());
+            return rt.evaluate(restore_interrupt::[V,E,D,K + M](move failure,rt.pending_interrupt()));
+        };
+        let Acquired { value,resource } = move item;
+        let entry = Finalizer::[R,A,E,D,B,M] { state: ReleaseState::[R,D].Resource(move resource),options,release };
+        let registered = self.stack.register(move entry);
+        if let Err(rejected) = move registered {
+            let Unregistered { resource: action,reason: _ } = move rejected;
+            (move value).dispose();
+            let observed = rt.evaluate::[A,E,D,B + 1](Exit::[A,E,D,B + 1].die(self.unavailable));
+            let cleanup = (move action).run(rt,observed);
+            (move observed).dispose();
+            let failure = rt.evaluate::[V,E,D,K](Exit::[V,E,D,K].die(self.unavailable));
+            let closed = (move failure).finalized::[M](cleanup,self.defect);
+            return rt.evaluate(restore_interrupt::[V,E,D,K + M](move closed,rt.pending_interrupt()));
+        }
+        let output = Exit::[V,E,D,K + M].Success(move value);
+        return rt.evaluate(restore_interrupt::[V,E,D,K + M](move output,rt.pending_interrupt()));
+    }
+}
+
+fn dispose_async[linear R,linear A,E,D,const B: usize,const M: usize](
+    rt: Runtime,own resource: R,observed: Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi) {
+    try (move resource).dispose_async(rt) else |error| return Exit::[(),E,D,M].die(error);
+    return Exit::[(),E,D,M].Success(());
+}
+
+impl Runtime {
+    /// Preserve the incoming mask when the acquisition is interruptible.
+    /// Once the owner exists, registration precedes the next checkpoint.
+    pub fn acquire_release[linear R: Send, A: Send + Sync, E: Send + Sync, const N: usize, const M: usize,
+        linear V, cap F](self, tree: ScopeTree[R,A,E,E,N,M], interruptible: bool, issue: fn(ScopeIssue) -> E,
+        acquire: inout scoped fn(Runtime) -> Result[Acquired[V,R],Reason[E,E]] can(F),
+        release: fn(own R,Exit[A,E,E,M]) -> Result[(),Reason[E,E]] can(Alloc,Block,Ffi))
+        -> Exit[V,E,E,3] can(CurrentScope,F,Alloc,Block,Ffi,V.dispose) {
+        let target = CurrentScope.current_scope();
+        if let Err(reason) = self.checkpoint::[E]() {
+            return self.evaluate(Exit::[V,E,E,3].from_reason(Err(reason)));
+        }
+        let inside = if interruptible { self } else { self.with_mode(Mode.Uninterruptible) };
+        let acquired = try acquire(inside) else |reason| {
+            let failure = Exit::[V,E,E,2].from_reason(Err(reason));
+            return self.evaluate(restore_interrupt::[V,E,E,2](move failure,self.pending_interrupt()));
+        };
+        return self.install::[R,A,E,N,M,V](tree,target,issue,move acquired,release);
+    }
+
+    /// The caller already owns the payload. Transfer it even if a request
+    /// is pending, then deliver that request after registration or rollback.
+    pub fn add_finalizer[linear R: Send, A: Send + Sync, E: Send + Sync, const N: usize, const M: usize](
+        self, tree: ScopeTree[R,A,E,E,N,M], issue: fn(ScopeIssue) -> E, own resource: R,
+        release: fn(own R,Exit[A,E,E,M]) -> Result[(),Reason[E,E]] can(Alloc,Block,Ffi))
+        -> Exit[(),E,E,3] can(CurrentScope,Alloc,Block,Ffi) {
+        let acquired = Acquired::[(),R] { value: (),resource: move resource };
+        return self.install::[R,A,E,N,M,()](tree,CurrentScope.current_scope(),issue,move acquired,release);
+    }
+
+    fn install[linear R: Send, A: Send + Sync, E: Send + Sync, const N: usize, const M: usize, linear V](
+        self, tree: ScopeTree[R,A,E,E,N,M], target: Scope, issue: fn(ScopeIssue) -> E, own acquired: Acquired[V,R],
+        release: fn(own R,Exit[A,E,E,M]) -> Result[(),Reason[E,E]] can(Alloc,Block,Ffi))
+        -> Exit[V,E,E,3] can(Alloc,Block,Ffi,V.dispose) {
+        static_assert(M > 0, "A rejected registration needs room for a reason");
+        let Acquired { value,resource } = move acquired;
+        let registered = try tree.add(target,move resource,release) else |denied| {
+            // Capacity can run out while acquiring. Use the actual release
+            // protocol even for owners that never made it into the tree.
+            let Denied { resource: rejected,issue: why } = move denied;
+            (move value).dispose();
+            let error = issue(why);
+            let observed = self.evaluate::[A,E,E,M](Exit::[A,E,E,M].die(error));
+            let cleanup = Exit::[(),E,E,1].from_reason(release(move rejected,observed));
+            let failed = Exit::[V,E,E,1].die(error);
+            let closed = (move failed).finalized::[1](cleanup,runtime_defect::[E]);
+            return self.evaluate(restore_interrupt::[V,E,E,2](move closed,self.pending_interrupt()));
+        };
+        let output = Exit::[V,E,E,1].Success(move value);
+        let installed = (move output).finalized::[1](registered,runtime_defect::[E]);
+        return self.evaluate(restore_interrupt::[V,E,E,2](move installed,self.pending_interrupt()));
+    }
+
+    /// A named function resolves CurrentScope at invocation. Scoped
+    /// closures instead retain the bindings at their definition site.
+    pub fn scoped_effect[linear R: Send, A: Send + Sync, E: Send + Sync, const N: usize, const M: usize,
+        linear S](self, inout state: S, unavailable: E,
+        body: fn(inout S,Runtime,ScopeTree[R,A,E,E,N,M]) -> Exit[A,E,E,M] can(CurrentScope,Alloc,Block,Ffi,Panic))
+        -> Exit[A,E,E,M + N + 1] can(Alloc,Block,Ffi,Panic,R.dispose) {
+        if let Err(reason) = self.checkpoint::[E]() {
+            return self.evaluate(Exit::[A,E,E,M + N + 1].from_reason(Err(reason)));
+        }
+        let tree = ScopeTree::[R,A,E,E,N,M].new(Strategy.Sequential,1usize) ??
+            return self.evaluate(Exit::[A,E,E,M + N + 1].die(unavailable));
+        return self.scoped::[R,A,E,N,M](move tree, |active,scope| {
+            with CurrentScope = scope;
+            return body(inout state,self,active);
+        });
+    }
+
+    /// The root owns all child registrations and closes before returning.
+    pub fn scoped[linear R: Send, A: Send + Sync, E: Send + Sync, const N: usize, const M: usize, cap F](
+        self, own tree: ScopeTree[R,A,E,E,N,M],
+        body: inout scoped fn(ScopeTree[R,A,E,E,N,M], Scope) -> Exit[A,E,E,M] can(F))
+        -> Exit[A,E,E,M + N + 1] can(F,Alloc,Block,Ffi,Panic,R.dispose) {
+        let scope = tree.root().view();
+        let initial: Exit[A,E,E,M] = match self.checkpoint::[E]() {
+            Err(reason) => Exit::[A,E,E,M].from_reason(Err(reason)),
+            Ok(_) => body(tree,scope),
+        };
+        let checked: Exit[A,E,E,M] = if initial.is_success() {
+            match self.checkpoint::[E]() {
+                Err(reason) => Exit::[A,E,E,M].from_reason(Err(reason)),
+                Ok(_) => initial,
+            }
+        } else { initial };
+        let observed = self.evaluate::[A,E,E,M](checked);
+        let cleanup = self.evaluate::[(),E,E,N]((move tree).finish(observed));
+        let closed = (move observed).finalized::[N](cleanup,runtime_defect::[E]);
+        return self.evaluate(restore_interrupt::[A,E,E,M + N](move closed,self.pending_interrupt()));
+    }
+}
+
+/// A skipped recovery handler loses its typed failures. Preserve all
+/// defects and existing interruptions, including duplicate defects.
+fn interrupted_exit[linear A,E,const N: usize,const M: usize](failure: Option[Cause[E,E,N]],
+    id: Option[u64], skipped: bool) -> Exit[A,E,E,N + M + 1] can(A.dispose) {
+    let cause = failure ?? Cause::[E,E,N].empty();
+    let remaining = if skipped { skip_recovery::[E,E,E,N](cause) } else { cause };
+    let widened = remaining.combine::[M](Cause::[E,E,M].empty());
+    return restore_interrupt::[A,E,E,N + M](Exit::[A,E,E,N + M].Failure(widened),Some(id));
+}
+
 fn runtime_defect[E](value: E) -> E { return value; }
 
-fn outcome[linear A, E, const N: usize](exit: Exit[A, E, E, N]) -> Outcome {
-    if exit.has_dies() { return Outcome.Defect; }
-    if exit.has_fails() { return Outcome.Failure; }
-    if exit.has_interrupts() { return Outcome.Interrupt; }
-    return Outcome.Success;
+/// A suspended call inherits the runtime at evaluation time. Bind it
+/// with "with CurrentRuntime = rt" at the edge of a computation tree.
+pub interface CurrentRuntime { fn current(self) -> Runtime; }
+impl CurrentRuntime for Runtime {
+    fn current(self) -> Runtime { return self; }
+}
+
+import std.core.text.{SmallStr};
+
+/// The optional provider resolves borrowed span options at invocation.
+pub struct CallSpan {
+    pub name: SmallStr[128],
+    pub options: Option[fn() -> SpanOptions] = None,
+}
+
+pub struct Framed[linear F,linear A,E,D,const N: usize] {
+    span: Option[CallSpan],
+    body: Computation[F,A,E,D,N],
+    definition: fn() -> StackFrame,
+    site: Option[fn() -> StackFrame],
+}
+
+/// Wrap the fully transformed body. A generator opens a fresh iterator
+/// per evaluation. Neither constructing the call nor inspecting readiness
+/// invokes its body, captures a runtime borrow or evaluates a frame.
+pub fn framed[linear F,linear A,E,D,const N: usize](own body: Computation[F,A,E,D,N],
+    definition: fn() -> StackFrame, site: Option[fn() -> StackFrame], span: Option[CallSpan])
+    -> Computation[Framed[F,A,E,D,N],A,E,D,N] {
+    return Computation::[Framed[F,A,E,D,N],A,E,D,N].suspend(
+        Framed::[F,A,E,D,N] { body: move body, definition, site, span });
+}
+
+impl[linear F,linear A,E,D,const N: usize] Framed[F,A,E,D,N] {
+    pub fn evaluate(inout self) -> Exit[A,E,D,N] can(CurrentRuntime,F.evaluate,Alloc,Ffi) {
+        let rt = CurrentRuntime.current();
+        let definition = self.definition;
+        let site = self.site;
+        if let Some(call) = self.span {
+            var options = SpanOptions { ..default };
+            if let Some(provide) = call.options { options = provide(); }
+            // Effect.fn omits the call frame altogether when capture is
+            // disabled. A plain withSpan still installs a name-only frame.
+            return rt.with_frame::[Exit[A,E,D,N]](definition,site,|defined| {
+                return defined.use_span::[A,E,D,N](call.name.as_slice(),options,|span| {
+                    return defined.with_parent_binding::[Exit[A,E,D,N]](span,|inside| {
+                        with CurrentRuntime = inside;
+                        return self.body.run();
+                    });
+                });
+            });
+        }
+        return rt.with_frame::[Exit[A,E,D,N]](definition,site,|inside| {
+            with CurrentRuntime = inside;
+            return self.body.run();
+        });
+    }
+
+    pub fn dispose(own self) can(F.dispose) {
+        let Framed { body, definition: _, site: _, span: _ } = move self;
+        (move body).dispose();
+    }
 }
 
 /// A worker's current policy. Never save a token beyond this invocation.
@@ -140,9 +503,41 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn mode(self) -> Mode { return self.active_mode; }
+    /// Snapshot the active settings without preparing a new child or
+    /// retaining this worker's cancellation token. The mask is lexical.
+    pub fn cache(self) -> RunOptions {
+        var current = self.options[0];
+        current.mode = self.active_mode;
+        if self.synchronous && current.cooperation == None {
+            current.cooperation = Some(MixedScheduler { execution: Execution.Sync, ..default });
+        }
+        return current;
+    }
     pub fn parent(self) -> Option[u64] { return self.options[0usize].parent; }
 
+    fn report_start(self) can(Alloc) {
+        // Nested regions share the transport but have independent identities.
+        if let Some(worker) = self.context {
+            if worker.supervised && worker.id == self.id { return; }
+        }
+        self.options[0].supervisor.on_start(self.id,self.parent());
+    }
+
     pub fn stack(self) -> StackTrace { return self.options[0usize].stack ?? StackTrace.empty(); }
+
+    fn sender(self) -> Option[(Option[u64],StackTrace)] {
+        let context = try self.context;
+        return context.interruptor_stack();
+    }
+
+    /// The active context belongs to the failing step. Re-evaluating an
+    /// existing failure only fills its missing annotations.
+    pub fn evaluate[linear A,E,D,const N: usize](self, own exit: Exit[A,E,D,N]) -> Exit[A,E,D,N] {
+        if exit.is_success() { return move exit; }
+        let captured = (move exit).capture(self.stack(), self.sender());
+        if let Some(worker) = self.context { return worker.attribute::[A,E,D,N](move captured); }
+        return move captured;
+    }
 
     /// The frame is visible only in this call and in forks launched
     /// with its child options. A call site may have a separate definition.
@@ -150,33 +545,148 @@ impl Runtime {
         body: inout scoped fn(Runtime) -> A can(F)) -> A can(F) {
         var options = self.options[0usize].framed(definition);
         if let Some(call) = site { options = options.framed(call); }
-        let config = [options];
-        let child = Runtime { id: self.id, active_mode: self.active_mode, options: config[..],
-            context: self.context, signal: self.signal, synchronous: self.synchronous };
-        return body(child);
+        return self.with_options::[A](options,body);
     }
 
-    /// Capture the lexical call stack at the point where a function
-    /// produces its exit. The successful owner crosses the call once.
+    pub fn with_named_frame[linear A,cap C](self,name: Slice[u8],capture: Option[fn() -> StackFrame],
+        body: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
+        var next = self.options[0];
+        next.stack = Some(self.stack().push_named(name,capture));
+        return self.with_options::[A](next,body);
+    }
+
+    /// Project the same failure into the typed annotation API.
     pub fn call_traced[linear A, E, D, const N: usize, cap F](self, definition: fn() -> StackFrame,
         site: Option[fn() -> StackFrame], body: inout scoped fn(Runtime) -> Exit[A, E, D, N] can(F))
         -> Result[Result[A, AnnotatedCause[E, D, StackKey, StackTrace, N, 2]], CauseError] can(F) {
-        return self.with_frame::[Result[Result[A, AnnotatedCause[E, D, StackKey, StackTrace, N, 2]], CauseError]](
-            definition, site, |nested| {
-                let exit = body(nested);
-                let cause = match move exit {
-                    Exit.Success(value) => return Ok(Ok(move value)),
-                    Exit.Failure(c) => c,
-                };
-                var sender: Option[(Option[u64], StackTrace)] = None;
-                if let Some(ctx) = nested.context { sender = ctx.interruptor_stack(); }
-                let metadata = try cause.traced(nested.stack(), sender);
-                return Ok(Err(metadata));
-            });
+        let exit = self.with_frame::[Exit[A,E,D,N]](definition,site,body);
+        return match move exit {
+            Exit.Success(value) => Ok(Ok(move value)),
+            Exit.Failure(c) => Ok(Err(try c.traced(StackTrace.empty(),None))),
+        };
     }
 
-    pub fn interrupt_fiber[A: Send + Sync, E: Send + Sync](self, target: Fiber[A, E]) -> Result[(), i32] can(Ffi, Block) {
+    pub fn interrupt_fiber[A: Send + Sync, E: Send + Sync](self, target: Fiber[A, E]) -> Result[(), i32] can(Alloc,Ffi, Block) {
         return target.interrupt_from(Some(self.id), self.stack());
+    }
+
+    /// Interrupt on behalf of this fiber and join the target's cleanup.
+    pub fn interrupt_and_wait[A: Send + Sync,E: Send + Sync](self,target: Fiber[A,E],
+        deadline: Option[Instant]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.interrupt_as::[A,E](target,Some(self.id),deadline);
+    }
+
+    /// Request interruption and await cleanup. The caller's deadline and
+    /// interruption mask apply to the observation, never to the target.
+    pub fn interrupt_as[A: Send + Sync,E: Send + Sync](self,target: Fiber[A,E],by: Option[u64],
+        deadline: Option[Instant]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.interrupt_annotated::[A,E](target,by,Annotations::[u32,u32,2].new(),deadline);
+    }
+
+    /// Keep the caller's stack alongside the supplied application fields.
+    pub fn interrupt_annotated[A: Send + Sync,E: Send + Sync](self,target: Fiber[A,E],by: Option[u64],
+        fields: Annotations[u32,u32,2],deadline: Option[Instant]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        try target.interrupt_annotated(by,self.stack(),fields) else |e| return Err(WaitError.System(e));
+        let _ = try self.await_exit::[A,E](target,deadline);
+        return Ok(());
+    }
+
+    /// Wait for independently started fibers without consuming the handles.
+    /// The output record has the input names and each original exit type.
+    pub fn await_all[linear T,linear R](self,targets: T,deadline: Option[Instant])
+        -> Result[R,WaitError] can(Alloc,Block,Ffi) {
+        let members = try group_target::[T](targets,self);
+        defer (move members).dispose();
+        let group = group_reason(members);
+        var parked = false;
+        defer { self.resume_wait(parked); }
+        comptime if is_instance_of::[T,LinearVec]() {
+            var out = try Vec::[R.type_arg[0]].with_capacity(targets.len())
+                else |e| return Err(WaitError.System(ENOMEM));
+            errdefer (move out).dispose();
+            for i in 0usize..targets.len() {
+                let exit = try self.await_target(targets.at[i],deadline,group ?? Blocked.Fiber(targets.at[i].id()),inout parked);
+                try out.push(exit) else |e| return Err(WaitError.System(ENOMEM));
+            }
+            return Ok(move out);
+        } else {
+            return Ok(R { comptime for f in fields_of::[T]() {
+                f: try self.await_target(field(targets,f),deadline,group ?? Blocked.Fiber(field(targets,f).id()),inout parked),
+            } });
+        }
+    }
+
+    /// The first failure resumes the observer without joining or signalling
+    /// unfinished siblings. The wait uses the caller's mask and supervisor.
+    pub fn join_all[linear T,linear R,X](self,targets: T,deadline: Option[Instant])
+        -> Result[R,JoinError[X]] can(Alloc,Block,Ffi) {
+        return join_fibers::[T,R,X](targets,|fd| {
+            let members = try group_target::[T](targets,self);
+            defer (move members).dispose();
+            return self.wait(Some(fd),deadline,group_reason(members) ?? Blocked.External);
+        });
+    }
+
+    pub fn interrupt_all[linear T](self,targets: T,deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.interrupt_all_as::[T](targets,Some(self.id),deadline);
+    }
+
+    /// Pull owned handles once. Signal each before asking for the next,
+    /// then wait on the retained handles. An omitted sender means this fiber.
+    pub fn interrupt_each[A: Send + Sync,E: Send + Sync,cap C](self,
+        next: inout scoped fn() -> Option[Fiber[A,E]] can(C),sender: Option[u64],deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi,C) {
+        var targets = LinearVec::[Fiber[A,E]].new();
+        defer (move targets).dispose();
+        let stack = self.stack();
+        var error: Option[i32] = None;
+        loop {
+            let child = next() ?? break;
+            if let Err(code) = child.interrupt_from(Some(sender ?? self.id),stack) { error = Some(code); }
+            try targets.push_or_dispose(move child) else |e| return Err(WaitError.System(ENOMEM));
+        }
+        if let Some(code) = error { return Err(WaitError.System(code)); }
+        return await_group::[A,E](targets,self,deadline);
+    }
+
+    /// Send a typed snapshot with the caller stack, then await cleanup.
+    pub fn interrupt_with[A: Send + Sync,E: Send + Sync,T: Send + Sync](self,target: Fiber[A,E],
+        by: Option[u64],tag: InterruptTag[T],value: T,deadline: Option[Instant]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        try target.interrupt_with::[T](by,self.stack(),tag,value) else |e| return Err(WaitError.System(e));
+        let _ = try self.await_exit::[A,E](target,deadline);
+        return Ok(());
+    }
+
+    /// Borrow a vector of like fibers or a record of independently typed
+    /// fibers. No target can block delivery of a later sibling's request.
+    pub fn interrupt_all_as[linear T](self,targets: T,by: Option[u64],
+        deadline: Option[Instant]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        let stack = self.stack();
+        comptime if is_instance_of::[T,LinearVec]() {
+            var error: Option[i32] = None;
+            for i in 0usize..targets.len() {
+                if let Err(code) = targets.at[i].interrupt_from(by,stack) { error = Some(code); }
+            }
+            if let Some(code) = error { return Err(WaitError.System(code)); }
+            return await_group(targets,self,deadline);
+        } else {
+            var error: Option[i32] = None;
+            comptime for f in fields_of::[T]() {
+                static_assert(is_instance_of::[f.type,Fiber](),"expected one fiber per field");
+                if let Err(code) = field(targets,f).interrupt_from(by,stack) { error = Some(code); }
+            }
+            if let Some(code) = error { return Err(WaitError.System(code)); }
+            let members = try group_target::[T](targets,self);
+            defer (move members).dispose();
+            let group = group_reason(members);
+            var parked = false;
+            defer { self.resume_wait(parked); }
+            comptime for f in fields_of::[T]() {
+                let _ = try self.await_target(field(targets,f),deadline,group ?? Blocked.Fiber(field(targets,f).id()),inout parked);
+            }
+            return Ok(());
+        }
     }
 
     /// Explicitly propagate the observer chain and scheduler to a fork.
@@ -190,36 +700,178 @@ impl Runtime {
         return child;
     }
 
+    /// Snapshot a detached source at the call site. The service bindings
+    /// and child options may cross a worker boundary. The caller's token
+    /// and any enclosing interruption mask stay with the caller.
+    pub fn fork_context[K: Send,V: Send,const M: usize](self, services: Environment[K,V,M])
+        -> ForkContext[K,V,M] {
+        return ForkContext::[K,V,M] { services: services.snapshot(), options: self.child(false) };
+    }
+
+    /// The replacement applies to this region and children created here.
+    /// Returning restores both dispatch and the automatic yield budget.
+    pub fn with_scheduler[linear A,cap C](self, policy: MixedScheduler,
+        dispatch: Option[RunScheduler],
+        use: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
+        var next = self.options[0usize];
+        next.cooperation = Some(policy);
+        next.scheduler = dispatch;
+        return self.with_options::[A](next,use);
+    }
+
+    pub fn metric_attributes(self) -> Option[Attributes] {
+        let group = try self.options[0usize].metric_group;
+        return group.attributes();
+    }
+
+    pub fn with_metric_group[linear A,cap C](self,group: Option[MetricGroup],
+        use: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
+        var next = self.options[0usize];
+        next.metric_group = group;
+        return self.with_options::[A](next,use);
+    }
+
     /// Override instrumentation for new children only. Existing regions
     /// retain the observer that received their start notification.
     pub fn with_metrics[linear A,cap C](self, metrics: RuntimeMetrics,
         use: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
         var next = self.options[0usize];
         next.metrics = metrics;
+        return self.with_options::[A](next,use);
+    }
+
+    /// Overlay named services for this call and its forks. Validate the
+    /// entire snapshot before exposing any of it to the running fiber.
+    pub fn with_settings[linear A,const N: usize,cap C](self,context: Context[ServiceName,FiberSetting,N],
+        use: inout scoped fn(Runtime) -> A can(C)) -> Result[A,ContextError[ServiceName]] can(C) {
+        let local = try FiberSettings::[N].new(context,self.cache());
+        return Ok(self.with_options::[A](local.cache(),use));
+    }
+
+    fn with_options[linear A,cap C](self,next: RunOptions,use: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
         let config = [next];
         let local = Runtime { id: self.id, active_mode: self.active_mode, options: config[..],
             context: self.context, signal: self.signal, synchronous: self.synchronous };
-        return use(local);
+        let result = use(local);
+        comptime if is_instance_of::[A,Exit]() {
+            return (move result).capture(local.stack(),local.sender());
+        } else { return move result; }
     }
 
-    /// The cancellation view for APIs taking a single token. A worker
-    /// gets its own interrupt handle. Use wait to include an external
-    /// signal as well. A masked region only exposes an inactive token.
+    /// A worker observes both its own interrupts and the launch signal
+    /// through one token. A masked region exposes neither source.
     pub fn token(self) -> Cancellation {
         if self.active_mode == Mode.Uninterruptible { return Cancellation.none(); }
-        if let Some(current) = self.context { return current.stop; }
+        if let Some(current) = self.context {
+            return Cancellation { source: current.stop.source, signals: current.stop.signals || self.signal.signals };
+        }
         return self.signal;
     }
 
     pub fn interrupt[E](self) -> Reason[E, E] { return Reason::[E, E].Interrupt(Some(self.id)); }
 
-    pub fn checkpoint[E](self) -> Result[(), Reason[E, E]] can(Ffi) {
-        if self.active_mode == Mode.Uninterruptible { return Ok(()); }
+    fn pending_interrupt(self) -> Option[Option[u64]] can(Ffi) {
+        if self.active_mode == Mode.Uninterruptible { return None; }
         if let Some(ctx) = self.context {
-            if let Some(reason) = ctx.interruption::[E, E]() { return Err(reason); }
+            if let Some(Reason.Interrupt(id)) = ctx.interruption::[(),()]() { return Some(id); }
         }
-        try self.signal.check() else |e| return Err(Reason::[E, E].Interrupt(None));
+        if let Err(_) = self.signal.check() { return Some(None); }
+        return None;
+    }
+
+    pub fn checkpoint[E](self) -> Result[(), Reason[E, E]] can(Ffi) {
+        if let Some(id) = self.pending_interrupt() { return Err(Reason::[E,E].Interrupt(id)); }
         return Ok(());
+    }
+
+    fn with_mode(self, mode: Mode) -> Runtime {
+        return Runtime { id: self.id, options: self.options, active_mode: mode, context: self.context,
+            signal: self.signal, synchronous: self.synchronous };
+    }
+
+    /// Mask acquisition through ownership transfer. Restore the caller's
+    /// policy for use, then release exactly once with the observed exit.
+    /// A request during release is appended after any cleanup failure.
+    pub fn acquire_use_release[linear R, linear A, E, const M: usize, cap F, cap G, cap H](self,
+        acquire: inout scoped fn(Runtime) -> Result[R, Reason[E, E]] can(F),
+        use: inout scoped fn(Runtime, R) -> Result[A, Reason[E, E]] can(G),
+        release: inout scoped fn(Runtime, own R, Exit[A, E, E, 2]) -> Exit[(), E, E, M] can(H))
+        -> Exit[A, E, E, 2 + M + 1] can(F, G, H, Ffi, A.dispose) {
+        return self.acquire_use_release_exit::[R,A,E,E,1,M](runtime_defect::[E],
+            |masked| Exit::[R,E,E,1].from_reason(acquire(masked)),
+            |active,resource| Exit::[A,E,E,1].from_reason(use(active,resource)),release);
+    }
+
+    /// Acquisition and use share a cause bound. Only two failed phases
+    /// elect defects. Restoring interruption never elects or deduplicates.
+    pub fn acquire_use_release_exit[linear R,linear A,E,D,const N: usize,const M: usize,cap F,cap G,cap H](
+        self, defect: fn(E) -> D, acquire: inout scoped fn(Runtime) -> Exit[R,E,D,N] can(F),
+        use: inout scoped fn(Runtime,R) -> Exit[A,E,D,N] can(G),
+        release: inout scoped fn(Runtime,own R,Exit[A,E,D,N + 1]) -> Exit[(),E,D,M] can(H))
+        -> Exit[A,E,D,N + 1 + M + 1] can(F,G,H,Ffi,A.dispose) {
+        if let Some(id) = self.pending_interrupt() {
+            return self.evaluate(Exit::[A,E,D,N + 1 + M + 1].from_reason(Err(Reason::[E,D].Interrupt(id))));
+        }
+        let masked = self.with_mode(Mode.Uninterruptible);
+        let opened = acquire(masked);
+        let resource = try (move opened).filter_value() else |cause| {
+            let failed: Cause[E,D,N] = cause;
+            let failure = Exit::[A,E,D,N + 1 + M].Failure(failed.widen::[N + 1 + M]());
+            return self.evaluate(restore_interrupt::[A,E,D,N + 1 + M](move failure,self.pending_interrupt()));
+        };
+        let initial = if let Some(id) = self.pending_interrupt() {
+            Exit::[A,E,D,N].from_reason(Err(Reason::[E,D].Interrupt(id)))
+        } else { use(self,resource) };
+        let observed = self.evaluate::[A,E,D,N + 1](restore_interrupt::[A,E,D,N](move initial,self.pending_interrupt()));
+        let cleanup = masked.evaluate::[(),E,D,M](release(masked,move resource,observed));
+        let closed = (move observed).finalized::[M](cleanup,defect);
+        return self.evaluate(restore_interrupt::[A,E,D,N + 1 + M](move closed,self.pending_interrupt()));
+    }
+
+    /// Keep composite failures intact across restoration. The inner
+    /// checkpoint also handles an interruptible island in a masked caller.
+    pub fn mask_exit[linear A,E,const N: usize,cap F](self, mode: Mode,
+        body: inout scoped fn(Runtime,Mode) -> Exit[A,E,E,N] can(F))
+        -> Exit[A,E,E,N + 1] can(F,Ffi,A.dispose) {
+        let inside = self.with_mode(mode);
+        if let Err(reason) = inside.checkpoint::[E]() {
+            return self.evaluate(Exit::[A,E,E,N + 1].from_reason(Err(reason)));
+        }
+        let result = body(inside,self.active_mode);
+        let boundary = if mode == Mode.Interruptible { inside } else { self };
+        return self.evaluate(restore_interrupt::[A,E,E,N](move result,boundary.pending_interrupt()));
+    }
+
+    /// The observer borrows the complete body exit. An interruptible
+    /// finalizer inherits the caller's policy, including an outer mask.
+    pub fn on_exit_primitive[linear A,E,const N: usize,const M: usize,cap F,cap G](self,
+        interruptible: bool, body: inout scoped fn(Runtime) -> Exit[A,E,E,N] can(F),
+        cleanup: inout scoped fn(Runtime,Exit[A,E,E,N + 1]) -> Option[Exit[(),E,E,M]] can(G))
+        -> Exit[A,E,E,N + 1 + M + 1] can(F,G,Ffi,A.dispose) {
+        if let Err(reason) = self.checkpoint::[E]() {
+            return self.evaluate(Exit::[A,E,E,N + 1 + M + 1].from_reason(Err(reason)));
+        }
+        let result = body(self);
+        let inside = if interruptible { self } else { self.with_mode(Mode.Uninterruptible) };
+        let pending = self.pending_interrupt();
+        if interruptible {
+            if let Some(id) = pending {
+                let cause = result.cause();
+                (move result).dispose();
+                return self.evaluate(interrupted_exit::[A,E,N,1 + M](cause,id,true));
+            }
+        }
+        let observed = self.evaluate::[A,E,E,N + 1](restore_interrupt::[A,E,E,N](move result,pending));
+        let after = inside.evaluate::[(),E,E,M](cleanup(inside,observed) ?? Exit::[(),E,E,M].Success(()));
+        // External interruption skips the interruptible recovery handler
+        // which would otherwise combine the two failures.
+        if let Some(id) = inside.pending_interrupt() {
+            let skipped = !observed.is_success();
+            (move observed).dispose();
+            return self.evaluate(interrupted_exit::[A,E,M,N + 1](after.cause(),id,skipped));
+        }
+        let closed = (move observed).finalized::[M](after,runtime_defect::[E]);
+        return self.evaluate(restore_interrupt::[A,E,E,N + 1 + M](move closed,self.pending_interrupt()));
     }
 
     /// Run under a temporary policy. The second argument is the exact
@@ -228,8 +880,7 @@ impl Runtime {
     pub fn mask[linear A, E, cap F](self, mode: Mode,
         body: inout scoped fn(Runtime, Mode) -> Result[A, Reason[E, E]] can(F))
         -> Result[A, Reason[E, E]] can(F, Ffi, A.dispose) {
-        let inside = Runtime { id: self.id, options: self.options, active_mode: mode, context: self.context,
-            signal: self.signal, synchronous: self.synchronous };
+        let inside = self.with_mode(mode);
         try inside.checkpoint::[E]();
         let value = try body(inside, self.active_mode);
         if self.active_mode == Mode.Uninterruptible && mode == Mode.Interruptible {
@@ -241,14 +892,37 @@ impl Runtime {
 
     /// A cooperative yield does not emit a blocking notification. A
     /// custom scheduler receives the priority unchanged.
-    pub fn yield_now(self, priority: i32) -> Result[(), WaitError] can(Block, Ffi) {
+    pub fn yield_now(self, priority: i32) -> Result[(), WaitError] can(Alloc, Block, Ffi) {
         try self.checkpoint::[()]() else |e| return Err(WaitError.Cancelled);
+        release_turn(Some(self.id));
+        if let Some(ctx) = self.context { ctx.finish_turn(); }
         if let Some(dispatch) = self.options[0usize].scheduler {
-            try dispatch(self.id, priority) else |code| return Err(WaitError.System(code));
-        } else if !self.synchronous && (self.options[0usize].cooperation ?? MixedScheduler.standard()).execution == Execution.Async {
+            match dispatch {
+                RunScheduler.Inline(run) => { try run(self.id,priority) else |code| return Err(WaitError.System(code)); }
+                RunScheduler.Queued(post) => {
+                    try self.schedule_yield(None,|own task| {
+                        try post(self.id,priority,move task) else |code| return Err(WaitError.System(code));
+                        return Ok(());
+                    });
+                }
+            }
+        } else if !self.synchronous && self.options[0usize].policy().execution == Execution.Async {
             try sleep(Duration.from_ns(1u64)) else |code| return Err(WaitError.System(code));
         }
         try self.checkpoint::[()]() else |e| return Err(WaitError.Cancelled);
+        return Ok(());
+    }
+
+    /// Scheduling has no typed failure. Preserve the interruptor on
+    /// cancellation and report a rejected dispatch as a defect.
+    pub fn yield_effect[E](self, priority: i32, defect: fn(WaitError) -> E)
+        -> Result[(),Reason[E,E]] can(Alloc,Block,Ffi) {
+        try self.yield_now(priority) else |error| {
+            if error == WaitError.Cancelled {
+                return Err(Reason::[E,E].Interrupt(self.pending_interrupt() ?? None));
+            }
+            return Err(Reason::[E,E].Die(defect(error)));
+        };
         return Ok(());
     }
 
@@ -256,8 +930,8 @@ impl Runtime {
     /// resumed slice evaluates the pending step before its next budget
     /// check, so a budget of zero or one cannot starve the operation.
     pub fn run_steps[linear R, cap C](self, priority: i32,
-        step: inout scoped fn() -> Option[R] can(C)) -> Result[R, WaitError] can(Block, Ffi, C) {
-        let policy = self.options[0usize].cooperation ?? MixedScheduler.standard();
+        step: inout scoped fn() -> Option[R] can(C)) -> Result[R, WaitError] can(Alloc, Block, Ffi, C) {
+        let policy = self.options[0usize].policy();
         var operations = 0usize;
         loop {
             try self.checkpoint::[()]() else |e| return Err(WaitError.Cancelled);
@@ -270,6 +944,21 @@ impl Runtime {
             }
             if let Some(value) = step() { return Ok(move value); }
         }
+    }
+
+    /// Hosted instructions can replace their context for the next turn.
+    /// The scheduler driving the loop retains its budget and cancellation
+    /// policy. A turn gets the current fiber, never a new child identity.
+    pub fn run_loop[linear R](self,priority: i32,
+        step: inout scoped fn(Runtime,inout RunOptions) -> Option[R] can(Alloc,Block,Ffi))
+        -> Result[R,WaitError] can(Alloc,Block,Ffi) {
+        var next = self.options[0];
+        return self.run_steps::[R](priority,|| {
+            let current = next;
+            return self.with_options::[Option[R]](current,|rt| {
+                return rt.primitive::[Option[R]](|| step(rt,inout next));
+            });
+        });
     }
 
     /// Drive one reactor turn. Runtime waits include both the external
@@ -321,39 +1010,35 @@ impl Runtime {
     /// is supplied. Synchronous execution refuses a genuinely async wait.
     pub fn wait(self, source: Option[Interest], deadline: Option[Instant], blocked: Blocked)
         -> Result[(), WaitError] can(Ffi, Block) {
+        return self.wait_source(source,deadline,Some(blocked));
+    }
+
+    fn wait_source(self, source: Option[Interest], deadline: Option[Instant], blocked: Option[Blocked])
+        -> Result[(), WaitError] can(Ffi, Block) {
+        var parked = false;
+        defer { self.resume_wait(parked); }
+        return self.park_source(source,deadline,blocked,inout parked);
+    }
+
+    fn resume_wait(self,parked: bool) {
+        let hooks = self.options[0usize].supervisor;
+        if parked { hooks.on_unblock(self.id); }
+    }
+
+    // One observer spans every descriptor in an ordered group, including
+    // transitions between descriptors. A ready group never announces a wait.
+    fn park_source(self,source: Option[Interest],deadline: Option[Instant],blocked: Option[Blocked],inout parked: bool)
+        -> Result[(),WaitError] can(Ffi,Block) {
         try self.checkpoint::[()]() else |e| return Err(WaitError.Cancelled);
         let mask = self.active_mode == Mode.Uninterruptible;
-        let token = self.token();
-        let stop = Cancellation { source: token.source, signals: token.signals || (!mask && self.signal.signals) };
-        let other = if mask { None } else { self.signal.source };
-        var selector = Selector::[3].new();
-        if let Some(end) = deadline {
-            let now = try monotonic() else |e| return Err(WaitError.System(e));
-            if !now.before(end) { return if source == None { Ok(()) } else { Err(WaitError.Timeout) }; }
-        }
-        if let Some(input) = source {
-            var ready = [false; 1];
-            var output = ready.as_mut_slice();
-            let result = try selector.wait_batch([input], [], inout output, Some(Instant.at_ns(0u64)), stop)
-                else |code| return Err(WaitError.System(code));
-            if result == Selection.Cancelled { return Err(WaitError.Cancelled); }
-            if ready[0usize] { return Ok(()); }
-        }
-        ensure(!self.synchronous, WaitError.WouldBlock);
-        let hooks = self.options[0usize].supervisor;
-        hooks.emit(self.id, Lifecycle.Block(blocked));
-        defer hooks.emit(self.id, Lifecycle.Unblock);
-        let result = if let Some(extra) = other {
-            if let Some(input) = source { selector.wait([extra, input], deadline, stop) }
-            else { selector.wait([extra], deadline, stop) }
-        } else if let Some(input) = source { selector.wait([input], deadline, stop) }
-        else { selector.wait([], deadline, stop) };
-        let choice = try result else |code| return Err(WaitError.System(code));
-        return match choice {
-            Selection.Cancelled => Err(WaitError.Cancelled),
-            Selection.Timer => if source == None { Ok(()) } else { Err(WaitError.Timeout) },
-            Selection.Source(i) => if i == 0usize && other != None { Err(WaitError.Cancelled) } else { Ok(()) },
-        };
+        let stop = self.token();
+        // Single launch sources are already in the worker token. When
+        // a pair needs a relay, observe it directly here as well.
+        let other = if let Some(ctx) = self.context {
+            if !mask && ctx.launch_signal.paired() { ctx.launch_signal.source } else { None }
+        } else { None };
+        return park_worker(self.id,self.context,self.synchronous,!mask,self.options[0].supervisor,
+            source,other,stop,deadline,blocked,inout parked);
     }
 
     /// Reuse the runner's interruption mask, external signal and supervisor
@@ -372,39 +1057,318 @@ impl Runtime {
 
     pub fn await_exit[A: Send + Sync, E: Send + Sync](self, child: Fiber[A, E], deadline: Option[Instant])
         -> Result[Exit[A, E, E, 3], WaitError] can(Block, Ffi) {
+        var parked = false;
+        defer { self.resume_wait(parked); }
+        return self.await_target::[A,E](child,deadline,Blocked.Fiber(child.id()),inout parked);
+    }
+
+    fn await_target[A: Send + Sync,E: Send + Sync](self,child: Fiber[A,E],deadline: Option[Instant],target: Blocked,inout parked: bool)
+        -> Result[Exit[A,E,E,3],WaitError] can(Block,Ffi) {
         if let Some(exit) = child.poll() { return Ok(exit); }
         ensure(child.id() != self.id, WaitError.System(EINVAL));
-        try child.with_interest::[Result[(), WaitError]](|fd| self.wait(Some(fd), deadline, Blocked.Fiber(child.id())));
+        try child.with_interest::[Result[(), WaitError]](|fd| self.park_source(Some(fd),deadline,Some(target),inout parked));
         return Ok(child.poll() ?? return Err(WaitError.Closed));
     }
 }
 
+impl Runtime {
+    /// A bind has no failure handler. Preserve every reason when a pending
+    /// interruption meets a completed failure, even across a type change.
+    pub fn flat_map[linear A,linear B,E,X,D,const N: usize,cap C](self, own step: Exit[A,E,D,N],
+        next: inout scoped fn(own A) -> Exit[B,X,D,N] can(C))
+        -> Exit[B,Union[E,X],D,N + 1] can(C,Ffi,A.dispose,B.dispose) {
+        let checked = restore_interrupt::[A,E,D,N](move step,self.pending_interrupt());
+        let value = try (move checked).filter_value() else |raw| {
+            let cause: Cause[E,D,N + 1] = raw;
+            return self.evaluate(Exit::[B,Union[E,X],D,N + 1].Failure(cause.map::[Union[E,X]](|e| Union::[E,X].Left(e))));
+        };
+        let result: Exit[B,X,D,N] = next(move value);
+        let mapped = (move result).map_error::[Union[E,X]](|x| Union::[E,X].Right(x));
+        return self.evaluate(restore_interrupt::[B,Union[E,X],D,N](move mapped,self.pending_interrupt()));
+    }
+
+    /// The factory sees the caller's services. Install its result only for
+    /// the body, then restore the caller before any outer recovery runs.
+    pub fn provide_service_effect[K,V,T,linear A,E,X,D,const M: usize,const N: usize,cap C,cap G](self,
+        environment: Environment[K,V,M], key: Service[K,V,T], invalid: fn(ContextError[K]) -> D,
+        acquire: inout scoped fn() -> Exit[T,E,D,N] can(C), body: inout scoped fn() -> Exit[A,X,D,N] can(G))
+        -> Exit[A,Union[E,X],D,N + 1] can(C,G,Ffi,A.dispose) {
+        if let Some(id) = self.pending_interrupt() {
+            return self.evaluate(Exit::[A,Union[E,X],D,N + 1].from_reason(Err(Reason::[Union[E,X],D].Interrupt(id))));
+        }
+        return self.flat_map::[T,A,E,X,D,N](acquire(),|own value| {
+            return try key.provide::[Exit[A,X,D,N],M](environment,value,body)
+                else |error| return Exit::[A,X,D,N].die(invalid(error));
+        });
+    }
+
+    /// Select exactly one continuation. A pending request bypasses both.
+    /// A request during selection replaces the next instruction, including
+    /// any failure returned by the selected branch.
+    pub fn match_cause_effect[linear A,linear B,E,F,D,const N: usize,cap C,cap G](self, own step: Exit[A,E,D,N],
+        success: inout scoped fn(own A) -> Exit[B,F,D,N] can(C),
+        failure: inout scoped fn(Cause[E,D,N]) -> Exit[B,F,D,N] can(G))
+        -> Exit[B,F,D,N + 1] can(C,G,Ffi,A.dispose,B.dispose) {
+        let observed = self.evaluate::[A,E,D,N](move step);
+        if let Some(id) = self.pending_interrupt() {
+            let cause = observed.cause() ?? Cause::[E,D,N].empty();
+            (move observed).dispose();
+            let skipped = Exit::[B,F,D,N].Failure(skip_recovery::[E,F,D,N](cause));
+            return self.evaluate(restore_interrupt::[B,F,D,N](move skipped,Some(id)));
+        }
+        let next = match move observed {
+            Exit.Success(value) => success(move value),
+            Exit.Failure(cause) => failure(cause),
+        };
+        if let Some(id) = self.pending_interrupt() {
+            (move next).dispose();
+            return self.evaluate(Exit::[B,F,D,N + 1].from_reason(Err(Reason::[F,D].Interrupt(id))));
+        }
+        return self.evaluate(restore_interrupt::[B,F,D,N](move next,None));
+    }
+
+    pub fn match_effect[linear A,linear B,E,F,D,const N: usize,cap C,cap G](self, own step: Exit[A,E,D,N],
+        defect: fn(E) -> D, success: inout scoped fn(own A) -> Exit[B,F,D,N] can(C),
+        failure: inout scoped fn(E) -> Exit[B,F,D,N] can(G))
+        -> Exit[B,F,D,N + 1] can(C,G,Ffi,A.dispose,B.dispose) {
+        return self.match_cause_effect::[A,B,E,F,D,N](move step,success,|cause| {
+            let error = try cause.recoverable::[F](defect) else |rest| return Exit::[B,F,D,N].Failure(rest);
+            return failure(error);
+        });
+    }
+
+    pub fn catch_cause[linear A,E,F,D,const N: usize,cap C](self, own step: Exit[A,E,D,N],
+        handle: inout scoped fn(Cause[E,D,N]) -> Exit[A,F,D,N] can(C))
+        -> Exit[A,F,D,N + 1] can(C,Ffi,A.dispose) {
+        return self.match_cause_effect::[A,A,E,F,D,N](move step,|own a| Exit::[A,F,D,N].Success(move a),handle);
+    }
+
+    pub fn catch_error[linear A,E,F,D,const N: usize,cap C](self, own step: Exit[A,E,D,N],
+        defect: fn(E) -> D, handle: inout scoped fn(E) -> Exit[A,F,D,N] can(C))
+        -> Exit[A,F,D,N + 1] can(C,Ffi,A.dispose) {
+        return self.match_effect::[A,A,E,F,D,N](move step,defect,|own a| Exit::[A,F,D,N].Success(move a),handle);
+    }
+
+    pub fn catch_defect[linear A,E,D,const N: usize,cap C](self, own step: Exit[A,E,D,N],
+        handle: inout scoped fn(D) -> Exit[A,E,D,N] can(C))
+        -> Exit[A,E,D,N + 1] can(C,Ffi,A.dispose) {
+        return self.catch_cause::[A,E,E,D,N](move step, |cause| {
+            let first = cause.find_defect() ?? return Exit::[A,E,D,N].Failure(cause);
+            return handle(first);
+        });
+    }
+
+    pub fn map_error[linear A,E,F,D,const N: usize,cap C](self, own step: Exit[A,E,D,N],
+        map: inout scoped fn(E) -> F can(C)) -> Exit[A,F,D,N + 1] can(C,Ffi,A.dispose) {
+        return self.catch_cause::[A,E,F,D,N](move step, |cause| Exit::[A,F,D,N].Failure(cause.map::[F](map)));
+    }
+}
+
+import std.linux.log.{LogScope, LogRecord, LogMessage, LogError};
+import std.alloc.str.{StrBuf};
+
+/// Current uses the fiber's level. Off disables either inherited level.
+pub enum FailureLog { Silent, Current, Severity(Level), Unhandled }
+
+impl Runtime {
+    /// Only accepted events render frames and read the wall clock. Lend
+    /// the structured cause alongside the formatted record to the sink.
+    fn log_failure[E,D,const N: usize,const M: usize,cap C](self, cause: Cause[E,D,N],
+        scope: LogScope[M], log: FailureLog, message: Option[Slice[u8]],
+        sink: inout scoped fn(LogRecord,Cause[E,D,N]) -> Result[(),LogError] can(C))
+        -> Result[(),LogError] can(C,Alloc,Ffi) {
+        let level = match log {
+            FailureLog.Silent => return Ok(()),
+            FailureLog.Current => self.options[0usize].log_level,
+            FailureLog.Severity(value) => value,
+            FailureLog.Unhandled => self.options[0usize].unhandled_log_level,
+        };
+        if !level.passes(scope.minimum) { return Ok(()); }
+        var context = scope;
+        context.fiber_id = self.id;
+        var buffer = StrBuf.new();
+        defer (move buffer).dispose();
+        try cause.pretty::[StrBuf](inout buffer) else |e| return Err(LogError.Allocation);
+        let text = if cause.len() == 0usize { None } else { Some(buffer.as_slice()) };
+        let messages = [LogMessage.Text(message ?? "")];
+        let count = if message == None { 0usize } else { 1usize };
+        let result = try context.log::[Result[(),LogError]](level,messages[..count],text,|record| sink(record,cause));
+        return result ?? Ok(());
+    }
+
+    /// Suppress recoverable failures only, logging the complete input
+    /// before the selected error is discarded.
+    pub fn ignore[linear A,E,D,const N: usize,const M: usize,cap C](self, own step: Exit[A,E,D,N],
+        defect: fn(E) -> D, scope: LogScope[M], log: FailureLog, message: Option[Slice[u8]],
+        sink: inout scoped fn(LogRecord,Cause[E,D,N]) -> Result[(),LogError] can(C))
+        -> Result[Exit[(),(),D,N + 1],LogError] can(C,A.dispose,Alloc,Ffi) {
+        var logged: Result[(),LogError] = Ok(());
+        let result = self.catch_cause::[(),E,(),D,N]((move step).as_void(),|cause| {
+            let _ = try cause.recoverable::[()](defect) else |rest| return Exit::[(),(),D,N].Failure(rest);
+            logged = self.log_failure::[E,D,N,M](cause,scope,log,message,sink);
+            return Exit::[(),(),D,N].Success(());
+        });
+        try logged;
+        return Ok(result);
+    }
+
+    /// A completed interruption is observable. A pending external request
+    /// still bypasses the handler at an interruptible boundary.
+    pub fn ignore_cause[linear A,E,D,const N: usize,const M: usize,cap C](self, own step: Exit[A,E,D,N],
+        scope: LogScope[M], log: FailureLog, message: Option[Slice[u8]],
+        sink: inout scoped fn(LogRecord,Cause[E,D,N]) -> Result[(),LogError] can(C))
+        -> Result[Exit[(),(),D,N + 1],LogError] can(C,A.dispose,Alloc,Ffi) {
+        var logged: Result[(),LogError] = Ok(());
+        let result = self.catch_cause::[(),E,(),D,N]((move step).as_void(),|cause| {
+            logged = self.log_failure::[E,D,N,M](cause,scope,log,message,sink);
+            return Exit::[(),(),D,N].Success(());
+        });
+        try logged;
+        return Ok(result);
+    }
+}
+
+import std.alloc.mem.{alloc_typed,free_typed};
+
+// Registration reserves storage before a managed job starts. Each slot
+// owns one typed fiber share once filled. Only the matching specialization
+// can inspect that share and the owner never exposes the allocation.
+pub linear struct ChildSlot[A: Send + Sync,E: Send + Sync] {
+    data: *mut Fiber[A,E],
+}
+
+impl[A: Send + Sync,E: Send + Sync] ChildSlot[A,E] {
+    pub fn new() -> Result[ChildSlot[A,E],i32] can(Alloc) {
+        let data = alloc_typed::[Fiber[A,E]](1usize);
+        ensure(!ptr_is_null(data),ENOMEM);
+        return Ok(ChildSlot::[A,E] { data });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let ChildSlot { data } = move self;
+        free_typed::[Fiber[A,E]](data);
+    }
+    pub fn retain(own self, child: Fiber[A,E]) -> Result[ChildObserver,i32] can(Alloc) {
+        let ChildSlot { data } = move self;
+        errdefer free_typed::[Fiber[A,E]](data);
+        let handle = try child.share();
+        trust(RawPtr) { *data = move handle; }
+        return Ok(ChildObserver { id: child.id(), data: data as *mut u8,
+            poll: child_done::[A,E], perform: observe_child::[A,E] });
+    }
+}
+
+@view
+enum ChildCommand {
+    Interrupt(Option[u64],StackTrace), Wait(Runtime,Option[Instant],Blocked), Join, Release,
+}
+
+@trusted_send
+@trusted_sync
+pub linear struct ChildObserver {
+    id: u64,
+    data: *mut u8,
+    poll: fn(*mut u8) -> bool,
+    perform: fn(*mut u8,ChildCommand,inout bool) -> Result[(),WaitError] can(Alloc,Block,Ffi),
+}
+
+fn child_done[A: Send + Sync,E: Send + Sync](data: *mut u8) -> bool {
+    let slot = data as *mut Fiber[A,E];
+    return trust(RawPtr) { (*slot).is_done() };
+}
+
+fn observe_child[A: Send + Sync,E: Send + Sync](data: *mut u8,command: ChildCommand,inout parked: bool)
+    -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+    let slot = data as *mut Fiber[A,E];
+    trust(RawPtr) {
+        match command {
+            ChildCommand.Interrupt(by,stack) => {
+                try (*slot).interrupt_from(by,stack) else |code| return Err(WaitError.System(code));
+            }
+            ChildCommand.Wait(rt,deadline,target) => {
+                let runtime: Runtime = rt;
+                let _ = try runtime.await_target::[A,E](*slot,deadline,target,inout parked);
+            }
+            ChildCommand.Join => { let _ = try (*slot).await_exit(None,Cancellation.none()); }
+            ChildCommand.Release => {
+                let handle = move *slot;
+                free_typed::[Fiber[A,E]](slot);
+                (move handle).dispose();
+            }
+        }
+    }
+    return Ok(());
+}
+
+impl ChildObserver {
+    fn send(self,cmd: ChildCommand) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        let call = self.perform;
+        var parked = false;
+        return call(self.data,cmd,inout parked);
+    }
+    pub fn done(self) -> bool { let poll = self.poll; return poll(self.data); }
+    pub fn signal(self,by: Option[u64],stack: StackTrace) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.send(ChildCommand.Interrupt(by,stack));
+    }
+    pub fn join(self) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.send(ChildCommand.Join);
+    }
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let ChildObserver { id: _,data,poll: _,perform: call } = move self;
+        var parked = false;
+        let _ = call(data,ChildCommand.Release,inout parked);
+    }
+}
+
+/// A failed child wait discards a successful value but preserves a body
+/// failure independently of the wait error.
+pub struct ChildWaitError[B] { pub wait: WaitError, pub body: Option[B] }
+
 /// A collection of supervised children. It must be closed. An explicit
 /// scope can outlive a narrower parent operation. Or use a Program's
 /// automatically closed group, which is tied to that action.
-pub linear struct Children[A: Send + Sync, E: Send + Sync] {
-    active: LinearVec[Fiber[A, E]], owner: Option[u64], snapshot: usize,
+pub linear struct Children {
+    active: LinearVec[ChildObserver], owner: Option[u64], snapshot: usize, closed: bool,
 }
-impl[A: Send + Sync, E: Send + Sync] Children[A, E] {
-    pub fn new() -> Children[A, E] { return Children { active: LinearVec::[Fiber[A, E]].new(), owner: None, snapshot: 0usize }; }
-    pub fn len(self) -> usize { return self.active.len(); }
+impl Children {
+    pub fn new() -> Children {
+        return Children { active: LinearVec::[ChildObserver].new(), owner: None, snapshot: 0usize, closed: false };
+    }
+    pub fn len(self) -> usize {
+        var live = 0usize;
+        for i in 0usize..self.active.len() {
+            if !self.active.at[i].done() { live += 1usize; }
+        }
+        return live;
+    }
+
+    pub fn contains[A: Send + Sync,E: Send + Sync](self,child: Fiber[A,E]) -> bool {
+        let id = child.id();
+        for i in 0usize..self.active.len() {
+            if self.active.at[i].id == id { return !self.active.at[i].done(); }
+        }
+        return false;
+    }
 
     /// Attach an already running job. A rejected registration leaves
     /// ownership with the caller. Completed children require no observer.
-    pub fn attach(inout self, child: Fiber[A, E]) -> Result[(), i32] can(Alloc, Block, Ffi) {
+    pub fn attach[A: Send + Sync,E: Send + Sync](inout self, child: Fiber[A, E]) -> Result[(), i32] can(Alloc, Block, Ffi) {
         let id = child.id();
+        if self.closed {
+            if child.is_done() { return Ok(()); }
+            return child.interrupt_fork(Some(id));
+        }
         ensure(self.owner != Some(id), EINVAL);
         var i = self.active.len();
         while i > 0usize {
             i -= 1usize;
-            let known = self.active.with::[(u64, bool)](i, |f| (f.id(), f.poll() != None)) ?? return Err(EINVAL);
-            if known.0 == id { return Ok(()); }
-            if known.1 && i >= self.snapshot {
+            if self.active.at[i].id == id { return Ok(()); }
+            if i >= self.snapshot && self.active.at[i].done() {
                 if let Some(done) = self.active.swap_remove(i) { (move done).dispose(); }
             }
         }
-        if child.poll() != None { return Ok(()); }
-        let observer = try child.share();
+        if child.is_done() { return Ok(()); }
+        let slot = try ChildSlot::[A,E].new();
+        let observer = try (move slot).retain(child);
         try self.active.push_or_dispose(move observer) else |e| return Err(ENOMEM);
         return Ok(());
     }
@@ -413,24 +1377,52 @@ impl[A: Send + Sync, E: Send + Sync] Children[A, E] {
     /// their values and errors. A failed or interrupted body still waits.
     /// On a failed wait, retain outstanding jobs for retry or scope close.
     pub fn await_all_children[linear R, B, cap F](inout self, runtime: Runtime, deadline: Option[Instant],
-        body: inout scoped fn(inout Children[A, E]) -> Result[R, B] can(F))
-        -> Result[Result[R, B], WaitError] can(F, Alloc, Block, Ffi, R.dispose) {
+        body: inout scoped fn(inout Children) -> Result[R, B] can(F))
+        -> Result[Result[R, B], ChildWaitError[B]] can(F, Alloc, Block, Ffi, R.dispose) {
         let start = self.active.len();
         let outer = self.snapshot;
         self.snapshot = start;
         let result = body(inout self);
         self.snapshot = outer;
-        while self.active.len() > start {
-            let last = self.active.len() - 1usize;
-            let waited = self.active.with::[Result[Exit[A, E, E, 3], WaitError]](last,
-                |child| runtime.await_exit::[A, E](child, deadline)) ?? Err(WaitError.Closed);
-            if let Err(e) = waited {
-                if let Ok(value) = move result { (move value).dispose(); }
-                return Err(e);
-            }
-            if let Some(handle) = self.active.pop() { (move handle).dispose(); }
+        if self.closed || self.active.len() == start { return Ok(move result); }
+        if let Err(wait) = self.wait_since(start,runtime,deadline) {
+            let failure: Option[B] = match move result {
+                Ok(value) => { (move value).dispose(); None }
+                Err(error) => Some(error),
+            };
+            return Err(ChildWaitError::[B] { wait,body: failure });
         }
         return Ok(move result);
+    }
+
+    fn wait_since(inout self,start: usize,runtime: Runtime,deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        let members = try self.child_group(start,runtime) else |e| return Err(WaitError.System(e));
+        defer (move members).dispose();
+        let group = group_reason(members);
+        var parked = false;
+        defer { runtime.resume_wait(parked); }
+        while self.active.len() > start {
+            let last = self.active.len() - 1usize;
+            let waited = self.active.with::[Result[(),WaitError]](last,|child| {
+                let target = group ?? Blocked.Fiber(child.id);
+                let call = child.perform;
+                return call(child.data,ChildCommand.Wait(runtime,deadline,target),inout parked);
+            }) ?? Err(WaitError.Closed);
+            try waited;
+            if let Some(handle) = self.active.pop() { (move handle).dispose(); }
+        }
+        return Ok(());
+    }
+
+    fn child_group(self,start: usize,runtime: Runtime) -> Result[WaitGroup,i32] can(Alloc) {
+        var ids = FiberWaitList.new();
+        if !runtime.options[0usize].supervisor.is_empty() {
+            for i in start..self.active.len() {
+                try ids.push(self.active.at[i].id) else |e| { (move ids).dispose(); return Err(e); };
+            }
+        }
+        return (move ids).finish();
     }
 
     /// Signal every live child before awaiting any of them, so siblings
@@ -439,66 +1431,125 @@ impl[A: Send + Sync, E: Send + Sync] Children[A, E] {
         return (move self).close_from(by, StackTrace.empty());
     }
 
+    /// Close from a running fiber. Keep the closed scope available to
+    /// reject late forks without launching them. Never wait on the closer.
+    pub fn shutdown(inout self, current: Runtime) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        if self.closed { return Ok(()); }
+        self.closed = true;
+        defer { self.active.clear(); }
+        return self.drain(Some(current.id),current.stack(),Some(current.id));
+    }
+
     fn close_from(own self, by: Option[u64], stack: StackTrace) -> Result[(), WaitError] can(Alloc, Block, Ffi) {
-        let Children { active, owner: _, snapshot: _ } = move self;
-        var handles = move active;
-        defer (move handles).dispose();
+        let result = self.drain(by,stack,None);
+        let Children { active, owner: _, snapshot: _, closed: _ } = move self;
+        defer (move active).dispose();
+        return result;
+    }
+
+    fn drain(self, by: Option[u64], stack: StackTrace, current: Option[u64]) -> Result[(), WaitError] can(Alloc, Block, Ffi) {
         var error: Option[WaitError] = None;
-        for i in 0usize..handles.len() {
-            let _ = handles.with::[()](i, |child| {
-                if child.poll() == None {
-                    if let Err(code) = child.interrupt_from(by, stack) { error = Some(WaitError.System(code)); }
-                }
-            });
+        for i in 0usize..self.active.len() {
+            if current == Some(self.active.at[i].id) { continue; }
+            if let Err(e) = self.active.at[i].signal(by,stack) { error = Some(e); }
         }
-        while let Some(handle) = handles.pop() {
-            if let Err(e) = handle.await_exit(None, Cancellation.none()) { error = Some(e); }
-            (move handle).dispose();
+        for i in 0usize..self.active.len() {
+            if current == Some(self.active.at[i].id) { continue; }
+            if let Err(e) = self.active.at[i].join() { error = Some(e); }
         }
         if let Some(e) = error { return Err(e); }
         return Ok(());
     }
 }
 
-/// State is owned until on_exit, including when a job was interrupted
-/// before it started. Cleanup runs after shutting down the attached
-/// children, without an active cancellation token.
+fn group_reason(members: WaitGroup) -> Option[Blocked] {
+    let ids = members.members();
+    let count = ids.len();
+    if count == 0usize { return None; }
+    if count == 1usize { return Some(Blocked.Fiber(try ids.get(0usize))); }
+    return Some(Blocked.Fibers(ids));
+}
+
+fn group_target[linear T](targets: T,rt: Runtime) -> Result[WaitGroup,WaitError] can(Alloc) {
+    var ids = FiberWaitList.new();
+    if !rt.options[0usize].supervisor.is_empty() {
+        comptime if is_instance_of::[T,LinearVec]() {
+            for i in 0usize..targets.len() {
+                try ids.push(targets.at[i].id()) else |e| { (move ids).dispose(); return Err(WaitError.System(e)); };
+            }
+        } else {
+            comptime for f in fields_of::[T]() {
+                try ids.push(field(targets,f).id()) else |e| { (move ids).dispose(); return Err(WaitError.System(e)); };
+            }
+        }
+    }
+    return Ok(try (move ids).finish() else |e| return Err(WaitError.System(e)));
+}
+
+fn await_group[A: Send + Sync,E: Send + Sync](targets: LinearVec[Fiber[A,E]],
+    observer: Runtime,deadline: Option[Instant]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+    let members = try group_target(targets,observer);
+    defer (move members).dispose();
+    let group = group_reason(members);
+    var parked = false;
+    defer { observer.resume_wait(parked); }
+    for i in 0usize..targets.len() {
+        let _ = try observer.await_target::[A,E](targets.at[i],deadline,group ?? Blocked.Fiber(targets.at[i].id()),inout parked);
+    }
+    return Ok(());
+}
+
+/// An admitted job owns its state through on_exit even if interrupted
+/// before its body starts. Cleanup runs after shutting down attached
+/// children, without an active cancellation token. A closed group
+/// rejects admission and disposes the state without invoking callbacks.
 pub linear struct Program[linear S: Send, A: Send + Sync, E: Send + Sync] {
     pub state: S,
-    pub run: fn(inout S, Runtime, inout Children[A, E]) -> Result[A, Reason[E, E]] can(Block, Ffi, Alloc),
+    pub run: fn(inout S, Runtime, inout Children) -> Result[A, Reason[E, E]] can(Block, Ffi, Alloc),
     pub finalize: fn(inout S, Exit[A, E, E, 2]) -> Result[(), Reason[E, E]] can(Block, Ffi, Alloc),
     pub on_exit: fn(own S, Exit[A, E, E, 3]) -> () can(Block, Ffi, Alloc),
     pub defect: fn(WaitError) -> E,
 }
 
 linear struct Job[linear S: Send, A: Send + Sync, E: Send + Sync] {
-    program: Program[S, A, E], options: RunOptions, signal: OwnedCancellation,
+    program: Program[S, A, E], options: RunOptions, scheduled: bool, gate: Option[Admission],
 }
 
 fn execute[linear S: Send, A: Send + Sync, E: Send + Sync](own job: Job[S, A, E], context: FiberContext)
     -> Exit[A, E, E, 3] can(Alloc, Block, Ffi) {
-    let Job { program, options, signal } = move job;
-    defer { let _ = (move signal).close(); }
-    return execute_program::[S, A, E](move program, options, context.id, Some(context), signal.watch());
+    let Job { program, options, scheduled, gate } = move job;
+    return execute_program::[S, A, E](move program, options, context.id, Some(context), context.launch_signal, scheduled,move gate);
 }
 
 fn execute_program[linear S: Send, A: Send + Sync, E: Send + Sync](own program: Program[S, A, E],
-    options: RunOptions, id: u64, context: Option[FiberContext], signal: Cancellation)
+    options: RunOptions, id: u64, context: Option[FiberContext], signal: Cancellation, scheduled: bool, own gate: Option[Admission])
     -> Exit[A, E, E, 3] can(Alloc, Block, Ffi) {
     let Program { state, run, finalize, on_exit, defect } = move program;
     var env = move state;
     let config = [options];
     let runtime = Runtime { id: id, active_mode: options.mode, options: config[..], context: context, signal: signal, synchronous: false };
+    defer { release_turn(Some(id)); }
     let hooks = options.supervisor;
-    options.metrics.emit(runtime.id,options.parent,None);
-    hooks.emit(runtime.id, Lifecycle.Start(options.parent));
+    let measurement = FiberMeasurement.capture(runtime);
+    options.metrics.start(measurement);
+    runtime.report_start();
     if let Some(started) = options.started { started(runtime.id); }
-    var group = Children::[A, E].new();
+    var group = Children.new();
     group.owner = Some(runtime.id);
-    let result = match runtime.checkpoint::[E]() {
-        Ok(_) => run(inout env, runtime, inout group),
+    let ready = if let Some(ticket) = move gate {
+        let stop = if let Some(ctx) = context { ctx.finish_turn(); ctx.stop } else { signal };
+        (move ticket).await_start(stop)
+    } else { Ok(()) };
+    let admission = match ready {
+        Err(WaitError.Cancelled) => Err(Reason::[E,E].Interrupt(runtime.pending_interrupt() ?? None)),
+        Err(error) => Err(Reason::[E,E].Die(defect(error))),
+        Ok(_) => if scheduled && options.scheduler != None { runtime.yield_effect::[E](0,defect) } else { runtime.checkpoint::[E]() },
+    };
+    let result = match admission {
+        Ok(_) => runtime.primitive::[Result[A,Reason[E,E]]](|| run(inout env,runtime,inout group)),
         Err(e) => Err(e),
     };
+    if let Some(worker) = context { worker.finish_interrupt_turn(); }
     let closed = (move group).close_from(Some(runtime.id), runtime.stack());
     let initial = Exit::[A, E, E, 1].from_reason(result);
     let status = Exit::[(), E, E, 1].from_reason(match closed {
@@ -506,14 +1557,21 @@ fn execute_program[linear S: Send, A: Send + Sync, E: Send + Sync](own program: 
         Ok(_) => runtime.checkpoint::[E](),
     });
     let before = initial;
-    let observed = (move before).finalized::[1](status, runtime_defect::[E]);
-    let release = Exit::[(), E, E, 1].from_reason(finalize(inout env, observed));
-    let at_end = if status.is_success() { Exit::[(), E, E, 1].from_reason(runtime.checkpoint::[E]()) } else { status };
-    let value = (move initial).finalized::[1](at_end, runtime_defect::[E]);
-    let exit = (move value).finalized::[1](release, runtime_defect::[E]);
-    let completed = outcome::[A,E,3](exit);
-    options.metrics.emit(runtime.id,options.parent,Some(completed));
-    hooks.emit(runtime.id, Lifecycle.End(completed));
+    let observed = runtime.evaluate::[A,E,E,2]((move before).finalized::[1](status, runtime_defect::[E]));
+    let cleanup = runtime.primitive::[Result[(),Reason[E,E]]](|| finalize(inout env,observed));
+    let release = runtime.evaluate::[(),E,E,1](Exit::[(),E,E,1].from_reason(cleanup));
+    // Keep the annotated reason already seen by the finalizer. Only a
+    // newly arrived request needs another restoration step.
+    var value = observed;
+    if status.is_success() {
+        if let Err(reason) = runtime.checkpoint::[E]() {
+            let at_end = Exit::[(),E,E,1].from_reason(Err(reason));
+            value = runtime.evaluate::[A,E,E,2]((move initial).finalized::[1](at_end,runtime_defect::[E]));
+        }
+    }
+    let exit = (move value).finalized::[1](release,runtime_defect::[E]);
+    options.metrics.end::[A,E,3](measurement,exit);
+    hooks.on_end::[A,E,3](runtime.id,exit);
     on_exit(move env, exit);
     return exit;
 }
@@ -527,22 +1585,39 @@ impl[linear S: Send, A: Send + Sync, E: Send + Sync] Program[S, A, E] {
         let key = OwnerKey.fresh() ?? {
             let convert = self.defect;
             (move self).dispose();
-            return Exit::[A, E, E, 3].die(convert(WaitError.System(EOVERFLOW)));
+            return Exit::[A, E, E, 3].die(convert(WaitError.System(EOVERFLOW))).capture(options.stack ?? StackTrace.empty(),None);
         };
-        return execute_program::[S, A, E](move self, options, key.serial(), None, signal);
+        return execute_program::[S, A, E](move self, options, key.serial(), None, signal, false,None);
     }
 
-    /// Start a root or a detached job. Its signal is duplicated before
-    /// the first callback. No borrowed context crosses this boundary.
+    /// A root or an immediately started job bypasses scheduler admission.
+    /// Later explicit and automatic yields still use the configured policy.
     pub fn start(own self, options: RunOptions, signal: Cancellation)
         -> Result[Fiber[A, E], Rejected[Program[S, A, E]]] can(Alloc, Ffi, Block) {
-        let owned = try signal.duplicate() else |code|
-            return Err(Rejected::[Program[S, A, E]] { code: code, item: move self });
-        let job = Job::[S, A, E] { program: move self, signal: move owned, options: options };
-        let handle = try Fiber::[A, E].start_at::[Job[S, A, E]](move job, options.stack ?? StackTrace.empty(), execute::[S, A, E]) else |rejected| {
+        return (move self).launch(options,signal,false,None);
+    }
+
+    /// Start a detached child through the scheduler captured at the fork.
+    /// Rejection by the dispatcher is a defect of the accepted child.
+    pub fn fork_detach(own self, options: RunOptions, signal: Cancellation)
+        -> Result[Fiber[A, E], Rejected[Program[S, A, E]]] can(Alloc, Ffi, Block) {
+        return (move self).launch(options,signal,true,None);
+    }
+
+    pub fn fork_after(own self, options: RunOptions, signal: Cancellation, caller: Runtime)
+        -> Result[Fiber[A, E], Rejected[Program[S, A, E]]] can(Alloc, Ffi, Block) {
+        let ticket = try Admission.new(caller.id) else |code| return Err(Rejected::[Program[S,A,E]] { code,item: move self });
+        return (move self).launch(options,signal,true,Some(move ticket));
+    }
+
+    fn launch(own self, options: RunOptions, signal: Cancellation, scheduled: bool,own gate: Option[Admission])
+        -> Result[Fiber[A, E], Rejected[Program[S, A, E]]] can(Alloc, Ffi, Block) {
+        let job = Job::[S, A, E] { program: move self, options, scheduled,gate: move gate };
+        let handle = try Fiber::[A, E].start_at::[Job[S, A, E]](move job, options.stack ?? StackTrace.empty(), signal,
+            execute::[S, A, E],Some((options.supervisor,options.parent))) else |rejected| {
             let Rejected { code, item } = move rejected;
-            let Job { program, signal: token, options: _ } = move item;
-            let _ = (move token).close();
+            let Job { program, options: _, scheduled: _,gate: unused } = move item;
+            if let Some(ticket) = move unused { (move ticket).dispose(); }
             return Err(Rejected::[Program[S, A, E]] { code: code, item: move program });
         };
         return Ok(move handle);
@@ -550,13 +1625,30 @@ impl[linear S: Send, A: Send + Sync, E: Send + Sync] Program[S, A, E] {
 
     /// Attach to a lexical group. Failure to attach interrupts and awaits
     /// the started worker before returning the registration error.
-    pub fn fork_in(own self, inout scope: Children[A, E], options: RunOptions, signal: Cancellation)
+    pub fn fork_in(own self, inout scope: Children, options: RunOptions, signal: Cancellation)
         -> Result[Fiber[A, E], i32] can(Alloc, Ffi, Block, S.dispose) {
-        let child = try (move self).start(options, signal) else |rejected| {
+        return (move self).launch_in(inout scope,options,signal,true);
+    }
+
+    /// Bypass admission and let the first turn run through suspension or
+    /// publication. An interrupted forker still registers the live worker.
+    pub fn start_in(own self, inout scope: Children, options: RunOptions, signal: Cancellation)
+        -> Result[Fiber[A, E], i32] can(Alloc, Ffi, Block, S.dispose) {
+        return (move self).launch_in(inout scope,options,signal,false);
+    }
+
+    fn launch_in(own self, inout scope: Children, options: RunOptions, signal: Cancellation, scheduled: bool)
+        -> Result[Fiber[A, E], i32] can(Alloc, Ffi, Block, S.dispose) {
+        if scope.closed {
+            (move self).dispose();
+            return Fiber::[A,E].interrupted(options.parent,options.stack ?? StackTrace.empty());
+        }
+        let child = try (move self).launch(options,signal,scheduled,None) else |rejected| {
             let Rejected { code, item } = move rejected;
             (move item).dispose();
             return Err(code);
         };
+        if !scheduled { child.await_first_turn(); }
         try scope.attach(child) else |e| {
             let _ = child.interrupt(options.parent);
             (move child).dispose();
@@ -570,30 +1662,68 @@ impl[linear S: Send, A: Send + Sync, E: Send + Sync] Program[S, A, E] {
 /// synchronous runner never starts a worker and rejects suspension.
 pub fn run_sync[linear A, E, cap F](options: RunOptions, signal: Cancellation,
     run: inout scoped fn(Runtime) -> Result[A, Reason[E, E]] can(F))
-    -> Result[Exit[A, E, E, 2], i32] can(F, Ffi, A.dispose) {
-    return run_region::[A, E](options, None, signal, true, run);
+    -> Result[Exit[A, E, E, 2], i32] can(F, Alloc, Ffi, A.dispose) {
+    return run_sync_exit::[A,E,1](options, signal, |rt| Exit::[A,E,E,1].from_reason(run(rt)));
 }
 
-fn run_region[linear A, E, cap F](options: RunOptions, context: Option[FiberContext], signal: Cancellation,
-    synchronous: bool, run: inout scoped fn(Runtime) -> Result[A, Reason[E, E]] can(F))
-    -> Result[Exit[A, E, E, 2], i32] can(F, Ffi, A.dispose) {
+/// Run a structured failure without squashing it into a single reason.
+pub fn run_sync_exit[linear A,E,const N: usize,cap F](options: RunOptions, signal: Cancellation,
+    run: inout scoped fn(Runtime) -> Exit[A,E,E,N] can(F))
+    -> Result[Exit[A,E,E,N + 1],i32] can(F,Alloc,Ffi,A.dispose) {
+    return run_region::[A,E,N](options,None,signal,true,run);
+}
+
+/// Run a structured action on the current owned worker. A child shutdown
+/// failure and mask restoration each have their own reason slot. Observers
+/// see the action exit, independently of how the worker transports it.
+pub fn run_worker_exit[A: Send + Sync,E: Send + Sync,const N: usize](options: RunOptions, context: FiberContext,
+    defect: fn(WaitError) -> E,
+    run: inout scoped fn(Runtime,inout Children) -> Exit[A,E,E,N] can(Alloc,Block,Ffi))
+    -> Exit[A,E,E,N+2] can(Alloc,Block,Ffi) {
+    let exit = evaluate_region::[A,E,N+1](options,context.id,Some(context),context.launch_signal,false,|rt| {},|rt,exit| {},|rt| {
+        var children = Children.new();
+        children.owner = Some(rt.id);
+        let outcome = rt.primitive::[Exit[A,E,E,N]](|| run(rt,inout children));
+        let cleanup = match (move children).close_from(Some(rt.id),rt.stack()) {
+            Ok(_) => Exit::[(),E,E,1].Success(()),
+            Err(error) => Exit::[(),E,E,1].die(defect(error)),
+        };
+        return (move outcome).finalized::[1](cleanup,runtime_defect::[E]);
+    });
+    return context.attribute_all::[A,E,N+2](exit);
+}
+
+fn run_region[linear A,E,const N: usize,cap F](options: RunOptions, context: Option[FiberContext], signal: Cancellation,
+    synchronous: bool, run: inout scoped fn(Runtime) -> Exit[A,E,E,N] can(F))
+    -> Result[Exit[A,E,E,N + 1],i32] can(F,Alloc,Ffi,A.dispose) {
     let id = (OwnerKey.fresh() ?? return Err(EOVERFLOW)).serial();
+    return Ok(evaluate_region::[A,E,N](options,id,context,signal,synchronous,|rt| {},|rt,exit| {},run));
+}
+
+fn evaluate_region[linear A,E,const N: usize,cap F](options: RunOptions, id: u64,
+    context: Option[FiberContext], signal: Cancellation, synchronous: bool,
+    start: scoped fn(Runtime), end: scoped fn(Runtime,Exit[A,E,E,N + 1]),
+    run: inout scoped fn(Runtime) -> Exit[A,E,E,N] can(F))
+    -> Exit[A,E,E,N + 1] can(F,Alloc,Ffi,A.dispose) {
     let config = [options];
     let runtime = Runtime { id: id, active_mode: options.mode, options: config[..], context: context, signal: signal, synchronous: synchronous };
+    defer { release_turn(Some(id)); }
     let hooks = options.supervisor;
-    options.metrics.emit(id,options.parent,None);
-    hooks.emit(id, Lifecycle.Start(options.parent));
-    let step = match runtime.checkpoint::[E]() {
+    let measurement = FiberMeasurement.capture(runtime);
+    options.metrics.start(measurement);
+    start(runtime);
+    runtime.report_start();
+    if !synchronous { if let Some(started) = options.started { started(id); } }
+    let initial = match runtime.checkpoint::[E]() {
         Ok(_) => run(runtime),
-        Err(e) => Err(e),
+        Err(e) => Exit::[A,E,E,N].from_reason(Err(e)),
     };
-    let initial = Exit::[A, E, E, 1].from_reason(move step);
-    let status = Exit::[(), E, E, 1].from_reason(runtime.checkpoint::[E]());
-    let result = (move initial).finalized::[1](status, runtime_defect::[E]);
-    let completed = outcome::[A,E,2](result);
-    options.metrics.emit(id,options.parent,Some(completed));
-    hooks.emit(id, Lifecycle.End(completed));
-    return Ok(move result);
+    let restored = restore_interrupt::[A,E,E,N](move initial,runtime.pending_interrupt());
+    let result = runtime.evaluate::[A,E,E,N + 1](move restored);
+    end(runtime,result);
+    options.metrics.end::[A,E,N + 1](measurement,result);
+    hooks.on_end::[A,E,N + 1](id,result);
+    return move result;
 }
 
 /// Convert a completed exit to its first failure, fatal defect or
@@ -616,10 +1746,11 @@ impl Runtime {
     /// source. Supervisors already installed on the parent run first.
     pub fn supervised[linear A, E, cap F](self, supervisor: Supervisor,
         body: inout scoped fn(Runtime) -> Result[A, Reason[E, E]] can(F))
-        -> Result[Exit[A, E, E, 2], i32] can(F, Ffi, A.dispose) {
+        -> Result[Exit[A, E, E, 2], i32] can(F, Alloc, Ffi, A.dispose) {
         var options = self.child(true);
         options.supervisor = options.supervisor.add(supervisor) ?? return Err(EOVERFLOW);
-        return run_region::[A, E](options, self.context, self.signal, self.synchronous, body);
+        return run_region::[A,E,1](options, self.context, self.signal, self.synchronous,
+            |rt| Exit::[A,E,E,1].from_reason(body(rt)));
     }
 }
 
@@ -668,27 +1799,17 @@ impl[A: Send + Sync, E: Send + Sync] Resume[A, E] {
         });
     }
 
-    /// Convert a native error-first callback to a typed failure. A
-    /// missing success payload is a protocol defect. An error takes
-    /// precedence even if the foreign API also provided a value.
-    pub fn reply[X, cap F](self, error: Option[X], value: Option[A], invalid: E,
-        map: inout scoped fn(X) -> E can(F)) -> Result[bool, i32] can(Alloc, Ffi, Block, F) {
-        if let Some(err) = error { return self.complete(Err(Reason::[E, E].Fail(map(err)))); }
-        if let Some(success) = value { return self.complete(Ok(success)); }
-        return self.complete(Err(Reason::[E, E].Die(invalid)));
-    }
-
     pub fn dispose(own self) can(Alloc) {
         let Resume { state } = move self;
         (move state).dispose();
     }
 }
 
-fn rejected[A, E](reason: Reason[E, E]) -> Exit[A, E, E, 2] {
-    return Exit::[A, E, E, 2].from_reason(Err(reason));
-}
-
 impl Runtime {
+    fn rejected[A, E](self, reason: Reason[E, E]) -> Exit[A, E, E, 2] {
+        return self.evaluate(Exit::[A, E, E, 2].from_reason(Err(reason)));
+    }
+
     /// Bridge a push-style operation to a single typed exit. The caller
     /// owns registration cleanup until this call returns. Its abort token
     /// is signalled before the cancellation handler. Normal completion
@@ -699,23 +1820,31 @@ impl Runtime {
         register: inout scoped fn(own Resume[A, E], Cancellation) -> Result[R, Reason[E, E]] can(F),
         cancel: inout scoped fn(own R) -> Result[(), Reason[E, E]] can(G))
         -> Exit[A, E, E, 2] can(F, G, Alloc, Block, Ffi, R.dispose) {
-        if let Err(e) = self.checkpoint::[E]() { return rejected::[A, E](e); }
+        return self.suspend_callback::[A,E,R](deadline,Some(blocked),defect,register,cancel);
+    }
+
+    fn suspend_callback[A: Send + Sync, E: Send + Sync, linear R, cap F, cap G](self,
+        deadline: Option[Instant], blocked: Option[Blocked], defect: fn(WaitError) -> E,
+        register: inout scoped fn(own Resume[A, E], Cancellation) -> Result[R, Reason[E, E]] can(F),
+        cancel: inout scoped fn(own R) -> Result[(), Reason[E, E]] can(G))
+        -> Exit[A, E, E, 2] can(F, G, Alloc, Block, Ffi, R.dispose) {
+        if let Err(e) = self.checkpoint::[E]() { return self.rejected::[A, E](e); }
         let done = try Deferred::[Option[Result[A, Reason[E, E]]]].new() else |e|
-            return rejected::[A, E](Reason::[E, E].Die(defect(WaitError.System(e))));
+            return self.rejected::[A, E](Reason::[E, E].Die(defect(WaitError.System(e))));
         let state = CallbackState::[A, E] { done: move done };
         let owner = try Arc::[CallbackState[A, E]].new(move state) else |err| {
             let Unstored { item, reason: _ } = move err;
             (move item).dispose();
-            return rejected::[A, E](Reason::[E, E].Die(defect(WaitError.System(ENOMEM))));
+            return self.rejected::[A, E](Reason::[E, E].Die(defect(WaitError.System(ENOMEM))));
         };
         defer (move owner).dispose();
-        let abort = try CancelToken.new() else |e| return rejected::[A, E](Reason::[E, E].Die(defect(WaitError.System(e))));
+        let abort = try CancelToken.new() else |e| return self.rejected::[A, E](Reason::[E, E].Die(defect(WaitError.System(e))));
         defer { let _ = (move abort).close(); }
         let registration = try register(Resume::[A, E] { state: owner.downgrade() }, abort.watch())
-            else |e| return rejected::[A, E](e);
+            else |e| return self.rejected::[A, E](e);
         let received = owner.with::[Result[Result[A, Reason[E, E]], WaitError]](|slot| {
             if !slot.done.is_done() {
-                if let Err(e) = self.wait(Some(Interest.read(slot.done.readable())), deadline, blocked) {
+                if let Err(e) = self.wait_source(Some(Interest.read(slot.done.readable())), deadline, blocked) {
                     if let Ok(_) = slot.done.complete(None) { return Err(e); }
                 }
             }
@@ -724,7 +1853,7 @@ impl Runtime {
         });
         if let Ok(response) = received {
             (move registration).dispose();
-            return Exit::[A, E, E, 2].from_reason(response);
+            return self.evaluate(Exit::[A, E, E, 2].from_reason(response));
         }
         let failure = match received {
             Err(WaitError.Cancelled) => match self.checkpoint::[E]() {
@@ -736,7 +1865,7 @@ impl Runtime {
         let _ = abort.cancel();
         let initial = Exit::[A, E, E, 1].from_reason(Err(failure));
         let release = Exit::[(), E, E, 1].from_reason(cancel(move registration));
-        return (move initial).finalized::[1](release, runtime_defect::[E]);
+        return self.evaluate((move initial).finalized::[1](release, runtime_defect::[E]));
     }
 }
 
@@ -751,12 +1880,1116 @@ impl[linear S: Send, A: Send + Sync, E: Send + Sync] Program[S, A, E] {
             (move item).dispose();
             return Err(WaitError.System(code));
         };
-        defer (move child).dispose();
-        if let Some(end) = deadline { return child.timeout(end, Cancellation.none(), options.parent); }
-        return child.await_exit(None, Cancellation.none());
+        return join_owned::[A,E](move child,deadline,options.parent);
     }
     pub fn dispose(own self) can(S.dispose) {
         let Program { state, run: _, finalize: _, on_exit: _, defect: _ } = move self;
         (move state).dispose();
+    }
+}
+
+import std.core.iterator.{SingleShot};
+
+impl[linear S: Send,A: Send + Sync,E: Send + Sync] Program[S,A,E] {
+    pub fn iterator(own self) -> SingleShot[Program[S,A,E],A] {
+        return SingleShot::[Program[S,A,E],A].new(move self);
+    }
+}
+
+import std.linux.fiber_context.{FiberSetting,FiberSettings};
+import std.core.context.{ServiceName,Context,Services,Service,ServiceClass,Reference,is_key,Environment,ContextError};
+
+pub comptime fn is_effect[linear T]() -> bool {
+    return is_key::[T]() || is_instance_of::[T,Program]() || is_instance_of::[T,Exit]() ||
+        is_instance_of::[T,Computation]() || is_instance_of::[T,RuntimeError]() || is_instance_of::[T,YieldableError]() ||
+        is_instance_of::[T,AsyncFiberError]();
+}
+
+/// Check both output positions without moving or retagging a handle.
+pub comptime fn fiber_fits[linear T,linear A,linear E]() -> bool {
+    comptime if is_instance_of::[T,Fiber]() {
+        return channel_fits::[T.type_arg[0],A]() && channel_fits::[T.type_arg[1],E]();
+    } else { return false; }
+}
+
+/// A yieldable failure has no success branch and can inhabit any output.
+pub comptime fn satisfies_success[linear T,linear A]() -> bool {
+    comptime if is_instance_of::[T,Service]() || is_instance_of::[T,ServiceClass]() { return channel_fits::[T.type_arg[2],A](); }
+    else comptime if is_instance_of::[T,Reference]() { return channel_fits::[T.type_arg[1],A](); }
+    else comptime if is_instance_of::[T,RuntimeError]() || is_instance_of::[T,YieldableError]() ||
+        is_instance_of::[T,AsyncFiberError]() { return true; }
+    else {
+        comptime if is_instance_of::[T,Exit]() { return channel_fits::[T.type_arg[0],A](); }
+        else {
+            comptime if is_instance_of::[T,Program]() || is_instance_of::[T,Computation]() {
+                return channel_fits::[T.type_arg[1],A]();
+            } else { return false; }
+        }
+    }
+}
+
+pub comptime fn satisfies_error[linear T,linear E]() -> bool {
+    comptime if is_key::[T]() { return true; }
+    else comptime if is_instance_of::[T,RuntimeError]() || is_instance_of::[T,AsyncFiberError]() {
+        return channel_fits::[T,E]();
+    }
+    else comptime if is_instance_of::[T,YieldableError]() { return channel_fits::[T.type_arg[0],E](); }
+    else {
+        comptime if is_instance_of::[T,Exit]() { return channel_fits::[T.type_arg[1],E](); }
+        else {
+            comptime if is_instance_of::[T,Program]() || is_instance_of::[T,Computation]() {
+                return channel_fits::[T.type_arg[2],E]();
+            } else { return false; }
+        }
+    }
+}
+
+/// Only the raw settlement crosses the worker boundary. A losing rejection
+/// must never call a user mapper, even if it races cancellation.
+pub linear struct Settlement[A: Send + Sync,X: Send + Sync,E: Send + Sync] {
+    resume: Resume[Result[A,X],E],
+}
+
+impl[A: Send + Sync,X: Send + Sync,E: Send + Sync] Settlement[A,X,E] {
+    /// Publish raw callback data. Only a unit callback may omit its
+    /// success payload. A reported error always takes precedence.
+    pub fn reply[cap C](self,error: Option[X],value: Option[A],invalid: scoped fn() -> E can(C))
+        -> Result[bool,i32] can(Alloc,Block,Ffi,C) {
+        if let Some(err) = error { return self.complete(Err(err)); }
+        if let Some(a) = value { return self.complete(Ok(a)); }
+        comptime if is_same_type::[A,()]() { return self.complete(Ok(())); }
+        else { return self.resume.complete(Err(Reason::[E,E].Die(invalid()))); }
+    }
+
+    pub fn share(self) -> Settlement[A,X,E] {
+        return Settlement::[A,X,E] { resume: self.resume.share() };
+    }
+    pub fn complete(self, value: Result[A,X]) -> Result[bool,i32] can(Alloc,Block,Ffi) {
+        return self.resume.complete(Ok(value));
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Settlement { resume } = move self;
+        (move resume).dispose();
+    }
+}
+
+struct Registration[linear R] { owner: Option[R] }
+impl[linear R] Registration[R] {
+    pub fn dispose(own self) can(R.dispose) {
+        let Registration { owner } = move self;
+        if let Some(value) = move owner { (move value).dispose(); }
+    }
+}
+
+
+pub fn unknown_rejection[X](cause: X) -> Result[RuntimeError[X],RuntimeError[X]] {
+    var error = RuntimeError::[X].builtin(ErrorKind::[X].Unknown(cause));
+    error.message = SmallStr::[96].from_slice("An error occurred in Effect.tryPromise");
+    return Ok(error);
+}
+
+impl Runtime {
+    /// A registration error competes with inline settlement. Abort precedes
+    /// owner disposal on interruption. Normal completion only disposes the
+    /// owner. Convert the winning rejection here in the caller's context.
+    /// A failed converter is a defect and is never passed back to itself.
+    pub fn try_promise[A: Send + Sync,X: Send + Sync,E: Send + Sync,linear R,cap F,cap G](self,
+        deadline: Option[Instant], defect: fn(WaitError) -> E,
+        register: inout scoped fn(Settlement[A,X,E],Cancellation) -> Result[R,X] can(F),
+        recover: inout scoped fn(X) -> Result[E,E] can(G))
+        -> Exit[A,E,E,2] can(Alloc,Block,Ffi,F,G,R.dispose) {
+        let received = self.settle::[A,X,E,Registration[R]](deadline,defect,
+            |ticket,signal| {
+                let owner = try register(ticket,signal) else |error| {
+                    let _ = try ticket.complete(Err(error)) else |code|
+                        return Err(Reason::[E,E].Die(defect(WaitError.System(code))));
+                    return Ok(Registration::[R] { owner: None });
+                };
+                return Ok(Registration::[R] { owner: Some(move owner) });
+            });
+        let value = try (move received).filter_value() else |e| return Exit::[A,E,E,2].Failure(e);
+        return match value {
+            Ok(a) => Exit::[A,E,E,2].Success(a),
+            Err(error) => match recover(error) {
+                Ok(failure) => self.rejected::[A,E](Reason::[E,E].Fail(failure)),
+                Err(problem) => self.rejected::[A,E](Reason::[E,E].Die(problem)),
+            },
+        };
+    }
+
+    /// Registration failures override an inline reply. Map only the
+    /// accepted callback error, on the waiting fiber with the original args.
+    pub fn effectify[Args,A: Send + Sync,X: Send + Sync,E: Send + Sync,cap F,cap G](self,
+        args: Args,deadline: Option[Instant],defect: fn(WaitError) -> E,
+        register: inout scoped fn(Args,Settlement[A,X,E]) -> Result[(),Reason[E,E]] can(F),
+        on_error: inout scoped fn(X,Args) -> Result[E,E] can(G))
+        -> Exit[A,E,E,2] can(Alloc,Block,Ffi,F,G) {
+        let received = self.settle::[A,X,E,()](deadline,defect,|ticket,signal| register(args,ticket));
+        let value = try (move received).filter_value() else |e| return Exit::[A,E,E,2].Failure(e);
+        let success = try value else |error| {
+            let failure = try on_error(error,args) else |d| return self.rejected::[A,E](Reason::[E,E].Die(d));
+            return self.rejected::[A,E](Reason::[E,E].Fail(failure));
+        };
+        return Exit::[A,E,E,2].Success(success);
+    }
+
+    fn settle[A: Send + Sync,X: Send + Sync,E: Send + Sync,linear R,cap F](self,
+        deadline: Option[Instant], defect: fn(WaitError) -> E,
+        register: inout scoped fn(Settlement[A,X,E],Cancellation) -> Result[R,Reason[E,E]] can(F))
+        -> Exit[Result[A,X],E,E,2] can(Alloc,Block,Ffi,F,R.dispose) {
+        let received = self.callback::[Result[A,X],E,R](deadline,Blocked.External,defect,
+            |own reply,signal| {
+                let ticket = Settlement::[A,X,E] { resume: move reply };
+                defer (move ticket).dispose();
+                return register(ticket,signal);
+            },|own registration| {
+                (move registration).dispose();
+                return Ok(());
+            });
+        if received.is_success() {
+            if let Err(reason) = self.checkpoint::[E]() { return self.rejected::[Result[A,X],E](reason); }
+        }
+        return received;
+    }
+
+    pub fn promise[A: Send + Sync,E: Send + Sync,linear R,cap F](self,
+        deadline: Option[Instant], defect: fn(WaitError) -> E,
+        register: inout scoped fn(Settlement[A,E,E],Cancellation) -> Result[R,E] can(F))
+        -> Exit[A,E,E,2] can(Alloc,Block,Ffi,F,R.dispose) {
+        // An exception escaping the unguarded registration is a defect
+        // even after an inline reply. Only tryPromise races it as a rejection.
+        let received = self.settle::[A,E,E,R](deadline,defect,|ticket,signal| {
+            let owner = try register(ticket,signal) else |error| return Err(Reason::[E,E].Die(error));
+            return Ok(move owner);
+        });
+        let value = try (move received).filter_value() else |e| return Exit::[A,E,E,2].Failure(e);
+        let success = try value else |error| return self.rejected::[A,E](Reason::[E,E].Die(error));
+        return Exit::[A,E,E,2].Success(success);
+    }
+}
+
+fn join_owned[A: Send + Sync,E: Send + Sync](own child: Fiber[A,E], deadline: Option[Instant], parent: Option[u64])
+    -> Result[Exit[A,E,E,3],WaitError] can(Alloc,Ffi,Block) {
+    defer (move child).dispose();
+    if let Some(end) = deadline { return child.timeout(end,Cancellation.none(),parent); }
+    return child.await_exit(None,Cancellation.none());
+}
+
+/// Capture an immutable context once. Every invocation creates its own
+/// mutable environment, including concurrent invocations of the same runner.
+pub struct ContextRunner[K: Send,V: Send,const M: usize] {
+    pub services: Context[K,V,M],
+}
+
+/// A hosted source runs on the accepting worker. Each invocation gets a
+/// fresh fiber identity and a private mutable copy of the captured context.
+pub struct ForkContext[K: Send,V: Send,const M: usize] {
+    services: Context[K,V,M], options: RunOptions,
+}
+
+impl[K: Send,V: Send,const M: usize] ForkContext[K,V,M] {
+    pub fn run_here[linear A,E,const N: usize,cap C](self, signal: Cancellation,
+        run: inout scoped fn(Runtime,Environment[K,V,M]) -> Exit[A,E,E,N] can(C))
+        -> Result[Exit[A,E,E,N + 1],i32] can(C,Alloc,Ffi,A.dispose) {
+        let services = Environment::[K,V,M].new(self.services);
+        return run_region::[A,E,N](self.options,None,signal,false,|rt| run(rt,services));
+    }
+
+    pub fn measure[linear A,E,const N: usize,cap C](self,signal: Cancellation,
+        observer: FiberObserver[K,V,M,A,E,N + 1],
+        run: inout scoped fn(Runtime,Environment[K,V,M]) -> Exit[A,E,E,N] can(C))
+        -> Result[Exit[A,E,E,N + 1],i32] can(C,Alloc,Ffi,A.dispose) {
+        let id = (OwnerKey.fresh() ?? return Err(EOVERFLOW)).serial();
+        let services = Environment::[K,V,M].new(self.services);
+        let start = observer.start;
+        let end = observer.end;
+        return Ok(evaluate_region::[A,E,N](self.options,id,None,signal,false,
+            |rt| start(FiberMeasurement.capture(rt),services.snapshot()),
+            |rt,exit| end(FiberMeasurement.capture(rt),services.snapshot(),exit),
+            |rt| run(rt,services)));
+    }
+}
+
+linear struct ContextJob[K: Send,V: Send,const M: usize,linear S: Send,A: Send + Sync,E: Send + Sync] {
+    runner: ContextRunner[K,V,M],
+    observer: Option[FiberObserver[K,V,M,A,E,3]],
+    state: S,
+    action: fn(inout S,Runtime,Environment[K,V,M]) -> Exit[A,E,E,2] can(Alloc,Block,Ffi),
+    options: RunOptions,
+}
+
+fn execute_context[K: Send,V: Send,const M: usize,linear S: Send,A: Send + Sync,E: Send + Sync](
+    own job: ContextJob[K,V,M,S,A,E], fiber: FiberContext) -> Exit[A,E,E,3] can(Alloc,Block,Ffi) {
+    let ContextJob { runner,state,action,options,observer } = move job;
+    var input = move state;
+    defer (move input).dispose();
+    let environment = Environment::[K,V,M].new(runner.services);
+    return evaluate_region::[A,E,2](options,fiber.id,Some(fiber),fiber.launch_signal,false,|rt| {
+        if let Some(hooks) = observer {
+            let start = hooks.start;
+            start(FiberMeasurement.capture(rt),environment.snapshot());
+        }
+    },|rt,exit| {
+        if let Some(hooks) = observer {
+            let end = hooks.end;
+            end(FiberMeasurement.capture(rt),environment.snapshot(),exit);
+        }
+    },|rt| {
+        return rt.primitive::[Exit[A,E,E,2]](|| action(inout input,rt,environment));
+    });
+}
+
+impl[K: Send,V: Send,const M: usize] ContextRunner[K,V,M] {
+    pub fn start[linear S: Send,A: Send + Sync,E: Send + Sync](self, own state: S,
+        options: RunOptions, signal: Cancellation,
+        action: fn(inout S,Runtime,Environment[K,V,M]) -> Exit[A,E,E,2] can(Alloc,Block,Ffi))
+        -> Result[Fiber[A,E],Rejected[S]] can(Alloc,Block,Ffi) {
+        return self.start_measured::[S,A,E](move state,options,signal,None,action);
+    }
+
+    pub fn start_measured[linear S: Send,A: Send + Sync,E: Send + Sync](self, own state: S,
+        options: RunOptions, signal: Cancellation, observer: Option[FiberObserver[K,V,M,A,E,3]],
+        action: fn(inout S,Runtime,Environment[K,V,M]) -> Exit[A,E,E,2] can(Alloc,Block,Ffi))
+        -> Result[Fiber[A,E],Rejected[S]] can(Alloc,Block,Ffi) {
+        let job = ContextJob::[K,V,M,S,A,E] { runner: self,state: move state,action,options,observer };
+        let child = try Fiber::[A,E].start_at::[ContextJob[K,V,M,S,A,E]](move job,
+            options.stack ?? StackTrace.empty(),signal,execute_context::[K,V,M,S,A,E],Some((options.supervisor,options.parent))) else |rejected| {
+            let Rejected { code,item } = move rejected;
+            let ContextJob { runner: _,state: input,action: _,options: _,observer: _ } = move item;
+            return Err(Rejected::[S] { code,item: move input });
+        };
+        return Ok(move child);
+    }
+
+    pub fn run_exit[linear S: Send,A: Send + Sync,E: Send + Sync](self, own state: S,
+        options: RunOptions, signal: Cancellation, deadline: Option[Instant],
+        action: fn(inout S,Runtime,Environment[K,V,M]) -> Exit[A,E,E,2] can(Alloc,Block,Ffi))
+        -> Result[Exit[A,E,E,3],WaitError] can(Alloc,Block,Ffi,S.dispose) {
+        let child = try self.start::[S,A,E](move state,options,signal,action) else |rejected| {
+            let Rejected { code,item } = move rejected;
+            (move item).dispose();
+            return Err(WaitError.System(code));
+        };
+        return join_owned::[A,E](move child,deadline,options.parent);
+    }
+}
+
+import std.linux.collect.{Job as CollectJob,all};
+
+/// Like sequential zip, retain positional order and transfer both owners.
+/// A failing sibling interrupts the other worker and waits for cleanup.
+/// Each job uses the shared error type, including its release callback.
+pub fn zip_concurrent[linear S: Sync,linear T: Sync,linear A: Send,linear B: Send,E: Send + Sync](
+    own left: CollectJob[S,A,E], own right: CollectJob[T,B,E],
+    parent: Option[u64], deadline: Option[Instant], stop: Cancellation)
+    -> Result[Exit[Pair[A,B],E,E,7],WaitError] can(Alloc,Block,Ffi,Panic) {
+    let jobs = Pair::[CollectJob[S,A,E],CollectJob[T,B,E]] { left: move left,right: move right };
+    return all::[Pair[CollectJob[S,A,E],CollectJob[T,B,E]],Pair[A,B],E,2](move jobs,
+        Traversal { concurrency: 2usize,parent,..default },deadline,stop);
+}
+
+/// Registration captures the services before acquisition. At close the
+/// snapshot shadows the closing environment without hiding unrelated keys.
+linear struct ServiceRelease[K,V,const C: usize,linear R,linear A,E,D,const B: usize,const M: usize] {
+    services: Context[K,V,C],
+    overflow: Option[D],
+    resource: R,
+    release: fn(Runtime,Environment[K,V,C],own R,Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi),
+}
+
+impl[K,V,const C: usize,linear R,linear A,E,D,const B: usize,const M: usize]
+    ServiceRelease[K,V,C,R,A,E,D,B,M] {
+    pub fn dispose(own self) can(R.dispose) {
+        let ServiceRelease { services: _,overflow: _,resource,release: _ } = move self;
+        (move resource).dispose();
+    }
+}
+
+fn release_service[K,V,const C: usize,linear R,linear A,E,D,const B: usize,const M: usize](
+    rt: Runtime,own entry: ServiceRelease[K,V,C,R,A,E,D,B,M],exit: Exit[A,E,D,B + 1])
+    -> Exit[(),E,D,M + 1] can(Alloc,Block,Ffi) {
+    let ServiceRelease { services,overflow,resource,release } = move entry;
+    let env = Environment::[K,V,C].new(services);
+    let result = release(rt,env,move resource,exit);
+    var cause = Cause::[E,D,M + 1].empty();
+    if let Some(error) = overflow { let _ = cause.append::[1](Cause::[E,D,1].one(Reason::[E,D].Die(error))); }
+    if let Some(failed) = result.cause() { let _ = cause.append::[M](failed); }
+    if cause.len() == 0usize && result.is_success() { return Exit::[(),E,D,M + 1].Success(()); }
+    return Exit::[(),E,D,M + 1].Failure(cause);
+}
+
+pub linear struct ServiceResources[K,V,const C: usize,linear R,linear A,E,D,const N: usize,const B: usize,const M: usize] {
+    pub services: Environment[K,V,C],
+    region: Resources[ServiceRelease[K,V,C,R,A,E,D,B,M],A,E,D,N,B,M + 1],
+}
+
+impl Runtime {
+    pub fn service_scope[K,V,const C: usize,linear R,linear A,E,D,const N: usize,const B: usize,const M: usize,cap F](
+        self,context: Context[K,V,C],unavailable: D,defect: fn(E) -> D,
+        body: inout scoped fn(ServiceResources[K,V,C,R,A,E,D,N,B,M]) -> Exit[A,E,D,B] can(F))
+        -> Exit[A,E,D,B + 1 + N * (M + 1) + 1] can(F,Alloc,Block,Ffi,A.dispose,R.dispose) {
+        if let Some(id) = self.pending_interrupt() {
+            return self.evaluate(Exit::[A,E,D,B + 1 + N * (M + 1) + 1].from_reason(Err(Reason::[E,D].Interrupt(id))));
+        }
+        let stack = ResourceScope::[Finalizer[ServiceRelease[K,V,C,R,A,E,D,B,M],A,E,D,B,M + 1],N].new() ??
+            return self.evaluate(Exit::[A,E,D,B + 1 + N * (M + 1) + 1].die(unavailable));
+        let region = Resources::[ServiceRelease[K,V,C,R,A,E,D,B,M],A,E,D,N,B,M + 1] { stack: move stack,unavailable,defect };
+        let scope = ServiceResources::[K,V,C,R,A,E,D,N,B,M] { services: Environment::[K,V,C].new(context),region: move region };
+        let initial = body(scope);
+        let closing = scope.services.snapshot();
+        let ServiceResources { services: _,region: actions } = move scope;
+        return (move actions).close(self,move initial,|inout entry| {
+            // Even when the overlay is too large, release the owner with
+            // its captured services and report both failures in order.
+            match closing.merge([entry.services]) {
+                Ok(merged) => { entry.services = merged; }
+                Err(_) => { entry.overflow = Some(unavailable); }
+            }
+        });
+    }
+}
+
+impl[K,V,const C: usize,linear R,linear A,E,D,const N: usize,const B: usize,const M: usize]
+    ServiceResources[K,V,C,R,A,E,D,N,B,M] {
+    pub fn add_finalizer(self,rt: Runtime,own state: R,
+        release: fn(Runtime,Environment[K,V,C],own R,Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi))
+        -> Exit[(),E,D,1 + (M + 1) + 1] can(Alloc,Block,Ffi,A.dispose,R.dispose) {
+        let entry = ServiceRelease::[K,V,C,R,A,E,D,B,M] { services: self.services.snapshot(),overflow: None,
+            resource: move state,release };
+        return self.region.add_finalizer(rt,move entry,release_service::[K,V,C,R,A,E,D,B,M]);
+    }
+
+    pub fn acquire_release[linear T,const P: usize,cap F](self,rt: Runtime,interruptible: bool,
+        acquire: inout scoped fn(Runtime) -> Exit[Acquired[T,R],E,D,P] can(F),
+        release: fn(Runtime,Environment[K,V,C],own R,Exit[A,E,D,B + 1]) -> Exit[(),E,D,M] can(Alloc,Block,Ffi))
+        -> Exit[T,E,D,P + (M + 1) + 1] can(F,Alloc,Block,Ffi,T.dispose,A.dispose,R.dispose) {
+        let services = self.services.snapshot();
+        return self.region.acquire_release::[T,P](rt,interruptible,|inside| {
+            let opened: Exit[Acquired[T,R],E,D,P] = acquire(inside);
+            let item = try (move opened).filter_value() else |e|
+                return Exit::[Acquired[T,ServiceRelease[K,V,C,R,A,E,D,B,M]],E,D,P].Failure(e);
+            let Acquired { value,resource } = move item;
+            let entry = ServiceRelease::[K,V,C,R,A,E,D,B,M] { services,overflow: None,resource: move resource,release };
+            let bound = Acquired::[T,ServiceRelease[K,V,C,R,A,E,D,B,M]] { value: move value,resource: move entry };
+            return Exit::[Acquired[T,ServiceRelease[K,V,C,R,A,E,D,B,M]],E,D,P].Success(move bound);
+        },release_service::[K,V,C,R,A,E,D,B,M]);
+    }
+}
+
+/// A synchronous call that suspended retains its live continuation.
+/// The copyable diagnostic identifies the same worker but cannot own it.
+pub linear struct AsyncFiberError[A: Send + Sync,E: Send + Sync] { pub fiber: Fiber[A,E] }
+
+impl[A: Send + Sync,E: Send + Sync] AsyncFiberError[A,E] {
+    /// Delegation transfers the live handle once. An unused iterator
+    /// releases the handle just like an unconsumed synchronous failure.
+    pub fn iterator(own self) -> SingleShot[AsyncFiberError[A,E],()] {
+        return SingleShot::[AsyncFiberError[A,E],()].new(move self);
+    }
+
+    /// Keep ownership in the error channel. A shared Cause can only
+    /// contain the copyable diagnostic, never this handle.
+    pub fn raise[linear T](own self) -> Result[T,AsyncFiberError[A,E]] {
+        return Err(move self);
+    }
+
+    pub fn diagnostic(self) -> RuntimeError[i32] {
+        return RuntimeError::[i32].builtin(ErrorKind::[i32].AsyncFiber(self.fiber.id()));
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let AsyncFiberError { fiber } = move self;
+        (move fiber).dispose();
+    }
+}
+
+/// A read-only observation of one execution. Waiting has its own deadline
+/// and cancellation signal. Neither can cancel the producer or another
+/// observer. Only the signal supplied at launch belongs to the producer.
+pub enum RunPromise[A: Send + Sync,E: Send + Sync] {
+    Ready(Exit[A,E,E,3]), Pending(Fiber[A,E]),
+}
+
+impl[A: Send + Sync,E: Send + Sync] RunPromise[A,E] {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        if let RunPromise.Pending(child) = move self { (move child).dispose(); }
+    }
+
+    pub fn share(self) -> Result[RunPromise[A,E],i32] {
+        return match self {
+            RunPromise.Ready(done) => Ok(RunPromise::[A,E].Ready(done)),
+            RunPromise.Pending(child) => Ok(RunPromise::[A,E].Pending(try child.share())),
+        };
+    }
+
+    pub fn poll(self) -> Option[Exit[A,E,E,3]] {
+        return match self {
+            RunPromise.Ready(done) => Some(done),
+            RunPromise.Pending(child) => child.poll(),
+        };
+    }
+
+    pub fn await_exit(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Exit[A,E,E,3],WaitError] can(Block,Ffi) {
+        return match self {
+            RunPromise.Ready(done) => Ok(done),
+            RunPromise.Pending(child) => {
+                if let Some(done) = child.poll() { return Ok(done); }
+                child.await_exit(deadline,stop)
+            },
+        };
+    }
+
+    pub fn await_result(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Result[A,Squashed[E,E]],WaitError] can(Block,Ffi) {
+        return Ok(result::[A,E,3](try self.await_exit(deadline,stop)));
+    }
+
+    /// Observe an existing promise in an effect. A suspended observer
+    /// inherits both cancellation sources, the mask and supervisor hooks.
+    pub fn await_in(self,rt: Runtime,deadline: Option[Instant])
+        -> Result[Result[A,Squashed[E,E]],WaitError] can(Block,Ffi) {
+        let exit = match self {
+            RunPromise.Ready(done) => done,
+            RunPromise.Pending(child) => try rt.await_exit::[A,E](child,deadline),
+        };
+        return Ok(result::[A,E,3](exit));
+    }
+
+    /// Map a rejected promise on the observing fiber. Only cancellation
+    /// of the observer bypasses the mapper. A producer interruption is a
+    /// rejection, even if both fibers happen to share the same signal.
+    pub fn try_await[X,cap C](self,rt: Runtime,deadline: Option[Instant],defect: fn(WaitError) -> X,
+        recover: inout scoped fn(Squashed[E,E]) -> Result[X,X] can(C)) -> Exit[A,X,X,1] can(Block,Ffi,C) {
+        return recover_await::[A,E,X](rt,self.await_in(rt,deadline),defect,recover);
+    }
+}
+
+impl Runtime {
+    /// A producer returning its own promise needs no cancellation token
+    /// or settlement ticket. Cancelling the observer only ends its wait.
+    /// A synchronous producer error follows the same path as a rejection.
+    pub fn try_promise_thunk[A: Send + Sync,X: Send + Sync,E,cap F,cap G](self,
+        deadline: Option[Instant],defect: fn(WaitError) -> E,
+        produce: inout scoped fn() -> Result[RunPromise[A,X],X] can(F),
+        recover: inout scoped fn(Squashed[X,X]) -> Result[E,E] can(G))
+        -> Exit[A,E,E,1] can(Alloc,Block,Ffi,F,G) {
+        if let Err(reason) = self.checkpoint::[E]() {
+            return self.evaluate(Exit::[A,E,E,1].from_reason(Err(reason)));
+        }
+        let promise = try produce() else |error|
+            return recover_await::[A,X,E](self,Ok(Err(Squashed::[X,X].Error(error))),defect,recover);
+        defer (move promise).dispose();
+        return recover_await::[A,X,E](self,promise.await_in(self,deadline),defect,recover);
+    }
+}
+
+/// Map a promise rejection on the observer, keeping interruption of the
+/// observer distinct from a producer's rejected exit.
+pub fn recover_await[A,E,X,cap C](rt: Runtime,observed: Result[Result[A,Squashed[E,E]],WaitError],
+    defect: fn(WaitError) -> X,recover: inout scoped fn(Squashed[E,E]) -> Result[X,X] can(C))
+    -> Exit[A,X,X,1] can(Block,Ffi,C) {
+    let reply = try observed else |error| {
+        if error == WaitError.Cancelled {
+            return rt.evaluate(Exit::[A,X,X,1].from_reason(Err(Reason::[X,X].Interrupt(rt.pending_interrupt() ?? None))));
+        }
+        return rt.evaluate(Exit::[A,X,X,1].die(defect(error)));
+    };
+    if let Err(reason) = rt.checkpoint::[X]() {
+        return rt.evaluate(Exit::[A,X,X,1].from_reason(Err(reason)));
+    }
+    let value = try reply else |rejection| {
+        let failure = try recover(rejection) else |error| return rt.evaluate(Exit::[A,X,X,1].die(error));
+        return rt.evaluate(Exit::[A,X,X,1].fail(failure));
+    };
+    return Exit::[A,X,X,1].Success(value);
+}
+
+pub fn empty_runner() -> ContextRunner[(),(),0] {
+    return ContextRunner::[(),(),0] { services: Context::[(),(),0].new(|a,b| true) };
+}
+
+impl[K: Send,V: Send,const M: usize] ContextRunner[K,V,M] {
+    /// The prefix runs synchronously. An explicit suspension transfers
+    /// ownership to a worker, even if it completes before the caller can
+    /// inspect the error. Launch failures are separate from both outcomes.
+    pub fn run_sync_owned[linear S: Send,A: Send + Sync,E: Send + Sync,cap C](self, own state: S,
+        options: RunOptions,
+        begin: inout scoped fn(inout S,inout Context[K,V,M]) -> Option[Exit[A,E,E,2]] can(C),
+        resume: fn(inout S,Runtime,Environment[K,V,M]) -> Exit[A,E,E,2] can(Alloc,Block,Ffi))
+        -> Result[Result[Exit[A,E,E,3],AsyncFiberError[A,E]],i32] can(Alloc,Block,Ffi,S.dispose,C) {
+        let call = try self.run_promise::[S,A,E](move state,options,Cancellation.none(),begin,resume);
+        return match move call {
+            RunPromise.Ready(exit) => Ok(Ok(exit)),
+            RunPromise.Pending(child) => Ok(Err(AsyncFiberError::[A,E] { fiber: move child })),
+        };
+    }
+
+    /// Evaluate the synchronous prefix once on the caller. A terminal
+    /// prefix precedes external signal attachment and has no start hook.
+    /// On suspension transfer both the updated context and the state to
+    /// the continuation without re-entering the prefix.
+    pub fn run_promise[linear S: Send,A: Send + Sync,E: Send + Sync,cap C](self, own state: S,
+        options: RunOptions, signal: Cancellation,
+        begin: inout scoped fn(inout S,inout Context[K,V,M]) -> Option[Exit[A,E,E,2]] can(C),
+        resume: fn(inout S,Runtime,Environment[K,V,M]) -> Exit[A,E,E,2] can(Alloc,Block,Ffi))
+        -> Result[RunPromise[A,E],i32] can(Alloc,Block,Ffi,S.dispose,C) {
+        var input = move state;
+        var next = self;
+        if let Some(exit) = begin(inout input,inout next.services) {
+            (move input).dispose();
+            let done = try run_sync_exit::[A,E,2](options,Cancellation.none(),|rt| exit);
+            return Ok(RunPromise::[A,E].Ready(done));
+        }
+        let worker = try next.start::[S,A,E](move input,options,signal,resume) else |rejected| {
+            let Rejected { code,item } = move rejected;
+            (move item).dispose();
+            return Err(code);
+        };
+        return Ok(RunPromise::[A,E].Pending(move worker));
+    }
+}
+
+import std.linux.log_layer.{LogSettings,FiberLogs,CurrentLog,CurrentLoggers};
+import std.linux.effect.{SystemClock};
+import std.core.effect.{Clock};
+
+impl RunOptions {
+    fn logged(self,scope: LogScope[8]) -> RunOptions {
+        var next = self;
+        next.log_level = scope.level;
+        next.minimum_log_level = scope.minimum;
+        return next;
+    }
+}
+
+impl Runtime {
+    /// Synchronize the hosted cache with the active lexical log scope.
+    /// The scope and its sinks cross worker boundaries through start_logged.
+    pub fn with_log_levels[linear A,cap C](self,unhandled: Level,
+        use: inout scoped fn(Runtime) -> A can(C)) -> A can(CurrentLog,C) {
+        var next = self.options[0].logged(CurrentLog.snapshot());
+        next.unhandled_log_level = unhandled;
+        return self.with_options::[A](next,use);
+    }
+}
+
+linear struct LoggedJob[K: Send,V: Send,const M: usize,L: Send,const N: usize,linear S: Send,A: Send + Sync,E: Send + Sync] {
+    state: S,
+    settings: LogSettings[L,N],
+    action: fn(inout S,Runtime,Environment[K,V,M],FiberLogs[L,N])
+        -> Exit[A,E,E,2] can(CurrentLog,CurrentLoggers,Clock,Alloc,Block,Ffi),
+}
+
+impl[K: Send,V: Send,const M: usize,L: Send,const N: usize,linear S: Send,A: Send + Sync,E: Send + Sync]
+    LoggedJob[K,V,M,L,N,S,A,E] {
+    pub fn dispose(own self) can(S.dispose) {
+        let LoggedJob { state,settings: _,action: _ } = move self;
+        (move state).dispose();
+    }
+}
+
+fn execute_logged[K: Send,V: Send,const M: usize,L: Send,const N: usize,linear S: Send,A: Send + Sync,E: Send + Sync](
+    inout job: LoggedJob[K,V,M,L,N,S,A,E], rt: Runtime, env: Environment[K,V,M])
+    -> Exit[A,E,E,2] can(Alloc,Block,Ffi) {
+    let logs = job.settings.enter(rt.id);
+    let action = job.action;
+    with CurrentLog = logs, CurrentLoggers = logs, Clock = SystemClock {};
+    return action(inout job.state,rt,env,logs);
+}
+
+impl[K: Send,V: Send,const M: usize] ContextRunner[K,V,M] {
+    /// Copy the visible logger set and annotations before scheduling. The
+    /// worker owns no reference to the parent's contextual handlers.
+    pub fn start_logged[L: Send,const N: usize,linear S: Send,A: Send + Sync,E: Send + Sync](self, own state: S,
+        options: RunOptions, signal: Cancellation, logs: FiberLogs[L,N],
+        action: fn(inout S,Runtime,Environment[K,V,M],FiberLogs[L,N])
+            -> Exit[A,E,E,2] can(CurrentLog,CurrentLoggers,Clock,Alloc,Block,Ffi))
+        -> Result[Fiber[A,E],Rejected[S]] can(Alloc,Block,Ffi) {
+        let settings = logs.capture();
+        let config = options.logged(settings.scope);
+        let job = LoggedJob::[K,V,M,L,N,S,A,E] { state: move state, settings, action };
+        let child = try self.start::[LoggedJob[K,V,M,L,N,S,A,E],A,E](move job,config,signal,
+            execute_logged::[K,V,M,L,N,S,A,E]) else |rejected| {
+            let Rejected { code,item } = move rejected;
+            let LoggedJob { state: input,settings: _,action: _ } = move item;
+            return Err(Rejected::[S] { code,item: move input });
+        };
+        return Ok(move child);
+    }
+}
+
+/// Dispatchers own a weak continuation. Interrupting the waiter seals the
+/// reply, so a later turn cannot run the continuation a second time.
+pub linear struct YieldTask { reply: Resume[(),WaitError] }
+impl YieldTask {
+    pub fn resume(own self) -> Result[bool,i32] can(Alloc,Block,Ffi) {
+        let YieldTask { reply } = move self;
+        defer (move reply).dispose();
+        return reply.complete(Ok(()));
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let YieldTask { reply } = move self;
+        (move reply).dispose();
+    }
+}
+
+impl Runtime {
+    /// Yield to a dispatcher driven by the host. A synchronous runner
+    /// flushes its own queue. Scheduling never emits resource block events.
+    pub fn yield_on(self, queue: Dispatcher[YieldTask], priority: i32, deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.schedule_yield(deadline,|own task| {
+            let _ = try queue.schedule_task(priority,move task) else |rejected| {
+                let Rejected { code,item } = move rejected;
+                (move item).dispose();
+                return Err(WaitError.System(code));
+            };
+            if self.synchronous || queue.execution() == Execution.Sync {
+                let _ = try queue.flush(deadline,self.token(),|own job| { let _ = (move job).resume(); });
+            }
+            return Ok(());
+        });
+    }
+
+    fn schedule_yield(self,deadline: Option[Instant],
+        post: inout scoped fn(own YieldTask) -> Result[(),WaitError] can(Alloc,Block,Ffi))
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        let scheduled = self.suspend_callback::[(),WaitError,()](deadline,None,runtime_defect::[WaitError],
+            |own reply,signal| {
+                try post(YieldTask { reply: move reply }) else |e| return Err(Reason::[WaitError,WaitError].Die(e));
+                return Ok(());
+            },|own unit| Ok(()));
+        if let Some(cause) = scheduled.cause() { return Err(cause.find_defect() ?? WaitError.Cancelled); }
+        try self.checkpoint::[()]() else |e| return Err(WaitError.Cancelled);
+        return Ok(());
+    }
+}
+
+import std.core.telemetry.{ErrorReport};
+
+/// Identity belongs to the registration. Copies of one registration are
+/// visited once, even when two distinct registrations use the same sink.
+pub struct ErrorReporter[E,const N: usize] {
+    key: OwnerKey,
+    report: fn(ErrorReport[E,E,N]) -> () can(Alloc,Block,Ffi),
+}
+
+impl[E,const N: usize] ErrorReporter[E,N] {
+    pub fn new(report: fn(ErrorReport[E,E,N]) -> () can(Alloc,Block,Ffi)) -> Option[ErrorReporter[E,N]] {
+        return Some(ErrorReporter::[E,N] { key: try OwnerKey.fresh(), report });
+    }
+}
+
+impl Runtime {
+    /// Observe the same masked exit as onError, including an interrupt
+    /// delivered during the body. Read the clock once per accepted cause.
+    pub fn with_error_reporting[linear A,E,const N: usize,cap C](self,
+        reporters: Slice[ErrorReporter[E,N + 1]], defects_only: bool,
+        body: inout scoped fn(Runtime) -> Exit[A,E,E,N] can(C))
+        -> Exit[A,E,E,N + 1 + 1 + 1] can(Clock,Alloc,Block,Ffi,C,A.dispose) {
+        return self.on_exit_primitive::[A,E,N,1](false,body,|masked,observed| {
+            let cause = observed.cause() ?? return None;
+            if reporters.len() == 0usize || (defects_only && !cause.has_dies()) { return None; }
+            let event = ErrorReport::[E,E,N + 1] { cause, fiber_id: masked.id, timestamp: Clock.wall_time() };
+            for i in 0usize..reporters.len() {
+                let reporter = reporters[i];
+                var seen = false;
+                for prior in reporters[..i] {
+                    if reporter.key.same(prior.key) { seen = true; break; }
+                }
+                if !seen { let send = reporter.report; send(event); }
+            }
+            return None;
+        });
+    }
+}
+
+impl Runtime {
+    /// Traversal workers inherit the active mask, including a restored
+    /// interruptible region. Pass token() to the wait on the same runtime.
+    pub fn traversal(self, concurrency: usize) -> Traversal {
+        return Traversal { concurrency, parent: Some(self.id),
+            uninterruptible: self.active_mode == Mode.Uninterruptible, ..default };
+    }
+}
+
+import std.core.layer.{BuildError,LayerError};
+import std.linux.layer.{LayerContext,LayerMemo,Layer,Unified};
+
+impl Runtime {
+    /// Build a typed recipe for the duration of one effect. A normal build
+    /// sees ambient memo entries. A local build has its own graph, including
+    /// for nested uses of the provided services. Neither graph escapes.
+    pub fn provide_layer[V: Send + Sync,F: Send + Sync,linear T: Send + Sync,
+        const B: usize,const N: usize,const C: usize,L,I,linear A,E,const M: usize,cap G](
+        self,memo: LayerMemo[V,F,T,B,N,C],input: LayerContext[I],layer: L,local: bool,
+        defect: fn(E) -> BuildError[F],
+        body: inout scoped fn(LayerMemo[V,F,T,B,N,C],LayerContext[L.type_arg[1]]) -> Exit[A,E,BuildError[F],M] can(G))
+        -> Exit[A,Union[L.type_arg[2],E],BuildError[F],N+M+2+N*(B+1)] can(Alloc,Block,Ffi,G,A.dispose) {
+        if let Some(id) = self.pending_interrupt() {
+            return self.evaluate(Exit::[A,Union[L.type_arg[2],E],BuildError[F],N+M+2+N*(B+1)].from_reason(
+                Err(Reason::[Union[L.type_arg[2],E],BuildError[F]].Interrupt(id))));
+        }
+        if local {
+            let graph = LayerMemo::[V,F,T,B,N,C].new() ?? return self.evaluate(
+                Exit::[A,Union[L.type_arg[2],E],BuildError[F],N+M+2+N*(B+1)].die(BuildError::[F].Invalid(LayerError.Exhausted)));
+            defer (move graph).dispose();
+            return self.provide_layer::[V,F,T,B,N,C,L,I,A,E,M](graph,graph.root(input.services),layer,false,defect,body);
+        }
+        let output = try memo.build(layer,input,self) else |failure| {
+            let cause: Cause[L.type_arg[2],BuildError[F],N+1+N*(B+1)] = failure;
+            let left = cause.map::[Union[L.type_arg[2],E]](|e| Union::[L.type_arg[2],E].Left(e));
+            let failed = Exit::[A,Union[L.type_arg[2],E],BuildError[F],N+M+1+N*(B+1)].Failure(
+                left.widen::[N+M+1+N*(B+1)]());
+            return self.evaluate(restore_interrupt::[A,Union[L.type_arg[2],E],BuildError[F],N+M+1+N*(B+1)](
+                move failed,self.pending_interrupt()));
+        };
+        let initial = if let Some(id) = self.pending_interrupt() {
+            Exit::[A,E,BuildError[F],M].from_reason(Err(Reason::[E,BuildError[F]].Interrupt(id)))
+        } else { body(memo,output) };
+        let observed = self.evaluate(restore_interrupt::[A,E,BuildError[F],M](move initial,self.pending_interrupt()));
+        let terminal = match observed.cause() {
+            None => Cause::[BuildError[F],BuildError[F],M+1].empty(),
+            Some(cause) => cause.map::[BuildError[F]](|error| defect(error)),
+        };
+        let cleanup = match memo.release_exit(output,terminal.reasons()) {
+            Ok(_) => Exit::[(),E,BuildError[F],N*(B+1)].Success(()),
+            Err(raw) => {
+                let failures: Cause[(),BuildError[F],N*(B+1)] = raw;
+                let errors = failures.filter_map::[E,BuildError[F]](|reason| Some(match reason {
+                    Reason.Interrupt(by) => Reason::[E,BuildError[F]].Interrupt(by),
+                    Reason.Die(d) => Reason::[E,BuildError[F]].Die(d),
+                    Reason.Fail(_) => Reason::[E,BuildError[F]].Die(BuildError::[F].Invalid(LayerError.Stale)),
+                }));
+                Exit::[(),E,BuildError[F],N*(B+1)].Failure(errors)
+            }
+        };
+        let closed = (move observed).finalized::[N*(B+1)](cleanup,defect);
+        let right = (move closed).map_error::[Union[L.type_arg[2],E]](|e| Union::[L.type_arg[2],E].Right(e));
+        let result = match move right {
+            Exit.Success(value) => Exit::[A,Union[L.type_arg[2],E],BuildError[F],N+M+1+N*(B+1)].Success(move value),
+            Exit.Failure(c) => {
+                let prior: Cause[Union[L.type_arg[2],E],BuildError[F],M+1+N*(B+1)] = c;
+                Exit::[A,Union[L.type_arg[2],E],BuildError[F],N+M+1+N*(B+1)].Failure(
+                    prior.widen::[N+M+1+N*(B+1)]())
+            }
+        };
+        return self.evaluate(restore_interrupt::[A,Union[L.type_arg[2],E],BuildError[F],N+M+1+N*(B+1)](
+            move result,self.pending_interrupt()));
+    }
+}
+
+impl Runtime {
+    fn intercept(self,next: inout scoped fn() -> bool can(Alloc,Block,Ffi)) can(Alloc,Block,Ffi) {
+        if let RuntimeTracer.Custom(_,backend) = self.tracer() {
+            if let Some(hook) = backend.intercept { hook(self,next); }
+            return;
+        }
+        let span = self.current_parent_span() ?? return;
+        let notify = self.trace_settings().span_context;
+        var binding = span.binding();
+        binding.stack = self.stack();
+        if let Some(observer) = notify { observer(binding,TracePhase.Enter); }
+        defer { if let Some(observer) = notify { observer(binding,TracePhase.Leave); } }
+        if let Some(hook) = self.options[0].span_intercept { hook(binding,next); }
+        else if notify != None { let _ = next(); }
+    }
+
+    /// The hook controls when a hosted primitive runs. A repeated call
+    /// returns false. If the hook abstains the runtime still owns the
+    /// operation, including mandatory finalization.
+    pub fn primitive[linear A](self,operation: inout scoped fn() -> A can(Alloc,Block,Ffi))
+        -> A can(Alloc,Block,Ffi) {
+        return self.primitive_owned::[(),A]((),|own unit| operation());
+    }
+
+    // A pending operation owns its input until the first evaluation. After
+    // that the slot owns the result, even if the interceptor calls again.
+    fn primitive_owned[linear I,linear A](self,own input: I,operation: inout scoped fn(own I) -> A can(Alloc,Block,Ffi))
+        -> A can(Alloc,Block,Ffi) {
+        if let RuntimeTracer.Native = self.tracer() {
+            if self.options[0].span == None { return operation(move input); }
+            if self.options[0].tracing == None && self.options[0].span_intercept == None { return operation(move input); }
+        }
+        var result: Result[A,I] = Err(move input);
+        self.intercept(|| {
+            let slot = inout result;
+            match move slot {
+                Ok(value) => { slot = Ok(move value); return false; },
+                Err(pending) => { slot = Ok(operation(move pending)); return true; },
+            }
+        });
+        return match move result { Ok(value) => move value, Err(pending) => operation(move pending) };
+    }
+
+    pub fn tracer(self) -> RuntimeTracer { return self.options[0].tracer; }
+
+    pub fn with_tracer[linear A,cap C](self,tracer: RuntimeTracer,
+        use: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
+        var next = self.options[0];
+        next.tracer = tracer;
+        return self.with_options::[A](next,use);
+    }
+
+    pub fn current_parent_span(self) -> Option[SpanRef] { return self.options[0].span; }
+
+    pub fn current_span(self) -> Option[SpanRef] {
+        let span = try self.current_parent_span();
+        let id = try span.binding().id;
+        if id.remote { return None; }
+        return Some(span);
+    }
+
+    pub fn annotate_current_span(self,fields: Attributes) -> bool {
+        let span = self.current_span() ?? return false;
+        return span.annotate(fields);
+    }
+
+    pub fn trace_settings(self) -> TraceSettings {
+        return self.options[0].tracing ?? TraceSettings.new();
+    }
+
+    pub fn span_annotations(self) -> Attributes { return self.trace_settings().annotations; }
+
+    pub fn span_links(self,index: usize) -> Option[SpanLink] {
+        return self.trace_settings().link_at(index);
+    }
+
+    /// Install a complete trace policy for this region and its forks.
+    pub fn with_tracing[linear A,cap C](self,settings: TraceSettings,
+        use: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
+        var next = self.options[0];
+        next.tracing = Some(settings);
+        return self.with_options::[A](next,use);
+    }
+
+    pub fn with_tracer_enabled[linear A,cap C](self,enabled: bool,
+        use: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
+        var settings = self.trace_settings();
+        settings.enabled = enabled;
+        return self.with_tracing::[A](settings,use);
+    }
+
+    pub fn with_tracer_timing[linear A,cap C](self,timing: bool,
+        use: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
+        var settings = self.trace_settings();
+        settings.timing = timing;
+        return self.with_tracing::[A](settings,use);
+    }
+
+    /// Reject an oversized overlay before calling the body.
+    pub fn annotate_spans[linear A,cap C](self,fields: Attributes,
+        use: inout scoped fn(Runtime) -> A can(C)) -> Option[A] can(C) {
+        var settings = self.trace_settings();
+        for i in 0usize..4usize {
+            let field = fields.at(i) ?? break;
+            if !settings.annotations.put(field.key.as_slice(),field.value) { return None; }
+        }
+        return Some(self.with_tracing::[A](settings,use));
+    }
+
+    pub fn link_spans[linear A,cap C](self,ids: Slice[SpanId],fields: Attributes,
+        use: inout scoped fn(Runtime) -> A can(C)) -> Option[A] can(C) {
+        var settings = self.trace_settings();
+        if !settings.link_spans(ids,fields) { return None; }
+        return Some(self.with_tracing::[A](settings,use));
+    }
+
+    pub fn with_parent_span[linear A,cap C](self,span: SpanRef,trace: TraceOptions,
+        use: inout scoped fn(Runtime) -> A can(C),
+        site: fn() -> StackFrame = caller_location(source_frame)) -> A can(C) {
+        let binding = span.binding();
+        if let Some(id) = binding.id {
+            if !id.remote {
+                if let Some(name) = binding.name {
+                    return self.with_named_frame::[A](name.as_slice(),trace.location(self.trace_settings(),site),
+                        |inside| inside.with_parent_binding::[A](span,use));
+                }
+            }
+        }
+        return self.with_parent_binding::[A](span,use);
+    }
+
+    /// Publishing a parent as a service leaves the frame chain intact.
+    pub fn with_parent_binding[linear A,cap C](self,span: SpanRef,
+        use: inout scoped fn(Runtime) -> A can(C)) -> A can(C) {
+        var next = self.options[0];
+        next.span = Some(span);
+        var binding = span.binding();
+        binding.stack = next.stack ?? StackTrace.empty();
+        let hook = next.tracer.hook();
+        if let Some(notify) = hook { notify(binding,TracePhase.Enter); }
+        defer { if let Some(notify) = hook { notify(binding,TracePhase.Leave); } }
+        return self.with_options::[A](next,use);
+    }
+
+    pub fn make_span(self,name: Slice[u8],options: SpanOptions) -> RuntimeSpan can(Alloc,Ffi) {
+        return RuntimeSpan.start(self.tracer(),self.current_parent_span(),self.trace_settings(),name,options);
+    }
+
+    /// use_span lends the new span without installing it as the parent.
+    pub fn use_span[linear A,E,D,const N: usize,cap C](self,name: Slice[u8],options: SpanOptions,
+        use: inout scoped fn(SpanRef) -> Exit[A,E,D,N] can(C)) -> Exit[A,E,D,N] can(C,Alloc,Ffi) {
+        let span = self.make_span(name,options);
+        let result = self.evaluate::[A,E,D,N](use(span.reference()));
+        (move span).end::[A,E,D,N](result);
+        return move result;
+    }
+
+    pub fn with_span[linear A,E,D,const N: usize,cap C](self,name: Slice[u8],supplied: SpanOptions,
+        use: inout scoped fn(Runtime) -> Exit[A,E,D,N] can(C),
+        site: fn() -> StackFrame = caller_location(source_frame)) -> Exit[A,E,D,N] can(C,Alloc,Ffi) {
+        var options = supplied;
+        options.capture_stack_trace = supplied.location(self.trace_settings(),site);
+        return self.use_span::[A,E,D,N](name,options,|span| {
+            return self.with_named_frame::[Exit[A,E,D,N]](name,options.capture_stack_trace,
+                |inside| inside.with_parent_binding::[Exit[A,E,D,N]](span,use));
+        });
+    }
+
+    /// Registration runs masked. The scope lends its final exit to each
+    /// span, even when the acquisition ran under another tracer or parent.
+    pub fn make_span_scoped[linear A,E,D,const N: usize,const B: usize](
+        self,scope: Resources[RuntimeSpan,A,E,D,N,B,1],name: Slice[u8],options: SpanOptions)
+        -> Exit[SpanRef,E,D,3] can(Alloc,Block,Ffi,A.dispose) {
+        return scope.acquire::[SpanRef,1](self,false,|inside| {
+            let owner = inside.make_span(name,options);
+            let value = owner.reference();
+            let item = Acquired::[SpanRef,RuntimeSpan] { value,resource: move owner };
+            return Exit::[Acquired[SpanRef,RuntimeSpan],E,D,1].Success(move item);
+        },None,Some(finish_span::[A,E,D,B]));
+    }
+
+    pub fn with_span_scoped[linear A,E,D,const N: usize,const B: usize,linear V,const K: usize,cap C](
+        self,scope: Resources[RuntimeSpan,A,E,D,N,B,1],name: Slice[u8],options: SpanOptions,
+        use: inout scoped fn(Runtime) -> Exit[V,E,D,K] can(C),
+        site: fn() -> StackFrame = caller_location(source_frame))
+        -> Exit[V,E,D,K + 3] can(Alloc,Block,Ffi,C,A.dispose) {
+        let opened = self.make_span_scoped::[A,E,D,N,B](scope,name,options);
+        let span = try (move opened).filter_value() else |cause| {
+            let failed: Cause[E,D,3] = cause;
+            return Exit::[V,E,D,K + 3].Failure(failed.widen::[K + 3]());
+        };
+        let result = self.with_parent_span::[Exit[V,E,D,K]](span,options.trace_options(TraceOptions.Inherit),use,site);
+        return match move result {
+            Exit.Success(value) => Exit::[V,E,D,K + 3].Success(move value),
+            Exit.Failure(cause) => {
+                let failed: Cause[E,D,K] = cause;
+                return Exit::[V,E,D,K + 3].Failure(failed.widen::[K + 3]());
+            }
+        };
+    }
+}
+
+fn finish_span[linear A,E,D,const B: usize](rt: Runtime,own span: RuntimeSpan,exit: Exit[A,E,D,B + 1])
+    -> Exit[(),E,D,1] can(Alloc,Block,Ffi) {
+    (move span).end::[A,E,D,B + 1](exit);
+    return Exit::[(),E,D,1].Success(());
+}
+
+/// A native argument record selects a callback signature at construction.
+/// Each run registers afresh, borrowing its runtime and mapper only locally.
+pub struct Effectify[linear F,linear G,Args,A: Send + Sync,X: Send + Sync,E: Send + Sync] {
+    pub producer: F,
+    pub recover: G,
+    args: Args,
+    defect: fn(WaitError) -> E,
+}
+
+impl[linear F,linear G,Args,A: Send + Sync,X: Send + Sync,E: Send + Sync] Effectify[F,G,Args,A,X,E] {
+    pub fn new(own producer: F,own recover: G,args: Args,defect: fn(WaitError) -> E)
+        -> Computation[Effectify[F,G,Args,A,X,E],A,E,E,2] {
+        let state = Effectify::[F,G,Args,A,X,E] { producer: move producer,recover: move recover,args,defect };
+        return Computation::[Effectify[F,G,Args,A,X,E],A,E,E,2].suspend(move state);
+    }
+
+    pub fn evaluate(inout self) -> Exit[A,E,E,2] can(CurrentRuntime,F.register,G.apply,Alloc,Block,Ffi) {
+        let producer = inout self.producer;
+        let recover = inout self.recover;
+        return CurrentRuntime.current().effectify::[Args,A,X,E](self.args,None,self.defect,
+            |args,ticket| producer.register(args,ticket),|error,args| recover.apply(error,args));
+    }
+
+    pub fn dispose(own self) can(G.dispose,F.dispose) {
+        let Effectify { producer,recover,args: _,defect: _ } = move self;
+        (move recover).dispose();
+        (move producer).dispose();
+    }
+}
+
+/// Replayable promise registration. Only the producer state survives a run.
+/// The settlement, abort token and linear registration belong to that run.
+pub struct Promise[linear F,linear R,A: Send + Sync,E: Send + Sync] {
+    pub producer: F,
+    defect: fn(WaitError) -> E,
+}
+
+impl[linear F,linear R,A: Send + Sync,E: Send + Sync] Promise[F,R,A,E] {
+    pub fn new(own producer: F,defect: fn(WaitError) -> E)
+        -> Computation[Promise[F,R,A,E],A,(),E,2] {
+        let state = Promise::[F,R,A,E] { producer: move producer,defect };
+        return Computation::[Promise[F,R,A,E],A,(),E,2].suspend(move state);
+    }
+
+    pub fn evaluate(inout self) -> Exit[A,(),E,2] can(CurrentRuntime,F.register,R.dispose,Alloc,Block,Ffi) {
+        let rt = CurrentRuntime.current();
+        let settled = rt.promise::[A,E,R](None,self.defect,|ticket,signal| self.producer.register(ticket,signal));
+        return (move settled).or_die(|e| e);
+    }
+
+    pub fn dispose(own self) can(F.dispose) {
+        let Promise { producer,defect: _ } = move self;
+        (move producer).dispose();
+    }
+}
+
+/// Registration and rejection mapping can require different services.
+/// The mapper runs on the observing fiber after registration cleanup.
+pub struct TryPromise[linear F,linear G,linear R,A: Send + Sync,X: Send + Sync,E: Send + Sync] {
+    pub producer: F,
+    pub recover: G,
+    defect: fn(WaitError) -> E,
+}
+
+impl[linear F,linear G,linear R,A: Send + Sync,X: Send + Sync,E: Send + Sync] TryPromise[F,G,R,A,X,E] {
+    pub fn new(own producer: F,own recover: G,defect: fn(WaitError) -> E)
+        -> Computation[TryPromise[F,G,R,A,X,E],A,E,E,2] {
+        let state = TryPromise::[F,G,R,A,X,E] { producer: move producer,recover: move recover,defect };
+        return Computation::[TryPromise[F,G,R,A,X,E],A,E,E,2].suspend(move state);
+    }
+
+    pub fn evaluate(inout self) -> Exit[A,E,E,2] can(CurrentRuntime,F.register,G.apply,R.dispose,Alloc,Block,Ffi) {
+        let rt = CurrentRuntime.current();
+        let producer = inout self.producer;
+        let recover = inout self.recover;
+        return rt.try_promise::[A,X,E,R](None,self.defect,
+            |ticket,signal| producer.register(ticket,signal),|error| recover.apply(error));
+    }
+
+    pub fn dispose(own self) can(G.dispose,F.dispose) {
+        let TryPromise { producer,recover,defect: _ } = move self;
+        (move recover).dispose();
+        (move producer).dispose();
+    }
+}
+
+impl Runtime {
+    /// Build a recipe, combine its published contexts in provider order,
+    /// and install them over the Environment bound as Services. The memo
+    /// keeps each leaf's identity, including in a nested merged recipe.
+    pub fn provide_computation[V: Send + Sync,F: Send + Sync,linear T: Send + Sync,
+        const B: usize,const N: usize,const C: usize,L,I,K,S,const Q: usize,
+        linear P,linear A,E,const M: usize](self,memo: LayerMemo[V,F,T,B,N,C],input: LayerContext[I],
+        layer: L,local: bool,defect: fn(E) -> BuildError[F],env: Environment[K,S,Q],
+        inout task: Computation[P,A,E,BuildError[F],M])
+        -> Exit[A,Union[L.type_arg[2],E],BuildError[F],N+M+2+N*(B+1)] can(Alloc,Block,Ffi,P.evaluate,A.dispose) {
+        let combined = Layer::[I,Context[K,S,Q],L.type_arg[2]].unify(layer);
+        return self.provide_layer::[V,F,T,B,N,C,Unified[I,Context[K,S,Q],L.type_arg[2],L],I,A,E,M](
+            memo,input,combined,local,defect,|graph,output| {
+                return try task.run_provided(env,output.services) else |e|
+                    return Exit::[A,E,BuildError[F],M].die(BuildError::[F].Invalid(LayerError.Full));
+            });
     }
 }

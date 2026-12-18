@@ -1,19 +1,89 @@
-import std.core.effect.{Clock};
+import std.core.effect.{Clock, Rng};
+import std.core.bytes.{ByteReader};
+import std.core.context.{Context, ServiceName};
+import std.core.fixed.{FixedVec};
+import std.core.log.{Level};
 import std.core.sync.{SpinMutex, Cell};
 import std.core.text.{SmallStr, slice_eq, is_valid_utf8};
-import std.core.log.{Level};
 import std.core.float.{is_finite};
 
 // The high and low halves of a W3C trace identifier travel with the span,
 // including across workers and after its originating tracer has finished.
 pub struct SpanId {
     pub trace_high: u64, pub trace_id: u64, pub span_id: u64, pub parent_id: u64, pub flags: u8, pub remote: bool,
+    pub trace_state: Option[TraceState] = None,
+    // A tracer can use application identifiers that have no W3C encoding.
+    // Only the trace label propagates to a locally generated child.
+    pub trace_label: Option[SmallStr[128]] = None,
+    pub span_label: Option[SmallStr[128]] = None,
 }
-pub enum SpanStatus { Ok, Error }
+pub enum SpanStatus { Ok, Error, Interrupted }
+
+impl SpanStatus {
+    pub fn from_exit[linear T,E,D,const N: usize](exit: Exit[T,E,D,N]) -> SpanStatus {
+        return match exit {
+            Exit.Success(_) => SpanStatus.Ok,
+            Exit.Failure(cause) => if cause.interrupts_only() { SpanStatus.Interrupted } else { SpanStatus.Error },
+        };
+    }
+}
 
 fn bounded[const N: usize](text: Slice[u8]) -> Option[SmallStr[N]] {
     if text.len() > N || !is_valid_utf8(text) { return None; }
     return SmallStr::[N].from_slice(text);
+}
+
+/// Both sentinels are legal as a span level and as a sampling threshold.
+/// Off corresponds to Effect's None, the highest rank.
+pub enum TraceLevel { All, Trace, Debug, Info, Warn, Error, Fatal, Off }
+
+/// A checked message level. Neither threshold sentinel can be emitted.
+pub struct Severity { value: Level }
+
+impl Severity {
+    pub fn from_level(level: Level) -> Option[Severity] {
+        if !level.passes(Level.All) { return None; }
+        return Some(Severity { value: level });
+    }
+
+    pub fn level(self) -> Level { return self.value; }
+}
+
+impl TraceLevel {
+    /// Enumeration order differs from the order used for threshold checks.
+    pub fn values() -> [TraceLevel; 8] {
+        return [TraceLevel.All, TraceLevel.Fatal, TraceLevel.Error, TraceLevel.Warn,
+            TraceLevel.Info, TraceLevel.Debug, TraceLevel.Trace, TraceLevel.Off];
+    }
+
+    pub fn from_level(level: Level) -> TraceLevel {
+        return match level {
+            Level.All => TraceLevel.All, Level.Trace => TraceLevel.Trace,
+            Level.Debug => TraceLevel.Debug, Level.Info => TraceLevel.Info,
+            Level.Warn => TraceLevel.Warn, Level.Error => TraceLevel.Error,
+            Level.Fatal => TraceLevel.Fatal, Level.Off => TraceLevel.Off,
+        };
+    }
+
+    /// Effect sort keys are independent of OTLP severity numbers.
+    pub fn ordinal(self) -> i64 {
+        return match self {
+            TraceLevel.All => -9007199254740991i64, TraceLevel.Trace => 0i64,
+            TraceLevel.Debug => 10000i64, TraceLevel.Info => 20000i64,
+            TraceLevel.Warn => 30000i64, TraceLevel.Error => 40000i64,
+            TraceLevel.Fatal => 50000i64, TraceLevel.Off => 9007199254740991i64,
+        };
+    }
+
+    pub fn cmp(self, other: TraceLevel) -> i32 {
+        if self == other { return 0i32; }
+        return if self.ordinal() < other.ordinal() { -1i32 } else { 1i32 };
+    }
+
+    pub fn is_greater_than(self, other: TraceLevel) -> bool { return self.cmp(other) > 0; }
+    pub fn is_greater_than_or_equal_to(self, other: TraceLevel) -> bool { return self.cmp(other) >= 0; }
+    pub fn is_less_than(self, other: TraceLevel) -> bool { return self.cmp(other) < 0; }
+    pub fn is_less_than_or_equal_to(self, other: TraceLevel) -> bool { return self.cmp(other) <= 0; }
 }
 
 pub enum SpanKind { Internal, Server, Client, Producer, Consumer }
@@ -109,9 +179,381 @@ impl Attributes {
     }
 }
 
-pub struct SpanLink { pub id: SpanId, pub attrs: Attributes }
-pub struct SpanEvent { pub name: SmallStr[128], pub time: u64, pub attrs: Attributes }
-pub enum SpanUpdate { Attribute(Field), Event(SpanEvent), Link(SpanLink) }
+pub struct SpanLink { pub id: SpanId, pub attrs: Attributes, pub dropped_attributes: u32 = 0u32 }
+
+impl SpanLink {
+    pub fn put(inout self, key: Slice[u8], value: Value) -> bool {
+        if self.attrs.put(key,value) { return true; }
+        self.dropped_attributes = saturating_add(self.dropped_attributes,1u32);
+        return false;
+    }
+}
+
+pub struct SpanEvent { pub name: SmallStr[128], pub time: u64, pub attrs: SpanAttributes }
+
+impl SpanEvent {
+    pub fn new(name: Slice[u8], time: u64, fields: Attributes) -> Option[SpanEvent] {
+        return Some(SpanEvent { name: try bounded::[128](name), time, attrs: SpanAttributes.new(fields) });
+    }
+}
+
+/// A snapshot never borrows the result or duplicates a linear owner.
+pub enum SpanValue {
+    Unit, Bool(bool), Int(i64), Uint(u64), Double(f64), Text(SmallStr[128]),
+    Error(SpanError), Opaque,
+}
+
+pub struct SpanError { pub name: SmallStr[64], pub message: SmallStr[128] }
+
+impl SpanError {
+    pub fn new(name: Slice[u8], message: Slice[u8]) -> Option[SpanError] {
+        return Some(SpanError { name: try bounded::[64](name), message: try bounded::[128](message) });
+    }
+}
+
+import std.core.cause.{source_frame,RuntimeError, HostError, StackKey, FailureContext};
+
+impl SpanValue {
+    fn text(text: Slice[u8]) -> SpanValue {
+        return SpanValue.Text(bounded::[128](text) ?? return SpanValue.Opaque);
+    }
+
+    fn capture[linear T](value: T) -> SpanValue {
+        comptime if is_same_type::[T,()]() { return SpanValue.Unit; }
+        else if is_bool::[T]() { return SpanValue.Bool(value); }
+        else if is_signed::[T]() { return SpanValue.Int(value as i64); }
+        else if is_unsigned::[T]() { return SpanValue.Uint(value as u64); }
+        else if is_float::[T]() { return SpanValue.Double(value as f64); }
+        else if is_same_type::[T,Slice[u8]]() { return SpanValue.text(value); }
+        else if is_instance_of::[T,SmallStr]() { return SpanValue.text(value.as_slice()); }
+        else if is_same_type::[T,SpanError]() {
+            return SpanValue.Error(SpanError.new(value.name.as_slice(),value.message.as_slice()) ?? return SpanValue.Opaque);
+        } else if is_instance_of::[T,RuntimeError]() {
+            let message = value.message ?? SmallStr::[96].new();
+            return SpanValue.Error(SpanError.new(value.tag(),message.as_slice()) ?? return SpanValue.Opaque);
+        } else if is_instance_of::[T,HostError]() {
+            let name = value.name ?? SmallStr::[64].from_slice("Error") ?? return SpanValue.Opaque;
+            return SpanValue.Error(SpanError.new(name.as_slice(),value.message.as_slice()) ?? return SpanValue.Opaque);
+        } else if is_struct::[T]() {
+            var name: Slice[u8] = "Error";
+            var message: Option[Slice[u8]] = None;
+            comptime for f in fields_of::[T]() {
+                comptime if f.is_pub && is_instance_of::[f.type,SmallStr]() {
+                    comptime if slice_eq(f.name,"name") { name = field(value,f).as_slice(); }
+                    comptime if slice_eq(f.name,"message") { message = Some(field(value,f).as_slice()); }
+                }
+            }
+            return SpanValue.Error(SpanError.new(name,message ?? return SpanValue.Opaque) ?? return SpanValue.Opaque);
+        } else { return SpanValue.Opaque; }
+    }
+}
+
+pub struct SpanReason {
+    pub reason: Reason[SpanValue,SpanValue],
+    pub stack: StackTrace,
+}
+
+pub struct SpanFailure {
+    pub reasons: [Option[SpanReason];4],
+    pub dropped_reasons: usize,
+    pub errors: usize,
+}
+
+impl SpanFailure {
+    pub fn capture[E,D,const N: usize](cause: Cause[E,D,N], stack: StackTrace) -> SpanFailure {
+        var failure = SpanFailure { reasons: [None;4], dropped_reasons: 0, errors: 0 };
+        for i in 0usize..cause.len() {
+            let item = cause.reasons()[i];
+            if let Reason.Interrupt(_) = item {} else { failure.errors += 1usize; }
+            if i >= failure.reasons.len() { failure.dropped_reasons += 1usize; continue; }
+            let reason = snapshot_reason::[E,D](item);
+            var origin = stack;
+            if let Some(context) = cause.reason_context(i) { origin = context.get(StackKey.Failure) ?? stack; }
+            failure.reasons[i] = Some(SpanReason { reason, stack: origin });
+        }
+        return failure;
+    }
+}
+
+import std.core.fmt.{FixedWriter, debug_value};
+
+fn snapshot_reason[E,D](item: Reason[E,D]) -> Reason[SpanValue,SpanValue] {
+    return match item {
+        Reason.Fail(error) => Reason::[SpanValue,SpanValue].Fail(SpanValue.capture::[E](error)),
+        Reason.Die(defect) => Reason::[SpanValue,SpanValue].Die(SpanValue.capture::[D](defect)),
+        Reason.Interrupt(id) => Reason::[SpanValue,SpanValue].Interrupt(id),
+    };
+}
+
+import std.core.identity.{OwnerKey};
+
+/// Embed a public reportable field in a typed error to give it object
+/// identity. Copying that error preserves identity across Fail and Die.
+pub struct Reportable {
+    key: OwnerKey,
+    pub ignore: bool,
+    pub severity: Option[TraceLevel],
+    pub attributes: Attributes,
+}
+
+impl Reportable {
+    pub fn identity(self) -> OwnerKey { return self.key; }
+
+    pub fn new() -> Option[Reportable] {
+        return Some(Reportable { key: try OwnerKey.fresh(),ignore: false,severity: None,attributes: Attributes.new() });
+    }
+
+    /// The installed reporter checks the complete level list, including
+    /// All and None. TraceLevel calls the upper sentinel Off.
+    pub fn set_severity(inout self,label: Slice[u8]) {
+        self.severity = None;
+        if slice_eq(label,"None") { self.severity = Some(TraceLevel.Off); return; }
+        comptime for v in variants_of::[TraceLevel]() {
+            comptime if !slice_eq(v.name,"Off") {
+                if slice_eq(label,v.name) { self.severity = Some(variant(v)); return; }
+            }
+        }
+    }
+}
+
+/// Only declarations opting into @reporter(ignored = true) supply a
+/// typed ignored() policy. Preserve an embedded identity and its annotations.
+/// A value-only error needs no identity when reporting proceeds normally.
+pub fn report_metadata[linear T](error: T) -> Option[Reportable] {
+    let metadata = embedded_metadata::[T](error);
+    comptime if T.has_attr("reporter","ignored") {
+        static_assert(T.attr_bool("reporter","ignored"),"Enable the ignored() reporting policy");
+        if error.ignored() {
+            var info = metadata ?? (try Reportable.new());
+            info.ignore = true;
+            return Some(info);
+        }
+    }
+    return metadata;
+}
+
+fn embedded_metadata[linear T](error: T) -> Option[Reportable] {
+    comptime if is_same_type::[T,Reportable]() { return Some(error); }
+    else comptime if is_struct::[T]() {
+        comptime for f in fields_of::[T]() {
+            comptime if f.is_pub && slice_eq(f.name,"reportable") {
+                comptime if is_same_type::[f.type,Reportable]() { return Some(field(error,f)); }
+                else comptime if is_same_type::[f.type,Option[Reportable]]() { return field(error,f); }
+            }
+        }
+    }
+    return None;
+}
+
+/// A synchronous observer can inspect every position of the final exit
+/// without copying an owner or truncating the cause to a span's capacity.
+/// Some(Opaque) is still a success, None denotes failure even for an empty cause.
+pub interface FiberExit {
+    fn success(self) -> Option[SpanValue];
+    fn reason_count(self) -> usize;
+    fn reason(self, index: usize) -> Option[Reason[SpanValue,SpanValue]];
+    fn reason_context(self, index: usize) -> Option[FailureContext];
+    fn defect_identity(self, index: usize) -> Option[OwnerKey];
+}
+
+impl[linear A,E,D,const N: usize] FiberExit for Exit[A,E,D,N] {
+    fn success(self) -> Option[SpanValue] {
+        if let Exit.Success(value) = self { return Some(SpanValue.capture::[A](value)); }
+        return None;
+    }
+
+    fn reason_count(self) -> usize {
+        if let Exit.Failure(cause) = self { return cause.len(); }
+        return 0usize;
+    }
+
+    fn reason(self, index: usize) -> Option[Reason[SpanValue,SpanValue]] {
+        if let Exit.Failure(cause) = self {
+            if index < cause.len() { return Some(snapshot_reason::[E,D](cause.reasons()[index])); }
+        }
+        return None;
+    }
+
+    fn defect_identity(self, index: usize) -> Option[OwnerKey] {
+        if let Exit.Failure(cause) = self {
+            if index < cause.len() {
+                if let Reason.Die(defect) = cause.reasons()[index] {
+                    let info = try report_metadata::[D](defect);
+                    return Some(info.identity());
+                }
+            }
+        }
+        return None;
+    }
+
+    fn reason_context(self, index: usize) -> Option[FailureContext] {
+        if let Exit.Failure(cause) = self { return cause.reason_context(index); }
+        return None;
+    }
+}
+
+/// Preserve both stack annotations and every reason across payload types.
+pub fn snapshot_cause[E,D,const N: usize](cause: Cause[E,D,N]) -> Cause[SpanValue,SpanValue,N] {
+    return cause.filter_map::[SpanValue,SpanValue](|item| Some(snapshot_reason::[E,D](item)));
+}
+
+fn diagnostic(value: SpanValue) -> Option[SpanError] {
+    var out = FixedWriter::[128].new();
+    let result = match value {
+        SpanValue.Opaque => return None,
+        SpanValue.Error(error) => return Some(error),
+        SpanValue.Text(text) => return SpanError.new("Error",if text.is_empty() { "Unknown error: " } else { text.as_slice() }),
+        SpanValue.Unit => out.write_slice("Unknown error: undefined"),
+        SpanValue.Bool(flag) => out.write_slice(if flag { "true" } else { "Unknown error: false" }),
+        SpanValue.Int(n) => if n == 0 { out.write_slice("Unknown error: 0") } else { debug_value::[i64,FixedWriter[128]](n,inout out,63u8,0usize,false) },
+        SpanValue.Uint(n) => if n == 0 { out.write_slice("Unknown error: 0") } else { debug_value::[u64,FixedWriter[128]](n,inout out,63u8,0usize,false) },
+        SpanValue.Double(n) => if n == 0.0 { out.write_slice("Unknown error: 0") } else { debug_value::[f64,FixedWriter[128]](n,inout out,63u8,0usize,false) },
+    };
+    if let Err(_) = result { return None; }
+    return SpanError.new("Error",out.bytes[..out.len]);
+}
+
+pub struct SpanException { pub error: SpanError, pub stack: SmallStr[512] }
+
+impl SpanException {
+    pub fn render(entry: SpanReason) -> Option[SpanException] {
+        let error = try match entry.reason {
+            Reason.Fail(value) => diagnostic(value),
+            Reason.Die(value) => diagnostic(value),
+            Reason.Interrupt(_) => None,
+        };
+        var stack = SmallStr::[512].new();
+        if !stack.push_slice(error.name.as_slice()) || !stack.push_slice(": ") ||
+            !stack.push_slice(error.message.as_slice()) { return None; }
+        for i in 0usize..entry.stack.len() {
+            let frame = try entry.stack.frame(i);
+            if !stack.push_slice("\n    at ") || !stack.push_slice(frame.name.as_slice()) { return None; }
+            if !frame.location.is_empty() {
+                if !stack.push_slice(" (") || !stack.push_slice(frame.location.as_slice()) || !stack.push_slice(")") { return None; }
+            }
+        }
+        if !is_valid_utf8(stack.as_slice()) { return None; }
+        return Some(SpanException { error, stack });
+    }
+}
+
+pub enum SpanExit { Success(SpanValue), Failure(SpanFailure) }
+
+impl SpanExit {
+    fn result[linear T,E](result: Result[T,E], stack: StackTrace) -> SpanExit {
+        return match result {
+            Ok(value) => SpanExit.Success(SpanValue.capture::[T](value)),
+            Err(error) => SpanExit.Failure(SpanFailure.capture::[E,(),1](
+                Cause::[E,(),1].one(Reason::[E,()].Fail(error)),stack)),
+        };
+    }
+
+    fn capture[linear T,E,D,const N: usize](exit: Exit[T,E,D,N], stack: StackTrace) -> SpanExit {
+        return match exit {
+            Exit.Success(value) => SpanExit.Success(SpanValue.capture::[T](value)),
+            Exit.Failure(cause) => SpanExit.Failure(SpanFailure.capture::[E,D,N](cause,stack)),
+        };
+    }
+
+    pub fn status(self) -> SpanStatus {
+        return match self {
+            SpanExit.Success(_) => SpanStatus.Ok,
+            SpanExit.Failure(cause) => if cause.errors == 0usize && cause.reasons[0] != None {
+                SpanStatus.Interrupted
+            } else { SpanStatus.Error },
+        };
+    }
+}
+
+/// A single update commits the exit and duration under the same recorder lock.
+pub struct SpanEnd {
+    pub exit: SpanExit,
+    pub duration_ns: Result[u64,i32],
+    pub end_ns: Option[u64],
+}
+
+impl SpanEnd {
+    pub fn at[linear T,E,D,const N: usize](start_ns: Option[u64], unix_ns: u64, exit: Exit[T,E,D,N]) -> SpanEnd {
+        let duration_ns: Result[u64,i32] = match start_ns {
+            Some(begin) => if unix_ns >= begin { Ok(unix_ns - begin) } else { Err(34i32) },
+            None => Err(34i32),
+        };
+        return SpanEnd { exit: SpanExit.capture::[T,E,D,N](exit,StackTrace.empty()),
+            duration_ns, end_ns: Some(unix_ns) };
+    }
+}
+
+fn wall_ns() -> Option[u64] can(Clock) {
+    return match event_time_ns() { Ok(time) => Some(time), Err(_) => None };
+}
+
+/// Trace events sample the clock independently of the log entry's date.
+pub fn event_time_ns() -> Result[u64,i32] can(Clock) {
+    let time = try Clock.wall_time();
+    ensure(time.unix_secs() >= 0i64,75i32);
+    let base = checked_mul(time.unix_secs() as u64,1000000000u64) ?? return Err(75i32);
+    return Ok(checked_add(base,time.subsec_ns() as u64) ?? return Err(75i32));
+}
+
+pub enum SpanUpdate { Attribute(Field), Event(SpanEvent), Link(SpanLink), End(SpanEnd) }
+
+pub const DISABLE_PROPAGATION: Slice[u8] = "effect/Tracer/DisablePropagation";
+
+/// Span metadata is a service context, independent of exported attributes.
+/// Reserve one binding for the propagation reference even at capacity.
+pub struct SpanAnnotations { services: Context[ServiceName,Value,5] }
+
+impl SpanAnnotations {
+    pub fn new() -> SpanAnnotations {
+        return SpanAnnotations { services: Context::[ServiceName,Value,5].new(|a,b| ServiceName.same(a,b)) };
+    }
+
+    pub fn context(self) -> Context[ServiceName,Value,5] { return self.services; }
+
+    pub fn get(self, name: Slice[u8]) -> Option[Value] {
+        return self.services.get(try ServiceName.new(name));
+    }
+
+    pub fn bind(self, name: Slice[u8], value: Value) -> Option[SpanAnnotations] {
+        let key = try ServiceName.new(name);
+        if slice_eq(name,DISABLE_PROPAGATION) {
+            match value { Value.Bool(_) => {} _ => return None }
+        } else if self.services.len() >= 4usize && !self.services.contains(key) && self.get(DISABLE_PROPAGATION) == None {
+            return None;
+        }
+        let services = try self.services.bind(key,Some(value)) else |e| return None;
+        return Some(SpanAnnotations { services });
+    }
+
+    pub fn disabled(self) -> bool { return self.get(DISABLE_PROPAGATION) == Some(Value.Bool(true)); }
+}
+
+/// A parent wrapper needs only the trace policy, without the borrowed
+/// attributes and links used to create a span.
+pub enum TraceOptions { Inherit, Disabled, Provider(fn() -> StackFrame), Caller(fn() -> StackFrame) }
+
+impl TraceOptions {
+    /// Keep a construction-time provider without retaining the context or
+    /// running user code. The call site is the fallback after runtime settings.
+    pub fn capture(self,site: fn() -> StackFrame = caller_location(source_frame)) -> TraceOptions can(ActiveSpan) {
+        if let TraceOptions.Inherit = self {
+            let settings = ActiveSpan.settings();
+            if !settings.capture_locations { return TraceOptions.Disabled; }
+            if let Some(provider) = settings.location { return TraceOptions.Provider(provider); }
+            return TraceOptions.Caller(site);
+        }
+        return self;
+    }
+
+    pub fn location(self, settings: TraceSettings,site: fn() -> StackFrame = caller_location(source_frame)) -> Option[fn() -> StackFrame] {
+        return match self {
+            TraceOptions.Inherit => if settings.capture_locations { Some(settings.location ?? site) } else { None },
+            TraceOptions.Caller(frame) => Some(settings.location ?? frame),
+            TraceOptions.Disabled => None,
+            TraceOptions.Provider(provider) => Some(provider),
+        };
+    }
+}
 
 @view
 pub struct SpanOptions {
@@ -119,22 +561,55 @@ pub struct SpanOptions {
     pub root: bool = false,
     pub disabled: bool = false,
     pub sampled: Option[bool] = None,
-    pub level: Option[Level] = None,
-    pub minimum: Option[Level] = None,
+    pub level: Option[TraceLevel] = None,
+    pub minimum: Option[TraceLevel] = None,
     pub kind: Option[SpanKind] = None,
     pub start_ns: Option[u64] = None,
+    pub trace_state: Option[TraceState] = None,
+    // Tracer metadata stays separate from attributes sent to the collector.
+    pub annotations: Option[SpanAnnotations] = None,
+    pub capture_stack_trace: Option[fn() -> StackFrame] = None,
+    // Opt out of the host location provider, while retaining the span name.
+    pub capture_location: bool = true,
     pub attributes: Option[Attributes] = None,
     pub links: Option[Slice[SpanLink]] = None,
 }
 
 impl SpanOptions {
+    /// Explicit capture is independent of the ambient location policy.
+    pub fn at_caller(self,site: fn() -> StackFrame = caller_location(source_frame)) -> SpanOptions {
+        var options = self;
+        options.capture_location = true;
+        options.capture_stack_trace = Some(site);
+        return options;
+    }
+
+    pub fn trace_options(self, inherited: TraceOptions) -> TraceOptions {
+        if !self.capture_location { return TraceOptions.Disabled; }
+        if let Some(provider) = self.capture_stack_trace { return TraceOptions.Provider(provider); }
+        return inherited;
+    }
+
+    pub fn location(self, settings: TraceSettings,site: fn() -> StackFrame = caller_location(source_frame)) -> Option[fn() -> StackFrame] {
+        return self.trace_options(TraceOptions.Inherit).location(settings,site);
+    }
+
+    fn should_sample(self) -> bool {
+        if let Some(selected) = self.sampled { return selected; }
+        if let Some(parent) = self.parent { if !parent.sampled() { return false; } }
+        let level = self.level ?? TraceLevel.Info;
+        let threshold = self.minimum ?? TraceLevel.All;
+        return level.is_greater_than_or_equal_to(threshold);
+    }
+
     /// Explicit sampling overrides an upstream decision and the level filter.
     pub fn identify(self, sequence: u64) -> SpanId {
-        if self.disabled { return SpanId { trace_high: 0, trace_id: 0, span_id: 0, parent_id: 0, flags: 0, remote: false }; }
+        if self.disabled { return SpanId { trace_high: 0, trace_id: 0, span_id: 0, parent_id: 0, flags: 0, remote: false, ..default }; }
         var id = SpanId.new(sequence, self.parent);
-        let level = self.level ?? Level.Info;
-        let threshold = self.minimum ?? Level.Debug;
-        let sample = self.sampled ?? (id.sampled() && level.passes(threshold));
+        if let Some(state) = self.trace_state {
+            id.trace_state = if state.as_slice().len() == 0 { None } else { Some(state) };
+        }
+        let sample = self.should_sample();
         id.flags = if sample { id.flags | 1u8 } else { id.flags & 254u8 };
         return id;
     }
@@ -145,70 +620,122 @@ impl SpanOptions {
         var options = self;
         if self.parent == None && !self.root { options.parent = ActiveSpan.current(); }
         let policy = ActiveSpan.policy();
-        if self.disabled || !policy.enabled {
+        let metadata = self.annotations ?? SpanAnnotations.new();
+        if self.disabled || !policy.enabled || metadata.disabled() {
             options.disabled = true;
-            return OpenSpan { id: options.identify(0), parent: options.parent, enabled: false, start: None };
+            return OpenSpan { name: bounded::[128](name), id: options.identify(0), parent: options.parent,
+                annotations: metadata.bind(DISABLE_PROPAGATION,Value.Bool(true)), enabled: false, start: None, start_ns: None };
         }
         let levels = ActiveSpan.levels();
         if self.level == None { options.level = Some(levels.current); }
         if self.minimum == None { options.minimum = Some(levels.minimum); }
+        options.sampled = Some(options.should_sample());
+        options.kind = Some(self.kind ?? SpanKind.Internal);
+        options.annotations = Some(metadata);
+        // The factory sees the resolved creation options. Attribute calls
+        // follow creation, including replacements of inherited values.
+        options.attributes = None;
         if !policy.timing { options.start_ns = Some(0u64); }
-        else if self.start_ns == None {
-            if let Ok(t) = Clock.wall_time() {
-                if t.unix_secs() >= 0 {
-                    if let Some(base) = checked_mul(t.unix_secs() as u64, 1000000000u64) {
-                        options.start_ns = checked_add(base, t.subsec_ns() as u64);
-                    }
-                }
-            }
-        }
+        else if self.start_ns == None { options.start_ns = wall_ns(); }
         let id = if policy.inherit_fields { start_inherited(name, options) }
             else { Tracer.start_span(name, options) };
+        if let Some(fields) = self.attributes { let _ = id.annotate(fields); }
         let start = if policy.timing { Some(Clock.monotonic_ns()) } else { None };
-        return OpenSpan { id, parent: Some(id), enabled: true, start };
+        return OpenSpan { name: bounded::[128](name), id, parent: Some(id), annotations: self.annotations, enabled: true, start, start_ns: options.start_ns };
     }
 
     /// The span is available to the body but does not become its parent.
     pub fn use_span[linear T,E,cap C](self, name: Slice[u8],
         body: inout scoped fn(SpanId) -> Result[T,E] can(C)) -> Result[T,E] can(Tracer,Clock,ActiveSpan,C) {
         let span = self.start(name);
-        let result = body(span.id);
-        (move span).end(match result { Ok(_) => SpanStatus.Ok, Err(_) => SpanStatus.Error });
+        let binding = ActiveSpan.binding();
+        let result = binding.evaluate::[Result[T,E]](|| body(span.id));
+        (move span).finish(SpanExit.result::[T,E](result,binding.stack));
         return move result;
     }
 
     pub fn scoped_span[linear T, E, cap Eff](self, name: Slice[u8],
-        body: inout scoped fn(SpanId) -> Result[T, E] can(Eff)) -> Result[T, E] can(Tracer, Clock, ActiveSpan, Eff) {
+        body: inout scoped fn(SpanId) -> Result[T, E] can(Eff),
+        site: fn() -> StackFrame = caller_location(source_frame)) -> Result[T, E] can(Tracer, Clock, ActiveSpan, Eff) {
         let span = self.start(name);
-        let saved = ActiveSpan.replace(span.parent);
-        let result = body(span.id);
-        let _ = ActiveSpan.replace(saved);
-        (move span).end(match result { Ok(_) => SpanStatus.Ok, Err(_) => SpanStatus.Error });
+        var stack = StackTrace.empty();
+        let result = span.binding().scoped::[Result[T,E]](self.location(ActiveSpan.settings(),site), || {
+            stack = ActiveSpan.binding().stack;
+            return body(span.id);
+        });
+        (move span).finish(SpanExit.result::[T,E](result,stack));
         return move result;
     }
 
     /// Keep a full structured exit, including interrupts and defects.
     pub fn trace_exit[linear T,E,D,const N: usize,cap C](self, name: Slice[u8],
-        body: inout scoped fn(SpanId) -> Exit[T,E,D,N] can(C)) -> Exit[T,E,D,N] can(Tracer,Clock,ActiveSpan,C) {
+        body: inout scoped fn(SpanId) -> Exit[T,E,D,N] can(C),
+        site: fn() -> StackFrame = caller_location(source_frame)) -> Exit[T,E,D,N] can(Tracer,Clock,ActiveSpan,C) {
         let span = self.start(name);
-        let saved = ActiveSpan.replace(span.parent);
-        let result = body(span.id);
-        let _ = ActiveSpan.replace(saved);
-        (move span).end(if result.is_success() { SpanStatus.Ok } else { SpanStatus.Error });
-        return move result;
+        var stack = StackTrace.empty();
+        let result = span.binding().scoped::[Exit[T,E,D,N]](self.location(ActiveSpan.settings(),site), || {
+            stack = ActiveSpan.binding().stack;
+            return body(span.id);
+        });
+        // Preserve the innermost failure context when a caller rethrows.
+        let annotated = (move result).capture(stack,None);
+        (move span).finish(SpanExit.capture::[T,E,D,N](annotated,stack));
+        return move annotated;
     }
 }
 
 pub linear struct OpenSpan {
+    name: Option[SmallStr[128]],
     pub id: SpanId,
     parent: Option[SpanId],
+    annotations: Option[SpanAnnotations],
     enabled: bool,
     start: Option[Result[u64,i32]],
+    pub start_ns: Option[u64],
 }
 
 impl OpenSpan {
+    pub fn binding(self) -> SpanBinding {
+        return SpanBinding { name: self.name, id: Some(self.id), propagated: self.parent, disabled: !self.enabled,
+            annotations: self.annotations ?? SpanAnnotations.new(), stack: StackTrace.empty() };
+    }
+
+    pub fn end_exit[linear T,E,D,const N: usize](own self, exit: Exit[T,E,D,N]) can(Tracer,Clock) {
+        (move self).finish(SpanExit.capture::[T,E,D,N](exit,StackTrace.empty()));
+    }
+
+    /// End at an exact Unix timestamp, including when a wall clock moved
+    /// backwards. Duration-only sinks receive ERANGE for an invalid interval.
+    pub fn end_at[linear T,E,D,const N: usize](own self, unix_ns: u64, exit: Exit[T,E,D,N]) can(Tracer) {
+        let end = SpanEnd.at::[T,E,D,N](self.start_ns,unix_ns,exit);
+        (move self).complete(end);
+    }
+
+    fn finish(own self, exit: SpanExit) can(Tracer,Clock) {
+        let duration_ns: Result[u64,i32] = match self.start { Some(t) => elapsed(t), None => Ok(0u64) };
+        let end_ns = if self.start == None { Some(0u64) } else if self.start_ns == None { None } else { wall_ns() };
+        (move self).complete(SpanEnd { exit, duration_ns, end_ns });
+    }
+
+    /// Synchronously commit to the originating recorder and take its
+    /// snapshot. Rejection leaves the end obligation with the caller.
+    pub fn commit(own self,end: SpanEnd,
+        record: scoped fn(SpanId,SpanUpdate) -> Option[SpanRecord]) -> Result[SpanRecord,OpenSpan] {
+        if !self.enabled { return Err(move self); }
+        let stored = record(self.id,SpanUpdate.End(end)) ?? return Err(move self);
+        let OpenSpan { name: _, id: _, parent: _, annotations: _, enabled: _, start: _, start_ns: _ } = move self;
+        return Ok(stored);
+    }
+
+    fn complete(own self, end: SpanEnd) can(Tracer) {
+        let OpenSpan { name: _, id, parent: _, annotations: _, enabled, start: _, start_ns: _ } = move self;
+        if enabled && !Tracer.record(id, SpanUpdate.End(end)) {
+            Tracer.end_span(id,end.exit.status(),end.duration_ns);
+        }
+    }
+
     pub fn end(own self, status: SpanStatus) can(Tracer,Clock) {
-        let OpenSpan { id, parent: _, enabled, start } = move self;
+        let OpenSpan { name: _, id, parent: _, annotations: _, enabled, start, start_ns: _ } = move self;
         if !enabled { return; }
         let time: Result[u64,i32] = match start { Some(t) => elapsed(t), None => Ok(0u64) };
         Tracer.end_span(id, status, time);
@@ -217,26 +744,25 @@ impl OpenSpan {
 
 pub fn with_parent_span[linear R,cap C](parent: Option[SpanId], body: inout scoped fn() -> R can(C))
     -> R can(ActiveSpan,C) {
-    let saved = ActiveSpan.replace(parent);
-    defer { let _ = ActiveSpan.replace(saved); }
-    return body();
+    return SpanBinding.parent(parent).scoped::[R](None, body);
+}
+
+/// A disabled span is still visible to local inspection. Only automatic
+/// propagation walks past it to the nearest enabled ancestor.
+pub fn current_parent_span() -> Option[SpanId] can(ActiveSpan) {
+    return ActiveSpan.binding().id;
 }
 
 /// A propagated parent carries a trace identity but is not writable here.
 pub fn current_span() -> Option[SpanId] can(ActiveSpan) {
-    let id = ActiveSpan.current() ?? return None;
+    let id = current_parent_span() ?? return None;
     return if id.remote { None } else { Some(id) };
 }
 
 pub fn annotate_current_span(attributes: Attributes) -> bool can(ActiveSpan,Tracer) {
     let id = current_span() ?? return false;
-    var accepted = true;
-    for i in 0usize..4usize {
-        if let Some(field) = attributes.at(i) {
-            if !Tracer.record(id, SpanUpdate.Attribute(field)) { accepted = false; }
-        }
-    }
-    return accepted;
+    if id.span_id == 0u64 { return false; }
+    return id.annotate(attributes);
 }
 
 /// Scope-owned spans end in reverse order with the scope's exit, even
@@ -252,58 +778,75 @@ impl[const M: usize] SpanScope[M] {
         -> Exit[T,E,D,N] can(Tracer,Clock,C) {
         var scope = SpanScope::[M] { slots: [None;M], available: M };
         let result = body(inout scope);
-        let status = if result.is_success() { SpanStatus.Ok } else { SpanStatus.Error };
+        let exit = SpanExit.capture::[T,E,D,N](result,StackTrace.empty());
         let SpanScope { slots, available: _ } = move scope;
         for slot in move slots {
-            if let Some(span) = move slot { (move span).end(status); }
+            if let Some(span) = move slot { (move span).finish(exit); }
         }
         return move result;
     }
 
     pub fn start(inout self, name: Slice[u8], options: SpanOptions) -> Option[SpanId] can(Tracer,Clock,ActiveSpan) {
+        let binding = self.acquire(name,options) ?? return None;
+        return binding.id;
+    }
+
+    fn acquire(inout self, name: Slice[u8], options: SpanOptions) -> Option[SpanBinding] can(Tracer,Clock,ActiveSpan) {
         if self.available == 0usize { return None; }
         let span = options.start(name);
-        let id = span.id;
+        let binding = span.binding();
         self.available -= 1usize;
         if let Some(old) = replace::[Option[OpenSpan]](inout self.slots[self.available], Some(move span)) {
             (move old).end(SpanStatus.Error);
         }
-        return Some(id);
+        return Some(binding);
     }
 
     pub fn with_span[linear R,cap C](inout self, name: Slice[u8], options: SpanOptions,
-        body: inout scoped fn(SpanId) -> R can(C)) -> Option[R] can(Tracer,Clock,ActiveSpan,C) {
-        let id = self.start(name,options) ?? return None;
-        let parent = if id.span_id != 0u64 { Some(id) } else if options.parent != None || options.root {
-            options.parent
-        } else { ActiveSpan.current() };
-        let saved = ActiveSpan.replace(parent);
-        defer { let _ = ActiveSpan.replace(saved); }
-        return Some(body(id));
+        body: inout scoped fn(SpanId) -> R can(C),
+        site: fn() -> StackFrame = caller_location(source_frame)) -> Option[R] can(Tracer,Clock,ActiveSpan,C) {
+        let binding = self.acquire(name,options) ?? return None;
+        let id = binding.id ?? return None;
+        return Some(binding.scoped::[R](options.location(ActiveSpan.settings(),site), || body(id)));
     }
 }
 
 fn start_inherited(name: Slice[u8], options: SpanOptions) -> SpanId can(Tracer,ActiveSpan) {
     let defaults = ActiveSpan.settings();
     var initial = options;
-    initial.attributes = Some(defaults.annotations);
-    initial.links = None;
-    let id = Tracer.start_span(name, initial);
-    for link in defaults.links {
-        if let Some(entry) = link { let _ = Tracer.record(id, SpanUpdate.Link(entry)); }
+    if defaults.links.len() == 0usize {
+        let id = Tracer.start_span(name,initial);
+        let _ = id.annotate(defaults.annotations);
+        return id;
     }
-    if let Some(list) = options.links {
-        for entry in list { let _ = Tracer.record(id, SpanUpdate.Link(entry)); }
+    // Deliver the complete in-budget prefix to the factory. Preserve the
+    // tail as individual updates so each sink can account for overflow.
+    let inherited = defaults.links.as_slice();
+    var links = FixedVec::[SpanLink,4].new(inherited[0]);
+    for link in inherited { let _ = links.push(link); }
+    let entries = options.links ?? [];
+    var consumed = 0usize;
+    for entry in entries {
+        if let Err(_) = links.push(entry) { break; }
+        consumed += 1usize;
     }
-    if let Some(fields) = options.attributes {
-        for i in 0usize..4usize {
-            if let Some(field) = fields.at(i) { let _ = Tracer.record(id, SpanUpdate.Attribute(field)); }
-        }
-    }
+    initial.links = Some(links.as_slice());
+    let id = Tracer.start_span(name,initial);
+    let _ = id.add_links(entries[consumed..]);
+    let _ = id.annotate(defaults.annotations);
     return id;
 }
 
 impl SpanId {
+    pub fn annotate(self, attributes: Attributes) -> bool can(Tracer) {
+        var accepted = true;
+        for i in 0usize..4usize {
+            let field = attributes.at(i) ?? break;
+            if !Tracer.record(self,SpanUpdate.Attribute(field)) { accepted = false; }
+        }
+        return accepted;
+    }
+
     pub fn sampled(self) -> bool { return (self.flags & 1u8) != 0u8; }
 
     pub fn attribute(self, key: Slice[u8], value: Value) -> bool can(Tracer) {
@@ -312,41 +855,58 @@ impl SpanId {
     }
 
     pub fn event(self, name: Slice[u8], unix_ns: u64, attrs: Attributes) -> bool can(Tracer) {
-        let label = bounded::[128](name) ?? return false;
-        if label.is_empty() { return false; }
-        return Tracer.record(self, SpanUpdate.Event(SpanEvent { name: label, time: unix_ns, attrs: attrs }));
+        let item = SpanEvent.new(name,unix_ns,attrs) ?? return false;
+        return Tracer.record(self, SpanUpdate.Event(item));
+    }
+
+    /// Each update is independent. A bad ID does not hide later links.
+    pub fn add_links(self, links: Slice[SpanLink]) -> usize can(Tracer) {
+        var count = 0usize;
+        for link in links {
+            if Tracer.record(self, SpanUpdate.Link(link)) { count += 1usize; }
+        }
+        return count;
     }
 
     pub fn link(self, other: SpanId, attrs: Attributes) -> bool can(Tracer) {
-        return Tracer.record(self, SpanUpdate.Link(SpanLink { id: other, attrs: attrs }));
+        return Tracer.record(self, SpanUpdate.Link(SpanLink { id: other, attrs: attrs, ..default }));
     }
 }
 
-// Only spans need the larger budget. Do not inflate every log, metric,
-// event or link by increasing the general Attributes capacity.
-pub struct SpanAttributes { groups: [Attributes; 4] }
+// Span and event maps initialize on first access. Keep the four-field
+// label and link representation independent of the larger span budget.
+pub struct SpanAttributes { groups: Option[[Attributes; 4]] }
 
 impl SpanAttributes {
     fn new(initial: Attributes) -> SpanAttributes {
-        return SpanAttributes { groups: [initial, Attributes.new(), Attributes.new(), Attributes.new()] };
+        return SpanAttributes { groups: Some([initial, Attributes.new(), Attributes.new(), Attributes.new()]) };
     }
 
-    fn put(inout self, field: Field) -> bool {
-        let key = field.key.as_slice();
+    pub fn put(inout self, key: Slice[u8], value: Value) -> bool {
+        var groups = self.groups ?? [Attributes.new();4];
         for i in 0usize..4usize {
-            if self.groups[i].put(key, field.value) { return true; }
+            if groups[i].put(key,value) {
+                self.groups = Some(groups);
+                return true;
+            }
         }
         return false;
     }
 
+    pub fn text(inout self, key: Slice[u8], value: Slice[u8]) -> bool {
+        return self.put(key,Value.Text(bounded::[128](value) ?? return false));
+    }
+
     pub fn at(self, index: usize) -> Option[Field] {
         if index >= 16usize { return None; }
-        return self.groups[index / 4usize].at(index % 4usize);
+        let groups = try self.groups;
+        return groups[index / 4usize].at(index % 4usize);
     }
 
     pub fn get(self, key: Slice[u8]) -> Option[Value] {
+        let groups = try self.groups;
         for i in 0usize..4usize {
-            if let Some(value) = self.groups[i].get(key) { return Some(value); }
+            if let Some(value) = groups[i].get(key) { return Some(value); }
         }
         return None;
     }
@@ -355,8 +915,8 @@ impl SpanAttributes {
 pub struct SpanDetails {
     pub kind: SpanKind,
     pub attrs: SpanAttributes,
-    pub events: [Option[SpanEvent];2],
-    pub links: [Option[SpanLink];2],
+    event_log: Option[[Option[SpanEvent];4]],
+    pub links: [Option[SpanLink];4],
     pub dropped_links: u32,
     pub dropped_events: u32,
     pub dropped_attributes: u32,
@@ -364,31 +924,44 @@ pub struct SpanDetails {
 
 impl SpanDetails {
     pub fn new(options: SpanOptions) -> SpanDetails {
-        var data = SpanDetails { kind: options.kind ?? SpanKind.Internal, attrs: SpanAttributes.new(options.attributes ?? Attributes.new()),
-            events: [None;2], links: [None;2], dropped_links: 0, dropped_events: 0, dropped_attributes: 0 };
+        let attrs = match options.attributes {
+            Some(fields) => SpanAttributes.new(fields),
+            None => SpanAttributes { groups: None },
+        };
+        var data = SpanDetails { kind: options.kind ?? SpanKind.Internal, attrs,
+            event_log: None, links: [None;4], dropped_links: 0, dropped_events: 0, dropped_attributes: 0 };
         if let Some(links) = options.links {
             for link in links { let _ = data.record(SpanUpdate.Link(link)); }
         }
         return data;
     }
 
+    pub fn events(self) -> [Option[SpanEvent];4] { return self.event_log ?? [None;4]; }
+
     pub fn record(inout self, update: SpanUpdate) -> bool {
         match update {
+            SpanUpdate.End(_) => return false,
             SpanUpdate.Attribute(field) => {
-                if self.attrs.put(field) { return true; }
+                if self.attrs.put(field.key.as_slice(),field.value) { return true; }
                 self.dropped_attributes = saturating_add(self.dropped_attributes, 1u32);
             }
             SpanUpdate.Event(item) => {
-                if !item.name.is_empty() && is_valid_utf8(item.name.as_slice()) {
-                    for i in 0usize..2usize {
-                        if self.events[i] == None { self.events[i] = Some(item); return true; }
+                if is_valid_utf8(item.name.as_slice()) {
+                    var events = self.events();
+                    for i in 0usize..events.len() {
+                        if events[i] != None { continue; }
+                        events[i] = Some(item);
+                        self.event_log = Some(events);
+                        return true;
                     }
                 }
                 self.dropped_events = saturating_add(self.dropped_events, 1u32);
             }
             SpanUpdate.Link(link) => {
-                if let Ok(_) = link.id.traceparent() {
-                    for i in 0usize..2usize {
+                let id = link.id;
+                if (id.trace_label != None || id.trace_high != 0u64 || id.trace_id != 0u64) &&
+                    (id.span_label != None || id.span_id != 0u64) {
+                    for i in 0usize..self.links.len() {
                         if self.links[i] == None { self.links[i] = Some(link); return true; }
                     }
                 }
@@ -399,12 +972,36 @@ impl SpanDetails {
     }
 }
 
+// Service names used by Effect context adapters.
+pub const TRACER_KEY: Slice[u8] = "effect/Tracer";
+pub const PARENT_SPAN_KEY: Slice[u8] = "effect/Tracer/ParentSpan";
+
 pub interface TracerIface {
     fn start_span(self, name: Slice[u8], options: SpanOptions) -> SpanId;
     fn record(self, id: SpanId, update: SpanUpdate) -> bool;
     fn end_span(self, id: SpanId, status: SpanStatus, duration_ns: Result[u64, i32]);
 }
 pub effect Tracer = TracerIface;
+
+/// The hook receives a one-shot evaluator, even for a copyable operation.
+/// It must consume the operation and owns the returned value or failure.
+pub linear struct EffectPrimitive[linear P,linear R] { operation: P }
+
+impl[linear P,linear R] EffectPrimitive[P,R] {
+    pub fn evaluate(own self) -> R can(P.evaluate) {
+        let EffectPrimitive { operation } = move self;
+        return (move operation).evaluate();
+    }
+
+    pub fn run[cap H](own operation: P, context: inout scoped fn(SpanBinding,own EffectPrimitive[P,R]) -> R can(H))
+        -> R can(ActiveSpan,H) {
+        let binding = ActiveSpan.binding();
+        let hook = ActiveSpan.policy().observer(binding);
+        if let Some(notify) = hook { notify(binding,TracePhase.Enter); }
+        defer { if let Some(notify) = hook { notify(binding,TracePhase.Leave); } }
+        return context(binding, EffectPrimitive::[P,R] { operation: move operation });
+    }
+}
 
 pub interface MetricsIface {
     fn counter_add(self, name: Slice[u8], delta: u64);
@@ -415,35 +1012,60 @@ pub effect Metrics = MetricsIface;
 
 // Bind a fresh context per execution flow. A tracer may be shared across
 // workers, while this cell and its dynamic parent chain stay local.
-pub struct TraceLevels { pub current: Level, pub minimum: Level }
+pub struct TraceLevels { pub current: TraceLevel, pub minimum: TraceLevel }
 
 /// Keep the fast path independent of the size of the annotation snapshot.
-pub struct TracePolicy { pub enabled: bool, pub timing: bool, pub inherit_fields: bool }
+pub struct TracePolicy {
+    pub enabled: bool, pub timing: bool, pub inherit_fields: bool,
+    pub context: Option[fn(SpanBinding,TracePhase)] = None,
+    pub span_context: Option[fn(SpanBinding,TracePhase)] = None,
+}
+
+impl TracePolicy {
+    fn observer(self,binding: SpanBinding) -> Option[fn(SpanBinding,TracePhase)] {
+        if binding.id != None && self.span_context != None { return self.span_context; }
+        return self.context;
+    }
+}
+
+pub enum TracePhase { Enter, Leave }
 
 pub struct TraceSettings {
+    pub span_context: Option[fn(SpanBinding,TracePhase)],
+    pub location: Option[fn() -> StackFrame],
+    pub capture_locations: bool,
+    pub levels: TraceLevels,
+    pub context: Option[fn(SpanBinding,TracePhase)],
     pub enabled: bool,
     pub timing: bool,
+    // The ambient reference is independent of each span's annotations.
+    // Only the marker on a span changes its propagation target.
+    pub disable_propagation: bool,
     pub annotations: Attributes,
-    links: [Option[SpanLink];2],
+    links: FixedVec[SpanLink,2],
 }
 impl TraceSettings {
     pub fn new() -> TraceSettings {
-        return TraceSettings { enabled: true, timing: true, annotations: Attributes.new(), links: [None;2] };
+        let empty = SpanLink { id: SpanId.new(0,None), attrs: Attributes.new(), ..default };
+        return TraceSettings { span_context: None, location: None, capture_locations: true, enabled: true, timing: true, annotations: Attributes.new(), context: None,
+            disable_propagation: false, levels: TraceLevels { current: TraceLevel.Info, minimum: TraceLevel.All },
+            links: FixedVec::[SpanLink,2].new(empty) };
     }
 
     pub fn link(inout self, id: SpanId, attrs: Attributes) -> bool {
-        for i in 0usize..2usize {
-            if self.links[i] == None {
-                self.links[i] = Some(SpanLink { id, attrs });
-                return true;
-            }
-        }
-        return false;
+        return match self.links.push(SpanLink { id, attrs, ..default }) { Ok(_) => true, Err(_) => false };
+    }
+
+    /// Reject the entire append on overflow.
+    pub fn link_spans(inout self, ids: Slice[SpanId], attrs: Attributes) -> bool {
+        if ids.len() > 2usize - self.links.len() { return false; }
+        for id in ids { let _ = self.link(id,attrs); }
+        return true;
     }
 
     pub fn link_at(self, index: usize) -> Option[SpanLink] {
-        if index >= 2usize { return None; }
-        return self.links[index];
+        if index >= self.links.len() { return None; }
+        return Some(self.links.as_slice()[index]);
     }
 
     pub fn scoped[linear R,cap C](self, body: inout scoped fn() -> R can(C)) -> R can(ActiveSpan,C) {
@@ -453,7 +1075,101 @@ impl TraceSettings {
     }
 }
 
+import std.core.cause.{StackFrame, StackTrace};
+
+/// The visible span and its propagation target differ for disabled local
+/// spans and for external parents marked DisablePropagation.
+pub struct SpanBinding {
+    pub name: Option[SmallStr[128]],
+    pub id: Option[SpanId],
+    pub annotations: SpanAnnotations,
+    pub disabled: bool,
+    pub stack: StackTrace,
+    propagated: Option[SpanId],
+}
+
+impl SpanBinding {
+    fn parent(id: Option[SpanId]) -> SpanBinding {
+        return SpanBinding { name: None, id, annotations: SpanAnnotations.new(), disabled: false, propagated: id, stack: StackTrace.empty() };
+    }
+
+    pub fn external(header: Traceparent, annotations: SpanAnnotations) -> SpanBinding {
+        return SpanBinding.remote(header.as_parent(),annotations);
+    }
+
+    /// Keep a non-wire identity verbatim. Each canonical component is
+    /// decoded independently, so a child can resume W3C propagation when
+    /// only the external span number was nonstandard.
+    pub fn external_span(trace: Slice[u8], span: Slice[u8], sampled: Option[bool],
+        annotations: Option[SpanAnnotations]) -> Option[SpanBinding] {
+        let enabled = sampled ?? true;
+        var id = SpanId { trace_high: 0,trace_id: 0,span_id: 0,parent_id: 0,
+            flags: if enabled { 1u8 } else { 0u8 },remote: true,..default };
+        if trace.len() == 32usize {
+            if let Some(high) = hex_number(trace[..16]) {
+                if let Some(low) = hex_number(trace[16..]) { id.trace_high = high; id.trace_id = low; }
+            }
+        }
+        if span.len() == 16usize { id.span_id = hex_number(span) ?? 0u64; }
+        if id.trace_high == 0u64 && id.trace_id == 0u64 { id.trace_label = Some(try bounded::[128](trace)); }
+        if id.span_id == 0u64 { id.span_label = Some(try bounded::[128](span)); }
+        return Some(SpanBinding.remote(id,annotations ?? SpanAnnotations.new()));
+    }
+
+    fn remote(id: SpanId, annotations: SpanAnnotations) -> SpanBinding {
+        let disabled = annotations.disabled();
+        return SpanBinding { name: None, id: Some(id), annotations, disabled, stack: StackTrace.empty(),
+            propagated: if disabled { None } else { Some(id) } };
+    }
+
+    fn evaluate[linear R,cap C](self, body: inout scoped fn() -> R can(C)) -> R can(ActiveSpan,C) {
+        let notify = ActiveSpan.policy().observer(self) ?? return body();
+        notify(self,TracePhase.Enter);
+        defer notify(self,TracePhase.Leave);
+        return body();
+    }
+
+    pub fn scoped[linear R,cap C](self, capture: Option[fn() -> StackFrame],
+        body: inout scoped fn() -> R can(C)) -> R can(ActiveSpan,C) {
+        let stack = ActiveSpan.binding().stack;
+        var next = self;
+        next.stack = stack;
+        if let Some(id) = self.id {
+            if !id.remote {
+                if let Some(name) = self.name { next.stack = stack.push_named(name.as_slice(),capture); }
+                else if let Some(frame) = capture { next.stack = stack.push(frame); }
+            }
+        }
+        let previous = ActiveSpan.current();
+        let metadata = ActiveSpan.install(next);
+        defer {
+            let _ = ActiveSpan.install(metadata);
+            let _ = ActiveSpan.replace(previous);
+        }
+        return next.evaluate::[R](body);
+    }
+}
+
+/// A worker gets fresh mutable cells. The snapshot owns copies of every
+/// context field and never retains the originating worker or an open handle.
+pub struct TraceSnapshot { binding: SpanBinding, settings: TraceSettings }
+
+impl TraceSnapshot {
+    pub fn capture() -> TraceSnapshot can(ActiveSpan) {
+        return TraceSnapshot { binding: ActiveSpan.binding(), settings: ActiveSpan.settings() };
+    }
+
+    pub fn context(self) -> SpanContext {
+        let local = SpanContext.inherit(self.binding.propagated, self.settings.levels);
+        let _ = local.install(self.binding);
+        let _ = local.configure(self.settings);
+        return local;
+    }
+}
+
 pub interface ActiveSpan {
+    fn binding(self) -> SpanBinding;
+    fn install(self, binding: SpanBinding) -> SpanBinding;
     fn policy(self) -> TracePolicy;
     fn settings(self) -> TraceSettings;
     fn configure(self, settings: TraceSettings) -> TraceSettings;
@@ -463,31 +1179,49 @@ pub interface ActiveSpan {
 }
 
 pub struct SpanContext {
-    current: Cell[Option[SpanId]], levels: TraceLevels, settings: Cell[TraceSettings], policy: Cell[TracePolicy],
+    metadata: Cell[SpanBinding], current: Cell[Option[SpanId]], levels: Cell[TraceLevels],
+    settings: Cell[TraceSettings], policy: Cell[TracePolicy],
 }
 
 impl SpanContext {
     pub fn new() -> SpanContext {
-        return SpanContext.inherit(None, TraceLevels { current: Level.Info, minimum: Level.Debug });
+        return SpanContext.inherit(None, TraceLevels { current: TraceLevel.Info, minimum: TraceLevel.All });
     }
 
     pub fn inherit(parent: Option[SpanId], levels: TraceLevels) -> SpanContext {
-        return SpanContext { current: Cell::[Option[SpanId]].new(parent), levels: levels,
-            settings: Cell::[TraceSettings].new(TraceSettings.new()),
-            policy: Cell::[TracePolicy].new(TracePolicy { enabled: true, timing: true, inherit_fields: false }) };
+        var settings = TraceSettings.new();
+        settings.levels = levels;
+        return SpanContext { metadata: Cell::[SpanBinding].new(SpanBinding.parent(parent)), current: Cell::[Option[SpanId]].new(parent),
+            levels: Cell::[TraceLevels].new(levels), settings: Cell::[TraceSettings].new(settings),
+            policy: Cell::[TracePolicy].new(TracePolicy { enabled: true, timing: true, inherit_fields: false, ..default }) };
     }
 }
 
 impl ActiveSpan for SpanContext {
+    fn binding(self) -> SpanBinding {
+        let entry = self.metadata.get();
+        let id = self.current.get();
+        if id == entry.propagated { return entry; }
+        // A raw ID override can temporarily mask a richer binding.
+        var raw = SpanBinding.parent(id);
+        raw.stack = entry.stack;
+        return raw;
+    }
+    fn install(self, binding: SpanBinding) -> SpanBinding {
+        self.current.set(binding.propagated);
+        return self.metadata.replace(binding);
+    }
     fn settings(self) -> TraceSettings { return self.settings.get(); }
     fn policy(self) -> TracePolicy { return self.policy.get(); }
     fn configure(self, settings: TraceSettings) -> TraceSettings {
-        self.policy.set(TracePolicy { enabled: settings.enabled, timing: settings.timing,
-            inherit_fields: settings.annotations.at(0usize) != None || settings.links[0] != None });
+        self.levels.set(settings.levels);
+        self.policy.set(TracePolicy { enabled: settings.enabled, timing: settings.timing, context: settings.context,
+            span_context: settings.span_context,
+            inherit_fields: settings.annotations.at(0usize) != None || settings.links.len() > 0usize });
         return self.settings.replace(settings);
     }
     fn current(self) -> Option[SpanId] { return self.current.get(); }
-    fn levels(self) -> TraceLevels { return self.levels; }
+    fn levels(self) -> TraceLevels { return self.levels.get(); }
     fn replace(self, id: Option[SpanId]) -> Option[SpanId] {
         let old = self.current.get();
         self.current.set(id);
@@ -502,16 +1236,17 @@ fn elapsed(start: Result[u64, i32]) -> Result[u64, i32] can(Clock) {
 
 // Timing failures belong to the span. Always preserve the body's linear result.
 pub fn with_span[linear T, E, cap Eff](name: Slice[u8],
-    body: inout scoped fn(SpanId) -> Result[T, E] can(Eff)) -> Result[T, E] can(Tracer, Clock, ActiveSpan, Eff) {
+    body: inout scoped fn(SpanId) -> Result[T, E] can(Eff),
+        site: fn() -> StackFrame = caller_location(source_frame)) -> Result[T, E] can(Tracer, Clock, ActiveSpan, Eff) {
     let options = SpanOptions { ..default };
-    return options.scoped_span::[T,E](name, body);
+    return options.scoped_span::[T,E](name, body,site);
 }
 
 impl SpanId {
     pub fn new(n: u64, parent: Option[SpanId]) -> SpanId {
         return match parent {
-            Some(p) => SpanId { trace_high: p.trace_high, trace_id: p.trace_id, span_id: n, parent_id: p.span_id, flags: p.flags, remote: false },
-            None => SpanId { trace_high: 0u64, trace_id: n, span_id: n, parent_id: 0u64, flags: 1u8, remote: false },
+            Some(p) => SpanId { trace_high: p.trace_high, trace_id: p.trace_id, span_id: n, parent_id: p.span_id, flags: p.flags, remote: false, trace_state: p.trace_state, trace_label: p.trace_label, ..default },
+            None => SpanId { trace_high: 0u64, trace_id: n, span_id: n, parent_id: 0u64, flags: 1u8, remote: false, ..default },
         };
     }
 }
@@ -550,17 +1285,236 @@ impl MetricsIface for NullMetrics {
     fn histogram_observe(self, name: Slice[u8], value_ns: u64) { let _ = self.events.fetch_add(1u64, Ordering.Relaxed); }
 }
 
-// The ring retains the N most recently started spans, including open ones.
-// Only the first 64 bytes of each name are retained.
+/// A native span can be owned by a custom tracer independently of the
+/// recorder's history. A copy is a snapshot, including after completion.
 pub struct SpanRecord {
+    pub parent: Option[SpanId],
+    pub annotations: SpanAnnotations,
     pub id: SpanId,
-    pub name: SmallStr[64],
+    pub name: SmallStr[128],
     pub start_ns: Option[u64],
     pub details: SpanDetails,
     pub status: Option[SpanStatus],
+    pub exit: Option[SpanExit],
     pub duration_ns: Result[u64, i32],
+    absolute_end: Option[u64],
 }
 
+fn random_id() -> Option[u64] can(Rng) {
+    var bytes = [0u8;8];
+    var dest = bytes.as_mut_slice();
+    try Rng.fill_bytes(inout dest) else |e| return None;
+    var reader = ByteReader.new(bytes[..]);
+    return Some(try reader.read_u64_be() else |e| return None);
+}
+
+/// A directly owned native span has no history slot. Neither reading a map
+/// nor ending the span forces the identity needed for propagation.
+pub linear struct NativeSpan {
+    name: SmallStr[128],
+    parent: Option[SpanId],
+    annotations: SpanAnnotations,
+    sampled: bool,
+    state: Option[TraceState],
+    start_ns: Option[u64],
+    trace: Option[(u64,u64)],
+    number: Option[u64],
+    details: SpanDetails,
+    end: Option[SpanEnd],
+}
+
+pub struct NativeSpanFields {
+    pub trace_id: Option[(u64,u64)],
+    pub span_id: Option[u64],
+    pub attributes: bool,
+    pub events: bool,
+}
+
+impl NativeSpan {
+    pub fn start(name: Slice[u8], options: SpanOptions) -> Option[NativeSpan] {
+        if options.disabled { return None; }
+        let label = try bounded::[128](name);
+        return Some(NativeSpan { name: label, parent: options.parent, annotations: options.annotations ?? SpanAnnotations.new(),
+            sampled: options.should_sample(), state: options.trace_state, start_ns: options.start_ns, trace: None,
+            number: None, details: SpanDetails.new(options), end: None });
+    }
+
+    /// Inspect backing fields without initializing a getter.
+    pub fn fields(self) -> NativeSpanFields {
+        return NativeSpanFields { trace_id: self.trace, span_id: self.number,
+            attributes: self.details.attrs.groups != None, events: self.details.event_log != None };
+    }
+
+    pub fn trace_id(inout self) -> Option[(u64,u64)] can(Rng) {
+        if self.trace == None {
+            if let Some(parent) = self.parent {
+                if parent.trace_label != None { return None; }
+                self.trace = Some((parent.trace_high,parent.trace_id));
+            }
+            else {
+                let high = try random_id();
+                let low = try random_id();
+                if high == 0u64 && low == 0u64 { return None; }
+                self.trace = Some((high,low));
+            }
+        }
+        return self.trace;
+    }
+
+    pub fn trace_text(inout self) -> Option[SmallStr[128]] can(Rng) {
+        if let Some(parent) = self.parent { return Some(parent.trace_text()); }
+        let (high,low) = try self.trace_id();
+        let id = SpanId { trace_high: high,trace_id: low,span_id: 0,parent_id: 0,flags: 0,remote: false,..default };
+        return Some(id.trace_text());
+    }
+
+    pub fn span_id(inout self) -> Option[u64] can(Rng) {
+        if self.number == None {
+            let number = try random_id();
+            if number == 0u64 { return None; }
+            self.number = Some(number);
+        }
+        return self.number;
+    }
+
+    pub fn attributes(inout self) -> SpanAttributes {
+        if self.details.attrs.groups == None { self.details.attrs = SpanAttributes.new(Attributes.new()); }
+        return self.details.attrs;
+    }
+
+    pub fn events(inout self) -> [Option[SpanEvent];4] {
+        if self.details.event_log == None { self.details.event_log = Some([None;4]); }
+        return self.details.events();
+    }
+
+    pub fn record(inout self, update: SpanUpdate) -> bool {
+        if self.end != None { return false; }
+        if let SpanUpdate.End(end) = update { self.end = Some(end); return true; }
+        return self.details.record(update);
+    }
+
+    pub fn end_at[linear T,E,D,const N: usize](inout self, unix_ns: u64, exit: Exit[T,E,D,N]) -> bool {
+        if self.end != None { return false; }
+        return self.record(SpanUpdate.End(SpanEnd.at::[T,E,D,N](self.start_ns,unix_ns,exit)));
+    }
+
+    pub fn completion(self) -> Option[SpanEnd] { return self.end; }
+
+    /// Keep the exact typed exit, including a linear success or a cause
+    /// larger than the recording budget. A repeated close returns its input.
+    pub fn complete[linear A,E,D,const N: usize](own self, unix_ns: u64, own exit: Exit[A,E,D,N])
+        -> Result[CompletedSpan[A,E,D,N],(NativeSpan,Exit[A,E,D,N])] {
+        var span = move self;
+        if !span.end_at::[A,E,D,N](unix_ns,exit) { return Err((move span,move exit)); }
+        return Ok(CompletedSpan::[A,E,D,N] { span: move span,exit: move exit,end_ns: unix_ns });
+    }
+
+    /// Freeze a coherent, independently readable value for a child or sink.
+    pub fn snapshot(inout self) -> Option[SpanRecord] can(Rng) {
+        let (high,low) = if let Some(parent) = self.parent {
+            if parent.trace_label != None { (0u64,0u64) } else { try self.trace_id() }
+        } else { try self.trace_id() };
+        let number = try self.span_id();
+        let options = SpanOptions { parent: self.parent, sampled: Some(self.sampled), trace_state: self.state, ..default };
+        var id = options.identify(number);
+        id.trace_high = high;
+        id.trace_id = low;
+        return Some(self.freeze(id));
+    }
+
+    fn freeze(self, id: SpanId) -> SpanRecord {
+        var record = SpanRecord { name: self.name, id, parent: self.parent, annotations: self.annotations,
+            start_ns: self.start_ns, details: self.details, status: None, exit: None, duration_ns: Ok(0u64), absolute_end: None };
+        if let Some(end) = self.end { let _ = SpanUpdate.End(end).apply(inout record); }
+        return record;
+    }
+
+    pub fn dispose(own self) {
+        let NativeSpan { name: _, parent: _, annotations: _, sampled: _, state: _, start_ns: _,
+            trace: _, number: _, details: _, end: _ } = move self;
+    }
+}
+
+pub linear struct CompletedSpan[linear A,E,D,const N: usize] {
+    span: NativeSpan, exit: Exit[A,E,D,N], end_ns: u64,
+}
+
+impl[linear A,E,D,const N: usize] CompletedSpan[A,E,D,N] {
+    pub fn inspect[linear R,cap C](self, read: inout scoped fn(Option[u64],u64,Exit[A,E,D,N]) -> R can(C)) -> R can(C) {
+        return read(self.span.start_ns,self.end_ns,self.exit);
+    }
+
+    pub fn snapshot(inout self) -> Option[SpanRecord] can(Rng) { return self.span.snapshot(); }
+
+    pub fn into_exit(own self) -> Exit[A,E,D,N] {
+        let CompletedSpan { span,exit,end_ns: _ } = move self;
+        (move span).dispose();
+        return move exit;
+    }
+
+    pub fn dispose(own self) can(A.dispose) { let exit = (move self).into_exit(); (move exit).dispose(); }
+}
+
+impl SpanRecord {
+    /// An inert span is born ended. It never occupies a tracer slot.
+    pub fn inert(binding: SpanBinding) -> Option[SpanRecord] {
+        let id = try binding.id;
+        if !binding.disabled || id.remote || id.span_id != 0u64 { return None; }
+        return Some(SpanRecord { name: try binding.name, id, parent: binding.propagated, annotations: binding.annotations,
+            start_ns: Some(0u64), details: SpanDetails.new(SpanOptions { ..default }),
+            status: Some(SpanStatus.Ok), exit: Some(SpanExit.Success(SpanValue.Unit)),
+            duration_ns: Ok(0u64), absolute_end: Some(0u64) });
+    }
+
+    fn create(name: Slice[u8], options: SpanOptions) -> Option[NativeSpan] {
+        var length = min(128usize,name.len());
+        while length > 0usize && !is_valid_utf8(name[..length]) { length -= 1usize; }
+        return NativeSpan.start(name[..length],options);
+    }
+
+    pub fn randomized(name: Slice[u8], options: SpanOptions) -> Option[SpanRecord] can(Rng) {
+        var native = try SpanRecord.create(name,options);
+        defer (move native).dispose();
+        return native.snapshot();
+    }
+
+    /// The backend chooses a nonzero sequence in its own identity space.
+    pub fn start(name: Slice[u8], options: SpanOptions, sequence: u64) -> Option[SpanRecord] {
+        if options.disabled || sequence == 0u64 { return None; }
+        let native = try SpanRecord.create(name,options);
+        defer (move native).dispose();
+        return Some(native.freeze(options.identify(sequence)));
+    }
+
+    pub fn binding(self) -> SpanBinding {
+        let disabled = self.annotations.disabled();
+        return SpanBinding { name: Some(self.name), id: Some(self.id), propagated: if disabled { self.parent } else { Some(self.id) },
+            annotations: self.annotations, disabled, stack: StackTrace.empty() };
+    }
+
+    pub fn end_ns(self) -> Option[u64] {
+        if self.status == None { return None; }
+        if let Some(end) = self.absolute_end { return Some(end); }
+        let duration = try self.duration_ns else |e| return None;
+        return checked_add(try self.start_ns,duration);
+    }
+}
+
+impl SpanUpdate {
+    pub fn apply(self, inout record: SpanRecord) -> bool {
+        if record.status != None { return false; }
+        if let SpanUpdate.End(end) = self {
+            record.status = Some(end.exit.status());
+            record.duration_ns = end.duration_ns;
+            record.absolute_end = end.end_ns;
+            record.exit = Some(end.exit);
+            return true;
+        }
+        return record.details.record(self);
+    }
+}
+
+// The ring retains the N most recently started spans, including open ones.
 struct History[const N: usize] {
     last: u64,
     slots: [Option[SpanRecord]; N],
@@ -581,8 +1535,8 @@ pub struct RecordingTracer[const N: usize] { history: SpinMutex[History[N]] }
 
 impl[const N: usize] RecordingTracer[N] {
     pub fn new() -> RecordingTracer[N] {
-        let empty = History::[N] { last: 0u64, slots: [None; N] };
-        return RecordingTracer { history: SpinMutex::[History[N]].new(empty) };
+        return RecordingTracer { history: SpinMutex::[History[N]].new(
+            History::[N] { last: 0u64, slots: [None; N] }) };
     }
 
     pub fn get(self, span_id: u64) -> Option[SpanRecord] {
@@ -595,23 +1549,18 @@ impl[const N: usize] TracerIface for RecordingTracer[N] {
         if options.disabled { return options.identify(0); }
         return self.history.with::[SpanId](|inout h| {
             h.last = max(1u64, h.last +% 1u64);
-            let id = options.identify(h.last);
-            if N != 0usize {
-                var label = SmallStr::[64].new();
-                let _ = label.push_slice(name[..min(64usize, name.len())]);
-                let record = SpanRecord { id: id, name: label, start_ns: options.start_ns, details: SpanDetails.new(options),
-                    status: None, duration_ns: Ok(0u64) };
-                h.slots[(id.span_id % (N as u64)) as usize] = Some(record);
-            }
-            return id;
+            if N == 0usize { return options.identify(h.last); }
+            let record = SpanRecord.start(name,options,h.last) ?? return options.identify(h.last);
+            h.slots[(h.last % (N as u64)) as usize] = Some(record);
+            return record.id;
         });
     }
 
     fn record(self, id: SpanId, update: SpanUpdate) -> bool {
         return self.history.with::[bool](|inout h| {
             var record = h.lookup(id.span_id) ?? return false;
-            if record.id != id || record.status != None { return false; }
-            let accepted = record.details.record(update);
+            if record.id != id { return false; }
+            let accepted = update.apply(inout record);
             h.slots[(id.span_id % (N as u64)) as usize] = Some(record);
             return accepted;
         });
@@ -650,8 +1599,8 @@ pub struct RecordingMetrics[const N: usize] { table: SpinMutex[Table[N]], pub dr
 
 impl[const N: usize] RecordingMetrics[N] {
     pub fn new() -> RecordingMetrics[N] {
-        let empty = Table::[N] { entries: [None; N] };
-        return RecordingMetrics { table: SpinMutex::[Table[N]].new(empty), dropped: AtomicU64.new(0u64) };
+        return RecordingMetrics { table: SpinMutex::[Table[N]].new(
+            Table::[N] { entries: [None; N] }), dropped: AtomicU64.new(0u64) };
     }
 
     pub fn get(self, name: Slice[u8]) -> Option[MetricRecord] {
@@ -705,7 +1654,81 @@ impl[const N: usize] MetricsIface for RecordingMetrics[N] {
     fn histogram_observe(self, name: Slice[u8], value_ns: u64) { self.update(name, Event.Observe(value_ns)); }
 }
 
-// --- W3C Trace Context (traceparent) ---
+// --- W3C Trace Context ---
+
+/// Validated, owned W3C tracestate. Empty input and empty members are legal.
+pub struct TraceState { header: SmallStr[512] }
+
+fn lower_letter(b: u8) -> bool { return b >= 'a' && b <= 'z'; }
+fn decimal_digit(b: u8) -> bool { return b >= '0' && b <= '9'; }
+fn trace_space(b: u8) -> bool { return b == ' ' || b == 9u8; }
+
+fn valid_state_key(key: Slice[u8]) -> bool {
+    if key.len() == 0 || key.len() > 256 { return false; }
+    var tenant = false;
+    for i in 0usize..key.len() {
+        let b = key[i];
+        if b == '@' {
+            if tenant || i == 0 || i > 241 || key.len() - i > 15 || i + 1 == key.len() { return false; }
+            if !lower_letter(key[i + 1]) { return false; }
+            tenant = true;
+        } else if !lower_letter(b) && !decimal_digit(b) && b != '_' && b != '-' && b != '*' && b != '/' {
+            return false;
+        }
+    }
+    return lower_letter(key[0]) || (tenant && decimal_digit(key[0]));
+}
+
+impl TraceState {
+    pub fn parse(raw: Slice[u8]) -> Option[TraceState] {
+        if raw.len() > 512 { return None; }
+        var state = TraceState { header: SmallStr::[512].new() };
+        var first = 0usize;
+        var count = 0usize;
+        while first <= raw.len() {
+            count += 1usize;
+            if count > 32 { return None; }
+            var end = first;
+            while end < raw.len() && raw[end] != ',' { end += 1usize; }
+            let next = end + 1usize;
+            while first < end && trace_space(raw[first]) { first += 1usize; }
+            while first < end && trace_space(raw[end - 1]) { end -= 1usize; }
+            if first < end {
+                var eq = first;
+                while eq < end && raw[eq] != '=' { eq += 1usize; }
+                if eq + 1 >= end || end - eq > 257 { return None; }
+                let key = raw[first..eq];
+                if !valid_state_key(key) || state.get(key) != None { return None; }
+                for b in raw[eq + 1..end] {
+                    if b < 32 || b > 126 || b == '=' { return None; }
+                }
+                // Canonicalization only removes bytes from the bounded input.
+                if !state.header.is_empty() { let _ = state.header.push_byte(','); }
+                let _ = state.header.push_slice(raw[first..end]);
+            }
+            first = next;
+        }
+        return Some(state);
+    }
+
+    pub fn as_slice(self) -> Slice[u8] { return self.header.as_slice(); }
+
+    pub fn get(self, key: Slice[u8]) -> Option[Slice[u8]] {
+        let bytes = self.header.as_slice();
+        var i = 0usize;
+        while i < bytes.len() {
+            let start = i;
+            while bytes[i] != '=' { i += 1usize; }
+            let found = slice_eq(bytes[start..i],key);
+            i += 1usize;
+            let value = i;
+            while i < bytes.len() && bytes[i] != ',' { i += 1usize; }
+            if found { return Some(bytes[value..i]); }
+            i += 1usize;
+        }
+        return None;
+    }
+}
 
 pub enum TraceparentErr {
     InvalidLength,
@@ -721,12 +1744,19 @@ pub struct Traceparent {
     pub trace_id: [u8; 16],
     pub span_id: [u8; 8],
     pub flags: u8,
+    pub trace_state: Option[TraceState],
 }
 
 fn hex_nibble(b: u8) -> Option[u8] {
     if b >= '0' && b <= '9' { return Some(b - '0'); }
     if b >= 'a' && b <= 'f' { return Some(10u8 + (b - 'a')); }
     return None;
+}
+
+fn hex_number(s: Slice[u8]) -> Option[u64] {
+    var value = 0u64;
+    for byte in s { value = (value << 4u64) | ((try hex_nibble(byte)) as u64); }
+    return Some(value);
 }
 
 fn parse_hex_byte(hi: u8, lo: u8) -> Result[u8, TraceparentErr] {
@@ -750,7 +1780,22 @@ fn is_all_zero_8(a: [u8; 8]) -> bool {
 }
 
 impl SpanId {
+    pub fn trace_text(self) -> SmallStr[128] {
+        if let Some(label) = self.trace_label { return label; }
+        var out = FixedWriter::[32].new();
+        let _ = fmt_into(inout out,"{:016x}{:016x}",self.trace_high,self.trace_id);
+        return SmallStr::[128].from_slice(out.bytes[..]) ?? SmallStr::[128].new();
+    }
+
+    pub fn span_text(self) -> SmallStr[128] {
+        if let Some(label) = self.span_label { return label; }
+        var out = FixedWriter::[16].new();
+        let _ = fmt_into(inout out,"{:016x}",self.span_id);
+        return SmallStr::[128].from_slice(out.bytes[..]) ?? SmallStr::[128].new();
+    }
+
     pub fn traceparent(self) -> Result[Traceparent, TraceparentErr] {
+        ensure(self.trace_label == None && self.span_label == None,TraceparentErr.InvalidFormat);
         var trace = [0u8; 16];
         var span = [0u8; 8];
         for i in 0usize..8usize {
@@ -761,6 +1806,7 @@ impl SpanId {
         }
         var parent = try Traceparent.new(trace, span, (self.flags & 1u8) != 0u8);
         parent.flags = self.flags;
+        parent.trace_state = self.trace_state;
         return Ok(parent);
     }
 }
@@ -775,7 +1821,7 @@ impl Traceparent {
             low = (low << 8u64) | self.trace_id[i + 8usize] as u64;
             span = (span << 8u64) | self.span_id[i] as u64;
         }
-        return SpanId { trace_high: high, trace_id: low, span_id: span, parent_id: 0u64, flags: self.flags, remote: true };
+        return SpanId { trace_high: high, trace_id: low, span_id: span, parent_id: 0u64, flags: self.flags, remote: true, trace_state: self.trace_state, ..default };
     }
 }
 
@@ -784,11 +1830,22 @@ impl Traceparent {
         if is_all_zero_16(trace_id) { return Err(TraceparentErr.ZeroTraceId); }
         if is_all_zero_8(span_id) { return Err(TraceparentErr.ZeroSpanId); }
         return Ok(Traceparent {
+            trace_state: None,
             version: 0u8,
             trace_id: trace_id,
             span_id: span_id,
             flags: if sampled { 1u8 } else { 0u8 },
         });
+    }
+
+    /// A bad traceparent invalidates both headers. Malformed state alone
+    /// leaves the valid remote identity and sampling decision intact.
+    pub fn from_headers(parent: Slice[u8], state: Slice[u8]) -> Result[Traceparent, TraceparentErr] {
+        var header = try Traceparent.parse(parent);
+        if let Some(parsed) = TraceState.parse(state) {
+            if !parsed.header.is_empty() { header.trace_state = Some(parsed); }
+        }
+        return Ok(header);
     }
 
     // Parses W3C traceparent: "00-<32hex trace_id>-<16hex span_id>-<2hex flags>" (55 bytes).
@@ -816,6 +1873,7 @@ impl Traceparent {
 
         let flags = try parse_hex_byte(s[53usize], s[54usize]);
         return Ok(Traceparent {
+            trace_state: None,
             version: version,
             trace_id: trace_id,
             span_id: span_id,
@@ -951,7 +2009,11 @@ import std.core.layer.{MemoMap, ScopeId, LayerError, BuildError};
 pub fn end_layer[E,cap F](own span: OpenSpan, exit: Result[(),BuildError[E]],
         on_end: inout scoped fn(SpanId,Result[(),BuildError[E]]) can(F)) can(Tracer,Clock,F) {
         on_end(span.id,exit);
-        (move span).end(match exit { Ok(_) => SpanStatus.Ok, Err(_) => SpanStatus.Error });
+        (move span).end(match exit {
+            Ok(_) => SpanStatus.Ok,
+            Err(BuildError.Interrupted) => SpanStatus.Interrupted,
+            Err(_) => SpanStatus.Error,
+        });
 }
 
 impl SpanOptions {
@@ -961,18 +2023,19 @@ impl SpanOptions {
     pub fn layer[K,linear V,E,const N: usize,const C: usize,cap F,cap G](self, name: Slice[u8],
         inout graph: MemoMap[K,V,E,N,C], parent: ScopeId, wrap: fn(own OpenSpan) -> V,
         build: inout scoped fn(inout MemoMap[K,V,E,N,C],ScopeId,SpanId) -> Result[(),BuildError[E]] can(F),
-        release: inout scoped fn(own V,Result[(),BuildError[E]]) can(G))
+        release: inout scoped fn(own V,Result[(),BuildError[E]]) can(G),
+        site: fn() -> StackFrame = caller_location(source_frame))
         -> Result[ScopeId,BuildError[E]] can(F,G,ActiveSpan,Tracer,Clock) {
         return graph.from_build(parent,None,|inout map,child| {
             let span = self.start(name);
             let id = span.id;
-            let inherited = span.parent;
+            let inherited = span.binding();
             if let Err(owner) = move map.add(child,wrap(move span),release) {
                 let error = BuildError::[E].Invalid(LayerError.Full);
                 release(move owner,Err(error));
                 return Err(error);
             }
-            return with_parent_span::[Result[(),BuildError[E]]](inherited,|| build(inout map,child,id));
+            return inherited.scoped::[Result[(),BuildError[E]]](self.location(ActiveSpan.settings(),site),|| build(inout map,child,id));
         },release);
     }
 }

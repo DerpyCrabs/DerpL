@@ -1,6 +1,8 @@
-// A cooperative dispatcher. A host either drives turns through the
-// readiness descriptor or drains the dispatcher synchronously.
-import std.core.time.{Instant};
+// A cooperative dispatcher. A host can drive turns through the readiness
+// descriptor, post them to its event loop or drain work synchronously.
+import std.core.identity.{OwnerKey};
+import std.core.cause.{Exit,Reason};
+import std.core.time.{Instant,Duration};
 import std.core.storage.{Unstored};
 import std.alloc.vec.{Vec, LinearVec};
 import std.alloc.slot_map.{SlotMap, TypedHandle};
@@ -9,6 +11,26 @@ import std.linux.mutex.{RawMutex};
 import std.linux.reactor.{Cancellation, Interest, WaitError, wait_for};
 import std.linux.posix.{Rejected, EOVERFLOW, ENOMEM};
 import std.linux.time.{monotonic};
+import std.linux.effect_runtime.{CurrentRuntime};
+
+/// Run cooperative effect steps on the bound fiber. Dispatch has no typed
+/// failure. A rejected automatic yield terminates the current step sequence
+/// with a defect, while cancellation retains the requesting fiber's identity.
+pub fn run_steps[linear A,E,D,const N: usize,cap C](priority: i32,defect: fn(WaitError) -> D,
+    step: inout scoped fn() -> Option[Exit[A,E,D,N]] can(C))
+    -> Exit[A,E,D,N] can(CurrentRuntime,Alloc,Block,Ffi,C) {
+    static_assert(N > 0,"A scheduler defect requires a cause slot");
+    let rt = CurrentRuntime.current();
+    let result = try rt.run_steps::[Exit[A,E,D,N]](priority,step) else |error| {
+        if error == WaitError.Cancelled {
+            var sender: Option[u64] = None;
+            if let Err(Reason.Interrupt(id)) = rt.checkpoint::[()]() { sender = id; }
+            return rt.evaluate(Exit::[A,E,D,N].from_reason(Err(Reason::[E,D].Interrupt(sender))));
+        }
+        return rt.evaluate(Exit::[A,E,D,N].die(defect(error)));
+    };
+    return rt.evaluate(move result);
+}
 
 pub enum Execution { Sync, Async }
 
@@ -16,14 +38,27 @@ pub struct MixedScheduler {
     pub execution: Execution,
     pub max_ops_before_yield: usize = 2048usize,
     pub prevent_yield: bool = false,
+    /// Optional host policy receives the current count and configured budget.
+    /// Automatic checks are skipped entirely while prevent_yield is set.
+    pub yield_check: Option[fn(usize,usize) -> bool] = None,
+    /// The implicit shared policy needs no allocation or generated identity.
+    pub instance: Option[OwnerKey] = None,
 }
 
 impl MixedScheduler {
+    /// Explicit construction gives otherwise identical schedulers distinct
+    /// service identities. A service snapshot retains its instance.
+    pub fn fresh() -> Option[MixedScheduler] {
+        let key = try OwnerKey.fresh();
+        return Some(MixedScheduler { execution: Execution.Async, instance: Some(key), ..default });
+    }
+
     pub fn standard() -> MixedScheduler {
         return MixedScheduler { execution: Execution.Async, ..default };
     }
 
     pub fn should_yield(self, operations: usize) -> bool {
+        if let Some(check) = self.yield_check { return check(operations,self.max_ops_before_yield); }
         return operations >= self.max_ops_before_yield;
     }
 
@@ -32,7 +67,7 @@ impl MixedScheduler {
         errdefer (move guard).dispose();
         let event = try Event.new();
         let state = State::[T] { tasks: LinearVec::[Job[T]].new(), locations: SlotMap::[usize].new(),
-            batch: Vec::[Order].new(), sequence: 0u64, busy: false };
+            batch: Vec::[Order].new(), sequence: 0u64, busy: false, posted: None };
         return Ok(Dispatcher::[T] { policy: self, lock: move guard, state: UnsafeCell::[State[T]].new(move state),
             notice: move event });
     }
@@ -40,6 +75,23 @@ impl MixedScheduler {
 
 /// A stale or foreign key cannot affect a later task in a recycled slot.
 pub struct TaskKey { handle: TypedHandle[usize] }
+/// One host notification covers a whole turn, independently of which
+/// individual tasks get cancelled. Only its originating queue can claim it.
+pub struct TurnKey { id: OwnerKey }
+/// The host must accept cancellation after a concurrent delivery has
+/// already fired. Its handle must still identify that same registration.
+pub struct CancelPost { pub handle: u64, pub cancel: fn(u64) can(Block,Ffi) }
+pub enum Delivery { Idle, Posted, Reactor(i32) }
+struct Posted { key: TurnKey, cancel: Option[CancelPost] }
+impl Posted {
+    fn revoke(self) can(Block,Ffi) {
+        if let Some(action) = self.cancel {
+            let cancel = action.cancel;
+            cancel(action.handle);
+        }
+    }
+}
+
 struct Order { priority: i32, sequence: u64, key: TaskKey }
 linear struct Job[linear T] { order: Order, value: T }
 impl[linear T] Job[T] {
@@ -51,7 +103,7 @@ impl[linear T] Job[T] {
 
 linear struct State[linear T] {
     tasks: LinearVec[Job[T]], locations: SlotMap[usize], batch: Vec[Order],
-    sequence: u64, busy: bool,
+    sequence: u64, busy: bool, posted: Option[Posted],
 }
 
 impl[linear T] State[T] {
@@ -161,14 +213,63 @@ impl[linear T: Send] Dispatcher[T] {
         return Ok(key);
     }
 
+    /// Hand off a ready turn to a host event loop. The host queues the
+    /// key for run_posted and can return a timer cancellation handle.
+    /// On refusal the original eventfd remains ready for wait_turn.
+    /// Posted covers an existing registration too. The host should
+    /// suspend polling this descriptor until delivery or cancellation.
+    /// Registration and cancellation callbacks run outside the lock.
+    pub fn post_turn[cap C](self,
+        post: inout scoped fn(TurnKey) -> Result[Option[CancelPost],i32] can(C))
+        -> Result[Delivery,WaitError] can(Block,Ffi,C) {
+        let p = self.state.get();
+        let key = {
+            self.lock.lock();
+            defer self.lock.unlock();
+            trust(RawPtr) {
+                if (*p).tasks.is_empty() { return Ok(Delivery.Idle); }
+                if let Some(_) = (*p).posted { return Ok(Delivery.Posted); }
+                ensure(!(*p).busy,WaitError.WouldBlock);
+                let key = TurnKey { id: OwnerKey.fresh() ?? return Err(WaitError.System(EOVERFLOW)) };
+                (*p).posted = Some(Posted { key,cancel: None });
+                key
+            }
+        };
+        let result = post(key);
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            trust(RawPtr) {
+                if let Some(current) = (*p).posted {
+                    if current.key == key {
+                        let cancel = try result else |code| {
+                            (*p).posted = None;
+                            return Ok(Delivery.Reactor(code));
+                        };
+                        (*p).posted = Some(Posted { key,cancel });
+                        return Ok(Delivery.Posted);
+                    }
+                }
+            }
+        }
+        // Another driver consumed or cancelled this turn during registration.
+        if let Ok(cancel) = result { Posted { key,cancel }.revoke(); }
+        return Ok(Delivery.Idle);
+    }
+
     /// Winning cancellation transfers the accepted owner back to the
     /// caller. No callback for that key can begin after this succeeds.
     pub fn cancel(self, key: TaskKey) -> Option[T] can(Block, Ffi) {
+        var revoke: Option[Posted] = None;
+        defer { if let Some(posted) = revoke { posted.revoke(); } }
         self.lock.lock();
         defer self.lock.unlock();
         let p = self.state.get();
         let item = try trust(RawPtr) { (*p).remove(key) };
-        if trust(RawPtr) { (*p).tasks.is_empty() } { let _ = self.notice.clear(); }
+        if trust(RawPtr) { (*p).tasks.is_empty() } {
+            let _ = self.notice.clear();
+            trust(RawPtr) { revoke = (*p).posted; (*p).posted = None; }
+        }
         return Some(move item);
     }
 
@@ -181,15 +282,26 @@ impl[linear T: Send] Dispatcher[T] {
         return Some(move item);
     }
 
-    fn enter(self) -> Result[(), WaitError] can(Block) {
+    // Claim and snapshot under the same lock. A stale delivery can
+    // never pick up tasks submitted after a flush or last cancellation.
+    fn enter(self,key: Option[TurnKey]) -> Result[bool, WaitError] can(Alloc,Block,Ffi) {
+        var revoke: Option[Posted] = None;
+        defer { if let Some(posted) = revoke { posted.revoke(); } }
         self.lock.lock();
         defer self.lock.unlock();
         let p = self.state.get();
         trust(RawPtr) {
+            if let Some(expected) = key {
+                let current = (*p).posted ?? return Ok(false);
+                if current.key != expected { return Ok(false); }
+            }
             ensure(!(*p).busy, WaitError.WouldBlock);
+            if key == None { revoke = (*p).posted; }
+            (*p).posted = None;
+            try (*p).begin();
             (*p).busy = true;
         }
-        return Ok(());
+        return Ok(true);
     }
 
     fn leave(self) can(Block) {
@@ -204,15 +316,17 @@ impl[linear T: Send] Dispatcher[T] {
         return trust(RawPtr) { (*self.state.get()).begin() };
     }
 
-    fn drain[cap C, cap F](self, repeat: bool, deadline: Option[Instant],
+    fn drain[cap C, cap F](self, key: Option[TurnKey], repeat: bool, deadline: Option[Instant],
         check: inout scoped fn() -> Result[(), WaitError] can(F),
-        call: inout scoped fn(own T) -> () can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C, F) {
-        try check();
-        try self.enter();
+        call: inout scoped fn(own T) -> bool can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C, F) {
+        // Delivery consumes its key even on interruption, so the pending
+        // snapshot can be posted again. An ordinary pre-cancelled driver
+        // leaves another host's registration alone.
+        if key == None { try check(); }
+        if !(try self.enter(key)) { return Ok(0usize); }
         defer self.leave();
         var count = 0usize;
         loop {
-            try self.begin();
             loop {
                 try check();
                 if let Some(end) = deadline {
@@ -220,31 +334,51 @@ impl[linear T: Send] Dispatcher[T] {
                     ensure(now.before(end), WaitError.Timeout);
                 }
                 let task = self.take_next() ?? break;
-                call(move task);
+                if !call(move task) { return Ok(count); }
                 count += 1usize;
             }
             if !repeat || self.len() == 0usize { return Ok(count); }
+            try self.begin();
         }
+    }
+
+    /// Hand a callback defect to the host's zero-delay timer after the
+    /// driver has released the snapshot. Refusal returns the original defect
+    /// directly. The count excludes a failed task, even if reporting succeeds.
+    pub fn run_posted[D,cap C,cap R](self,key: TurnKey,deadline: Option[Instant],stop: Cancellation,
+        call: inout scoped fn(own T) -> Result[(),D] can(C),
+        post_error: inout scoped fn(Duration,Exit[usize,(),D,1]) -> bool can(R))
+        -> Result[Exit[usize,(),D,1],WaitError] can(Alloc,Block,Ffi,C,R) {
+        var failure: Option[D] = None;
+        let count = try self.drain(Some(key),false,deadline,|| stop.check(),|own task| {
+            if let Err(e) = call(move task) { failure = Some(e); return false; }
+            return true;
+        });
+        if let Some(error) = failure {
+            let uncaught = Exit::[usize,(),D,1].die(error);
+            if !post_error(Duration.from_ns(0),uncaught) { return Ok(uncaught); }
+        }
+        return Ok(Exit::[usize,(),D,1].Success(count));
     }
 
     /// One dispatch turn, including only tasks pending at its start.
     /// Interrupted turns resume the snapshot before taking newer work.
     pub fn turn[cap C](self, deadline: Option[Instant], stop: Cancellation,
         call: inout scoped fn(own T) -> () can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C) {
-        return self.drain(false, deadline, || stop.check(), call);
+        return self.drain(None,false, deadline, || stop.check(), |own task| { call(move task); return true; });
     }
 
     /// Check a custom cancellation policy before claiming each task.
     pub fn turn_checked[cap C, cap F](self, deadline: Option[Instant],
         check: inout scoped fn() -> Result[(), WaitError] can(F),
         call: inout scoped fn(own T) -> () can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C, F) {
-        return self.drain(false, deadline, check, call);
+        return self.drain(None,false, deadline, check, |own task| { call(move task); return true; });
     }
 
     /// Synchronous draining includes work submitted by callbacks.
     pub fn flush[cap C](self, deadline: Option[Instant], stop: Cancellation,
         call: inout scoped fn(own T) -> () can(C)) -> Result[usize, WaitError] can(Alloc, Block, Ffi, C) {
-        return self.drain(true, deadline, || stop.check(), call);
+        return self.drain(None,true, deadline, || stop.check(), |own task| { call(move task); return true; });
     }
 
     /// An async host parks without spinning. A synchronous host reports
@@ -264,11 +398,33 @@ impl[linear T: Send] Dispatcher[T] {
 
     pub fn dispose(own self) can(Alloc, Block, Ffi, T.dispose) {
         let Dispatcher { state, lock, notice, policy: _ } = move self;
-        let State { tasks, batch, locations, busy: _, sequence: _ } = (move state).into_inner();
+        let State { tasks, batch, locations, busy: _, sequence: _,posted } = (move state).into_inner();
+        if let Some(active) = posted { active.revoke(); }
         (move lock).dispose();
         let _ = (move notice).close();
         (move batch).dispose();
         (move locations).dispose();
         (move tasks).dispose();
+    }
+}
+
+/// Bind the dispatcher for one task type as a lexical scheduler. An
+/// immediate task joins the next snapshot at priority zero. Its key is
+/// local to the posting dispatcher, even across nested scheduler scopes.
+pub interface Scheduler[linear T] {
+    fn policy(self) -> MixedScheduler;
+    fn set_immediate(self, own task: T) -> Result[TaskKey, Rejected[T]] can(Alloc, Block, Ffi);
+    fn cancel_immediate(self, key: TaskKey) -> Option[T] can(Block, Ffi);
+}
+
+impl[linear T: Send] Scheduler[T] for Dispatcher[T] {
+    fn policy(self) -> MixedScheduler { return self.policy; }
+
+    fn set_immediate(self, own task: T) -> Result[TaskKey, Rejected[T]] can(Alloc, Block, Ffi) {
+        return self.schedule_task(0i32, move task);
+    }
+
+    fn cancel_immediate(self, key: TaskKey) -> Option[T] can(Block, Ffi) {
+        return self.cancel(key);
     }
 }

@@ -1,0 +1,331 @@
+// One outstanding pull is shared across readiness waits. A timer may
+// stop waiting without cancelling or restarting the upstream operation.
+import std.core.channel.{Frame};
+import std.core.stream.{StreamError};
+import std.linux.concurrency.{BoundedChannel, Unsent};
+import std.linux.fd.{Event};
+import std.linux.mutex.{OnceLock};
+import std.linux.reactor.{Cancellation, CancelToken, Interest, WaitError, wait_for};
+import std.linux.stream.{RunError, embed_input};
+
+pub enum PullError[A] { Source(A), Wait(WaitError) }
+pub fn pull_error[A, B](error: PullError[A]) -> RunError[A, B] {
+    return match error {
+        PullError.Source(e) => RunError::[A, B].Stream(StreamError::[A, B].Source(e)),
+        PullError.Wait(e) => RunError::[A, B].Wait(e),
+    };
+}
+
+// The scoped thread is joined before the borrowed sync callback expires.
+@trusted_sync
+struct Callback { entry: *u8 }
+
+/// Single-consumer channel cursor. Calling poll after Pending observes
+/// the same operation. No new read starts until the next demand after
+/// an Item. Done transfers its owner once and subsequent polls are closed.
+pub linear struct Puller[linear T: Send, linear Z: Send, A: Send] {
+    request: Event,
+    pending: AtomicBool,
+    replies: BoundedChannel[Frame[T, Z, A], 1],
+    failure: OnceLock[WaitError],
+}
+
+impl[linear T: Send, linear Z: Send, A: Send] Puller[T, Z, A] {
+    pub fn interest(self) -> Interest { return Interest.read(self.replies.readable()); }
+
+    pub fn poll(self) -> Frame[T, Z, PullError[A]] can(Ffi) {
+        if let Ok(_) = self.pending.compare_exchange(false, true, Ordering.AcqRel, Ordering.Acquire) {
+            if let Err(code) = self.request.signal() {
+                self.pending.store(false, Ordering.Release);
+                return Frame::[T, Z, PullError[A]].Failed(PullError::[A].Wait(WaitError.System(code)));
+            }
+        }
+        let reply = try self.replies.try_recv() else |e| {
+            if e == WaitError.WouldBlock { return Frame::[T, Z, PullError[A]].Pending; }
+            let error = self.failure.project::[WaitError](|value| value) ?? e;
+            return Frame::[T, Z, PullError[A]].Failed(PullError::[A].Wait(error));
+        };
+        if let Frame.Item(_) = reply { self.pending.store(false, Ordering.Release); }
+        else { let _ = self.replies.close(); }
+        return (move reply).map_error::[PullError[A]](|error| PullError::[A].Source(error));
+    }
+
+    fn serve[State](self, initial: State, source: Option[Interest], stop: Cancellation, callback: Callback)
+        -> Result[(), WaitError] can(Alloc, Block, Ffi, T.dispose, Z.dispose) {
+        var state = initial;
+        let read = callback.entry as *sync scoped fn(inout State, Cancellation) -> Frame[T, Z, A] can(Alloc, Block, Ffi);
+        loop {
+            try wait_for(Interest.read(self.request.borrow()), stop, None);
+            try self.request.clear() else |e| return Err(WaitError.System(e));
+            loop {
+                try stop.check();
+                let frame: Frame[T, Z, A] = trust(RawPtr) { (*read)(inout state, stop) };
+                if let Frame.Yield = frame { (move frame).dispose(); continue; }
+                if let Frame.Pending = frame {
+                    (move frame).dispose();
+                    let ready = source ?? return Err(WaitError.WouldBlock);
+                    try wait_for(ready, stop, None);
+                    continue;
+                }
+                let more = if let Frame.Item(_) = frame { true } else { false };
+                if let Err(failure) = self.replies.try_send(move frame) {
+                    let Unsent { reason, item } = move failure;
+                    (move item).dispose();
+                    return Err(reason);
+                }
+                if !more { return Ok(()); }
+                break;
+            }
+        }
+    }
+
+    fn dispose(own self) can(Alloc, Block, Ffi, T.dispose, Z.dispose) {
+        let Puller { request, replies, pending: _, failure } = move self;
+        let _ = (move failure).into_inner();
+        let _ = (move replies).finish();
+        let _ = (move request).close();
+    }
+}
+
+/// A blocking read must observe its supplied cancellation token. Pending
+/// parks on the duplicated input descriptor. The worker is stopped and
+/// joined before the consumer's result or a retained owner leaves scope.
+pub fn with_pull[linear T: Send, linear Z: Send, A: Send, State: Sync, linear R, cap F](
+    input: Option[Interest], initial: State,
+    read: sync scoped fn(inout State, Cancellation) -> Frame[T, Z, A] can(Alloc, Block, Ffi),
+    consume: inout scoped fn(Puller[T, Z, A]) -> R can(F))
+    -> Result[R, WaitError] can(Alloc, Block, Ffi, Panic, F, T.dispose, Z.dispose, R.dispose) {
+    let source = try (Cancellation { source: input, signals: false }).duplicate() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move source).close(); }
+    let stop = try CancelToken.new() else |e| return Err(WaitError.System(e));
+    defer { let _ = (move stop).close(); }
+    let request = try Event.new() else |e| return Err(WaitError.System(e));
+    let replies = try BoundedChannel::[Frame[T, Z, A], 1].new() else |e| {
+        let _ = (move request).close();
+        return Err(WaitError.System(e));
+    };
+    let cursor = Puller::[T, Z, A] { request: move request, pending: AtomicBool.new(false),
+        replies: move replies, failure: OnceLock::[WaitError].new() };
+    defer (move cursor).dispose();
+    let callback = Callback { entry: trust(RawPtr) { raw_ptr(read) as *u8 } };
+    return embed_input::[R](stop, || {
+        if let Err(e) = cursor.serve::[State](initial, source.watch().source, stop.watch(), callback) {
+            let _ = cursor.failure.set(e);
+        }
+        let _ = cursor.replies.close();
+    }, || consume(cursor));
+}
+
+import std.alloc.deque.{Deque};
+import std.core.sink_channel.{Wait};
+import std.linux.coordination.{Deferred};
+import std.linux.reactor.{Selection, Selector};
+import std.linux.stream.{Flow, wait_sink};
+
+// A destination can reject its closed promise while the next upstream
+// operation is suspended, or while the current write is backpressured.
+fn ready[A, B: Send + Sync](flow: Flow, failure: Deferred[B], side: Option[Interest])
+    -> Result[(), RunError[A, B]] can(Ffi, Block) {
+    try wait_sink(Wait.Yield, None, None, flow.deadline, flow.stop) else |e| return Err(RunError::[A, B].Wait(e));
+    if let Some(fd) = side {
+        let sources = [Interest.read(failure.readable()), fd];
+        var selector = Selector::[3].new();
+        let selection = try selector.wait(sources[..], flow.deadline, flow.stop)
+            else |e| return Err(RunError::[A, B].Wait(WaitError.System(e)));
+        match selection {
+            Selection.Cancelled => return Err(RunError::[A, B].Wait(WaitError.Cancelled)),
+            Selection.Timer => return Err(RunError::[A, B].Wait(WaitError.Timeout)),
+            Selection.Source(_) => {}
+        }
+    }
+    if let Some(error) = failure.poll::[B](|e| e) {
+        return Err(RunError::[A, B].Stream(StreamError::[A, B].Sink(error)));
+    }
+    return Ok(());
+}
+
+fn write_chunks[linear T, linear Z, A, B: Send + Sync, linear W, cap F, cap G](
+    read: inout scoped fn() -> Frame[Deque[T],Z,RunError[A,B]] can(G), input: Option[Interest], flow: Flow, failure: Deferred[B], inout writer: W,
+    write: inout scoped fn(inout W, inout T) -> Result[bool, B] can(F))
+    -> Result[Z, RunError[A, B]] can(Alloc, Block, Ffi, T.dispose, F, G) {
+    loop {
+        try ready::[A, B](flow, failure, None);
+        let chunk = match read() {
+            Frame.Pending => {
+                let side = input ?? return Err(RunError::[A,B].Wait(WaitError.WouldBlock));
+                try ready::[A, B](flow, failure, Some(side));
+                continue;
+            }
+            Frame.Yield => continue,
+            Frame.Done(done) => return Ok(move done),
+            Frame.Failed(e) => return Err(e),
+            Frame.Item(values) => move values,
+        };
+        var rest = move chunk;
+        defer (move rest).dispose();
+        while let Some(value) = rest.pop() {
+            var item = move value;
+            defer (move item).dispose();
+            try ready::[A, B](flow, failure, None);
+            loop {
+                let accepted = try write(inout writer, inout item)
+                    else |e| return Err(RunError::[A, B].Stream(StreamError::[A, B].Sink(e)));
+                if accepted { break; }
+                let output = flow.output ?? return Err(RunError::[A, B].Wait(WaitError.WouldBlock));
+                try ready::[A, B](flow, failure, Some(output));
+            }
+        }
+    }
+}
+
+/// Write one complete chunk before pulling again. The destination signals
+/// asynchronous errors through failure. Returning false from write keeps
+/// the current owner and waits on flow.output. Abort sees the original
+/// error before release. A successful close transfers the channel result.
+pub fn run_writable[linear T: Send, linear Z: Send, A: Send, B: Send + Sync, linear W, cap F](
+    source: Puller[Deque[T], Z, A], flow: Flow, failure: Deferred[B], close_on_done: bool,
+    acquire: inout scoped fn() -> Result[W, B] can(F),
+    write: inout scoped fn(inout W, inout T) -> Result[bool, B] can(F),
+    close: inout scoped fn(inout W) -> Result[(), B] can(F),
+    abort: inout scoped fn(inout W, RunError[A, B]) can(F),
+    release: inout scoped fn(own W) can(F))
+    -> Result[Z, RunError[A, B]] can(Alloc, Block, Ffi, T.dispose, Z.dispose, F) {
+    return pump::[T,Z,A,B,W](|| {
+        return source.poll().map_error::[RunError[A,B]](|e| pull_error::[A,B](e));
+    },Some(source.interest()),flow,failure,close_on_done,acquire,write,close,abort,release);
+}
+
+fn pump[linear T,linear Z,A,B: Send + Sync,linear W,cap F,cap G](
+    read: inout scoped fn() -> Frame[Deque[T],Z,RunError[A,B]] can(G), input: Option[Interest],
+    flow: Flow, failure: Deferred[B], close_on_done: bool,
+    acquire: inout scoped fn() -> Result[W, B] can(F),
+    write: inout scoped fn(inout W, inout T) -> Result[bool, B] can(F),
+    close: inout scoped fn(inout W) -> Result[(), B] can(F),
+    abort: inout scoped fn(inout W, RunError[A, B]) can(F),
+    release: inout scoped fn(own W) can(F))
+    -> Result[Z,RunError[A,B]] can(Alloc,Block,Ffi,T.dispose,Z.dispose,F,G) {
+    try wait_sink(Wait.Yield, None, None, flow.deadline, flow.stop) else |e| return Err(RunError::[A, B].Wait(e));
+    var writer = try acquire() else |e| return Err(RunError::[A, B].Stream(StreamError::[A, B].Sink(e)));
+    defer release(move writer);
+    let done = try write_chunks::[T, Z, A, B, W](read, input, flow, failure, inout writer, write) else |e| {
+        abort(inout writer, e);
+        return Err(e);
+    };
+    errdefer (move done).dispose();
+    if close_on_done {
+        if let Err(e) = close(inout writer) {
+            let error = RunError::[A, B].Stream(StreamError::[A, B].Sink(e));
+            abort(inout writer, error);
+            return Err(error);
+        }
+    }
+    return Ok(move done);
+}
+
+import std.alloc.arc.{Arc};
+import std.core.scope.{ResourceScope};
+import std.core.storage.{Unstored};
+import std.linux.channel_plan.{Channel};
+import std.linux.posix.{ENOMEM};
+
+/// A writer may clone the signal during open to reject a suspended pull.
+pub linear struct WriterFailure[B: Send + Sync] { signal: Arc[Deferred[B]] }
+impl[B: Send + Sync] WriterFailure[B] {
+    pub fn new() -> Result[WriterFailure[B],i32] can(Alloc,Block,Ffi) {
+        let signal = try Arc::[Deferred[B]].new(try Deferred::[B].new()) else |lost| {
+            let Unstored { item, reason: _ } = move lost;
+            let _ = (move item).finish();
+            return Err(ENOMEM);
+        };
+        return Ok(WriterFailure::[B] { signal: move signal });
+    }
+    pub fn clone(self) -> Option[WriterFailure[B]] {
+        return Some(WriterFailure::[B] { signal: try self.signal.clone() });
+    }
+    pub fn poll(self) -> Option[B] {
+        return self.signal.with::[Option[B]](|signal| signal.poll::[B](|e| e));
+    }
+
+    /// Wait for either side of a transform, or a rejected writer.closed.
+    /// True resumes the upstream or writer. False resumes the reader.
+    pub fn wait(self, flow: Flow, reader: Option[Interest], writer: Option[Interest])
+        -> Result[bool,WaitError] can(Block,Ffi) {
+        return self.signal.with::[Result[bool,WaitError]](|signal| {
+            let failed = Interest.read(signal.readable());
+            let sources = [failed,reader ?? failed,writer ?? failed];
+            let enabled = [true,reader != None,writer != None];
+            var none = [false; 0];
+            var ignored = none.as_mut_slice();
+            var selector = Selector::[4].new();
+            let selected = try selector.wait_batch(sources[..],enabled[..],inout ignored,flow.deadline,flow.stop)
+                else |e| return Err(WaitError.System(e));
+            return match selected {
+                Selection.Cancelled => Err(WaitError.Cancelled),
+                Selection.Timer => Err(WaitError.Timeout),
+                Selection.Source(i) => Ok(i == 2usize),
+            };
+        });
+    }
+
+    pub fn reject(self, error: B) can(Block,Ffi) {
+        self.signal.with::[()](|signal| { let _ = signal.complete(error); });
+    }
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let WriterFailure { signal } = move self;
+        if let Some(last) = (move signal).into_last() { let _ = (move last).finish(); }
+    }
+}
+
+pub struct Writable[linear T,linear Z,A,B: Send + Sync,S,linear F,linear W,linear H,const N: usize] {
+    factory: F, close_on_done: bool,
+}
+
+/// A fresh writer is locked on demand. A false ready or write result
+/// waits for output readiness before retrying the current element.
+pub fn from_writable_stream[linear T,linear Z,A,B: Send + Sync,S,linear F,linear W,linear H,const N: usize](
+    own factory: F, close_on_done: bool)
+    -> Channel[(),RunError[A,B],Z,Deque[T],A,Z,S,Writable[T,Z,A,B,S,F,W,H,N],H,N] {
+    let plan = Writable::[T,Z,A,B,S,F,W,H,N] { factory: move factory, close_on_done };
+    return Channel::[(),RunError[A,B],Z,Deque[T],A,Z,S,Writable[T,Z,A,B,S,F,W,H,N],H,N].from_transform(move plan);
+}
+
+impl[linear T,linear Z,A,B: Send + Sync,S,linear F,linear W,linear H,const N: usize] Writable[T,Z,A,B,S,F,W,H,N] {
+    pub fn transform[linear R](self, services: S, scope: ResourceScope[H,N], flow: Flow,
+        read: inout scoped fn() -> Option[Frame[Deque[T],Z,A]] can(Alloc,Block,Ffi,Panic),
+        use_pull: inout scoped fn((inout scoped fn() -> Option[Frame[(),Z,RunError[A,B]]] can(Alloc,Block,Ffi,Panic))) -> R can(Alloc,Block,Ffi,Panic))
+        -> R can(Alloc,Block,Ffi,Panic) {
+        return use_pull(|| {
+            let result = write_into::[T,Z,A,B,S,F,W,H,N](self.factory,self.close_on_done,services,scope,flow,|| {
+                let frame: Frame[Deque[T],Z,A] = read() ?? return Frame::[Deque[T],Z,RunError[A,B]].Failed(RunError::[A,B].Wait(WaitError.Closed));
+                return (move frame).map_error::[RunError[A,B]](|e| RunError::[A,B].Stream(StreamError::[A,B].Source(e)));
+            });
+            return Some(Frame::[(),Z,RunError[A,B]].end(move result));
+        });
+    }
+
+    pub fn dispose(own self) can(F.dispose) {
+        let Writable { factory, close_on_done: _ } = move self;
+        (move factory).dispose();
+    }
+}
+
+pub fn write_into[linear T,linear Z,A,B: Send + Sync,S,linear F,linear W,linear H,const N: usize](
+    factory: F, close_on_done: bool, services: S, scope: ResourceScope[H,N], flow: Flow,
+    read: inout scoped fn() -> Frame[Deque[T],Z,RunError[A,B]] can(Alloc,Block,Ffi,Panic))
+    -> Result[Z,RunError[A,B]] can(Alloc,Block,Ffi,Panic) {
+    let failure = try WriterFailure::[B].new() else |e| return Err(RunError::[A,B].Wait(WaitError.System(e)));
+    defer (move failure).dispose();
+    return failure.signal.with::[Result[Z,RunError[A,B]]](|signal| {
+        var writing = false;
+        return pump::[T,Z,A,B,W](read,flow.input,flow,signal,close_on_done,
+            || factory.open(services,scope,failure),
+            |inout writer,inout item| {
+                if !writing && !(try writer.ready()) { return Ok(false); }
+                let accepted = try writer.write(inout item);
+                writing = !accepted;
+                return Ok(accepted);
+            },|inout writer| writer.close(),
+            |inout writer,error| { let _ = writer.abort(error); },
+            |own writer| (move writer).release());
+    });
+}

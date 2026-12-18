@@ -1,24 +1,43 @@
 // A scoped registry for dynamically submitted jobs. Named slots form a map,
-// a single unit key forms a replaceable handle, and unnamed slots form a set.
+// unnamed slots form a set and FiberHandle restricts admission to one slot.
 // All three share the same first-failure channel and shutdown discipline.
 import std.alloc.arc.{Arc};
 import std.alloc.vec.{LinearVec};
-import std.core.cause.{Exit};
+import std.core.cause.{Exit, StackTrace};
 import std.core.storage.{replace, Unstored};
 import std.core.time.{Instant};
-import std.linux.posix.{EINVAL, ENOMEM, Rejected};
-import std.linux.task.{Fiber, JoinError, FiberWatch};
-import std.linux.effect_runtime.{Program, RunOptions};
+import std.linux.posix.{EINVAL, ENOMEM, EOVERFLOW, Rejected};
+import std.linux.task.{Fiber, JoinError, FiberWatch, REGISTRY_INTERRUPT};
+import std.linux.effect_runtime.{Program, RunOptions, RunScheduler, Runtime, RunPromise};
+import std.linux.supervisor_hooks.{Blocked};
+import std.linux.scheduler.{MixedScheduler};
 import std.linux.reactor.{Cancellation, WaitError};
 import std.linux.mutex.{Mutex, OnceLock};
 
-pub struct FiberPolicy { pub only_if_missing: bool = false, pub propagate_interruption: bool = false }
+/// Immediate waits for the first suspension or exit. Scheduled submits
+/// directly to the dispatcher. AfterTurn first waits for the caller to
+/// yield, suspend or exit, even with the native scheduler.
+@view
+pub enum FiberStart { Immediate, Scheduled, AfterTurn(Runtime) }
+
+@view
+pub struct FiberPolicy {
+    pub start: FiberStart = FiberStart.Immediate,
+    pub only_if_missing: bool = false,
+    pub propagate_interruption: bool = false,
+    pub scheduler: Option[(MixedScheduler,RunScheduler)] = None,
+}
 pub struct FiberStats { pub closed: bool, pub size: usize, pub retiring: usize }
 
 linear struct Slot[K: Send, A: Send + Sync, E: Send + Sync] {
     key: Option[K], child: Fiber[A, E], live: bool,
 }
 impl[K: Send, A: Send + Sync, E: Send + Sync] Slot[K, A, E] {
+    fn snapshot(self) -> Result[Option[Slot[K,A,E]],i32] {
+        if !self.live { return Ok(None); }
+        return Ok(Some(Slot::[K,A,E] { key: self.key, child: try self.child.share(), live: true }));
+    }
+
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
         let Slot { child, key: _, live: _ } = move self;
         (move child).dispose();
@@ -26,12 +45,23 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] Slot[K, A, E] {
 }
 
 linear struct Entries[K: Send, A: Send + Sync, E: Send + Sync] {
-    closed: bool, slots: LinearVec[Slot[K, A, E]],
+    closed: bool, slots: LinearVec[Slot[K, A, E]], rejected: Option[Fiber[A,E]],
 }
 impl[K: Send, A: Send + Sync, E: Send + Sync] Entries[K, A, E] {
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Entries { closed: _, slots } = move self;
+        let Entries { closed: _, slots, rejected } = move self;
+        if let Some(child) = move rejected { (move child).dispose(); }
         (move slots).dispose();
+    }
+
+    // All launch capabilities of this registry share one terminal fiber.
+    fn interrupted(inout self) -> Result[Fiber[A,E],i32] can(Alloc,Block,Ffi) {
+        if let Some(child) = self.rejected { return child.share(); }
+        let child = try Fiber::[A,E].interrupted(None,StackTrace.empty());
+        errdefer (move child).dispose();
+        let copy = try child.share();
+        if let Some(old) = replace(inout self.rejected,Some(move copy)) { (move old).dispose(); }
+        return Ok(move child);
     }
 
     // Completed members are immediately invisible. Reclaim handles
@@ -40,7 +70,7 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] Entries[K, A, E] {
         var i = self.slots.len();
         while i > 0usize {
             i -= 1usize;
-            if self.slots.with::[bool](i, |slot| slot.child.poll() != None) == Some(true) {
+            if self.slots.with::[bool](i, |slot| slot.child.reap()) == Some(true) {
                 if let Some(old) = self.slots.swap_remove(i) { (move old).dispose(); }
             }
         }
@@ -89,34 +119,178 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] Entries[K, A, E] {
     }
 }
 
+fn cancel_old[A: Send + Sync,E: Send + Sync](own previous: Option[Fiber[A, E]]) -> Result[(), WaitError] can(Alloc, Block, Ffi) {
+    if let Some(handle) = move previous {
+        defer (move handle).dispose();
+        try handle.interrupt_turn(Some(REGISTRY_INTERRUPT)) else |e| return Err(WaitError.System(e));
+    }
+    return Ok(());
+}
+
+fn submit[K: Send,A: Send + Sync,E: Send + Sync,linear S: Send](
+    entries: Arc[Mutex[Entries[K,A,E]]], watch: Arc[FiberWatch[E]], options: RunOptions,
+    key: Option[K], own job: Program[S,A,E], policy: FiberPolicy, stop: Cancellation)
+    -> Result[Fiber[A,E],WaitError] can(Alloc,Block,Ffi,S.dispose) {
+    var pending = Some(move job);
+    defer { if let Some(untouched) = move pending { (move untouched).dispose(); } }
+    var previous: Option[Fiber[A, E]] = None;
+    var orphan: Option[Fiber[A, E]] = None;
+    let result = entries.with::[Result[Fiber[A, E], WaitError]](|mutex| {
+        return mutex.with::[Result[Fiber[A, E], WaitError]](|inout state| {
+            if state.closed {
+                if let Some(_) = key { return Err(WaitError.Closed); }
+                return Ok(try state.interrupted() else |e| return Err(WaitError.System(e)));
+            }
+            state.prune();
+            let prior = if let Some(k) = key { state.lookup(k) } else { None };
+            if prior != None && policy.only_if_missing {
+                return Ok(try state.interrupted() else |e| return Err(WaitError.System(e)));
+            }
+            let work = replace::[Option[Program[S, A, E]]](inout pending, None) ?? return Err(WaitError.System(EINVAL));
+            var config = options;
+            if let Some(override) = policy.scheduler {
+                config.cooperation = Some(override.0);
+                config.scheduler = Some(override.1);
+            }
+            let started = match policy.start {
+                FiberStart.Immediate => (move work).start(config,stop),
+                FiberStart.Scheduled => (move work).fork_detach(config,stop),
+                FiberStart.AfterTurn(caller) => (move work).fork_after(config,stop,caller),
+            };
+            let handle = try move started else |err| {
+                let Rejected { item, code } = move err;
+                if let Some(spare) = replace::[Option[Program[S, A, E]]](inout pending, Some(move item)) { (move spare).dispose(); }
+                return Err(WaitError.System(code));
+            };
+            let old = try state.install(key, handle, policy, prior, watch) else |e| {
+                if let Some(spare) = replace::[Option[Fiber[A, E]]](inout orphan, Some(move handle)) { (move spare).dispose(); }
+                return Err(WaitError.System(e));
+            };
+            if let Some(spare) = replace::[Option[Fiber[A, E]]](inout previous, move old) { (move spare).dispose(); }
+            return Ok(move handle);
+        });
+    });
+    if let Some(handle) = move orphan {
+        let _ = handle.interrupt(Some(REGISTRY_INTERRUPT));
+        (move handle).dispose();
+    }
+    try cancel_old::[A,E](move previous) else |e| {
+        if let Ok(worker) = move result { (move worker).dispose(); }
+        return Err(e);
+    };
+    let worker = try move result;
+    // A worker can reenter this registry or start a replacement. Never
+    // wait under the entries lock or before signalling the old member.
+    if let FiberStart.Immediate = policy.start { worker.await_first_turn(); }
+    return Ok(move worker);
+}
+
+
+/// A launch capability bound to one key (or unnamed membership). It can
+/// outlive the scope, but cannot reopen it or hold up its shutdown.
+pub linear struct FiberLauncher[K: Send, A: Send + Sync, E: Send + Sync] {
+    key: Option[K], entries: Arc[Mutex[Entries[K,A,E]]], watch: Arc[FiberWatch[E]], options: RunOptions,
+}
+
+impl[K: Send, A: Send + Sync, E: Send + Sync] FiberLauncher[K,A,E] {
+    /// Return the admitted fiber or the registry's terminal interruption.
+    pub fn fork[linear S: Send](self, own job: Program[S,A,E], policy: FiberPolicy, signal: Cancellation)
+        -> Result[Fiber[A,E],WaitError] can(Alloc,Block,Ffi,S.dispose) {
+        let launched = submit::[K,A,E,S](self.entries,self.watch,self.options,self.key,move job,policy,signal);
+        match move launched {
+            Ok(child) => return Ok(move child),
+            Err(WaitError.Closed) => {},
+            Err(error) => return Err(error),
+        }
+        let child = try self.entries.with::[Result[Fiber[A,E],i32]](|mutex| {
+            return mutex.with::[Result[Fiber[A,E],i32]](|inout state| state.interrupted());
+        }) else |e| return Err(WaitError.System(e));
+        return Ok(move child);
+    }
+
+    /// Submission and observation have independent cancellation lifetimes.
+    /// A closed or occupied slot settles as an interruption without running
+    /// the program. Preserve the registry's first-failure channel in all cases.
+    pub fn run_promise[linear S: Send](self, own job: Program[S,A,E], policy: FiberPolicy, signal: Cancellation)
+        -> Result[RunPromise[A,E],WaitError] can(Alloc,Block,Ffi,S.dispose) {
+        let child = try self.fork::[S](move job,policy,signal);
+        if let Some(exit) = child.poll() {
+            (move child).dispose();
+            return Ok(RunPromise::[A,E].Ready(exit));
+        }
+        return Ok(RunPromise::[A,E].Pending(move child));
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let FiberLauncher { entries,watch,key: _,options: _ } = move self;
+        (move entries).dispose();
+        (move watch).dispose();
+    }
+}
+
 pub linear struct FiberMap[K: Send, A: Send + Sync, E: Send + Sync] {
     drained: OnceLock[Result[(), WaitError]],
-    entries: Mutex[Entries[K, A, E]], watch: Arc[FiberWatch[E]], id: u64, options: RunOptions,
+    entries: Arc[Mutex[Entries[K,A,E]]], watch: Arc[FiberWatch[E]], options: RunOptions, single: bool,
 }
 
 impl[K: Send, A: Send + Sync, E: Send + Sync] FiberMap[K, A, E] {
     /// Capture the policy for future runs. The caller can lend this
     /// registry across scoped threads or share it through Arc.
     pub fn new(options: RunOptions) -> Result[FiberMap[K, A, E], i32] can(Alloc, Ffi, Block) {
+        return FiberMap::[K,A,E].open(options,false);
+    }
+
+    fn open(options: RunOptions, single: bool) -> Result[FiberMap[K,A,E],i32] can(Alloc,Block,Ffi) {
         let channel = try FiberWatch::[E].new();
-        let id = channel.id();
         let shared = try Arc::[FiberWatch[E]].new(move channel) else |err| {
             let Unstored { item, reason: _ } = move err;
             (move item).dispose();
             return Err(ENOMEM);
         };
         errdefer (move shared).dispose();
-        let state = Entries::[K, A, E] { closed: false, slots: LinearVec::[Slot[K, A, E]].new() };
+        let state = Entries::[K, A, E] { closed: false, rejected: None, slots: LinearVec::[Slot[K, A, E]].new() };
         let entries = try Mutex::[Entries[K, A, E]].new(move state) else |err| {
             let Rejected { item, code } = move err;
             (move item).dispose();
             return Err(code);
         };
-        return Ok(FiberMap::[K, A, E] { drained: OnceLock::[Result[(), WaitError]].new(), entries: move entries, watch: move shared, id: id, options: options });
+        let table = try Arc::[Mutex[Entries[K,A,E]]].new(move entries) else |err| {
+            let Unstored { item, reason: _ } = move err;
+            (move item).dispose();
+            return Err(ENOMEM);
+        };
+        return Ok(FiberMap::[K,A,E] { drained: OnceLock::[Result[(),WaitError]].new(),
+            entries: move table, watch: move shared, options, single });
+    }
+
+    pub fn identity(self) -> u64 { return self.watch.with::[u64](|w| w.id()); }
+
+    pub fn runtime(self, key: Option[K]) -> Result[FiberLauncher[K,A,E],i32] can(Alloc,Block,Ffi) {
+        let table = self.entries.clone() ?? return Err(EOVERFLOW);
+        errdefer (move table).dispose();
+        let observer = self.watch.clone() ?? return Err(EOVERFLOW);
+        return Ok(FiberLauncher::[K,A,E] { entries: move table, watch: move observer, key, options: self.options });
+    }
+
+    fn locked[linear B,cap C](self, body: inout scoped fn(inout Entries[K,A,E]) -> B can(C)) -> B can(Block,C) {
+        return self.entries.with::[B](|mutex| mutex.with::[B](body));
+    }
+
+    /// Tie named and unnamed members to a lexical scope. Observers may
+    /// escape, but every current or retired child is drained on return.
+    pub fn scoped[linear B,cap C](options: RunOptions,
+        use: inout scoped fn(FiberMap[K,A,E]) -> Result[B,WaitError] can(C))
+        -> Result[B,WaitError] can(Alloc,Block,Ffi,C,B.dispose) {
+        let registry = try FiberMap::[K,A,E].new(options) else |e| return Err(WaitError.System(e));
+        defer (move registry).dispose();
+        let value = try use(registry);
+        errdefer (move value).dispose();
+        try registry.shutdown();
+        return Ok(move value);
     }
 
     pub fn stats(self) -> FiberStats can(Alloc, Ffi, Block) {
-        return self.entries.with::[FiberStats](|inout state| {
+        return self.locked::[FiberStats](|inout state| {
             state.prune();
             var size = 0usize;
             for i in 0usize..state.slots.len() {
@@ -127,23 +301,15 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] FiberMap[K, A, E] {
     }
 
     pub fn has(self, key: K) -> bool can(Alloc, Ffi, Block) {
-        return self.entries.with::[bool](|inout state| { state.prune(); return state.lookup(key) != None; });
+        return self.locked::[bool](|inout state| { state.prune(); return state.lookup(key) != None; });
     }
 
     pub fn get(self, key: K) -> Result[Option[Fiber[A, E]], i32] can(Alloc, Ffi, Block) {
-        return self.entries.with::[Result[Option[Fiber[A, E]], i32]](|inout state| {
+        return self.locked::[Result[Option[Fiber[A, E]], i32]](|inout state| {
             state.prune();
             let index = state.lookup(key) ?? return Ok(None);
             return Ok(Some(try state.duplicate(index)));
         });
-    }
-
-    fn cancel_old(self, own previous: Option[Fiber[A, E]]) -> Result[(), WaitError] can(Alloc, Block, Ffi) {
-        if let Some(handle) = move previous {
-            defer (move handle).dispose();
-            try handle.interrupt_fork(Some(self.id)) else |e| return Err(WaitError.System(e));
-        }
-        return Ok(());
     }
 
     /// Set a named slot or add an unnamed member. Readding the same
@@ -152,7 +318,7 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] FiberMap[K, A, E] {
     pub fn set(self, key: Option[K], child: Fiber[A, E], policy: FiberPolicy)
         -> Result[bool, WaitError] can(Alloc, Block, Ffi) {
         var accepted = false;
-        let old = try self.entries.with::[Result[Option[Fiber[A, E]], i32]](|inout state| {
+        let old = try self.locked::[Result[Option[Fiber[A, E]], i32]](|inout state| {
             if state.closed { return Ok(None); }
             state.prune();
             let id = child.id();
@@ -168,57 +334,27 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] FiberMap[K, A, E] {
             accepted = true;
             return Ok(move replaced);
         }) else |e| return Err(WaitError.System(e));
-        try self.cancel_old(move old);
-        if !accepted { try child.interrupt_fork(Some(self.id)) else |e| return Err(WaitError.System(e)); }
+        try cancel_old::[A,E](move old);
+        if !accepted { try child.interrupt_fork(Some(REGISTRY_INTERRUPT)) else |e| return Err(WaitError.System(e)); }
         return Ok(accepted);
     }
 
     /// Admission and replacement are atomic with respect to other
     /// submissions. A duplicate only-if-missing operation does not
-    /// start, and returns None after releasing its input.
+    /// start, and returns the registry's terminal interrupted fiber.
     pub fn run[linear S: Send](self, key: Option[K], own job: Program[S, A, E], policy: FiberPolicy, stop: Cancellation)
-        -> Result[Option[Fiber[A, E]], WaitError] can(Alloc, Ffi, Block, S.dispose) {
-        var pending = Some(move job);
-        defer { if let Some(untouched) = move pending { (move untouched).dispose(); } }
-        var previous: Option[Fiber[A, E]] = None;
-        var orphan: Option[Fiber[A, E]] = None;
-        let result = self.entries.with::[Result[Option[Fiber[A, E]], WaitError]](|inout state| {
-            ensure(!state.closed, WaitError.Closed);
-            state.prune();
-            let prior = if let Some(k) = key { state.lookup(k) } else { None };
-            if prior != None && policy.only_if_missing { return Ok(None); }
-            let work = replace::[Option[Program[S, A, E]]](inout pending, None) ?? return Err(WaitError.System(EINVAL));
-            let handle = try (move work).start(self.options, stop) else |err| {
-                let Rejected { item, code } = move err;
-                if let Some(spare) = replace::[Option[Program[S, A, E]]](inout pending, Some(move item)) { (move spare).dispose(); }
-                return Err(WaitError.System(code));
-            };
-            let old = try state.install(key, handle, policy, prior, self.watch) else |e| {
-                if let Some(spare) = replace::[Option[Fiber[A, E]]](inout orphan, Some(move handle)) { (move spare).dispose(); }
-                return Err(WaitError.System(e));
-            };
-            if let Some(spare) = replace::[Option[Fiber[A, E]]](inout previous, move old) { (move spare).dispose(); }
-            return Ok(Some(move handle));
-        });
-        if let Some(handle) = move orphan {
-            let _ = handle.interrupt(Some(self.id));
-            (move handle).dispose();
-        }
-        try self.cancel_old(move previous) else |e| {
-            if let Ok(Some(worker)) = move result { (move worker).dispose(); }
-            return Err(e);
-        };
-        return move result;
+        -> Result[Fiber[A, E], WaitError] can(Alloc, Ffi, Block, S.dispose) {
+        return submit::[K,A,E,S](self.entries,self.watch,self.options,key,move job,policy,stop);
     }
 
     /// Run under the registry's lifetime and observe the final exit.
     /// A caller timeout only abandons the observation.
     pub fn run_exit[linear S: Send](self, key: Option[K], own job: Program[S, A, E], policy: FiberPolicy,
-        deadline: Option[Instant], stop: Cancellation) -> Result[Option[Exit[A, E, E, 3]], WaitError]
+        deadline: Option[Instant], stop: Cancellation) -> Result[Exit[A, E, E, 3], WaitError]
         can(Alloc, Ffi, Block, S.dispose) {
-        let child = (try self.run::[S](key, move job, policy, stop)) ?? return Ok(None);
+        let child = try self.run::[S](key, move job, policy, stop);
         defer (move child).dispose();
-        return Ok(Some(try child.await_exit(deadline, stop)));
+        return child.await_exit(deadline, stop);
     }
 
     /// The first eligible failure is sticky. A normally emptied registry
@@ -227,15 +363,39 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] FiberMap[K, A, E] {
         return self.watch.with::[Result[(), JoinError[E]]](|channel| channel.join(deadline, stop));
     }
 
-    fn snapshot(self) -> Result[LinearVec[Fiber[A, E]], WaitError] can(Alloc, Block, Ffi) {
-        return self.entries.with::[Result[LinearVec[Fiber[A, E]], WaitError]](|inout state| {
+    /// Supervised waits use both cancellation sources and the active mask.
+    pub fn join_in(self, runtime: Runtime, deadline: Option[Instant])
+        -> Result[(),JoinError[E]] can(Block,Ffi) {
+        return self.watch.with::[Result[(),JoinError[E]]](|channel| {
+            try channel.with_interest::[Result[(),WaitError]](|source| {
+                if let Some(fd) = source { return runtime.wait(Some(fd),deadline,Blocked.Resource(channel.id())); }
+                return Ok(());
+            }) else |e| return Err(JoinError::[E].Wait(e));
+            return channel.join(None,Cancellation.none());
+        });
+    }
+
+    /// Visit a snapshot without holding the lock across user code. The key
+    /// is absent for set members. Shared handles can be retained explicitly.
+    pub fn for_each[cap C](self, visit: inout scoped fn(Option[K], Fiber[A,E]) can(C))
+        -> Result[(),WaitError] can(Alloc,Block,Ffi,C) {
+        let members = try self.snapshot();
+        defer (move members).dispose();
+        for i in 0usize..members.len() {
+            let _ = members.with::[()](i, |slot| visit(slot.key,slot.child));
+        }
+        return Ok(());
+    }
+
+    fn snapshot(self) -> Result[LinearVec[Slot[K,A,E]], WaitError] can(Alloc, Block, Ffi) {
+        return self.locked::[Result[LinearVec[Slot[K,A,E]], WaitError]](|inout state| {
             state.prune();
-            var output = LinearVec::[Fiber[A, E]].new();
+            var output = LinearVec::[Slot[K,A,E]].new();
             errdefer (move output).dispose();
             for i in 0usize..state.slots.len() {
-                if state.slots.with::[bool](i, |slot| slot.live) == Some(true) {
-                    let child = try state.duplicate(i) else |e| return Err(WaitError.System(e));
-                    try output.push_or_dispose(move child) else |e| return Err(WaitError.System(ENOMEM));
+                let copy = state.slots.with::[Result[Option[Slot[K,A,E]],i32]](i, |slot| slot.snapshot()) ?? Err(EINVAL);
+                if let Some(member) = try move copy else |e| return Err(WaitError.System(e)) {
+                    try output.push_or_dispose(move member) else |e| return Err(WaitError.System(ENOMEM));
                 }
             }
             return Ok(move output);
@@ -245,8 +405,18 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] FiberMap[K, A, E] {
     /// Ignore member results. Include additions and replacements
     /// observed while waiting. The group remains open for reuse.
     pub fn await_empty(self, deadline: Option[Instant], stop: Cancellation) -> Result[(), WaitError] can(Alloc, Block, Ffi) {
+        return self.wait_empty(None,deadline,stop);
+    }
+
+    pub fn await_empty_in(self, runtime: Runtime, deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.wait_empty(Some(runtime),deadline,Cancellation.none());
+    }
+
+    fn wait_empty(self, runtime: Option[Runtime], deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
         loop {
-            let head = try self.entries.with::[Result[Option[Fiber[A, E]], i32]](|inout state| {
+            let head = try self.locked::[Result[Option[Fiber[A, E]], i32]](|inout state| {
                 state.prune();
                 for i in 0usize..state.slots.len() {
                     if state.slots.with::[bool](i, |slot| slot.live) == Some(true) {
@@ -257,30 +427,69 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] FiberMap[K, A, E] {
             }) else |e| return Err(WaitError.System(e));
             let handle = (move head) ?? return Ok(());
             defer (move handle).dispose();
-            let _ = try handle.await_exit(deadline, stop);
+            if let Some(rt) = runtime { let _ = try rt.await_exit::[A,E](handle,deadline); }
+            else { let _ = try handle.await_exit(deadline, stop); }
+            if self.single { let _ = handle.reap(); return Ok(()); }
         }
     }
 
     pub fn remove(self, key: K) -> Result[(), WaitError] can(Alloc, Ffi, Block) {
+        return self.remove_wait(key,None,None);
+    }
+
+    pub fn remove_in(self, key: K, runtime: Runtime, deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.remove_wait(key,Some(runtime),deadline);
+    }
+
+    fn remove_wait(self, key: K, runtime: Option[Runtime], deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
         let child = (try self.get(key) else |code| return Err(WaitError.System(code))) ?? return Ok(());
         defer (move child).dispose();
-        return child.interrupt(Some(self.id));
+        if let Some(rt) = runtime {
+            try child.interrupt_from(Some(REGISTRY_INTERRUPT),rt.stack()) else |e| return Err(WaitError.System(e));
+            let _ = try rt.await_exit::[A,E](child,deadline);
+        } else { try child.interrupt(Some(REGISTRY_INTERRUPT)); }
+        let _ = child.reap();
+        return Ok(());
     }
 
     /// Clear a snapshot. Finalizers may add new members without deadlock.
     pub fn clear(self) -> Result[(), WaitError] can(Alloc, Ffi, Block) {
+        return self.clear_wait(None,None);
+    }
+
+    /// Issue every request before entering an interruptible wait. If the
+    /// caller stops waiting, all unfinished jobs remain in the registry.
+    pub fn clear_in(self, runtime: Runtime, deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.clear_wait(Some(runtime),deadline);
+    }
+
+    fn clear_wait(self, runtime: Option[Runtime], deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        let stack = if let Some(rt) = runtime { rt.stack() } else { StackTrace.empty() };
         let members = try self.snapshot();
         defer (move members).dispose();
+        return self.drain(members,REGISTRY_INTERRUPT,stack,runtime,deadline);
+    }
+
+    fn drain(self, members: LinearVec[Slot[K,A,E]], by: u64, stack: StackTrace,
+        runtime: Option[Runtime], deadline: Option[Instant]) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
         var error: Option[WaitError] = None;
         for i in 0usize..members.len() {
-            let _ = members.with::[()](i, |child| {
-                if let Err(e) = child.interrupt_fork(Some(self.id)) { error = Some(WaitError.System(e)); }
+            let _ = members.with::[()](i, |slot| {
+                if let Err(e) = slot.child.interrupt_from(Some(by),stack) { error = Some(WaitError.System(e)); }
             });
         }
         for i in 0usize..members.len() {
-            let _ = members.with::[()](i, |child| {
-                if let Err(e) = child.await_exit(None, Cancellation.none()) { error = Some(e); }
+            let _ = members.with::[()](i, |slot| {
+                if let Some(rt) = runtime {
+                    if let Err(e) = rt.await_exit::[A,E](slot.child,deadline) { error = Some(e); }
+                } else if let Err(e) = slot.child.await_exit(None,Cancellation.none()) { error = Some(e); }
+                let _ = slot.child.reap();
             });
+            if let Some(_) = runtime { if error != None { break; } }
         }
         if let Some(e) = error { return Err(e); }
         return Ok(());
@@ -289,40 +498,122 @@ impl[K: Send, A: Send + Sync, E: Send + Sync] FiberMap[K, A, E] {
     /// Shutdown drains even superseded jobs with pending releases. Moving
     /// out all slots under the lock makes shutdown independent of allocation.
     pub fn shutdown(self) -> Result[(), WaitError] can(Alloc, Ffi, Block) {
+        return self.shutdown_as(self.options.parent ?? self.identity(),self.options.stack ?? StackTrace.empty());
+    }
+
+    /// Group closure is attributed to the closing fiber, including when a
+    /// different registry is also observing the same worker.
+    pub fn shutdown_in(self, runtime: Runtime) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.shutdown_as(runtime.id,runtime.stack());
+    }
+
+    fn shutdown_as(self, owner: u64, stack: StackTrace) -> Result[(),WaitError] can(Alloc,Block,Ffi) {
         var status: Result[(), WaitError] = Err(WaitError.System(EINVAL));
-        try self.drained.get_or_try_init(|| Ok(self.close_members()), |value| { status = value; })
+        try self.drained.get_or_try_init(|| Ok(self.close_members(owner,stack)), |value| { status = value; })
             else |e| return Err(WaitError.System(e));
         return status;
     }
 
-    fn close_members(self) -> Result[(), WaitError] can(Alloc, Ffi, Block) {
-        let pending = self.entries.with::[Option[LinearVec[Slot[K, A, E]]]](|inout state| {
+    fn close_members(self, owner: u64, stack: StackTrace) -> Result[(), WaitError] can(Alloc, Ffi, Block) {
+        let pending = self.locked::[Option[LinearVec[Slot[K, A, E]]]](|inout state| {
             if state.closed { return None; }
+            state.prune();
             state.closed = true;
-            self.watch.with::[()](|w| w.begin_close());
+            // A handle continues observing failures through finalization.
+            if !self.single { self.watch.with::[()](|w| w.begin_close()); }
             return Some(replace(inout state.slots, LinearVec::[Slot[K, A, E]].new()));
         }) ?? return Ok(());
         defer (move pending).dispose();
         defer self.watch.with::[()](|w| w.finish_close());
-        var error: Option[WaitError] = None;
-        for i in 0usize..pending.len() {
-            let _ = pending.with::[()](i, |slot| {
-                if let Err(e) = slot.child.interrupt_fork(Some(self.id)) { error = Some(WaitError.System(e)); }
-            });
-        }
-        for i in 0usize..pending.len() {
-            let _ = pending.with::[()](i, |slot| {
-                if let Err(e) = slot.child.await_exit(None, Cancellation.none()) { error = Some(e); }
-            });
-        }
-        if let Some(e) = error { return Err(e); }
-        return Ok(());
+        let by = if self.single { REGISTRY_INTERRUPT } else { owner };
+        return self.drain(pending,by,stack,None,None);
     }
 
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let _ = self.shutdown();
-        let FiberMap { drained: _, entries, watch, options: _, id: _ } = move self;
+        let FiberMap { drained: _, entries, watch, options: _, single: _ } = move self;
         (move entries).dispose();
         (move watch).dispose();
+    }
+}
+
+/// A single supervised slot. Unkeyed admission is deliberately unavailable.
+/// Replacing the child leaves any wait already in progress on the old child.
+pub linear struct FiberHandle[A: Send + Sync, E: Send + Sync] {
+    slot: FiberMap[(), A, E],
+}
+
+impl[A: Send + Sync, E: Send + Sync] FiberHandle[A,E] {
+    pub fn new(options: RunOptions) -> Result[FiberHandle[A,E],i32] can(Alloc,Block,Ffi) {
+        return Ok(FiberHandle::[A,E] { slot: try FiberMap::[(),A,E].open(options,true) });
+    }
+
+    pub fn scoped[linear B,cap C](options: RunOptions,
+        use: inout scoped fn(FiberHandle[A,E]) -> Result[B,WaitError] can(C))
+        -> Result[B,WaitError] can(Alloc,Block,Ffi,C,B.dispose) {
+        let handle = try FiberHandle::[A,E].new(options) else |e| return Err(WaitError.System(e));
+        defer (move handle).dispose();
+        let value = try use(handle);
+        errdefer (move value).dispose();
+        try handle.shutdown();
+        return Ok(move value);
+    }
+
+    pub fn stats(self) -> FiberStats can(Alloc,Block,Ffi) { return self.slot.stats(); }
+    pub fn identity(self) -> u64 { return self.slot.identity(); }
+
+    pub fn runtime(self) -> Result[FiberLauncher[(),A,E],i32] can(Alloc,Block,Ffi) {
+        return self.slot.runtime(Some(()));
+    }
+
+    pub fn get(self) -> Result[Option[Fiber[A,E]],i32] can(Alloc,Block,Ffi) {
+        return self.slot.get(());
+    }
+
+    pub fn set(self, child: Fiber[A,E], policy: FiberPolicy) -> Result[bool,WaitError] can(Alloc,Block,Ffi) {
+        return self.slot.set(Some(()),child,policy);
+    }
+
+    pub fn run[linear S: Send](self, own job: Program[S,A,E], policy: FiberPolicy, stop: Cancellation)
+        -> Result[Fiber[A,E],WaitError] can(Alloc,Block,Ffi,S.dispose) {
+        return self.slot.run::[S](Some(()),move job,policy,stop);
+    }
+
+    pub fn run_exit[linear S: Send](self, own job: Program[S,A,E], policy: FiberPolicy,
+        deadline: Option[Instant], stop: Cancellation) -> Result[Exit[A,E,E,3],WaitError]
+        can(Alloc,Block,Ffi,S.dispose) {
+        return self.slot.run_exit::[S](Some(()),move job,policy,deadline,stop);
+    }
+
+    pub fn join(self, deadline: Option[Instant], stop: Cancellation) -> Result[(),JoinError[E]] can(Block,Ffi) {
+        return self.slot.join(deadline,stop);
+    }
+
+    pub fn join_in(self, runtime: Runtime, deadline: Option[Instant]) -> Result[(),JoinError[E]] can(Block,Ffi) {
+        return self.slot.join_in(runtime,deadline);
+    }
+
+    /// Take one snapshot under the registry lock and wait outside the lock.
+    pub fn await_empty(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.slot.await_empty(deadline,stop);
+    }
+
+    pub fn await_empty_in(self, runtime: Runtime, deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.slot.await_empty_in(runtime,deadline);
+    }
+
+    pub fn clear_in(self, runtime: Runtime, deadline: Option[Instant])
+        -> Result[(),WaitError] can(Alloc,Block,Ffi) {
+        return self.slot.remove_in((),runtime,deadline);
+    }
+
+    pub fn clear(self) -> Result[(),WaitError] can(Alloc,Block,Ffi) { return self.slot.remove(()); }
+    pub fn shutdown(self) -> Result[(),WaitError] can(Alloc,Block,Ffi) { return self.slot.shutdown(); }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let FiberHandle { slot } = move self;
+        (move slot).dispose();
     }
 }

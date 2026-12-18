@@ -1,0 +1,370 @@
+// Effect.all inputs. A job owns its input, and only its worker can
+// produce the field value. Fiber observers see a unit exit, never an owner.
+import std.alloc.vec.{Vec};
+import std.core.cause.{Cause, Exit, Reason};
+import std.core.storage.{replace};
+import std.core.effect.{Pair, Triple, Product, has_column, collection_error};
+import std.core.sync.{LinearSpinMutex};
+import std.core.time.{Instant};
+import std.linux.posix.{EINVAL};
+import std.linux.reactor.{Cancellation, WaitError};
+import std.linux.task.{FiberContext, FiberSet, Traversal};
+
+// Only errors injected by the same field can reach its finalizer or result.
+// The traversal adds interruptions but never changes a field's payload.
+fn local_error[X,E](value: X) -> Option[E] {
+    comptime if is_same_type::[X,E]() { return Some(value); }
+    else {
+        comptime for v in variants_of::[X](value) {
+            comptime if v.arity == 1usize {
+                comptime if is_same_type::[v.payload_type[0],E]() { return Some(v.value[0]); }
+            }
+            return None;
+        }
+    }
+}
+
+fn publish[E,X](reason: Reason[E,E]) -> Reason[X,X] {
+    return match reason {
+        Reason.Fail(e) => Reason::[X,X].Fail(collection_error::[E,X](e)),
+        Reason.Die(e) => Reason::[X,X].Die(collection_error::[E,X](e)),
+        Reason.Interrupt(id) => Reason::[X,X].Interrupt(id),
+    };
+}
+
+pub linear struct Job[linear S: Sync, linear A: Send, E: Send + Sync] {
+    input: S,
+    work: fn(S, FiberContext) -> Result[A, Reason[E, E]] can(Alloc, Block, Ffi),
+    pub finalize: Option[fn(S, Exit[A, E, E, 2]) -> Result[(), Reason[E, E]] can(Alloc, Block, Ffi)],
+    output: LinearSpinMutex[Option[A]],
+}
+
+impl[linear S: Sync, linear A: Send, E: Send + Sync] Job[S, A, E] {
+    pub fn new(own input: S, work: fn(S, FiberContext) -> Result[A, Reason[E, E]] can(Alloc, Block, Ffi))
+        -> Job[S, A, E] {
+        return Job::[S, A, E] { input: move input, work, finalize: None, output: LinearSpinMutex::[Option[A]].new(None) };
+    }
+
+    fn put(self, own value: A) can(A.dispose) {
+        var guard = self.output.lock();
+        let previous = guard.replace(Some(move value));
+        (move guard).unlock();
+        if let Some(old) = move previous { (move old).dispose(); }
+    }
+
+    fn execute[X](self, ctx: FiberContext, discard: bool)
+        -> Result[(), Reason[X, X]] can(Alloc, Block, Ffi, A.dispose) {
+        let run = self.work;
+        let value = try run(self.input, ctx) else |r| return Err(publish::[E,X](r));
+        if discard && self.finalize == None { (move value).dispose(); }
+        else { self.put(move value); }
+        return Ok(());
+    }
+
+    fn finish[X](self, exit: Exit[(), X, X, 2], discard: bool)
+        -> Result[(), Reason[X, X]] can(Alloc, Block, Ffi, A.dispose) {
+        let release = self.finalize ?? return Ok(());
+        if let Some(cause) = exit.cause() {
+            // Cancellation can arrive after the handler has stored an owner.
+            if let Some(value) = self.take() { (move value).dispose(); }
+            let local = cause.filter_map::[E,E](|reason| Some(match reason {
+                Reason.Fail(e) => Reason::[E,E].Fail(local_error::[X,E](e) ?? return None),
+                Reason.Die(e) => Reason::[E,E].Die(local_error::[X,E](e) ?? return None),
+                Reason.Interrupt(id) => Reason::[E,E].Interrupt(id),
+            }));
+            if local.len() != cause.len() { return Err(cause.reasons()[0]); }
+            let failed = Exit::[A, E, E, 2].Failure(local);
+            defer (move failed).dispose();
+            try release(self.input, failed) else |r| return Err(publish::[E,X](r));
+            return Ok(());
+        }
+        // The worker has stored the success even in discard mode. Lend it
+        // to the finalizer without holding the slot lock across user code.
+        if let Some(value) = self.take() {
+            let observed = Exit::[A, E, E, 2].Success(move value);
+            errdefer (move observed).dispose();
+            try release(self.input, observed) else |r| return Err(publish::[E,X](r));
+            if discard { (move observed).dispose(); }
+            else if let Exit.Success(item) = move observed { self.put(move item); }
+        }
+        return Ok(());
+    }
+
+    fn take(self) -> Option[A] {
+        var guard = self.output.lock();
+        defer (move guard).unlock();
+        return guard.replace(None);
+    }
+
+    fn success(self) -> A can(Panic) {
+        return self.take() ?? panic("missing successful job output");
+    }
+
+    fn result[X](self, status: Result[(), X]) -> Exit[A, E, E, 1] can(Panic) {
+        if let Err(error) = status {
+            return Exit::[A, E, E, 1].fail(local_error::[X,E](error) ?? panic("wrong job error"));
+        }
+        return Exit::[A, E, E, 1].Success(self.success());
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi, S.dispose, A.dispose) {
+        let Job { input, work: _, finalize: _, output } = move self;
+        if let Some(value) = (move output).into_inner() { (move value).dispose(); }
+        (move input).dispose();
+    }
+}
+
+fn release_jobs[linear J](own jobs: J) can(Alloc, Block, Ffi, Panic) {
+    comptime for f in fields_of::[J](move jobs) { (move f.value).dispose(); }
+}
+
+fn run_jobs[linear J: Sync, E: Send + Sync, const N: usize](jobs: J, recover: bool, options: Traversal,
+    deadline: Option[Instant], stop: Cancellation, inout statuses: Vec[Result[(), E]])
+    -> Result[Option[Cause[E, E, N * 3 + 1]], WaitError] can(Alloc, Block, Ffi, Panic) {
+    static_assert(is_struct::[J](), "expected a record of jobs");
+    let count = comptime job_count::[J]();
+    if count == 0usize { return Ok(None); }
+    var outcome: Result[Option[Cause[E, E, N * 3 + 1]], WaitError] = Err(WaitError.System(EINVAL));
+    try FiberSet::[usize, (), E, N].scoped(options.initial_workers(count, N), |index, ctx| {
+        return execute_at::[J,E](jobs,index,ctx,options.discard);
+    }, |index, exit| {
+        return finish_at::[J,E](jobs,index,exit,options.discard);
+    }, |inout scope| {
+        if recover {
+            let batch = try scope.all_results(count, options, deadline, stop, |index| index) else |err| {
+                outcome = Err(err);
+                return Ok(());
+            };
+            let results = try (move batch).filter_value() else |cause| {
+                outcome = Ok(Some(cause));
+                return Ok(());
+            };
+            let old = replace(inout statuses, move results);
+            (move old).dispose();
+        } else {
+            var driver = options;
+            driver.discard = true;
+            let batch = try scope.for_each(count, driver, deadline, stop, |index| index) else |err| {
+                outcome = Err(err);
+                return Ok(());
+            };
+            let empty = try (move batch).filter_value() else |cause| {
+                outcome = Ok(Some(cause));
+                return Ok(());
+            };
+            (move empty).dispose();
+        }
+        outcome = Ok(None);
+        return Ok(());
+    }) else |code| return Err(WaitError.System(code));
+    return outcome;
+}
+
+// A positional output uses input order even if job and output names
+// differ. The worker index also selects its corresponding typed failure.
+fn positions[linear J: Sync,linear R,E: Send + Sync,const RESULTS: usize](jobs: J,statuses: Vec[Result[(),E]])
+    -> R can(Alloc,Block,Ffi,Panic) {
+    static_assert(field_count::[J]() == field_count::[R](), "expected one output per job");
+    return R { comptime for f in fields_of::[R]() {
+        f: {
+            var slot: Option[f.type] = None;
+            comptime for j in fields_of::[J]() {
+                comptime if j.index == f.index {
+                    let value = comptime if RESULTS == 1usize { field(jobs,j).result::[E](statuses.as_slice()[j.index]) }
+                        else { field(jobs,j).success() };
+                    if let Some(old) = replace(inout slot,Some(move value)) { (move old).dispose(); }
+                }
+            }
+            (move slot) ?? panic("missing positional job")
+        },
+    } };
+}
+
+/// Collect named or @effect(tuple) positional jobs. Use R = () for discard. Pass
+/// rt.traversal(width) with rt.token() to inherit the active mask.
+/// Each field error must equal E or select a unique variant of E.
+pub fn all[linear J: Sync, linear R, E: Send + Sync, const N: usize](
+    own jobs: J, policy: Traversal, deadline: Option[Instant], stop: Cancellation)
+    -> Result[Exit[R, E, E, N * 3 + 1], WaitError] can(Alloc, Block, Ffi, Panic) {
+    defer release_jobs::[J](move jobs);
+    var options = policy;
+    options.discard = is_same_type::[R, ()]();
+    ensure(!policy.discard || options.discard, WaitError.System(EINVAL));
+    var statuses = Vec::[Result[(), E]].new();
+    defer (move statuses).dispose();
+    if let Some(cause) = try run_jobs::[J, E, N](jobs, false, options, deadline, stop, inout statuses) {
+        return Ok(Exit::[R, E, E, N * 3 + 1].Failure(cause));
+    }
+    comptime if is_same_type::[R, ()]() {
+        return Ok(Exit::[R, E, E, N * 3 + 1].Success(()));
+    } else comptime if !is_struct::[R]() {
+        comptime if is_instance_of::[J,Pair]() {
+            return Ok(Exit::[R,E,E,N * 3 + 1].Success((
+                jobs.left.success(), jobs.right.success())));
+        } else {
+            static_assert(is_instance_of::[J,Triple](), "expected tuple2 or tuple3 inputs");
+            return Ok(Exit::[R,E,E,N * 3 + 1].Success((
+                jobs.first.success(),
+                jobs.second.success(),
+                jobs.third.success())));
+        }
+    } else comptime if R.has_attr("effect","tuple") {
+        let values = positions::[J,R,E,0](jobs,statuses);
+        return Ok(Exit::[R,E,E,N * 3 + 1].Success(move values));
+    } else {
+        let values = R { comptime for f in fields_of::[J]() {
+            f: field(jobs, f).success(),
+        } };
+        return Ok(Exit::[R, E, E, N * 3 + 1].Success(move values));
+    }
+}
+
+/// Each Job[S,A,X] gives its own Exit[A,X,X,1] on success or typed failure.
+/// Defects and interruption still abort the entire group.
+pub fn all_results[linear J: Sync, linear R, E: Send + Sync, const N: usize](
+    own jobs: J, policy: Traversal, deadline: Option[Instant], stop: Cancellation)
+    -> Result[Exit[R, E, E, N * 3 + 1], WaitError] can(Alloc, Block, Ffi, Panic) {
+    defer release_jobs::[J](move jobs);
+    var options = policy;
+    options.discard = is_same_type::[R, ()]();
+    ensure(!policy.discard || options.discard, WaitError.System(EINVAL));
+    var statuses = Vec::[Result[(), E]].new();
+    defer (move statuses).dispose();
+    if let Some(cause) = try run_jobs::[J, E, N](jobs, true, options, deadline, stop, inout statuses) {
+        return Ok(Exit::[R, E, E, N * 3 + 1].Failure(cause));
+    }
+    comptime if is_same_type::[R, ()]() {
+        return Ok(Exit::[R, E, E, N * 3 + 1].Success(()));
+    } else comptime if !is_struct::[R]() {
+        comptime if is_instance_of::[J,Pair]() {
+            return Ok(Exit::[R,E,E,N * 3 + 1].Success((
+                jobs.left.result::[E](statuses.as_slice()[0]), jobs.right.result::[E](statuses.as_slice()[1]))));
+        } else {
+            static_assert(is_instance_of::[J,Triple](), "expected tuple2 or tuple3 inputs");
+            return Ok(Exit::[R,E,E,N * 3 + 1].Success((
+                jobs.first.result::[E](statuses.as_slice()[0]),
+                jobs.second.result::[E](statuses.as_slice()[1]),
+                jobs.third.result::[E](statuses.as_slice()[2]))));
+        }
+    } else comptime if R.has_attr("effect","tuple") {
+        let values = positions::[J,R,E,1](jobs,statuses);
+        return Ok(Exit::[R,E,E,N * 3 + 1].Success(move values));
+    } else {
+        let values = R { comptime for f in fields_of::[J]() {
+            f: field(jobs, f).result::[E](statuses.as_slice()[f.index]),
+        } };
+        return Ok(Exit::[R, E, E, N * 3 + 1].Success(move values));
+    }
+}
+
+// A nested product still has one flat index space, one worker pool and
+// one cancellation boundary. Never schedule a subtree as a separate job.
+comptime fn job_count[linear J]() -> usize {
+    comptime if is_same_type::[J,()]() { return 0usize; }
+    else comptime if is_instance_of::[J,Product]() { return 1usize + job_count::[J.type_arg[0]](); }
+    else { return field_count::[J](); }
+}
+
+fn execute_at[linear J,E: Send + Sync](jobs: J,index: usize,ctx: FiberContext,discard: bool)
+    -> Result[(),Reason[E,E]] can(Alloc,Block,Ffi) {
+    comptime if is_instance_of::[J,Product]() {
+        if index == comptime job_count::[J.type_arg[0]]() { return jobs.item.execute::[E](ctx,discard); }
+        comptime if !is_same_type::[J.type_arg[0],()]() {
+            return execute_at::[J.type_arg[0],E](jobs.prior,index,ctx,discard);
+        }
+    } else {
+        comptime for f in fields_of::[J]() {
+            if index == f.index { return field(jobs,f).execute::[E](ctx,discard); }
+        }
+    }
+    return Err(Reason::[E,E].Interrupt(None));
+}
+
+fn finish_at[linear J,E: Send + Sync](jobs: J,index: usize,exit: Exit[(),E,E,2],discard: bool)
+    -> Result[(),Reason[E,E]] can(Alloc,Block,Ffi) {
+    comptime if is_instance_of::[J,Product]() {
+        if index == comptime job_count::[J.type_arg[0]]() { return jobs.item.finish::[E](exit,discard); }
+        comptime if !is_same_type::[J.type_arg[0],()]() {
+            return finish_at::[J.type_arg[0],E](jobs.prior,index,exit,discard);
+        }
+    } else {
+        comptime for f in fields_of::[J]() {
+            if index == f.index { return field(jobs,f).finish::[E](exit,discard); }
+        }
+    }
+    return Err(Reason::[E,E].Interrupt(None));
+}
+
+pub struct Parallel[E: Send + Sync,const N: usize] {}
+impl[E: Send + Sync,const N: usize] Parallel[E,N] {
+    pub fn empty() -> ParallelInputs[(),(),(),E,N] {
+        return ParallelInputs::[(),(),(),E,N] { jobs: () };
+    }
+}
+
+pub struct ParallelInputs[linear J: Sync,linear V,linear O,E: Send + Sync,const N: usize] {
+    jobs: J,
+}
+
+impl[linear J: Sync,linear V,linear O,E: Send + Sync,const N: usize] ParallelInputs[J,V,O,E,N] {
+    pub fn add[K,linear T: Sync](own self,key: K,own task: T)
+        -> ParallelInputs[Product[J,K,T],Product[V,K,T.type_arg[1]],Product[O,K,Exit[T.type_arg[1],T.type_arg[2],T.type_arg[2],1]],E,N] {
+        static_assert(is_instance_of::[T,Job](),"expected a worker job");
+        static_assert(is_same_type::[K,()]() || (is_struct::[K]() && field_count::[K]() == 0usize),
+            "expected unit or an empty key type");
+        static_assert(!has_column::[J,K](),"duplicate collection key");
+        let ParallelInputs { jobs } = move self;
+        return ParallelInputs::[Product[J,K,T],Product[V,K,T.type_arg[1]],Product[O,K,Exit[T.type_arg[1],T.type_arg[2],T.type_arg[2],1]],E,N] {
+            jobs: Product::[J,K,T] { prior: move jobs,item: move task }
+        };
+    }
+
+    pub fn values(own self,policy: Traversal,deadline: Option[Instant],stop: Cancellation)
+        -> Result[Exit[V,E,E,N * 3 + 1],WaitError] can(Alloc,Block,Ffi,Panic) {
+        return (move self).collect::[V,0](policy,deadline,stop);
+    }
+
+    pub fn results(own self,policy: Traversal,deadline: Option[Instant],stop: Cancellation)
+        -> Result[Exit[O,E,E,N * 3 + 1],WaitError] can(Alloc,Block,Ffi,Panic) {
+        return (move self).collect::[O,1](policy,deadline,stop);
+    }
+
+    /// A discarded product has the same unit shape in both modes.
+    pub fn discard(own self,recover: bool,policy: Traversal,deadline: Option[Instant],stop: Cancellation)
+        -> Result[Exit[(),E,E,N * 3 + 1],WaitError] can(Alloc,Block,Ffi,Panic) {
+        if recover { return (move self).collect::[(),1](policy,deadline,stop); }
+        return (move self).collect::[(),0](policy,deadline,stop);
+    }
+
+    fn collect[linear A,const RESULTS: usize](own self,policy: Traversal,deadline: Option[Instant],stop: Cancellation)
+        -> Result[Exit[A,E,E,N * 3 + 1],WaitError] can(Alloc,Block,Ffi,Panic) {
+        defer (move self).dispose();
+        var options = policy;
+        options.discard = is_same_type::[A,()]();
+        ensure(!policy.discard || options.discard,WaitError.System(EINVAL));
+        var statuses = Vec::[Result[(),E]].new();
+        defer (move statuses).dispose();
+        comptime if !is_same_type::[J,()]() {
+            if let Some(cause) = try run_jobs::[J,E,N](self.jobs,RESULTS == 1usize,options,deadline,stop,inout statuses) {
+                return Ok(Exit::[A,E,E,N * 3 + 1].Failure(cause));
+            }
+        }
+        comptime if is_same_type::[A,()]() { return Ok(Exit::[A,E,E,N * 3 + 1].Success(())); }
+        else { return Ok(Exit::[A,E,E,N * 3 + 1].Success(outputs::[J,A,E,RESULTS](self.jobs,statuses))); }
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi,Panic) {
+        let ParallelInputs { jobs } = move self;
+        (move jobs).dispose();
+    }
+}
+
+fn outputs[linear J,linear A,E,const RESULTS: usize](jobs: J,statuses: Vec[Result[(),E]]) -> A can(Panic) {
+    comptime if is_same_type::[J,()]() { return (); }
+    else {
+        let prior = outputs::[J.type_arg[0],A.type_arg[0],E,RESULTS](jobs.prior,statuses);
+        let item = comptime if RESULTS == 0usize { jobs.item.success() }
+            else { jobs.item.result::[E](statuses.as_slice()[comptime job_count::[J.type_arg[0]]()]) };
+        return A { prior: move prior,item: move item };
+    }
+}
