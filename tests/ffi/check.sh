@@ -6,6 +6,20 @@ export DERP_STD_DIR="${DERP_STD_DIR:-$root/std}"
 out="$(mktemp -d)"
 trap 'rm -rf -- "$out"' EXIT
 cd "$root"
+"$derp" test tests/ffi/linux_host.derp --sanitize
+"$derp" test tests/ffi/desktop.derp --sanitize -I libs/input -I libs/seat_input -l xkbcommon -l input -l seat -l udev
+"$derp" test tests/ffi/gst_pipeline.derp --sanitize -I libs/gstreamer -l gstreamer-1.0 -l gstapp-1.0 -l glib-2.0 -l gobject-2.0
+"$derp" test tests/ffi/wayland_events.derp --sanitize -I libs/wayland --cflag tests/ffi/wayland_events.c
+clang -std=c23 -Wall -Werror -fsanitize=address,undefined $(pkg-config --cflags gobject-2.0) \
+    -c tests/ffi/polkit_mock.c -o "$out/polkit_mock.o"
+"$derp" test tests/ffi/polkit_session.derp --sanitize -I libs/polkit --cflag "$out/polkit_mock.o" \
+    -l gobject-2.0 -l glib-2.0
+"$derp" test tests/ffi/wayland_server.derp --sanitize -I libs/wayland -l wayland-server -l wayland-client
+clang -std=c23 -Wall -Werror -fsanitize=address,undefined $(pkg-config --cflags libdrm) \
+    -c tests/ffi/kms_broker.c -o "$out/kms_broker.o"
+"$derp" test tests/ffi/kms_session.derp --sanitize -I libs/kms_backend --cflag "$out/kms_broker.o" \
+    -l drm -l gbm -l udev
+"$derp" test tests/ffi/vk_shader.derp --sanitize -I libs/vk_compositor -l shaderc_shared
 clang -std=c23 -c tests/ffi/trap.c -o "$out/trap.o"
 for module in mem nvme; do
     if [[ "$module" == mem ]]; then

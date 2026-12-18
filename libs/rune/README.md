@@ -34,9 +34,11 @@ paste of `Rune TEST` and Backspace. Both implementations end at `Rune TES`
 with a collapsed selection at index 8. It compares all ten layout rectangles,
 focus, focus visibility and accessibility. It accounts for the title rename,
 the single-line role and different local text-run identifiers. Baseline, text
-size and clip trace metadata are outside this comparison. The port's mean
-absolute RGBA channel errors were 0.1020 and 0.1119 on a 0–255 scale. Alpha
-matched exactly. Font edges still differ, with a maximum initial error of 222.
+size and clip trace metadata are outside this comparison. HarfBuzz supplies
+fractional advances. FreeType grid-fits the glyph masks before translating
+them to quarter-pixel positions. On the frozen initial scene the mean absolute
+RGBA channel error was 0.0735 on a 0–255 scale. Alpha matched exactly. Font
+edges still differ, with a maximum initial error of 222.
 
 The two additional Rust variants change a single modifier in the temporary
 example. The first sets `.single_line()`. Paste includes a tab, CRLF and
@@ -141,11 +143,16 @@ Use `run` with `Mode.Window` for an xdg-shell window. The Linux backend handles
 Wayland input, text-input-v3, AT-SPI2, clipboard and presentation. `WindowWith`
 can require Pixman or Vulkan. The automatic backend can fall back to Pixman.
 
-A long-lived host can call `rune.prewarm_fonts()` to decompress all four Inter
-weights (and initialize Fontconfig) and `rune.prewarm_vulkan()` (or
+A long-lived host can call `rune.prewarm_fonts()` before opening a window.
+It returns `Result[FontLease, FontError]`. Keep the lease while the host
+needs all four decoded Inter weights and the Fontconfig configuration.
+Call `(move lease).dispose()` on shutdown. The last lease or text engine
+to close releases the shared font data. Each engine owns its native faces.
+
+`rune.prewarm_vulkan()` returns a success flag. Use
 `rune.prewarm_vulkan_wayland()` to also prime Wayland WSI swapchain creation
-and the first GPU submit on a roleless `wl_surface`) before opening a window. Both return a success flag and
-can be called repeatedly. Compatible windows share shaders, layouts, a sampler
+and the first GPU submit on a roleless `wl_surface`. Both calls can be
+repeated. Compatible windows share shaders, layouts, a sampler
 and one render pass and pipeline per swapchain format. Call
 `rune.release_prewarm_vulkan()` once at host shutdown. The device stays alive
 until the last shared window closes and the host releases its reference.

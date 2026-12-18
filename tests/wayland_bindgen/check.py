@@ -381,6 +381,7 @@ def main() -> int:
         # 1. Generate xdg-shell bindings across all three --side modes and verify determinism.
         xdg_both = tmp / "xdg_shell_both.derp"
         xdg_server = tmp / "xdg_shell_server.derp"
+        server_tests = tmp / "server_tests.derp"
         xdg_client = tmp / "xdg_shell_client.derp"
 
         subprocess.run(
@@ -415,10 +416,13 @@ def main() -> int:
             assert expected in xdg_both_text, f"missing expected snippet in xdg_shell: {expected}"
 
         subprocess.run(
-            [sys.executable, BINDGEN, "--side", "server", "-o", xdg_server, XDG_SHELL_XML],
+            [sys.executable, BINDGEN, "--side", "server", "-o", xdg_server,
+             "--server-tests", server_tests, XDG_SHELL_XML],
             check=True,
         )
         assert "XdgWmBaseListener" not in xdg_server.read_text(encoding="utf-8")
+        subprocess.run([DERP, "test", server_tests, "--std-dir", STD_DIR, "-l", "wayland-server"],
+                       check=True, timeout=60)
         subprocess.run(
             [sys.executable, BINDGEN, "--side", "client", "-o", xdg_client, XDG_SHELL_XML],
             check=True,

@@ -651,10 +651,12 @@ def generate_derpl(
 
     # Per-interface getter functions (auto-initialize lazily for safety).
     for i_idx, iface in enumerate(interfaces):
-        emit(f"pub fn {iface.name}_interface() -> *WlInterface can(Ffi, RawPtr) {{")
-        emit("    init_interfaces();")
-        emit("    let tbl = _WL_TBL_PTR.load(Ordering.Acquire) as *_WlProtocolTables;")
-        emit(f"    return raw_ptr((*tbl).interfaces[{i_idx}]);")
+        emit(f"pub fn {iface.name}_interface() -> *WlInterface {{")
+        emit("    return trust(Ffi, RawPtr) {")
+        emit("        init_interfaces();")
+        emit("        let tbl = _WL_TBL_PTR.load(Ordering.Acquire) as *_WlProtocolTables;")
+        emit(f"        raw_ptr((*tbl).interfaces[{i_idx}])")
+        emit("    };")
         emit("}")
         emit("")
 
@@ -789,6 +791,66 @@ def generate_derpl(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def generate_server_tests(module: str, interfaces: list[WlInterfaceSpec]) -> str:
+    """Check the wire contract independently of the generated table layout."""
+    imports = []
+    body = []
+    checks = []
+    for iface in interfaces:
+        name = iface.name
+        upper = name.upper()
+        getter = f"{name}_interface"
+        version = f"{upper}_VERSION"
+        imports.extend([getter, version])
+        checks.append(f"    check_{name}();")
+        body += [
+            f"fn check_{name}() can(Ffi, Panic, RawPtr) {{",
+            f"    let p = {getter}();",
+            "    assert(!ptr_is_null(p));",
+            f'    assert(cstr_eq((*p).name, "{name}"));',
+            f"    assert({version} == {iface.version}u32 && (*p).version == {version} as i32);",
+            f"    assert((*p).method_count == {len(iface.requests)}i32 && (*p).event_count == {len(iface.events)}i32);",
+        ]
+        if iface.requests:
+            table = to_pascal(name) + "Interface"
+            imports.append(table)
+            body.append(f"    assert(size_of::[{table}]() == {len(iface.requests)}usize * size_of::[*u8]());")
+        for kind, field, messages in (("REQ", "methods", iface.requests), ("EVT", "events", iface.events)):
+            for msg in messages:
+                op = f"{upper}_{kind}_{msg.name.upper()}"
+                imports.append(op)
+                var = f"{kind.lower()}_{msg.name}"
+                body.append(f"    assert({op} == {msg.opcode}u32 && !ptr_is_null((*p).{field}));")
+                body.append(f"    let {var} = ptr_add((*p).{field}, {op} as usize);")
+                body.append(f'    assert(cstr_eq((*{var}).name, "{msg.name}") && cstr_eq((*{var}).signature, "{msg.signature()}"));')
+                if kind == "REQ":
+                    body.append(f"    assert(offset_of::[{table}, {escape_ident(msg.name)}]() == {op} as usize * size_of::[*u8]());")
+                else:
+                    # Checking the typed callback also catches changes to sender
+                    # parameters which do not alter the wire descriptor.
+                    sender = f"{name}_send_{msg.name}"
+                    imports.append(sender)
+                    types = ["*mut u8"] + [derpl_arg_type(a, side="server_event") for a in msg.args]
+                    body.append(f"    let send_{msg.name}: fn({', '.join(types)}) can(Ffi, RawPtr) = {sender};")
+                    body.append(f"    assert((send_{msg.name} as usize) != 0usize);")
+        for enum in iface.enums:
+            for entry in enum.entries:
+                key = f"{upper}_{enum.name.upper()}_{entry.name.upper()}"
+                imports.append(key)
+                suffix = "i32" if entry.value < 0 else "u32"
+                body.append(f"    assert({key} == {entry.value}{suffix});")
+        body += ["}", ""]
+    lines = [
+        "// Auto-generated from Wayland XML by tools/wayland_bindgen.py --server-tests.",
+        "import std.linux.ffi.{cstr_eq};",
+        f"import {module}.{{",
+        *(f"    {name}," for name in imports),
+        "};", "",
+        *body, "@test", f"fn {module}_wire_contract() can(Ffi, Panic, RawPtr) {{", *checks, "}", "",
+    ]
+    return "\n".join(lines)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Generate pure-DerpL Wayland protocol bindings from XML."
@@ -818,7 +880,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="PROTO_XML",
         help="Input Wayland protocol XML file(s).",
     )
-    return parser.parse_args(argv)
+    parser.add_argument("--server-tests", type=Path, metavar="PATH",
+                        help="Write SDK ABI tests for the server bindings named by --output.")
+    args = parser.parse_args(argv)
+    if args.server_tests and (args.side == "client" or not args.output):
+        parser.error("--server-tests requires server bindings and --output")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -843,6 +910,9 @@ def main(argv: list[str] | None = None) -> int:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(code, encoding="utf-8")
+        if args.server_tests:
+            args.server_tests.parent.mkdir(parents=True, exist_ok=True)
+            args.server_tests.write_text(generate_server_tests(out_path.stem, all_interfaces), encoding="utf-8")
     else:
         sys.stdout.write(code)
     return 0

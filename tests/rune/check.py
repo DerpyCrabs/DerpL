@@ -19,8 +19,8 @@ compiler = os.environ.get("DERP", root / "bin/derp")
 xml = root / "tests/rune/xml"
 
 
-def expect(p, word):
-    if not select.select([p.stdout], [], [], 12)[0]:
+def expect(p, word, timeout=12):
+    if not select.select([p.stdout], [], [], timeout)[0]:
         raise TimeoutError(f"{p.args}: waiting for {word}")
     actual = p.stdout.readline().strip()
     assert actual == word, (p.args, actual, word, p.poll())
@@ -34,6 +34,25 @@ def build_ime(tmp):
         sources.append(tmp / (name + ".c"))
     sp.run(["cc", "-Wall", "-Werror", "-I", tmp, root / "tests/rune/ime.c", *sources,
             "-lwayland-client", "-lxkbcommon", "-o", tmp / "ime"], check=True)
+
+
+def private_xwayland(tmp, env):
+    # Keep X11 on a pre-bound socket inside the mode-0700 runtime directory.
+    # Xwayland renders to the private Sway seat and opens no public listener.
+    path = tmp / "x11"
+    with socket.socket(socket.AF_UNIX) as listener, ExitStack() as stack:
+        listener.bind(str(path))
+        listener.listen()
+        fd = listener.fileno()
+        server = stack.enter_context(sp.Popen(
+            ["Xwayland", "-shm", "-geometry", "320x240", "-displayfd", "1",
+             "-nolisten", "tcp", "-nolisten", "local", "-nolisten", "unix", "-listenfd", str(fd)],
+            pass_fds=(fd,), env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, text=True))
+        stack.callback(server.terminate)
+        if not select.select([server.stdout], [], [], 12)[0] or not server.stdout.readline().strip().isdigit():
+            raise RuntimeError("private Xwayland failed to start")
+        sp.run([compiler, "test", "tests/fixtures/rune/xwayland.derp", "-I", "libs/xcb", "-l", "xcb", "--sanitize"],
+               env=dict(env, DERP_TEST_X11_SOCKET=str(path)), cwd=root, check=True, timeout=30)
 
 
 def live(tmp, env, client):
@@ -60,6 +79,30 @@ def live(tmp, env, client):
         else:
             raise TimeoutError("no private Sway seat")
         env["WAYLAND_DISPLAY"] = socket.name
+        private_xwayland(tmp, env)
+        if window_args() or env.get("VK_DRIVER_FILES") not in (None, "/dev/null"):
+            retained = stack.enter_context(sp.Popen(
+                [compiler, "test", "tests/fixtures/rune", "--exact", "retained_window", "--sanitize", "-O0"],
+                env=sanitized(dict(env, RUNE_PRIVATE_SEAT=socket.name)), cwd=root,
+                stdin=sp.DEVNULL, stdout=sp.PIPE, text=True))
+            stack.callback(retained.terminate)
+            expect(retained, "fullscreen", timeout=90)
+            tree = json.loads(sp.check_output(["swaymsg", "-s", ipc, "-t", "get_tree", "-r"], env=env, timeout=5))
+
+            def windows(node):
+                if node.get("app_id") == "org.derpl.Retained":
+                    yield node
+                for child in node["nodes"] + node["floating_nodes"]:
+                    yield from windows(child)
+
+            window, = windows(tree)
+            assert window["name"] == "Rune retained" and window["fullscreen_mode"] == 1
+            sp.run(["swaymsg", "-s", ipc, f"[con_id={window['id']}]", "fullscreen", "disable"],
+                   env=env, check=True, timeout=5)
+            results, _ = retained.communicate(timeout=12)
+            print(results, end="", flush=True)
+            assert retained.returncode == 0
+            print("Retained Vulkan frames, window metadata, wake and fullscreen round trip passed", flush=True)
         ime = start(tmp / "ime")
         expect(ime, "ready")
         app = start(client, "--window", data, *window_args())

@@ -7,7 +7,15 @@ export DERP_STD_DIR="${DERP_STD_DIR:-$root/std}"
 os="${ALUMINOS_DERP:-}"
 rust="${ALUMINOS_RUST:-}"
 out="$(mktemp -d)"
-trap 'rm -rf -- "$out"' EXIT
+cleanup() {
+    if [[ -n ${DERP_TEST_ARTIFACTS:-} ]]; then
+        for file in log guest.elf; do
+            if [[ -f $out/$file ]]; then cp "$out/$file" "$DERP_TEST_ARTIFACTS/"; fi
+        done
+    fi
+    rm -rf -- "$out"
+}
+trap cleanup EXIT
 arch=${1:-x86_64}
 case "$arch" in
     x86_64) board=qemu_q35; triple=x86_64-unknown-linux-gnu ;;
