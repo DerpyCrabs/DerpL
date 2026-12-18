@@ -93,9 +93,7 @@ assert.equal(trace,'11/13/1/7/23')
 // The consumer must be able to interrupt a concurrent sqlite3_step.
 const miri = process.argv.includes('--miri')
 if (miri) console.error('sql_scope_interrupt requires native threads for SQLite cancellation')
-const target = miri
-  ? ['libs/sql/tests/interruption.derp','-I','libs/sql','-I','libs/postgres','-I','libs/sqlite','-lpq','-lsqlite3']
-  : ['libs/sql','--sanitize']
+const target = ['libs/sql/tests/interruption.derp','-I','libs/sql','-I','libs/postgres','-I','libs/sqlite','-lpq','-lsqlite3','--sanitize']
 const output = execFileSync(process.env.DERP || 'bin/derp', [
   'test',...target,'--filter','sql_scope_interrupt'
 ], {

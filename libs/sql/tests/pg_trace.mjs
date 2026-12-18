@@ -300,6 +300,7 @@ try {
     '--filter','pg_statement_trace'],{ env: { ...env, DERP_SQL_TRACE_DIR: host },encoding:'utf8',timeout:90000 })
   if (child.error) throw child.error
   assert.equal(child.status,0,child.stdout + child.stderr)
+  for (const line of child.stdout.split(/\r?\n/)) if (line.startsWith('PASS ')) console.log(line)
   assert.match(child.stdout,/^PASS pg_statement_trace$/m)
   assert.deepEqual(child.stdout.split(/\r?\n/).filter(line => line.includes('|')),expected)
   console.log('PASS pg_statement_trace',expected.length,'matching SQL spans')

@@ -230,7 +230,7 @@ caller must arrange subsequent turns.
 
 See `workflow_background` and `workflow_wake` in the
 [workflow tests](../tests/workers.derp). Run
-`bash libs/workflow/check_processes.sh --wake` for independent SQLite and
+`bin/derp test tests/database/recovery.derp -I libs/testing --filter workflow_wake` for independent SQLite and
 PostgreSQL processes, or
 `node tests/effect/workflow_wake.mjs target/effect-reference/node_modules`
 with optional `--miri` for a comparison against Effect's deferred state and

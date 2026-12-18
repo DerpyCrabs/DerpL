@@ -174,6 +174,7 @@ const result = spawnSync(process.env.DERP || 'bin/derp', [
 ], { encoding: 'utf8', cwd: fileURLToPath(new URL('../..',import.meta.url)) })
 if (result.status !== 0) throw Error(result.stdout + result.stderr)
 assert.match(result.stdout, /^PASS workflow_bindings$/m)
+for (const line of result.stdout.split(/\r?\n/)) if (line.startsWith('PASS ')) console.log(line)
 const lines = result.stdout.trim().split('\n').filter(l => !/^(PASS |\d+ passed)/.test(l))
 assert.deepEqual(lines.splice(0, routes.length), routes)
 assert.deepEqual(lines.map(l => JSON.parse(l)), [...raw, ...results])

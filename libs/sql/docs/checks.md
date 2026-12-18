@@ -52,7 +52,10 @@ connection string for PostgreSQL.
 
 Run `node tests/effect/sql_active.mjs target/effect-reference/node_modules --miri`
 for transaction identity, nested driver rollback, deferred foreign keys,
-callback settings and a failed savepoint rollback. Run
+callback settings and a failed savepoint rollback. With `DERP_TEST_PG` set,
+both SQLite and PostgreSQL must match the Effect trace for row values and
+commit hooks. The PostgreSQL case checks the unique violation and the
+missing savepoint (SQLSTATE `3B001`) using session-local tables. Run
 `node tests/effect/sql_migrator.mjs target/effect-reference/node_modules --miri`
 for module keys, pending imports, history write order, conflicts and schema
 exports inside and outside an enclosing transaction. The deliberate rejected

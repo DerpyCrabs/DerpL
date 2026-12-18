@@ -48,12 +48,5 @@ agent=(tests/database/agent.derp -I libs/ai -I libs/http_client -I libs/websocke
        -lpq -lsqlite3 -lcurl -lssl -lcrypto -lz)
 "${DERP:-$root/bin/derp}" test "${agent[@]}" --sanitize
 "${DERP:-$root/bin/derp}" miri --test "${agent[@]}"
-# Separate processes also emit overlapping unit-test output. Keep it out
-# of the SDK suite inventory while retaining diagnostics on failure.
-for package in persistence workflow; do
-    if ! bash "libs/$package/check_processes.sh" >"$temp/$package-processes.log" 2>&1; then
-        cat "$temp/$package-processes.log" >&2
-        exit 1
-    fi
-    echo "$package process recovery passed"
-done
+# Recovery cases launch independent workers and private PostgreSQL clusters.
+"${DERP:-$root/bin/derp}" test tests/database/recovery.derp -I libs/testing --sanitize

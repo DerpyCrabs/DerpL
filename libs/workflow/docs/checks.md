@@ -72,8 +72,10 @@
 
 * `bin/derp test libs/workflow --sanitize` and `bin/derp miri --test libs/workflow`
   exercise SQLite. Set `DERP_TEST_PG` to include a live PostgreSQL server.
-* `bash libs/workflow/check_processes.sh` uses independent native processes
-  against a new SQLite file and a temporary PostgreSQL server. It verifies
+* `bin/derp test tests/database/recovery.derp -I libs/testing --filter workflow_` uses independent native processes
+  against a new SQLite file and a temporary PostgreSQL server. Put PostgreSQL
+  binaries on PATH, for example with `export PATH="$PWD/target/pg/usr/bin:$PATH"`
+  from the repository root. The test verifies
   nested timers, an independent result observer and callback delivery across
   five processes. It also checks exclusive ownership after the initial deadline, kills the worker during its
   second activity, then checks replay with the same attempt and idempotency
@@ -82,12 +84,12 @@
   A second queue worker handles a typed failure while the first renews. A
   third worker recovers the first job after SIGKILL. A final process replays
   the success and runs the stored compensation after queue pruning.
-* `bash libs/workflow/check_processes.sh --queue` runs only the queue
+* `bin/derp test tests/database/recovery.derp -I libs/testing --filter workflow_queue` runs only the queue
   lease, peer, crash, recovery and compensation checks on both SQL backends.
 * `node tests/effect/workflow_workers.mjs target/effect-reference/node_modules`
   compares concurrency, delivery count, success, failure, defect and interrupt
   with Effect 4.2.1 using its SQL queue. Add `--miri` for the interpreter.
-* `bash libs/workflow/check_processes.sh --cleanup` selects the linked
+* `bin/derp test tests/database/recovery.derp -I libs/testing --filter workflow_cleanup` selects the linked
   refund test. A competing process waits through a full lease before
   SIGKILL. A replacement replays the refund and suspends for an audit.
   Two further processes deliver the callback and acknowledge the cleanup.

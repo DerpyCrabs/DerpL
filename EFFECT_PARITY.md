@@ -665,7 +665,7 @@ failure and lifetime cases in each area.
   refresh, policy decisions and finalizer failure. Concurrent streams compare
   ordering, failure and halt policies. The OTLP test inspects requests from
   both exporters at one local collector, including a retry after HTTP 429.
-  [Persistence workers](libs/persistence/check_processes.sh) compete across
+  [Persistence workers](tests/database/recovery.derp) compete across
   processes and recover after death during publication or acknowledgement.
   The workflow process test in `bash tests/database/check.sh` kills a live
   worker, checks its replacement and interrupts a second active worker. In

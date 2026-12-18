@@ -163,6 +163,7 @@ try {
   const [status] = await once(child, 'close')
   assert.equal(status, 0, output)
   assert.match(output, /^PASS effect_ai_telemetry_http$/m)
+  for (const line of output.split(/\r?\n/)) if (line.startsWith('PASS ')) console.log(line)
   assert.deepEqual(requests.derpl, [requests.effect[0], requests.effect[0], requests.effect[0], ...requests.effect.slice(1)])
   assert.equal(traces.length, 30)
   const [openai, generated, cancelled, object, short, anthropic, thinking, embeddings] = traces

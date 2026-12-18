@@ -112,11 +112,13 @@ For focused queue and cache comparisons, run
 `node tests/effect/persistence_exit.mjs target/effect-reference/node_modules`.
 It compares the Effect retry schedule and serialized cause, exercises mixed
 success and failure batches, cache invalidation and independent TTLs. Run
-`bash libs/persistence/check_processes.sh` to exercise two real publishers,
+`bin/derp test tests/database/recovery.derp -I libs/testing --filter outbox_` to exercise two real publishers,
 a stale lease owner and process death inside both outbox publication and
 result acknowledgement. The surviving cleanup worker also checks a
 separate queue with an expired final attempt and no taker. This creates a temporary PostgreSQL cluster and a
 file-backed SQLite database, using independent ASan-instrumented workers.
+Put PostgreSQL binaries on PATH, for example with
+`export PATH="$PWD/target/pg/usr/bin:$PATH"` from the repository root.
 
 Run `node libs/persistence/tests/outbox.mjs target/effect-reference/node_modules`
 with the same prerequisites as the shared SQL comparison. The

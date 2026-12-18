@@ -136,6 +136,7 @@ int sqlite3_extension_init(sqlite3 *db, char **error, const sqlite3_api_routines
   ],{cwd:dir,encoding:'utf8',timeout:60000})
   assert.equal(native.status,0,native.stdout+native.stderr)
   assert.match(native.stdout,/PASS sqlite_service/)
+  for (const line of native.stdout.split(/\r?\n/)) if (line.startsWith('PASS ')) console.log(line)
   assert.deepEqual(native.stdout.split(/\r?\n/).filter(s=>/^\d+$/.test(s)).map(Number),output)
   console.log('sqlite service',output.join('/'))
 } finally {

@@ -43,6 +43,7 @@ for (const guarded of [false, true]) {
   if (guarded) {
     assert.equal(started, 0)
     const content = answer.content.filter(p => p.type === 'tool-approval-request')
+      .sort((a, b) => Number(a.toolCallId) - Number(b.toolCallId))
       .map(({ approvalId }) => Prompt.toolApprovalResponsePart({ approvalId, approved: true }))
     assert.equal(content.length, count)
     answer = await run(chat.generateText({ ...options, prompt: Prompt.fromMessages([Prompt.toolMessage({ content })]) }))
@@ -59,9 +60,9 @@ for (const guarded of [false, true]) {
 }
 const path = 'libs/ai/derp.toml'
 const proc = spawnSync(process.env.DERP || 'bin/derp', miri
-  ? ['miri', '--test', path, '--filter', 'effect_ai_concurrency']
-  : ['test', 'libs/ai', '--filter', 'effect_ai_concurrency', '--sanitize', '--target-dir', 'target/ai-concurrency-asan'], {
-  cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', timeout: 90000,
+  ? ['miri', '--test', path, '--exact', 'effect_ai_concurrency']
+  : ['test', 'libs/ai', '--exact', 'effect_ai_concurrency', '--sanitize', '-O0', '--target-dir', 'target/ai-concurrency-asan'], {
+  cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', timeout: 300000,
   env: { ...process.env, DERP_AI_BATCH_WIDTH: String(count) },
 })
 if (proc.error) throw proc.error

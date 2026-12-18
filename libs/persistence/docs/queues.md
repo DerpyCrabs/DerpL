@@ -366,7 +366,7 @@ publisher's retry window.
 Call `install_queue()` on every open before processing work. It upgrades
 existing SQL tables in one transaction, including live leases, preserved IDs
 and terminal rows. Concurrent installers serialize using the SQL journal lock.
-`bash libs/persistence/check_processes.sh --journal` exercises the upgrade
+`bin/derp test tests/database/recovery.derp -I libs/testing --filter outbox_journal` exercises the upgrade
 from independent processes on file SQLite and PostgreSQL.
 
 `last_failure::[E](name, id)` returns an optional owned `JobFailure[E]`.

@@ -221,6 +221,9 @@ may run on either thread and must use thread-safe captures.
 Returning from the source supplies a terminal result if none was sent.
 The sink sees the accepted rows first. A false offer result signals rejection.
 Early stop frees unread owners and resumes a paused source.
+If the visitor stops with `Ok(false)`, a source callback that returns
+`Err` still fails the joined stream, even when its error was queued
+behind unread rows. A visitor error takes precedence over that source error.
 `SqlStreamError[E]` distinguishes source, consumer and wait errors.
 
 For `stream_async`, the earlier cursor or client

@@ -186,6 +186,7 @@ const result = spawnSync(process.env.DERP || 'bin/derp', ['miri', '--test', 'tes
 })
 assert.equal(result.status, 0, result.stderr + result.stdout)
 assert.match(result.stdout, /^PASS effect_provider_names$/m)
+for (const line of result.stdout.split(/\r?\n/)) if (line.startsWith('PASS ')) console.log(line)
 const actual = JSON.parse(result.stdout.split('\n').find(line => line.startsWith('{"providers"')))
 assert.deepEqual(actual.config, configScopes)
 assert.deepEqual(actual.errors, errors)

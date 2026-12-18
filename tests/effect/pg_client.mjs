@@ -279,6 +279,7 @@ try {
   delete env.DERP_PG_TEST_SECRET
   assert.equal(child.status, 0, child.stdout + child.stderr)
   assert.match(child.stdout, /^PASS effect_pg_services$/m)
+  for (const line of child.stdout.split(/\r?\n/)) if (line.startsWith('PASS ')) console.log(line)
   assert.deepEqual(child.stdout.split(/\r?\n/).filter(s => s.startsWith('pg ')), trace)
   schema()
   console.log('PASS PgClient PgPool PgMigrator', trace.length, 'observations')

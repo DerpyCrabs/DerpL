@@ -185,6 +185,7 @@ try {
   if (child.error) throw child.error
   assert.equal(child.status, 0, child.stdout + child.stderr)
   assert.match(child.stdout, /^PASS pg_verified$/m)
+  for (const line of child.stdout.split(/\r?\n/)) if (line.startsWith('PASS ')) console.log(line)
   assert.deepEqual(child.stdout.split(/\r?\n/).filter(line => line.startsWith('date|')), dates)
   const calls = readFileSync(join(dir,'calls'),'utf8').trim().split('\n').map(JSON.parse)
   assert.equal(calls.length, 12)
