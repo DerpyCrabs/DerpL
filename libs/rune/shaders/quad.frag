@@ -74,7 +74,13 @@ void main() {
         float blur = blurred(p - shade.xy, h + spread, corners + spread, style.z);
         mask = inset ? mask * (1.0 - blur) : blur;
     } else if (kind == 3 || kind == 4) {
-        vec2 uv = mix(texBounds.xy, texBounds.zw, clamp((pixel - box.xy) / box.zw, 0.0, 1.0));
+        vec2 q = clamp((pixel - box.xy) / box.zw, 0.0, 1.0);
+        // Inverse mapping from the clockwise-rotated quad to source texels.
+        int turns = int(style.w);
+        if (turns == 1) q = vec2(q.y, 1.0 - q.x);
+        if (turns == 2) q = 1.0 - q;
+        if (turns == 3) q = vec2(1.0 - q.y, q.x);
+        vec2 uv = mix(texBounds.xy, texBounds.zw, q);
         vec4 sampleColor = textureLod(atlas, uv, 0.0);
         if (kind == 3) mask *= sampleColor.r;
         else {

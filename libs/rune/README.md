@@ -9,8 +9,9 @@ from DerpUI. To import the 700 face again, run `woff2_decompress` on
 DerpUI's `assets/fonts/Inter-Bold.woff2` and pass the resulting TTF to
 `pack_assets.py --bold`. The usual `--check` uses the embedded font.
 
-Linux builds require Fontconfig 2.17 or newer. Each renderer applies font
-defaults through its own configuration so shutdown leaves other renderers intact.
+Linux builds require Fontconfig 2.17 or newer. The first fallback lookup loads
+one Fontconfig configuration for the process. Each text engine keeps its own
+FreeType library, faces and glyph cache.
 
 The port defines its own API and performance targets. We consulted the slider, tabs, select,
 motion, input, text layout, cursor and Wayland transfer implementations at
@@ -139,6 +140,16 @@ output directory to keep the run temporary.
 Use `run` with `Mode.Window` for an xdg-shell window. The Linux backend handles
 Wayland input, text-input-v3, AT-SPI2, clipboard and presentation. `WindowWith`
 can require Pixman or Vulkan. The automatic backend can fall back to Pixman.
+
+A long-lived host can call `rune.prewarm_fonts()` to decompress all four Inter
+weights (and initialize Fontconfig) and `rune.prewarm_vulkan()` (or
+`rune.prewarm_vulkan_wayland()` to also prime Wayland WSI swapchain creation
+and the first GPU submit on a roleless `wl_surface`) before opening a window. Both return a success flag and
+can be called repeatedly. Compatible windows share shaders, layouts, a sampler
+and one render pass and pipeline per swapchain format. Call
+`rune.release_prewarm_vulkan()` once at host shutdown. The device stays alive
+until the last shared window closes and the host releases its reference.
+If a surface needs a different queue or device, Rune opens it independently.
 
 For a shell that already owns its surfaces, create one `Surface::[Model].new(size,
 scale, dispatch)` per pane. The callback has the same signature as for a window.
