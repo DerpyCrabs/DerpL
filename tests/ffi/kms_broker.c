@@ -1,9 +1,11 @@
-// The fixture owns one private eventfd. It never opens a DRM device or
+// The fixture uses private eventfds. It never opens a DRM device or
 // connects to libseat. Compile against the installed headers to check the ABI.
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <errno.h>
 #include <drm_mode.h>
+#include <xf86drmMode.h>
+#include <xf86drm.h>
 #include <fcntl.h>
 #include <gbm.h>
 #include <gbm_backend_abi.h>
@@ -96,11 +98,23 @@ int libseat_close_seat(struct libseat *seat) {
 
 // Real libgbm entry points on top of a memory-only GBM backend. The backend
 // supplies the dimensions, layout and plane count without an active GPU.
+static int live_bos, live_fbs, fail_after = -1;
+static uint32_t next_handle;
+static int last_export = -1;
+void fixture_fail_export_after(int n) { fail_after = n; }
+int fixture_last_export(void) { return last_export; }
+int fixture_live_slots(int expected_slots) {
+    return live_bos == expected_slots && live_fbs == expected_slots;
+}
+
 static struct gbm_bo *create_bo(struct gbm_device *device, uint32_t width, uint32_t height,
                                 uint32_t format, uint32_t flags, const uint64_t *mods, unsigned count) {
-    assert(flags == GBM_BO_USE_SCANOUT && !mods && !count);
+    assert((flags == GBM_BO_USE_SCANOUT && !mods && !count) ||
+           (flags == (GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING) && mods && count == 2));
     struct gbm_bo *bo = calloc(1, sizeof(*bo));
     assert(bo);
+    live_bos++;
+    bo->v0.handle.u32 = ++next_handle;
     bo->gbm = device;
     bo->v0.width = width;
     bo->v0.height = height;
@@ -111,12 +125,38 @@ static struct gbm_bo *create_bo(struct gbm_device *device, uint32_t width, uint3
 
 static int planes(struct gbm_bo *bo) { return bo->v0.format == GBM_FORMAT_XRGB8888 ? 1 : 0; }
 static uint32_t stride(struct gbm_bo *bo, int plane) { return plane ? 0 : bo->v0.stride; }
-static void destroy_bo(struct gbm_bo *bo) { free(bo); }
+static void destroy_bo(struct gbm_bo *bo) { live_bos--; free(bo); }
+static int export_bo(struct gbm_bo *bo) {
+    if (fail_after == 0) return -1;
+    if (fail_after > 0) fail_after--;
+    return last_export = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+}
+static uint64_t modifier(struct gbm_bo *bo) { return 7; }
+static uint32_t offset(struct gbm_bo *bo, int plane) { return 8; }
+
+int drmModeAddFB2WithModifiers(int fd, uint32_t w, uint32_t h, uint32_t format,
+                              const uint32_t handles[4], const uint32_t pitches[4],
+                              const uint32_t offsets[4], const uint64_t mods[4], uint32_t *id,
+                              uint32_t flags) {
+    assert(fd == -1 && w && h && format == GBM_FORMAT_XRGB8888);
+    assert(handles[0] == next_handle && pitches[0] == 128 && offsets[0] == 8);
+    assert(mods[0] == 7 && flags == DRM_MODE_FB_MODIFIERS);
+    live_fbs++;
+    *id = handles[0];
+    return 0;
+}
+
+int drmModeRmFB(int fd, uint32_t id) {
+    assert(fd == -1 && id && live_fbs > 0);
+    live_fbs--;
+    return 0;
+}
 
 struct gbm_device *fixture_gbm(void) {
     static struct gbm_device device = {.v0 = {
         .fd = -1, .name = "fixture", .bo_create = create_bo, .bo_get_planes = planes,
-        .bo_get_stride = stride, .bo_destroy = destroy_bo,
+        .bo_get_stride = stride, .bo_destroy = destroy_bo, .bo_get_fd = export_bo,
+        .bo_get_offset = offset, .bo_get_modifier = modifier,
     }};
     return &device;
 }
@@ -124,4 +164,46 @@ struct gbm_device *fixture_gbm(void) {
 
 int fixture_damage_area(const struct drm_mode_rect *rect) {
     return (rect->x2 - rect->x1) * (rect->y2 - rect->y1);
+}
+
+// A batch and the single-head commits can fail independently.
+static unsigned commit_index, accepted_commits, next_blob;
+static int live_blobs;
+void fixture_accept_commits(unsigned mask) { commit_index = 0; accepted_commits = mask; }
+int fixture_live_blobs(void) { return live_blobs; }
+
+int drmModeCreatePropertyBlob(int fd, const void *data, size_t size, uint32_t *id) {
+    assert(fd == -1 && data && size == sizeof(drmModeModeInfo));
+    *id = ++next_blob;
+    live_blobs++;
+    return 0;
+}
+int drmModeDestroyPropertyBlob(int fd, uint32_t id) {
+    assert(fd == -1 && id && live_blobs > 0);
+    live_blobs--;
+    return 0;
+}
+int drmModeAtomicCommit(int fd, const drmModeAtomicReqPtr req, uint32_t flags, void *data) {
+    assert(fd == -1 && req && commit_index < 32);
+    if (accepted_commits & (1u << commit_index++)) return 0;
+    errno = EBUSY;
+    return -1;
+}
+
+// Simulate two planes sharing one GEM handle and a failed third import.
+static int prime_calls, gem_closes;
+int fixture_prime_calls(void) { return prime_calls; }
+int fixture_gem_closes(void) { return gem_closes; }
+int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
+    assert(fd == -1 && prime_fd >= 0);
+    if (++prime_calls == 3) return -1;
+    *handle = 91;
+    return 0;
+}
+int drmIoctl(int fd, unsigned long request, void *arg) {
+    if (fd == -1 && request == DRM_IOCTL_MODE_GETPLANE) { errno = EBADF; return -1; }
+    assert(fd == -1 && request == DRM_IOCTL_GEM_CLOSE);
+    assert(((struct drm_gem_close *)arg)->handle == 91);
+    gem_closes++;
+    return 0;
 }
