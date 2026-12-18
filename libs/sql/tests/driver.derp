@@ -1,0 +1,715 @@
+import std.core.effect.{Clock,FixedClock,Rng,SeededRng};
+import std.core.time.{WallTime};
+import std.core.log.{Level};
+import std.core.telemetry.{ActiveSpan,Tracer,SpanContext,NullTracer};
+import std.linux.log.{LogScope};
+import std.linux.log_layer.{CurrentLoggers,CurrentLog,LogLayer};
+import sql.{
+    Client, Database, SqlClientOwner, SqlClient, ClientOptions, SqlConnection, ConnectionStatus, CheckoutError, Acquisition,
+    SqlError, SqlReason, Reactivity, ReactiveHandler, ChangeKey, Rows, Dialect, Preparation, Fragment, Projection, BatchMode, StatementBatch, Statement, RowSet, transaction, TransactionControls,
+    SqlBindings, SqlContext, TransactionConnection, BeginTransaction, TransactionControl, TransactionError, exec, batch, find_one, SqliteSession,
+    Migrator, MigrationKey, MigrationLoader, MigrationError, MigrationKind, MigrationSource, MigrationProgram, MigrationExport,
+};
+import std.alloc.str.{StrBuf};
+import std.core.sync.{Cell,SpinMutex};
+import std.core.retry.{Schedule,retry_if};
+import std.core.time.{Instant,Duration};
+import std.linux.time.{deadline_after_ms,sleep};
+import std.linux.thread.{scoped};
+import std.linux.cache.{CacheError};
+import std.core.text.{SmallStr, slice_eq, slice_starts_with};
+import std.linux.reactor.{Cancellation,CancelToken,timeout_ms,WaitError};
+import std.linux.fs.{println};
+import postgres.{PgCommand,PgParam,PgErr,PgFailure};
+import sqlite.{SqliteDb};
+import fixtures.{Count,column_key,column_prefix};
+
+enum CommitMode { Normal, Reject, EndAndReject, Serialize, Hold }
+struct ControlDriver { active: Cell[bool], mode: Cell[CommitMode], denied: Cell[u32], batching: bool = false }
+
+fn event(method: Slice[u8], text: Slice[u8]) can(Alloc,Block) {
+    var line = StrBuf.new();
+    defer (move line).dispose();
+    line.append(method);
+    line.write_byte(' ');
+    line.append(text);
+    log_call(line.as_slice());
+    println(line.as_slice());
+}
+
+impl SqlConnection for ControlDriver {
+    fn dialect(self) -> Dialect { return Dialect.Sqlite; }
+    fn status(self) -> ConnectionStatus can(Ffi) {
+        return if self.active.get() { ConnectionStatus.Active } else { ConnectionStatus.Idle };
+    }
+    fn close(self) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        ensure(!self.active.get(),SqlError.Aborted);
+        println("close");
+        return Ok(());
+    }
+
+    fn execute(self, command: PgCommand, preparation: Preparation, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+        let text = command.sql;
+        event(match preparation {
+            Preparation.Cached => "execute",Preparation.Unprepared => "plain",Preparation.Values => "values",
+            Preparation.ValuesUnprepared => "valuesPlain",Preparation.Raw => "raw",Preparation.WithoutTransform => "execute",
+        },text);
+        if slice_eq(text,"SELECT $1") {
+            let at = INDIVIDUAL.fetch_add(1,Ordering.Relaxed);
+            ensure(command.params.len() == 1,SqlError.Parameters);
+            if let PgParam.Int64(n) = command.params[0] { ensure(n == at as i64 + 1,SqlError.Parameters); }
+            else { return Err(SqlError.Parameters); }
+            let rows = try Rows.record(["db_n"],command.params);
+            defer (move rows).dispose();
+            try visit(rows,0);
+        } else if slice_starts_with(text,"SELECT") {
+            ensure(command.params.len() == 1,SqlError.Parameters);
+            let name = if slice_eq(text,"SELECT $1 AS \"db_n\"") { "db_n" } else { "n" };
+            let rows = try Rows.record([name,"enabled","label","empty","data","weight"],
+                [command.params[0],PgParam.Bool(true),PgParam.Text("ok"),PgParam.Null,PgParam.Bytes("ab"),PgParam.Float64(1.25)]);
+            defer (move rows).dispose();
+            try visit(rows,0);
+        } else if slice_starts_with(text,"BEGIN") { self.active.set(true); }
+        else if slice_eq(text,"ROLLBACK") {
+            if self.denied.get() != 0 {
+                self.denied.set(self.denied.get()-1);
+                return Err(SqlError.Invalid);
+            }
+            self.active.set(false);
+        } else if slice_eq(text,"END") || slice_eq(text,"COMMIT") {
+            let mode = self.mode.replace(CommitMode.Normal);
+            if mode != CommitMode.Reject { self.active.set(false); }
+            if mode == CommitMode.Hold {
+                COMMIT_STAGE.store(1,Ordering.Release);
+                try await_stage(2) else |e| return Err(SqlError.System(e));
+                return Ok(0);
+            }
+            if mode == CommitMode.Serialize {
+                return Err(SqlError.Postgres(PgErr.QueryFailed(PgFailure { status: 7,sqlstate: Some(['4','0','0','0','1']),..default })));
+            }
+            if mode != CommitMode.Normal { return Err(SqlError.Duplicate); }
+        } else if slice_eq(text,"reject") { self.mode.set(CommitMode.Reject); }
+        else if slice_eq(text,"end and reject") { self.mode.set(CommitMode.EndAndReject); }
+        else if slice_eq(text,"abort") || slice_eq(text,"UNDO") || slice_eq(text,"RECOVER") { self.active.set(false); }
+        return Ok(0);
+    }
+
+    fn execute_batch(self, commands: Slice[PgCommand], deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[Option[i64],SqlError] can(Alloc,Ffi,Block) {
+        if !self.batching { return Ok(None); }
+        let _ = BATCHED.fetch_add(1,Ordering.Relaxed);
+        ensure(commands.len() == 2,SqlError.Parameters);
+        for i in 0usize..commands.len() {
+            let cmd = commands[i];
+            ensure(slice_eq(cmd.sql,"SELECT $1") && cmd.params.len() == 1,SqlError.Parameters);
+            if let PgParam.Int64(n) = cmd.params[0] { ensure(n == i as i64 + 1,SqlError.Parameters); }
+            else { return Err(SqlError.Parameters); }
+            let rows = try Rows.record(["db_n"],cmd.params);
+            defer (move rows).dispose();
+            try visit(i,rows,0);
+        }
+        return Ok(Some(0i64));
+    }
+
+    fn stream(self, command: PgCommand, window: usize, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(Rows,i32) -> Result[bool,SqlError] can(Alloc,Ffi,Block))
+        -> Result[usize,SqlError] can(Alloc,Ffi,Block) {
+        event("stream",command.sql);
+        ensure(window == 1,SqlError.Invalid);
+        let rows = try Rows.record(["db_n"],command.params);
+        defer (move rows).dispose();
+        ensure(!(try visit(rows,0)),SqlError.Invalid);
+        return Ok(1);
+    }
+}
+
+linear struct Source { client: Client, acquisitions: Cell[usize] }
+
+impl Source {
+    fn dialect(self) -> Dialect { return Dialect.Sqlite; }
+    fn driver(self) -> Slice[u8] { return "wire"; }
+    fn acquire[linear A,cap E](self, purpose: Acquisition, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,CheckoutError] can(Alloc,Ffi,Block,E,A.dispose) {
+        self.acquisitions.set(self.acquisitions.get()+1);
+        println(match purpose {
+            Acquisition.Borrow => "borrow", Acquisition.Stream => "cursor", _ => "lease",
+        });
+        defer { log_call("release"); println("release"); }
+        return Ok(try self.client.with_execution::[A](deadline,stop,|| body(self.client)) else |e| return Err(CheckoutError.Sql(e)));
+    }
+    fn dispose(own self) can(Alloc,Ffi,Block,Panic) {
+        let Source { client,acquisitions: _ } = move self;
+        assert((move client).close() == Ok(()));
+    }
+}
+
+fn control(op: TransactionControl, text: Slice[u8], method: Preparation,
+    send: inout scoped fn(Slice[u8]) -> Result[(),SqlError] can(Alloc,Block,Ffi))
+    -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+    match op {
+        TransactionControl.Begin => return send("BEGIN default"),
+        TransactionControl.BeginOverride => {
+            ensure(method == Preparation.Unprepared,SqlError.Invalid);
+            return send(text);
+        }
+        TransactionControl.Commit => return send("END"),
+        TransactionControl.CommitFailure => return send("RECOVER"),
+        TransactionControl.Rollback => return send("UNDO"),
+        TransactionControl.Savepoint(n) => return send(if n == 1 { "SAVE 1" } else { "SAVE 2" }),
+        TransactionControl.RollbackTo(n) => return send(if n == 1 { "RESET 1" } else { "RESET 2" }),
+        TransactionControl.Release(n) => return send(if n == 1 { "DROP 1" } else { "DROP 2" }),
+    }
+}
+
+struct Service { tenant: i64, fail: bool }
+static REPORTS: AtomicU64 = AtomicU64.new(0);
+fn report(error: SqlError) can(Alloc,Ffi,Block) {
+    if error == SqlError.InvalidPayload { let _ = REPORTS.fetch_add(1,Ordering.Relaxed); }
+}
+
+fn hook(service: Service) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block) {
+    ensure(Database.depth() == 0,SqlError.WrongTransaction);
+    if service.fail { println("callback failed"); return Err(SqlError.InvalidPayload); }
+    let _ = try exec(if service.tenant == 7 { "notify 7" } else { "notify 8" },[]);
+    return Ok(());
+}
+
+fn exercise(sql: SqlClient[Source], release: bool) -> Result[(),SqlError] can(Alloc,Ffi,Block,Panic) {
+    with Database = sql;
+    let stop = Cancellation.none();
+    let root = try Database.context();
+    let good = Service { tenant: 7,fail: false };
+    let bad = Service { tenant: 0,fail: true };
+    if !release {
+        return sql.with_transaction::[()](None,stop,|| {
+            try transaction(|| Ok(()));
+            assert(transaction(|| Err(SqlError.Aborted)) == Err(SqlError.Aborted));
+            return Ok(());
+        });
+    }
+    println(sql.driver());
+    try sql.after_commit_with::[Service](good,hook,report);
+    var query = try sql.statement::[(),Count,1]([Fragment.Template("SELECT {} AS {}",[
+        Fragment.Parameter(PgParam.Int64(41)),Fragment.Identifier("n")])]);
+    defer (move query).dispose();
+    assert((try query.first(())).n == 41);
+    for method in [Preparation.Unprepared,Preparation.Values,Preparation.ValuesUnprepared,Preparation.Raw] {
+        let result = try query.materialize((),method);
+        defer (move result).dispose();
+        assert(result.len() == 1 && result.width() == 6);
+        if let PgParam.Bool(enabled) = try result.cell(0,1) { assert(enabled); } else { panic("bool"); }
+        if let PgParam.Text(t) = try result.cell(0,2) { assert(slice_eq(t,"ok")); } else { panic("text"); }
+        if let PgParam.Null = try result.cell(0,3) {} else { panic("null"); }
+        if let PgParam.Bytes(b) = try result.cell(0,4) { assert(slice_eq(b,"ab")); } else { panic("bytes"); }
+        if let PgParam.Float64(x) = try result.cell(0,5) { assert(x == 1.25); } else { panic("float"); }
+    }
+    let command = PgCommand { sql: "SELECT $1 AS n",params: [PgParam.Int64(41)] };
+    var total = 0i64;
+    let _ = try batch([command,command],BatchMode.Driver,|index,rows,i| {
+        total += try rows.value::[i64](i,0);
+        return Ok(());
+    });
+    assert(total == 82);
+    let custom = SmallStr::[512].from_slice("BEGIN chosen") ?? panic("start");
+    var service = good;
+    var expired = root;
+    try sql.with_begin::[()](BeginTransaction.Sql(custom),|| sql.with_transaction::[()](None,stop,|| {
+        let outer = try Database.context();
+        try sql.after_commit_with::[Service](service,hook,report);
+        service.tenant = 8;
+        try transaction(|| {
+            expired = try Database.context();
+            try sql.after_commit_with::[Service](bad,hook,report);
+            let dropped = transaction(|| {
+                try sql.after_commit_with::[Service](bad,hook,report);
+                return Err(SqlError.Duplicate);
+            });
+            assert(dropped == Err(SqlError.Duplicate));
+            try sql.after_commit_with::[Service](service,hook,report);
+            let count = try query.stream((),Projection.Named,1,|own item| {
+                ensure(item.n == 41,SqlError.Invalid);
+                return Ok(false);
+            });
+            ensure(count == 1,SqlError.Invalid);
+            return Ok(());
+        });
+        try outer.check();
+        assert(expired.check() == Err(SqlError.WrongTransaction));
+        return Ok(());
+    }));
+    try root.check();
+    assert(REPORTS.load(Ordering.Relaxed) == 1);
+    let body = sql.with_transaction_result::[(),i32](None,stop,|| Err(23));
+    assert(body == Err(TransactionError::[i32].Body(23)));
+    for text in ["reject","end and reject"] {
+        let failed = sql.with_transaction::[()](None,stop,|| {
+            try sql.after_commit_with::[Service](good,hook,report);
+            let _ = try exec(text,[]);
+            return Ok(());
+        });
+        assert(failed == Err(SqlError.Duplicate));
+    }
+    let ended = sql.with_transaction::[()](None,stop,|| {
+        let _ = try exec("abort",[]);
+        assert(exec("unexpected",[]) == Err(SqlError.Aborted));
+        assert(transaction(|| Ok(())) == Err(SqlError.Aborted));
+        return Err(SqlError.InvalidPayload);
+    });
+    assert(ended == Err(SqlError.InvalidPayload));
+    return sql.with_transaction::[()](None,stop,|| Ok(()));
+}
+
+fn inspected_body() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers) {
+    println("execute inspected");
+    return Ok(());
+}
+
+fn inspect_module(path: Slice[u8]) -> Result[MigrationExport,SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers) {
+    event("resolve",path);
+    return Ok(MigrationExport.Program(MigrationProgram { run: inspected_body }));
+}
+
+fn changes_stamp(stamp: WallTime) -> StrBuf can(Alloc,Panic) {
+    var text = StrBuf.new();
+    text.write_i64(stamp.unix_ms() ?? panic("stamp"));
+    return move text;
+}
+
+fn runtime(sql: SqlClient[SqliteSession]) can(Alloc,Ffi,Block,Panic) {
+    let clock = FixedClock.new(0,WallTime.from_unix(0,0) ?? panic("time"));
+    let spans = NullTracer.new();
+    let context = SpanContext.new();
+    let sinks = LogLayer::[u32,1].empty();
+    let scope = LogScope::[8].new(1,Level.Info);
+    with Clock = clock, ActiveSpan = context, Tracer = spans, CurrentLoggers = sinks, CurrentLog = scope;
+    with Database = sql;
+    let runner = Migrator { schema_directory: Some("schema"),..default };
+    let stop = Cancellation.none();
+    let mutating = "INSERT INTO changes VALUES(1)";
+    let _ = try exec("CREATE TABLE changes(n INTEGER)",[]) else |e| panic("init");
+    var modules = MigrationLoader.new();
+    defer (move modules).dispose();
+    for key in ["sub/9_finish.ts","sub/01_begin.js","2_skip.test.js","sub/1_second.mjs","bad\ndir/3_skip.ts"] {
+        let _ = try modules.add(MigrationKey.Glob,key,MigrationSource.Lazy(inspect_module)) else |e| panic("add");
+    }
+    let _ = try modules.visit(|entry| {
+        event("entry",entry.name.as_slice());
+        if entry.id == 1 {
+            let program = try entry.load();
+            defer (move program).dispose();
+            try program.execute() else |e| return Err(MigrationError.new(MigrationKind.Failed,Some(e)));
+        }
+        return Ok(());
+    }) else |e| panic("inspect");
+    let history = "CREATE TABLE effect_sql_migrations(migration_id INTEGER PRIMARY KEY,name TEXT,created_at DATETIME DEFAULT '1969-12-31 23:59:59.875')";
+    let _ = try exec(history,[]) else |e| panic("history");
+    for attempt in 0usize..3usize {
+        let result = runner.run_with::[SqliteSession](sql,None,stop,|| {
+            assert(Database.depth() == 1);
+            println("load");
+            if attempt == 0 {
+                let _ = try exec(mutating,[]) else |e| panic("insert");
+                return Err(MigrationError.new(MigrationKind.ImportError,Some(SqlError.InvalidPayload)));
+            }
+            var plan = MigrationLoader.new();
+            errdefer (move plan).dispose();
+            let _ = try plan.add(MigrationKey.Record,"1_init",MigrationSource.Sql(mutating));
+            return Ok(move plan);
+        },|path,table| {
+            assert(Database.depth() == 0 && slice_eq(table,"effect_sql_migrations"));
+            let count = (try find_one::[Count]("SELECT COUNT(*) AS n FROM changes",[])) ?? return Err(SqlError.NoRows);
+            assert(count.n == 1);
+            event("dump",path);
+            return Err(SqlError.Aborted);
+        });
+        match move result {
+            Err(e) => { defer (move e).dispose(); assert(attempt == 0 && e.error.kind == MigrationKind.ImportError); println("import failed"); }
+            Ok(batch) => {
+                defer (move batch).dispose();
+                if attempt == 1 {
+                    assert(batch.applied.len() == 1 && batch.schema_error == Some(SqlError.Aborted));
+                    println("applied");
+                    let stamp = changes_stamp(batch.applied.at[0].created_at);
+                    event("millis",stamp.as_slice());
+                    (move stamp).dispose();
+                } else {
+                    assert(attempt == 2 && batch.applied.is_empty() && batch.schema_error == None);
+                    println("current");
+                }
+            }
+        }
+    }
+}
+
+@test
+fn sql_driver_contract() can(Alloc,Ffi,Block,Panic) {
+    for release in [true,false] {
+        let wire = ControlDriver { active: Cell::[bool].new(false),mode: Cell::[CommitMode].new(CommitMode.Normal),denied: Cell::[u32].new(0),..default };
+        let client = try Client.from_connection::[ControlDriver](wire) else |e| panic("driver");
+        var compiler = Dialect.Sqlite.compiler();
+        compiler.identifier = Some(column_prefix);
+        compiler.result = Some(column_key);
+        let controls = TransactionControls { prepare: true,release_savepoint: release,handle: Some(control) };
+        let owner = try SqlClientOwner::[Source].make(Source { client: move client,acquisitions: Cell::[usize].new(0) },ClientOptions { compiler,controls })
+            else |e| { (move e).dispose(); panic("service"); };
+        let sql = owner.client();
+        let result = exercise(sql,release);
+        (move owner).into_source().dispose();
+        assert(result == Ok(()));
+    }
+    let db = try SqliteDb.open_memory() else |e| panic("SQLite");
+    let session = try SqliteSession.new(move db) else |e| panic("session");
+    let options = ClientOptions { compiler: Dialect.Sqlite.compiler(),controls: TransactionControls { prepare: true,..default } };
+    let owner = try SqlClientOwner::[SqliteSession].make(move session,options)
+        else |e| { let _ = (move e).close(); panic("provider"); };
+    let sql = owner.client();
+    runtime(sql);
+    let used = (move owner).into_source();
+    assert((move used).close() == Ok(()));
+}
+
+@test
+fn sql_reservation_driver() can(Alloc,Block,Ffi,Panic) {
+    let wire = ControlDriver { active: Cell::[bool].new(false),mode: Cell::[CommitMode].new(CommitMode.Reject),
+        denied: Cell::[u32].new(2),..default };
+    let session = try SqliteSession.from_connection::[ControlDriver](move wire) else |e| panic("session");
+    defer { assert((move session).close() == Ok(())); }
+    let reject = session.reserve::[()](None,Cancellation.none(),|client| {
+        with Database = client;
+        return transaction(|| Ok(()));
+    });
+    if let Err(CheckoutError.Sql(SqlError.RecoveryFailed(_,_))) = reject {}
+    else { panic("expected commit and recovery errors"); }
+    let denied = session.reserve::[()](None,Cancellation.none(),|client| {
+        panic("dirty checkout");
+    });
+    assert(denied == Err(CheckoutError.Sql(SqlError.Invalid)));
+    let clean = session.reserve::[()](None,Cancellation.none(),|client| {
+        with Database = client;
+        return transaction(|| Ok(()));
+    });
+    assert(clean == Ok(()));
+}
+
+static INDIVIDUAL: AtomicU64 = AtomicU64.new(0);
+static BATCHED: AtomicU64 = AtomicU64.new(0);
+
+struct RawCount { pub db_n: i64 }
+linear struct CountPlans { pub mapped: Statement[Count,Count,1], pub raw: Statement[Count,RawCount,1] }
+struct CountArgs { pub mapped: Count, pub raw: Count }
+linear struct CountResults { pub mapped: RowSet[Count], pub raw: RowSet[RawCount] }
+struct EmptyBatch {}
+
+@test
+fn sql_driver_batches() can(Alloc,Block,Ffi,Panic) {
+    for batching in [false,true] {
+        INDIVIDUAL.store(0,Ordering.Relaxed);
+        BATCHED.store(0,Ordering.Relaxed);
+        let wire = ControlDriver { active: Cell::[bool].new(false),mode: Cell::[CommitMode].new(CommitMode.Normal),
+            denied: Cell::[u32].new(0),batching };
+        let client = try Client.from_connection::[ControlDriver](wire) else |e| panic("driver");
+        var compiler = Dialect.Sqlite.compiler();
+        compiler.result = Some(column_key);
+        let source = Source { client: move client,acquisitions: Cell::[usize].new(0) };
+        let options = ClientOptions { compiler,controls: TransactionControls { ..default } };
+        let owner = try SqlClientOwner::[Source].make(move source,options) else |e| { (move e).dispose(); panic("owner"); };
+        let sql = owner.client();
+        {
+            with Database = sql;
+            let fields = [Fragment.Literal("SELECT "),Fragment.Field("n")];
+            let plans = CountPlans {
+                mapped: try sql.statement::[Count,Count,1](fields) else |e| panic("mapped"),
+                raw: try sql.without_transforms().statement::[Count,RawCount,1](fields) else |e| panic("raw"),
+            };
+            defer { let CountPlans { mapped,raw } = move plans; (move mapped).dispose(); (move raw).dispose(); }
+            let args = CountArgs { mapped: Count { n: 1 },raw: Count { n: 2 } };
+            let pair = try StatementBatch::[CountResults,2].execute(plans,args,BatchMode.Driver) else |e| panic("batch");
+            defer (move pair).dispose();
+            assert(pair.results.mapped.items.len() == 1 && pair.results.mapped.items.at[0].n == 1);
+            assert(pair.results.raw.items.len() == 1 && pair.results.raw.items.at[0].db_n == 2);
+            let empty = try StatementBatch::[EmptyBatch,0].execute(EmptyBatch {},EmptyBatch {},BatchMode.Driver) else |e| panic("empty");
+            assert(empty.changed == 0);
+            (move empty).dispose();
+        }
+        defer (move owner).into_source().dispose();
+        assert(owner.with_source::[usize](|s| s.acquisitions.get()) == 1);
+        assert(INDIVIDUAL.load(Ordering.Relaxed) == (if batching { 0u64 } else { 2u64 }));
+        assert(BATCHED.load(Ordering.Relaxed) == (if batching { 1u64 } else { 0u64 }));
+        if !batching { continue; }
+        with Database = sql;
+        let commands = [PgCommand { sql: "SELECT $1",params: [PgParam.Int64(1)] },
+            PgCommand { sql: "SELECT $1",params: [PgParam.Int64(2)] }];
+        expect_calls("");
+        defer CALL_LOG.with::[()](|inout slot| { slot = None; });
+        var seen = 0usize;
+        let failed = batch(commands,BatchMode.Atomic,|index,rows,i| {
+            seen += 1;
+            return Err(SqlError.InvalidPayload);
+        });
+        assert(failed == Err(SqlError.InvalidPayload) && seen == 1);
+        assert(BATCHED.load(Ordering.Relaxed) == 2 && INDIVIDUAL.load(Ordering.Relaxed) == 0);
+        expect_calls("plain BEGIN IMMEDIATE|plain ROLLBACK|release|");
+        assert(batch(commands,BatchMode.Bound,|index,rows,i| Ok(())) == Ok(0i64));
+        assert(BATCHED.load(Ordering.Relaxed) == 2 && INDIVIDUAL.load(Ordering.Relaxed) == 2);
+        expect_calls("execute SELECT $1|execute SELECT $1|release|");
+    }
+}
+
+static CALL_LOG: SpinMutex[Option[SmallStr[512]]] = SpinMutex::[Option[SmallStr[512]]].new(None);
+
+fn log_call(text: Slice[u8]) {
+    CALL_LOG.with::[()](|inout slot| {
+        var line = slot ?? return;
+        let _ = line.push_slice(text);
+        let _ = line.push_byte('|');
+        slot = Some(line);
+    });
+}
+
+fn expect_calls(expected: Slice[u8]) can(Panic) {
+    let calls = CALL_LOG.with::[SmallStr[512]](|inout slot| {
+        let line = slot ?? SmallStr::[512].new();
+        slot = Some(SmallStr::[512].new());
+        return line;
+    });
+    assert(slice_eq(calls.as_slice(),expected));
+}
+
+fn logged_hook(n: u64) can(Database,Alloc,Block,Ffi) {
+    if Database.depth() != 0 { log_call("active"); }
+    log_call(match n { 1 => "first",2 => "second",3 => "third",_ => "dropped" });
+}
+
+fn invalidated(n: u64) can(Alloc,Block,Ffi) { log_call(if n == 1 { "users" } else { "dropped" }); }
+
+fn commit_order(sql: SqlClient[Source]) -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic) {
+    with Database = sql;
+    let stop = Cancellation.none();
+    try Database.after_commit(logged_hook,1);
+    expect_calls("first|");
+    let result = try sql.with_transaction::[i64](None,stop,|| {
+        try Database.after_commit(logged_hook,1);
+        try transaction(|| Database.after_commit(logged_hook,2));
+        let dropped = transaction(|| {
+            try Database.after_commit(logged_hook,4);
+            try transaction(|| Database.after_commit(logged_hook,5));
+            return Err(SqlError.Aborted);
+        });
+        assert(dropped == Err(SqlError.Aborted));
+        try Database.after_commit(logged_hook,3);
+        return Ok(42i64);
+    });
+    assert(result == 42);
+    expect_calls("plain BEGIN IMMEDIATE|plain SAVEPOINT derp_nested|plain SAVEPOINT derp_nested|plain SAVEPOINT derp_nested2|plain ROLLBACK TO derp_nested|plain COMMIT|release|first|second|third|");
+    let session = try SqliteSession.new(try SqliteDb.open_memory() else |e| return Err(SqlError.Invalid));
+    let idle = try SqlClientOwner::[SqliteSession].new(move session) else |e| { let _ = (move e).close(); return Err(SqlError.Invalid); };
+    defer { let _ = (move idle).into_source().close(); }
+    let rollback = sql.with_transaction::[()](None,stop,|| {
+        try transaction(|| Database.after_commit(logged_hook,1));
+        try sql.with_transaction_service::[()](idle.client().transaction_service(),|unbound| {
+            with Database = unbound;
+            return Database.after_commit(logged_hook,2);
+        });
+        return Err(SqlError.Invalid);
+    });
+    assert(rollback == Err(SqlError.Invalid));
+    expect_calls("plain BEGIN IMMEDIATE|plain SAVEPOINT derp_nested|second|plain ROLLBACK|release|");
+
+    let bus = try Reactivity.new();
+    defer (move bus).dispose();
+    let users = try ReactiveHandler.new(1u64,invalidated);
+    defer (move users).dispose();
+    let dropped = try ReactiveHandler.new(2u64,invalidated);
+    defer (move dropped).dispose();
+    let a = try bus.register_unsafe([ChangeKey.Key("users")],users);
+    defer (move a).dispose();
+    let b = try bus.register_unsafe([ChangeKey.Key("dropped")],dropped);
+    defer (move b).dispose();
+    let failed = sql.with_transaction::[()](None,stop,|| {
+        let _ = try bus.mutation::[i64]([ChangeKey.Key("users")],|| exec("UPDATE users",[]));
+        return Err(SqlError.Aborted);
+    });
+    assert(failed == Err(SqlError.Aborted));
+    expect_calls("plain BEGIN IMMEDIATE|execute UPDATE users|plain ROLLBACK|release|");
+    try sql.with_transaction::[()](None,stop,|| {
+        try transaction(|| {
+            let _ = try bus.mutation::[i64]([ChangeKey.Key("users")],|| exec("UPDATE users",[]));
+            return Ok(());
+        });
+        let abandoned = transaction(|| {
+            let _ = try bus.mutation::[i64]([ChangeKey.Key("dropped")],|| exec("UPDATE dropped",[]));
+            return Err(SqlError.Aborted);
+        });
+        assert(abandoned == Err(SqlError.Aborted));
+        return Ok(());
+    });
+    expect_calls("plain BEGIN IMMEDIATE|plain SAVEPOINT derp_nested|execute UPDATE users|plain SAVEPOINT derp_nested|execute UPDATE dropped|plain ROLLBACK TO derp_nested|plain COMMIT|release|users|");
+    return Ok(());
+}
+
+fn driver_starts(sql: SqlClient[Source],custom: bool) -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic) {
+    let stop = Cancellation.none();
+    let outer = if custom { "BEGIN READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
+    try sql.with_begin::[()](BeginTransaction.Sql(SmallStr::[512].from_slice(outer) ?? panic("start")),||
+        sql.with_transaction::[()](None,stop,|| {
+            let inner = BeginTransaction.Sql(SmallStr::[512].from_slice("BEGIN ignored") ?? panic("inner"));
+            return sql.with_begin::[()](inner,|| sql.with_transaction::[()](None,stop,|| Ok(())));
+        }));
+    try sql.with_transaction::[()](None,stop,|| Ok(()));
+    expect_calls(if custom {
+        "plain BEGIN READ ONLY|execute SAVE 1|execute END|release|execute BEGIN default|execute END|release|"
+    } else {
+        "plain BEGIN ISOLATION LEVEL SERIALIZABLE|execute SAVEPOINT derp_nested|execute COMMIT|release|execute BEGIN IMMEDIATE|execute COMMIT|release|"
+    });
+    return Ok(());
+}
+
+@test
+fn sql_driver_transactions() can(Alloc,Block,Ffi,Panic) {
+    expect_calls("");
+    defer CALL_LOG.with::[()](|inout slot| { slot = None; });
+    for scenario in 0usize..3usize {
+        let wire = ControlDriver { active: Cell::[bool].new(false),
+            mode: Cell::[CommitMode].new(if scenario == 2 { CommitMode.Serialize } else { CommitMode.Normal }),
+            denied: Cell::[u32].new(0),..default };
+        let client = try Client.from_connection::[ControlDriver](wire) else |e| panic("driver");
+        let source = Source { client: move client,acquisitions: Cell::[usize].new(0) };
+        let controls = TransactionControls { prepare: scenario != 2,release_savepoint: false,
+            handle: if scenario == 1 { Some(control) } else { None } };
+        let owner = try SqlClientOwner::[Source].make(move source,ClientOptions { compiler: Dialect.Sqlite.compiler(),controls })
+            else |e| { (move e).dispose(); panic("owner"); };
+        defer (move owner).into_source().dispose();
+        let sql = owner.client();
+        if scenario != 2 { assert(driver_starts(sql,scenario == 1) == Ok(())); continue; }
+        let clock = FixedClock.new(0,WallTime.from_unix(0,0) ?? panic("clock"));
+        with Database = sql;
+        var rng = SeededRng.new(1);
+        with Clock = clock, Rng = inout rng;
+        let start = BeginTransaction.Sql(SmallStr::[512].from_slice("BEGIN ISOLATION LEVEL SERIALIZABLE") ?? panic("start"));
+        let result = retry_if::[i64,SqlError,1](Schedule::[1].spaced(0).take(5),
+            |e| e.reason() == SqlReason.Serialization || e.reason() == SqlReason.Deadlock,|delay| {},|attempt| {
+                return sql.with_begin::[i64](start,|| sql.with_transaction::[i64](None,Cancellation.none(),|| {
+                    log_call("body");
+                    try Database.after_commit(logged_hook,1);
+                    return Ok(42i64);
+                }));
+            });
+        assert(result == Ok(42i64));
+        expect_calls("plain BEGIN ISOLATION LEVEL SERIALIZABLE|body|plain COMMIT|release|plain BEGIN ISOLATION LEVEL SERIALIZABLE|body|plain COMMIT|release|first|");
+        assert(commit_order(sql) == Ok(()));
+    }
+}
+
+enum Late { Query, Nested, Hook, Connection }
+static COMMIT_STAGE: AtomicU64 = AtomicU64.new(0);
+
+fn await_stage(stage: u64) -> Result[(),i32] can(Alloc,Block,Ffi) {
+    let end = Some(try deadline_after_ms(5000));
+    let pause = Duration.from_ms(1) ?? return Err(22);
+    while COMMIT_STAGE.load(Ordering.Acquire) < stage {
+        ensure((try timeout_ms(end)) > 0,110);
+        try sleep(pause);
+    }
+    return Ok(());
+}
+
+@test
+fn sql_ended_transactions() can(Alloc,Block,Ffi,Panic) {
+    let options = ClientOptions { compiler: Dialect.Sqlite.compiler(),controls: TransactionControls { release_savepoint: false,..default } };
+    for borrow in [false,true] {
+        let wire = ControlDriver { active: Cell::[bool].new(false),mode: Cell::[CommitMode].new(CommitMode.Hold),
+            denied: Cell::[u32].new(0),..default };
+        if borrow {
+            let client = try Client.from_connection::[ControlDriver](wire) else |e| panic("driver");
+            let source = Source { client: move client,acquisitions: Cell::[usize].new(0) };
+            let owner = try SqlClientOwner::[Source].make(move source,options) else |e| { (move e).dispose(); panic("owner"); };
+            defer (move owner).into_source().dispose();
+            check_ended(owner.client(),true);
+            assert(owner.with_source::[usize](|s| s.acquisitions.get()) == 2);
+        } else {
+            // The session reserves its single connection even for short queries.
+            let session = try SqliteSession.from_connection::[ControlDriver](wire) else |e| panic("session");
+            let owner = try SqlClientOwner::[SqliteSession].make(move session,options) else |e| { let _ = (move e).close(); panic("owner"); };
+            defer { assert((move owner).into_source().close() == Ok(())); }
+            check_ended(owner.client(),false);
+        }
+    }
+}
+
+fn check_ended[linear S](sql: SqlClient[S],records_release: bool) can(Alloc,Block,Ffi,Panic) {
+    COMMIT_STAGE.store(0,Ordering.Release);
+    with Database = sql;
+    let service = sql.transaction_service();
+    let token = try CancelToken.new() else |e| panic("token");
+    defer { let _ = (move token).close(); }
+    let end = Some(try deadline_after_ms(10000) else |e| panic("deadline"));
+    let stop = Cancellation.none();
+    let saved = SpinMutex::[Option[SqlContext]].new(None);
+    let rejected = AtomicBool.new(false);
+    let ended = SqlError.TransactionEnded;
+    let message = try ended.message() else |e| panic("message");
+    assert(ended.reason() == SqlReason.Unknown && message.eq_slice("SqlClient: the transaction has already ended"));
+    (move message).dispose();
+    expect_calls("");
+    defer CALL_LOG.with::[()](|inout slot| { slot = None; });
+    let outcome = SqlBindings.batched::[Late,(),1](Late.Query,0,1,1,|db,items| {
+        with Database = db;
+        match items[0].payload {
+            Late.Query => { let _ = try exec("SELECT 'stale'",[]); }
+            Late.Nested => try transaction(|| { let _ = try exec("SELECT 'nested'",[]); return Ok(()); }),
+            Late.Hook => try Database.after_commit(logged_hook,4),
+            Late.Connection => {
+                with TransactionConnection = db;
+                try TransactionConnection.with_active(try Database.context(),None,Cancellation.none(),|active| Ok(()));
+            }
+        }
+        return Err(SqlError.Invalid);
+    },|bindings,resolver| {
+        let expected: Result[usize,CacheError[SqlError]] = Err(CacheError::[SqlError].Failed(ended));
+        try scoped(|| {
+            if await_stage(1) != Ok(()) { return; }
+            defer COMMIT_STAGE.store(2,Ordering.Release);
+            let context = saved.with::[Option[SqlContext]](|inout slot| slot) ?? return;
+            let response = resolver.request::[usize](context.request::[Late](Late.Query),end,Cancellation.none(),|rows| rows.len());
+            rejected.store(response == expected,Ordering.Release);
+            let _ = token.cancel();
+        },|| {
+            try sql.with_transaction::[()](end,token.watch(),|| {
+                let current = try Database.context();
+                with TransactionConnection = sql;
+                try TransactionConnection.with_active(current,None,stop,|active| {
+                    with Database = active;
+                    return current.check();
+                });
+                saved.with::[()](|inout slot| { slot = Some(current); });
+                try service.with_resolver(bindings,|session| Ok(()));
+                return Database.after_commit(logged_hook,1);
+            }) else |e| return Err(1);
+            return Ok(());
+        });
+        assert(rejected.load(Ordering.Acquire) && token.watch().check() == Err(WaitError.Cancelled));
+        expect_calls(if records_release { "plain BEGIN IMMEDIATE|plain COMMIT|release|first|" }
+            else { "plain BEGIN IMMEDIATE|plain COMMIT|first|" });
+        let outer = saved.with::[Option[SqlContext]](|inout slot| slot) ?? return Err(2);
+        for request in [Late.Query,Late.Nested,Late.Hook,Late.Connection] {
+            assert(resolver.request::[usize](outer.request::[Late](request),end,stop,|rows| rows.len()) == expected);
+        }
+        let child = try sql.with_transaction::[SqlContext](end,stop,|| {
+            let inner = try sql.with_transaction::[SqlContext](end,stop,|| {
+                try service.with_resolver(bindings,|session| Ok(()));
+                return Database.context();
+            });
+            assert(resolver.request::[usize](inner.request::[Late](Late.Query),end,stop,|rows| rows.len()) == expected);
+            return Ok(inner);
+        }) else |e| return Err(3);
+        assert(resolver.request::[usize](child.request::[Late](Late.Hook),end,stop,|rows| rows.len()) == expected);
+        expect_calls(if records_release { "plain BEGIN IMMEDIATE|plain SAVEPOINT derp_nested|plain COMMIT|release|" }
+            else { "plain BEGIN IMMEDIATE|plain SAVEPOINT derp_nested|plain COMMIT|" });
+        return Ok(());
+    });
+    assert(outcome == Ok(()));
+}

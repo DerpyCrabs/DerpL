@@ -1,0 +1,752 @@
+import std.core.cause.{HostError};
+import std.core.float.{is_finite};
+import std.alloc.vec.{Vec};
+import std.codec.json.{json_stringify};
+import std.alloc.str.{StrBuf};
+import std.linux.reactor.{WaitError};
+import std.core.text.{slice_eq, slice_find, slice_starts_with, trim_unicode, SmallStr};
+import sqlite.{SqliteErr};
+import postgres.{PgErr, PgFailure};
+import std.codec.json_dom.{JsonDoc, JsonWriter, JsonWriteError, JSON_NULL, JsonErr, json_quote};
+import identity.{SqlTypeId};
+
+pub enum TransactionCause { Sqlite(SqliteErr), Postgres(PgErr), Aborted, Ended }
+pub enum DecodeIssue { Null, MissingColumn, AmbiguousColumn, TypeMismatch, InvalidPayload }
+pub enum SqlError {
+    Interrupted(WaitError, Option[TransactionCause]), AcquireTimeout, ConnectTimeout, TlsNegotiation([u8;5],Option[SmallStr[128]]),
+    TransactionEnded, SchemaError(Option[usize],TransactionCause),
+    Encode(usize), Decode(usize, Option[usize], DecodeIssue),
+    Sqlite(SqliteErr), Postgres(PgErr), Invalid, OutOfMemory, MissingColumn,
+    AmbiguousColumn, Null, TypeMismatch, TooManyRows, Parameters, Aborted,
+    WrongTransaction, NoRows, UnsafeInteger(i64), ResultLength(usize, usize), MigrationConflict,
+    RecoveryFailed(TransactionCause, TransactionCause), System(i32), LostLease, InvalidPayload, Duplicate,
+}
+
+/// The original driver code remains in SqlError. Classification is a policy
+/// hint, not permission to replay a write or an aborted transaction.
+pub enum SqlReason {
+    Authentication, Authorization, Constraint, UniqueViolation,
+    LockTimeout, Connection, Unknown, SqlSyntax, Deadlock, Serialization, StatementTimeout,
+}
+
+impl SqlReason {
+    pub fn sqlite(code: i32) -> SqlReason {
+        if code == 2067i32 { return SqlReason.UniqueViolation; }
+        return match code & 255i32 {
+            23 => SqlReason.Authentication, 3 => SqlReason.Authorization,
+            19 => SqlReason.Constraint, 5 => SqlReason.LockTimeout, 6 => SqlReason.LockTimeout,
+            14 => SqlReason.Connection, _ => SqlReason.Unknown,
+        };
+    }
+
+    pub fn postgres(error: PgFailure) -> SqlReason {
+        let state = error.sqlstate ?? return SqlReason.Unknown;
+        // A raw server response cannot distinguish cancellation from timeout.
+        // Native retries require the stronger evidence available from libpq.
+        if slice_eq(state[..],"57014") && !error.statement_timeout { return SqlReason.Unknown; }
+        return SqlReason.sqlstate(state[..]);
+    }
+
+    fn sqlstate(code: Slice[u8]) -> SqlReason {
+        if slice_starts_with(code,"08") { return SqlReason.Connection; }
+        if slice_starts_with(code,"28") { return SqlReason.Authentication; }
+        if slice_eq(code,"42501") { return SqlReason.Authorization; }
+        if slice_starts_with(code,"42") { return SqlReason.SqlSyntax; }
+        if slice_eq(code,"23505") { return SqlReason.UniqueViolation; }
+        if slice_starts_with(code,"23") { return SqlReason.Constraint; }
+        if slice_eq(code,"40P01") { return SqlReason.Deadlock; }
+        if slice_eq(code,"40001") { return SqlReason.Serialization; }
+        if slice_eq(code,"55P03") { return SqlReason.LockTimeout; }
+        if slice_eq(code,"57014") { return SqlReason.StatementTimeout; }
+        return SqlReason.Unknown;
+    }
+
+    pub fn retryable(self) -> bool {
+        return self == SqlReason.Connection || self == SqlReason.LockTimeout || self == SqlReason.StatementTimeout ||
+            self == SqlReason.Deadlock || self == SqlReason.Serialization;
+    }
+
+    pub fn name(self) -> Slice[u8] {
+        return match self {
+            SqlReason.Authentication => "AuthenticationError", SqlReason.Authorization => "AuthorizationError",
+            SqlReason.Constraint => "ConstraintError", SqlReason.UniqueViolation => "UniqueViolation",
+            SqlReason.LockTimeout => "LockTimeoutError", SqlReason.Connection => "ConnectionError",
+            SqlReason.SqlSyntax => "SqlSyntaxError", SqlReason.Deadlock => "DeadlockError",
+            SqlReason.Serialization => "SerializationError", SqlReason.StatementTimeout => "StatementTimeoutError",
+            SqlReason.Unknown => "UnknownError",
+        };
+    }
+}
+
+/// Decoded Effect SQL error. The cause can be any JSON value and is retained
+/// by node id, so callers can inspect driver-specific fields without loss.
+@view
+pub struct SqlReport {
+    pub reason: SqlReason,
+    pub cause: u32,
+    pub message: Option[Slice[u8]],
+    pub operation: Option[Slice[u8]],
+    pub constraint: Option[Slice[u8]],
+    // Only decoded reports have a reason node in the borrowed document.
+    node: Option[u32] = None,
+    null_message: bool = false,
+    null_operation: bool = false,
+}
+
+@view
+pub struct SqlCause {
+    pub name: Slice[u8],
+    pub message: Slice[u8],
+    pub stack: Option[Slice[u8]],
+    pub cause: Option[u32],
+}
+
+impl SqlCause {
+    pub fn from_json(doc: JsonDoc, node: u32) -> Option[SqlCause] {
+        let message = try doc.obj_get_str(node,"message");
+        return Some(SqlCause {
+            name: doc.obj_get_str(node,"name") ?? "Error", message,
+            stack: doc.obj_get_str(node,"stack"), cause: doc.obj_get(node,"cause"),
+        });
+    }
+}
+
+/// Keep a decoded error independent of the transport buffer and the lifetime
+/// of the SQL connection. Each projection borrows the same validated reason.
+pub linear struct SqlFailure {
+    doc: JsonDoc, node: u32, kind: SqlReason, defect: u32,
+}
+
+impl SqlFailure {
+    pub fn dispose(own self) can(Alloc) {
+        let SqlFailure { doc, node: _, kind: _, defect: _ } = move self;
+        (move doc).dispose();
+    }
+
+    pub fn from_json(text: Slice[u8]) -> Result[SqlFailure,SqlError] can(Alloc) {
+        return SqlFailure.decode(text,true);
+    }
+
+    pub fn from_reason_json(text: Slice[u8]) -> Result[SqlFailure,SqlError] can(Alloc) {
+        return SqlFailure.decode(text,false);
+    }
+
+    fn decode(text: Slice[u8], wrapped: bool) -> Result[SqlFailure,SqlError] can(Alloc) {
+        let doc = try JsonDoc.parse(text) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+        errdefer (move doc).dispose();
+        var node = doc.root();
+        if wrapped {
+            ensure(doc.str_eq(doc.obj_get(node,"_tag") ?? return Err(SqlError.InvalidPayload),"SqlError"),SqlError.InvalidPayload);
+            node = doc.obj_get(node,"reason") ?? return Err(SqlError.InvalidPayload);
+        }
+        return SqlFailure.from_reason(move doc,node);
+    }
+
+    /// Take ownership of an existing reason without copying its JSON subtree.
+    pub fn from_reason(own doc: JsonDoc, node: u32) -> Result[SqlFailure,SqlError] can(Alloc) {
+        errdefer (move doc).dispose();
+        let report = SqlReport.from_reason(doc,node) ?? return Err(SqlError.InvalidPayload);
+        let kind = report.reason;
+        let defect = report.cause;
+        return Ok(SqlFailure { doc: move doc, node, kind, defect });
+    }
+
+    pub fn cause(self) -> SqlReport { return read_report(self.doc,self.node,self.kind,self.defect); }
+    pub fn with_cause[linear T,cap E](self, read: inout scoped fn(JsonDoc,SqlReport) -> T can(E)) -> T can(E) {
+        return read(self.doc,self.cause());
+    }
+    pub fn description(self) -> Slice[u8] { return self.cause().description(); }
+    pub fn retryable(self) -> bool { return self.kind.retryable(); }
+    pub fn to_json(self) -> Result[StrBuf,JsonWriteError] can(Alloc) { return self.cause().to_json(self.doc); }
+    pub fn reason_json(self) -> Result[StrBuf,JsonWriteError] can(Alloc) { return self.cause().reason_json(self.doc); }
+}
+
+fn sqlite_tag(code: Slice[u8], prefix: Slice[u8]) -> bool {
+    return slice_starts_with(code,prefix) && (code.len() == prefix.len() || code[prefix.len()] == '_');
+}
+
+// ECMAScript trim includes the byte order mark and excludes next line.
+fn blank_scalar(bytes: Slice[u8]) -> bool {
+    if bytes.len() == 2 && bytes[0] == 194 && bytes[1] == 133 { return false; }
+    if bytes.len() == 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { return true; }
+    return trim_unicode(bytes).len() == 0;
+}
+
+pub fn constraint_name(text: Slice[u8]) -> Slice[u8] {
+    var start = 0usize;
+    var end = text.len();
+    while start < end {
+        var next = start + 1;
+        while next < end && (text[next] & 192u8) == 128u8 { next += 1; }
+        if !blank_scalar(text[start..next]) { break; }
+        start = next;
+    }
+    while end > start {
+        var last = end - 1;
+        while last > start && (text[last] & 192u8) == 128u8 { last -= 1; }
+        if !blank_scalar(text[last..end]) { break; }
+        end = last;
+    }
+    return if start == end { "unknown" } else { text[start..end] };
+}
+
+pub fn sqlite_constraint(message: Slice[u8]) -> Option[Slice[u8]] {
+    let prefix = "UNIQUE constraint failed:";
+    let pos = slice_find(message,prefix) ?? return None;
+    return Some(constraint_name(message[pos + prefix.len()..]));
+}
+
+fn sqlite_cause(doc: JsonDoc, node: u32) -> SqlReason {
+    let symbol = doc.obj_get_str_slice(node,"code");
+    let number = doc.obj_get_f64(node,"code");
+    let errno = doc.obj_get_f64(node,"errno");
+    if slice_eq(symbol,"SQLITE_CONSTRAINT_UNIQUE") || number == Some(2067.0f64) || errno == Some(2067.0f64) {
+        return SqlReason.UniqueViolation;
+    }
+    if sqlite_tag(symbol,"SQLITE_AUTH") { return SqlReason.Authentication; }
+    if sqlite_tag(symbol,"SQLITE_PERM") { return SqlReason.Authorization; }
+    if sqlite_tag(symbol,"SQLITE_CONSTRAINT") { return SqlReason.Constraint; }
+    if sqlite_tag(symbol,"SQLITE_BUSY") || sqlite_tag(symbol,"SQLITE_LOCKED") { return SqlReason.LockTimeout; }
+    if sqlite_tag(symbol,"SQLITE_CANTOPEN") { return SqlReason.Connection; }
+    // Only an exact 2067 is unique. JS bitwise conversion truncates fractions
+    // and uses the low byte. At 2^60 every representable double is a multiple of 256.
+    let numeric = number ?? (errno ?? 0.0f64);
+    if numeric >= 1152921504606846976.0f64 || numeric <= -1152921504606846976.0f64 { return SqlReason.Unknown; }
+    return SqlReason.sqlite(((numeric as i64) & 255i64) as i32);
+}
+
+impl SqlReport {
+    /// Classify an unwrapped JSON driver defect, keeping the original node as the cause.
+    pub fn classify_sqlite(doc: JsonDoc, node: u32) -> SqlReport {
+        let reason = sqlite_cause(doc,node);
+        var name: Option[Slice[u8]] = None;
+        if reason == SqlReason.UniqueViolation {
+            if doc.obj_get(node,"constraint") != None {
+                name = Some(constraint_name(doc.obj_get_str_slice(node,"constraint")));
+            } else {
+                name = Some(sqlite_constraint(doc.obj_get_str_slice(node,"message")) ?? "unknown");
+            }
+        }
+        return SqlReport { reason: reason, cause: node, operation: None, message: None, constraint: name, ..default };
+    }
+
+    /// PostgreSQL ErrorResponse fields use `code` for the SQLSTATE.
+    pub fn classify_postgres(doc: JsonDoc, node: u32) -> SqlReport {
+        let reason = SqlReason.sqlstate(doc.obj_get_str_slice(node,"code"));
+        let constraint = if reason == SqlReason.UniqueViolation {
+            Some(constraint_name(doc.obj_get_str_slice(node,"constraint")))
+        } else { None };
+        return SqlReport { reason, cause: node, operation: None, message: None, constraint, ..default };
+    }
+
+    /// The caller's strings and the document can have independent lifetimes.
+    pub fn with_metadata[linear T,cap E](self, operation: Option[Slice[u8]], message: Option[Slice[u8]],
+        use: inout scoped fn(SqlReport) -> T can(E)) -> T can(E) {
+        return use(SqlReport { reason: self.reason, cause: self.cause, operation, message, constraint: self.constraint, node: self.node, ..default });
+    }
+
+    pub fn reason_node(self) -> Option[u32] { return self.node; }
+    pub fn retryable(self) -> bool { return self.reason.retryable(); }
+
+    // Property guards and schema decoding answer different questions. A brand
+    // can be present on an invalid object and is absent on encoded envelopes.
+    pub fn is_sql_error(doc: JsonDoc, node: u32) -> bool {
+        return SqlTypeId.Error.present(doc,node,[]);
+    }
+
+    pub fn is_sql_error_reason(doc: JsonDoc, node: u32) -> bool {
+        return SqlTypeId.Reason.present(doc,node,[]);
+    }
+}
+
+fn invalid_metadata(doc: JsonDoc, node: u32, key: Slice[u8]) -> bool {
+    let field = doc.obj_get(node,key) ?? return false;
+    return doc.kind(field) != JSON_NULL && doc.obj_get_str(node,key) == None;
+}
+
+fn read_report(doc: JsonDoc, node: u32, reason: SqlReason, cause: u32) -> SqlReport {
+    // Schema errors inherit Error.prototype.message when the field was absent.
+    // An explicit null shadows that property and survives another encoding.
+    let message = if doc.obj_get(node,"message") == None { Some("") } else { doc.obj_get_str(node,"message") };
+    let operation = doc.obj_get_str(node,"operation");
+    return SqlReport {
+        reason, cause, message, operation, node: Some(node),
+        constraint: if reason == SqlReason.UniqueViolation { doc.obj_get_str(node,"constraint") } else { None },
+        null_message: message == None && doc.obj_get(node,"message") != None,
+        null_operation: operation == None && doc.obj_get(node,"operation") != None,
+    };
+}
+
+// Follow only the cause chain of actual decoded errors. Objects nested in
+// arbitrary records and arrays remain JSON. Stacks are inspection-only.
+fn write_cause(doc: JsonDoc, node: u32, decoded: bool, inout out: StrBuf) -> Result[(),JsonWriteError] can(Alloc) {
+    var cursor = node;
+    var depth = 0usize;
+    while decoded {
+        let error = SqlCause.from_json(doc,cursor) ?? break;
+        out.append("{\"name\":");
+        try json_quote(error.name,inout out);
+        out.append(",\"message\":");
+        try json_quote(error.message,inout out);
+        depth += 1;
+        if let Some(next) = error.cause {
+            out.append(",\"cause\":");
+            cursor = next;
+        } else {
+            for _ in 0..depth { out.write_byte('}'); }
+            return Ok(());
+        }
+    }
+    try doc.serialize(cursor,inout out);
+    for _ in 0..depth { out.write_byte('}'); }
+    return Ok(());
+}
+
+impl SqlReport {
+    pub fn from_json(doc: JsonDoc, node: u32) -> Option[SqlReport] {
+        if !slice_eq(doc.obj_get_str_slice(node,"_tag"),"SqlError") { return None; }
+        return SqlReport.from_reason(doc,doc.obj_get(node,"reason") ?? return None);
+    }
+
+    pub fn from_reason(doc: JsonDoc, node: u32) -> Option[SqlReport] {
+        let tag = doc.obj_get_str(node,"_tag") ?? return None;
+        let cause = doc.obj_get(node,"cause") ?? return None;
+        if invalid_metadata(doc,node,"message") || invalid_metadata(doc,node,"operation") { return None; }
+        let reasons = [SqlReason.Authentication,SqlReason.Authorization,SqlReason.Connection,SqlReason.Constraint,
+            SqlReason.UniqueViolation,SqlReason.SqlSyntax,SqlReason.Serialization,SqlReason.Deadlock,SqlReason.LockTimeout,
+            SqlReason.StatementTimeout,SqlReason.Unknown];
+        for reason in reasons {
+            if slice_eq(tag,reason.name()) {
+                if reason == SqlReason.UniqueViolation && doc.obj_get_str(node,"constraint") == None { return None; }
+                return Some(read_report(doc,node,reason,cause));
+            }
+        }
+        return None;
+    }
+
+    /// Re-encode the borrowed defect from its original document.
+    pub fn to_json(self, doc: JsonDoc) -> Result[StrBuf,JsonWriteError] can(Alloc) {
+        return self.encode(doc,true);
+    }
+
+    pub fn reason_json(self, doc: JsonDoc) -> Result[StrBuf,JsonWriteError] can(Alloc) {
+        return self.encode(doc,false);
+    }
+
+    fn encode(self, doc: JsonDoc, wrapped: bool) -> Result[StrBuf,JsonWriteError] can(Alloc) {
+        var raw = StrBuf.new();
+        defer (move raw).dispose();
+        try write_cause(doc,self.cause,self.node != None,inout raw);
+        if let Some(failure) = raw.failure() { return Err(JsonWriteError.Storage(failure)); }
+        return encode_reason(self.reason,raw.as_slice(),self.operation,self.message,self.constraint,
+            self.null_operation,self.null_message,wrapped);
+    }
+
+    pub fn description(self) -> Slice[u8] {
+        if let Some(text) = self.message { if text.len() != 0 { return text; } }
+        return self.reason.name();
+    }
+}
+
+fn encode_reason(reason: SqlReason, cause: Slice[u8], operation: Option[Slice[u8]], message: Option[Slice[u8]],
+    constraint: Option[Slice[u8]], null_operation: bool, null_message: bool, wrapped: bool) -> Result[StrBuf,JsonWriteError] can(Alloc) {
+    var writer = JsonWriter.new();
+    writer.begin_object();
+    if wrapped {
+        writer.field_str("_tag","SqlError");
+        writer.begin_field_object("reason");
+    }
+    writer.field_str("_tag",reason.name());
+    writer.field_raw("cause",cause);
+    if let Some(text) = message { writer.field_str("message",text); } else if null_message { writer.field_null("message"); }
+    if let Some(text) = operation { writer.field_str("operation",text); } else if null_operation { writer.field_null("operation"); }
+    if reason == SqlReason.UniqueViolation { writer.field_str("constraint",constraint ?? "unknown"); }
+    if wrapped { writer.end_object(); }
+    writer.end_object();
+    return (move writer).finish();
+}
+
+/// The phase reported by the driver.
+pub enum SqlOperation { Prepare, Execute, Query, Connect, AcquireConnection }
+
+impl SqlOperation {
+    pub fn name(self) -> Slice[u8] {
+        return match self {
+            SqlOperation.Prepare => "prepare", SqlOperation.Execute => "execute", SqlOperation.Query => "query",
+            SqlOperation.Connect => "connect", SqlOperation.AcquireConnection => "acquireConnection",
+        };
+    }
+
+    pub fn message(self) -> Slice[u8] {
+        return match self {
+            SqlOperation.Prepare => "Failed to prepare statement",
+            SqlOperation.Execute => "Failed to execute statement",
+            SqlOperation.Query => "PgConnection: Query failed",
+            SqlOperation.Connect => "PgConnection: Failed to connect",
+            SqlOperation.AcquireConnection => "PgPool: Timed out waiting for a pooled connection",
+        };
+    }
+}
+
+/// A bounded snapshot, safe to retain across rollback and pool release.
+pub struct SqlDiagnostic {
+    pub error: SqlError,
+    pub cause: Option[SmallStr[256]] = None,
+    pub constraint: Option[SmallStr[256]] = None,
+    pub operation: Option[SqlOperation] = None,
+}
+
+impl SqlDiagnostic {
+    pub fn description(self) -> Slice[u8] {
+        if let SqlError.TlsNegotiation(_,_) = self.error { return "PgConnection: Failed to negotiate TLS"; }
+        if self.error == SqlError.ConnectTimeout { return "PgConnection: Connection timed out"; }
+        if let Some(stage) = self.operation { return stage.message(); }
+        return self.error.reason().name();
+    }
+
+    /// Reify the driver failure without losing its native code. Overrides
+    /// apply to the reason only. The driver message is the underlying Error.
+    pub fn fault(self, operation: Option[Slice[u8]], message: Option[Slice[u8]])
+        -> Result[SqlFault[SqlDiagnostic],SqlError] can(Alloc) {
+        let reason = self.error.reason();
+        let name = self.constraint ?? SmallStr::[256].new();
+        var op = operation;
+        var detail = message;
+        if let Some(stage) = self.operation {
+            if op == None { op = Some(stage.name()); }
+            if detail == None { detail = Some(self.description()); }
+        }
+        let info = SqlReasonInfo {
+            reason, operation: match op { Some(v) => SqlDetail.Text(v), None => SqlDetail.Omitted },
+            message: match detail { Some(v) => SqlDetail.Text(v), None => SqlDetail.Omitted },
+            constraint: if self.constraint == None { Some("unknown") } else { Some(name.as_slice()) },
+        };
+        return SqlFault::[SqlDiagnostic].new(self,info);
+    }
+}
+
+impl SqlError {
+    // A SQL effect inside a schema transformation fails through the codec.
+    // Failures from the resolver's execute callback stay in the SQL channel.
+    fn schema_failure(self, row: Option[usize]) -> SqlError {
+        if self == SqlError.TransactionEnded { return SqlError.SchemaError(row,TransactionCause.Ended); }
+        return self;
+    }
+
+    pub fn reason(self) -> SqlReason {
+        return match self {
+            SqlError.Sqlite(SqliteErr.Code(code)) => SqlReason.sqlite(code),
+            SqlError.AcquireTimeout | SqlError.ConnectTimeout | SqlError.Postgres(PgErr.ConnectFailed) => SqlReason.Connection,
+            SqlError.Postgres(PgErr.QueryFailed(info)) => SqlReason.postgres(info),
+            SqlError.TlsNegotiation(code,_) => SqlReason.postgres(PgFailure { status: 7,startup: true,sqlstate: Some(code),..default }),
+            _ => SqlReason.Unknown,
+        };
+    }
+
+    /// Recover owned driver metadata after a checkout or transaction ends.
+    pub fn diagnostic(self) -> SqlDiagnostic {
+        var result = SqlDiagnostic { error: self, ..default };
+        match self {
+            SqlError.AcquireTimeout => {
+                result.operation = Some(SqlOperation.AcquireConnection);
+                result.cause = SmallStr::[256].from_slice("Timed out waiting for a pooled connection");
+            }
+            SqlError.TlsNegotiation(_,cause) => {
+                result.operation = Some(SqlOperation.Connect);
+                if let Some(message) = cause { result.cause = SmallStr::[256].from_slice(message.as_slice()); }
+            }
+            SqlError.ConnectTimeout => {
+                result.operation = Some(SqlOperation.Connect);
+                result.cause = SmallStr::[256].from_slice("Connection timed out");
+            }
+            SqlError.Postgres(PgErr.ConnectFailed) => { result.operation = Some(SqlOperation.Connect); }
+            SqlError.Postgres(PgErr.QueryFailed(info)) => {
+                result.operation = Some(if info.startup { SqlOperation.Connect } else { SqlOperation.Query });
+                if self.reason() == SqlReason.UniqueViolation {
+                    let name = info.constraint ?? SmallStr::[63].new();
+                    result.constraint = SmallStr::[256].from_slice(constraint_name(name.as_slice()));
+                } else if let Some(name) = info.constraint {
+                    result.constraint = SmallStr::[256].from_slice(name.as_slice());
+                }
+            }
+            _ => {}
+        }
+        return result;
+    }
+
+    pub fn retryable(self) -> bool { return self.reason().retryable(); }
+
+    pub fn message(self) -> Result[StrBuf, SqlError] can(Alloc) {
+        var out = StrBuf.new();
+        errdefer (move out).dispose();
+        match self {
+            SqlError.Encode(index) => {
+                out.append("Invalid SQL request field ");
+                out.write_u64(index as u64);
+            }
+            SqlError.Decode(row, field_index, issue) => {
+                out.append("SQL result row ");
+                out.write_u64(row as u64);
+                if let Some(index) = field_index {
+                    out.append(", field ");
+                    out.write_u64(index as u64);
+                }
+                out.append(match issue {
+                    DecodeIssue.Null => ": unexpected NULL", DecodeIssue.MissingColumn => ": missing column",
+                    DecodeIssue.AmbiguousColumn => ": ambiguous column", DecodeIssue.TypeMismatch => ": type mismatch",
+                    DecodeIssue.InvalidPayload => ": invalid payload",
+                });
+            }
+            SqlError.UnsafeInteger(n) => {
+                out.append("Value is too large to be represented as a JavaScript number: ");
+                out.write_i64(n);
+            }
+            SqlError.ResultLength(expected, actual) => {
+                out.append("Expected ");
+                out.write_u64(expected as u64);
+                out.append(" results but got ");
+                out.write_u64(actual as u64);
+            }
+            SqlError.TransactionEnded => out.append("SqlClient: the transaction has already ended"),
+            SqlError.SchemaError(row,TransactionCause.Ended) => {
+                out.append("SchemaError");
+                if let Some(i) = row {
+                    out.append(" at row ");
+                    out.write_u64(i as u64);
+                }
+                out.append(": SqlClient: the transaction has already ended");
+            }
+            SqlError.WrongTransaction => out.append("SQL request belongs to a different or expired transaction"),
+            SqlError.Parameters => out.append("Invalid SQL parameters"),
+            SqlError.NoRows => out.append("No rows"),
+            SqlError.InvalidPayload => out.append("Invalid SQL payload"),
+            SqlError.MissingColumn => out.append("Missing column"),
+            SqlError.AmbiguousColumn => out.append("Ambiguous column"),
+            SqlError.Null => out.append("Unexpected NULL"),
+            SqlError.TypeMismatch => out.append("Type mismatch"),
+            SqlError.TooManyRows => out.append("Too many rows"),
+            SqlError.OutOfMemory => out.append("Out of memory"),
+            SqlError.AcquireTimeout | SqlError.ConnectTimeout | SqlError.TlsNegotiation(_,_) => out.append(self.diagnostic().description()),
+            SqlError.Interrupted(WaitError.Timeout,_) => out.append("SQL execution deadline exceeded"),
+            SqlError.Interrupted(_,_) => out.append("SQL execution interrupted"),
+            SqlError.Aborted => out.append("Transaction aborted"),
+            SqlError.RecoveryFailed(_, _) => out.append("Transaction recovery failed"),
+            SqlError.Duplicate => out.append("Duplicate"),
+            SqlError.MigrationConflict => out.append("Migration conflict"),
+            SqlError.LostLease => out.append("Lost lease"),
+            SqlError.System(_) => out.append("System error"),
+            SqlError.Invalid => out.append("Invalid SQL operation"),
+            _ => out.append(self.reason().name()),
+        }
+        ensure(!out.failed(), SqlError.OutOfMemory);
+        return Ok(move out);
+    }
+}
+
+/// Optional reason metadata. Undefined decodes from JSON null. An omitted
+/// message reads through Error.prototype and is encoded as empty text.
+@view
+pub enum SqlDetail { Omitted, Undefined, Text(Slice[u8]) }
+
+@view
+pub struct SqlReasonInfo {
+    pub reason: SqlReason,
+    pub message: SqlDetail = SqlDetail.Omitted,
+    pub operation: SqlDetail = SqlDetail.Omitted,
+    pub constraint: Option[Slice[u8]] = None,
+}
+
+impl SqlReasonInfo {
+    pub fn type_id(self) -> SqlTypeId { return SqlTypeId.Reason; }
+    pub fn retryable(self) -> bool { return self.reason.retryable(); }
+    pub fn description(self) -> Slice[u8] {
+        if let SqlDetail.Text(text) = self.message { if text.len() != 0 { return text; } }
+        return self.reason.name();
+    }
+}
+
+enum FieldEnd { Omitted, Undefined, Text(usize) }
+
+fn save_detail(inout text: StrBuf, field: SqlDetail) -> FieldEnd can(Alloc) {
+    return match field {
+        SqlDetail.Omitted => FieldEnd.Omitted,
+        SqlDetail.Undefined => FieldEnd.Undefined,
+        SqlDetail.Text(value) => { text.append(value); return FieldEnd.Text(text.len()); },
+    };
+}
+
+fn load_detail(text: Slice[u8], start: usize, field: FieldEnd) -> SqlDetail {
+    return match field {
+        FieldEnd.Omitted => SqlDetail.Omitted,
+        FieldEnd.Undefined => SqlDetail.Undefined,
+        FieldEnd.Text(end) => SqlDetail.Text(text[start..end]),
+    };
+}
+
+/// Preserve the original value across handling and retries. Only a wire
+/// export needs a defect codec. All metadata is copied on construction.
+pub linear struct SqlFault[linear D] {
+    defect: D, kind: SqlReason, text: StrBuf, detail: FieldEnd, action: FieldEnd,
+}
+
+impl[linear D] SqlFault[D] {
+    pub fn new(own defect: D, info: SqlReasonInfo) -> Result[SqlFault[D],SqlError] can(Alloc,D.dispose) {
+        errdefer (move defect).dispose();
+        var text = StrBuf.new();
+        errdefer (move text).dispose();
+        let detail = save_detail(inout text,info.message);
+        let action = save_detail(inout text,info.operation);
+        if info.reason == SqlReason.UniqueViolation { text.append(info.constraint ?? return Err(SqlError.InvalidPayload)); }
+        ensure(!text.failed(),SqlError.OutOfMemory);
+        return Ok(SqlFault::[D] { defect: move defect, kind: info.reason, text: move text, detail, action });
+    }
+
+    pub fn type_id(self) -> SqlTypeId { return SqlTypeId.Error; }
+    pub fn cause(self) -> SqlReasonInfo {
+        let start = match self.detail { FieldEnd.Text(end) => end, _ => 0usize };
+        let offset = match self.action { FieldEnd.Text(end) => end, _ => start };
+        let text = self.text.as_slice();
+        return SqlReasonInfo {
+            reason: self.kind, message: load_detail(text,0,self.detail), operation: load_detail(text,start,self.action),
+            constraint: if self.kind == SqlReason.UniqueViolation { Some(text[offset..]) } else { None },
+        };
+    }
+    pub fn description(self) -> Slice[u8] { return self.cause().description(); }
+    pub fn retryable(self) -> bool { return self.kind.retryable(); }
+
+    pub fn with_defect[linear A,cap E](self, read: inout scoped fn(D) -> A can(E)) -> A can(E) {
+        return read(self.defect);
+    }
+
+    pub fn into_defect(own self) -> D can(Alloc) {
+        let SqlFault { defect, kind: _, text, detail: _, action: _ } = move self;
+        (move text).dispose();
+        return move defect;
+    }
+
+    pub fn dispose(own self) can(Alloc,D.dispose) {
+        let value = (move self).into_defect();
+        (move value).dispose();
+    }
+
+    pub fn to_json(self) -> Result[StrBuf,JsonWriteError] can(Alloc) {
+        return self.encode_with(true,|value,inout writer| writer.value::[D](value));
+    }
+
+    pub fn reason_json(self) -> Result[StrBuf,JsonWriteError] can(Alloc) {
+        return self.encode_with(false,|value,inout writer| writer.value::[D](value));
+    }
+
+    pub fn encode_with[cap E](self, wrapped: bool,
+        project: inout scoped fn(D,inout SqlDefect) -> Result[(),JsonWriteError] can(E))
+        -> Result[StrBuf,JsonWriteError] can(Alloc,E) {
+        var writer = SqlDefect { data: StrBuf.new(), seen: Vec::[usize].new(), depth: 0, terminal: false };
+        defer (move writer).dispose();
+        try project(self.defect,inout writer);
+        ensure(writer.terminal || writer.depth > 0,JsonWriteError.Structure);
+        for _ in 0usize..writer.depth { writer.data.write_byte('}'); }
+        if let Some(e) = writer.data.failure() { return Err(JsonWriteError.Storage(e)); }
+        let info = self.cause();
+        let operation = match info.operation { SqlDetail.Text(value) => Some(value), _ => None };
+        let message = match info.message {
+            SqlDetail.Text(value) => Some(value), SqlDetail.Omitted => Some(""), SqlDetail.Undefined => None,
+        };
+        return encode_reason(self.kind,writer.data.as_slice(),operation,message,info.constraint,
+            self.action == FieldEnd.Undefined,self.detail == FieldEnd.Undefined,wrapped);
+    }
+}
+
+/// A linear Error.cause chain. Only errors take part in cycle detection.
+/// An error with no further node omits its cause, distinct from JSON null.
+pub linear struct SqlDefect {
+    data: StrBuf, seen: Vec[usize], depth: usize, terminal: bool,
+}
+
+impl SqlDefect {
+    fn dispose(own self) can(Alloc) {
+        let SqlDefect { data, seen, depth: _, terminal: _ } = move self;
+        (move data).dispose();
+        (move seen).dispose();
+    }
+
+    fn next(inout self) -> Result[(),JsonWriteError] can(Alloc) {
+        ensure(!self.terminal,JsonWriteError.Structure);
+        if self.depth > 0 { self.data.append(",\"cause\":"); }
+        return Ok(());
+    }
+
+    /// False means the identity already occurred and the chain is closed.
+    pub fn error(inout self, identity: Option[usize], name: Slice[u8], message: Slice[u8])
+        -> Result[bool,JsonWriteError] can(Alloc) {
+        try self.next();
+        if let Some(id) = identity {
+            for prior in self.seen.as_slice() {
+                if prior == id {
+                    self.data.append("\"[Circular]\"");
+                    self.terminal = true;
+                    return Ok(false);
+                }
+            }
+            try self.seen.push(id) else |e| return Err(JsonWriteError.Storage(e));
+        }
+        self.data.append("{\"name\":");
+        try json_quote(name,inout self.data);
+        self.data.append(",\"message\":");
+        try json_quote(message,inout self.data);
+        self.depth += 1;
+        return Ok(true);
+    }
+
+    pub fn bigint(inout self, decimal: Slice[u8]) -> Result[(),JsonWriteError] can(Alloc) {
+        let negative = decimal.len() > 0 && decimal[0] == '-';
+        let digits = if negative { decimal[1..] } else { decimal };
+        ensure(digits.len() > 0,JsonWriteError.InvalidNumber);
+        for byte in digits { ensure(byte >= '0' && byte <= '9',JsonWriteError.InvalidNumber); }
+        var i = 0usize;
+        while i + 1 < digits.len() && digits[i] == '0' { i += 1; }
+        try self.next();
+        self.data.write_byte('"');
+        if negative && digits[i] != '0' { self.data.write_byte('-'); }
+        self.data.append(digits[i..]);
+        self.data.append("n\"");
+        self.terminal = true;
+        return Ok(());
+    }
+
+    pub fn value[linear T](inout self, input: T) -> Result[(),JsonWriteError] can(Alloc) {
+        comptime if is_same_type::[T,SqlDiagnostic]() {
+            if let Some(primary) = input.cause {
+                let _ = try self.error(None,"Error",primary.as_slice());
+            } else {
+                let _ = try self.error(None,"Error",input.error.reason().name());
+            }
+            return Ok(());
+        } else if is_instance_of::[T,HostError]() {
+            if let Some(name) = input.name {
+                let _ = try self.error(None,name.as_slice(),input.message.as_slice());
+            } else {
+                let _ = try self.error(None,"Error",input.message.as_slice());
+            }
+            if let Some(nested) = input.cause { try self.value(nested); }
+            return Ok(());
+        } else {
+            try self.next();
+            self.terminal = true;
+            comptime if is_same_type::[T,()]() {
+                self.data.append("null");
+            } else if is_instance_of::[T,SmallStr]() {
+                try json_quote(input.as_slice(),inout self.data);
+            } else if is_same_type::[T,JsonDoc]() {
+                try input.serialize(input.root(),inout self.data);
+            } else {
+                comptime if is_float::[T]() {
+                    if !is_finite(input as f64) { self.data.append("null"); return Ok(()); }
+                }
+                let encoded = try json_stringify::[T](input);
+                defer (move encoded).dispose();
+                self.data.append(encoded.as_slice());
+            }
+            return Ok(());
+        }
+    }
+}

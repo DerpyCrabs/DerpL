@@ -1,0 +1,416 @@
+import std.alloc.arc.{Weak};
+import std.alloc.str.{StrBuf};
+import std.core.datetime.{DateTime};
+import std.linux.fd.{OwnedFd};
+import std.linux.ipc.{memfd_create_sealed};
+import std.core.sync.{Cell,LinearCell};
+import std.core.effect.{Clock};
+import std.core.context.{Context,ServiceName};
+import std.linux.effect.{SystemClock};
+import std.core.telemetry.{SpanContext,NullTracer};
+import std.core.text.{SmallStr,is_valid_utf8,slice_find_byte,slice_starts_with,slice_trim_start};
+import std.core.time.{Instant,Duration};
+import std.core.cause.{Exit};
+import std.core.telemetry.{Attributes,Value,ActiveSpan,Tracer,SpanOptions,SpanKind,SpanLink,event_time_ns,with_parent_span};
+import std.linux.reactor.{Cancellation};
+import std.linux.pool.{Stats};
+import postgres.{PgConfig,PgTls,PgResolved,PgRegistry,PgCodecError,PgListenerPin,PgCommand,PgParam,PgResult,PgNotification,PgValueError,PgBindings,PgOpening,PgParameter};
+import acquisition.{SqlClientOwner,SqlClient,ClientOptions,Acquisition};
+import client.{Client,Database,CheckoutError,Dialect,Reactivity};
+import diagnostics.{SqlError};
+import driver.{TransactionControls,ConnectionStatus};
+import execution.{Execution};
+import pg_pool.{PgPool,PgPoolConfig};
+import std.linux.effect_tracing.{RuntimeTracer};
+import pg_session.{Physical};
+import pg_driver.{PgDriver,pg_text};
+import pg_compiler.{pg_compiler,PgCustom};
+import statements.{Fragment};
+import tracing.{StatementTrace};
+
+pub const PG_CLIENT_TYPE_ID: Slice[u8] = "~@effect/sql-pg/PgClient";
+
+// Network settings arrive separately as a borrowed postgres.PgConfig.
+// The pool owns their resolved representation, including any credentials.
+pub struct PgClientConfig {
+    pub transform_query_names: Option[fn(Slice[u8],inout StrBuf) -> Result[(),SqlError] can(Alloc)] = None,
+    pub transform_result_names: Option[fn(Slice[u8],inout StrBuf) -> Result[(),SqlError] can(Alloc)] = None,
+    pub transform_json: bool = true,
+    pub types: Option[fn(inout PgRegistry) -> Result[(),PgCodecError] can(Alloc)] = None,
+    pub connect_tracer: Option[RuntimeTracer] = None,
+    pub span_attributes: Option[Attributes] = None,
+    pub span_name: Option[fn(Attributes) -> SmallStr[128]] = None,
+    pub span_propagation: bool = false,
+    pub query_text: bool = true,
+    pub multiplex_concurrency: usize = 32,
+    pub prepare: bool = true,
+    pub prepared_statement_cache_size: usize = 100,
+    pub acquire_for_stream: bool = false,
+    pub services: Option[Context[ServiceName,SmallStr[128],4]] = None,
+    pub on_acquire: Option[fn(Acquisition,Context[ServiceName,SmallStr[128],4])
+        -> Result[Option[fn() can(Alloc,Ffi,Block)],SqlError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan)] = None,
+}
+
+pub linear struct PgSource {
+    pool: PgPool,
+    single: bool,
+    services: Cell[Context[ServiceName,SmallStr[128],4]],
+    transaction: LinearCell[Option[Weak[Physical]]],
+    opened: Cell[Option[(Duration,Option[PgOpening])]],
+}
+
+impl PgSource {
+    fn hook(self,purpose: Acquisition) -> Result[Option[fn() can(Alloc,Ffi,Block)],SqlError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        let start = self.pool.config.client.on_acquire ?? return Ok(None);
+        return start(purpose,self.services.get());
+    }
+
+    pub fn dialect(self) -> Dialect { return Dialect.Postgres; }
+    pub fn driver(self) -> Slice[u8] { return "pg"; }
+
+    fn loan[linear A,cap E](self,purpose: Acquisition,deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(Weak[Physical]) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Ffi,Block,E,Clock,Tracer,ActiveSpan) {
+        let config = self.pool.config.client;
+        if self.single && config.acquire_for_stream && purpose == Acquisition.Stream {
+            let extra = try self.pool.open(deadline,stop);
+            defer (move extra).dispose();
+            let cleanup = try self.hook(purpose);
+            defer { if let Some(close) = cleanup { close(); } }
+            let handle = extra.session.downgrade();
+            defer (move handle).dispose();
+            return body(handle);
+        }
+        return self.pool.checkout::[A](purpose != Acquisition.Borrow,ActiveSpan.policy().enabled,deadline,stop,|lease| {
+            let cleanup = try self.hook(purpose);
+            defer { if let Some(close) = cleanup { close(); } }
+            let record = if let Some(d) = lease.opened { Some((d,lease.opening)) } else { None };
+            let previous = self.opened.replace(record);
+            defer self.opened.set(previous);
+            let handle = lease.handle();
+            defer (move handle).dispose();
+            return body(handle);
+        });
+    }
+
+    // A checkout links the statement to the pool recorder's successful
+    // attempt. Lexical-only tracing can report the local interval at handoff.
+    fn report_connect(self) can(Clock,Tracer,ActiveSpan) {
+        let (duration,opening) = self.opened.replace(None) ?? return;
+        let policy = ActiveSpan.policy();
+        if !policy.enabled || !policy.timing { return; }
+        let end = if let Some(t) = opening { t.end } else { try event_time_ns() else |e| return };
+        let start = if let Some(t) = opening { t.start } else { saturating_sub(end,duration.as_ns()) };
+        var attrs = Attributes.new();
+        let _ = attrs.text("db.system.name","postgresql");
+        let id = if let Some(t) = opening { t.id } else {
+            let attempt = self.pool.with_config::[Attributes](|resolved| resolved.attributes(resolved.has_server_address()));
+            let root = SpanOptions { kind: Some(SpanKind.Client),root: true,attributes: Some(attempt),start_ns: Some(start),..default }.start("sql.connect");
+            let saved = root.id;
+            (move root).end_at::[(),(),(),1](end,Exit::[(),(),(),1].Success(()));
+            saved
+        };
+        let link = SpanLink { id,attrs: Attributes.new(),..default };
+        let _ = attrs.put("db.client.connection.connect_time_ms",Value.Double((duration.as_ns() as f64) / 1000000.0));
+        let child = SpanOptions { kind: Some(SpanKind.Client),attributes: Some(attrs),links: Some([link]),start_ns: Some(start),..default }.start("db.connect");
+        (move child).end_at::[(),(),(),1](end,Exit::[(),(),(),1].Success(()));
+    }
+
+    pub fn acquire[linear A,cap E](self,purpose: Acquisition,deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,CheckoutError] can(Alloc,Block,Ffi,E,A.dispose,Clock,Tracer,ActiveSpan) {
+        return Ok(try self.loan::[A](purpose,deadline,stop,|handle| {
+            let driver = PgDriver { link: handle.clone(),state: Cell::[ConnectionStatus].new(ConnectionStatus.Idle),
+                pinned: purpose != Acquisition.Borrow };
+            let client = try Client.from_connection::[PgDriver](move driver);
+            defer { let _ = (move client).close(); }
+            if purpose == Acquisition.Transaction {
+                if let Some(old) = self.transaction.replace(Some(handle.clone())) { (move old).dispose(); }
+            }
+            defer {
+                if purpose == Acquisition.Transaction {
+                    if let Some(link) = self.transaction.replace(None) { (move link).dispose(); }
+                }
+            }
+            // Keep the loan's deadline and cancellation live on the session
+            // until the operation (including masked recovery) has finished.
+            return client.with_execution::[A](deadline,stop,|| body(client));
+        }) else |e| return Err(CheckoutError.Sql(e)));
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let PgSource { pool,single: _,transaction,opened: _,services: _ } = move self;
+        if let Some(old) = (move transaction).into_inner() { (move old).dispose(); }
+        (move pool).dispose();
+    }
+}
+
+@view
+pub struct PgListener {
+    pin: Slice[PgListenerPin],
+    pub channel: Slice[u8],
+}
+
+impl PgListener {
+    pub fn run[linear A,cap E](physical: Physical,channel: Slice[u8],deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgListener) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Ffi,Block,E,A.dispose) {
+        ensure(channel_name(channel),SqlError.Invalid);
+        return physical.listen::[A](channel,deadline,stop,|session| {
+            let pin = trust(RawPtr) { slice_from_raw(raw_ptr(session),1usize) };
+            return body(PgListener { pin,channel });
+        });
+    }
+
+    pub fn take(self,deadline: Option[Instant],stop: Cancellation) -> Result[PgNotification,SqlError] can(Alloc,Ffi,Block) {
+        return Ok(try self.pin[0].take(deadline,stop) else |e| return Err(Execution.pg_error(e)));
+    }
+}
+
+fn channel_name(channel: Slice[u8]) -> bool {
+    return channel.len() <= 63 && is_valid_utf8(channel) && slice_find_byte(channel,0u8) == None;
+}
+
+pub struct PgTimestamptz { pub bytes: [u8;24] }
+
+impl PgTimestamptz {
+    /// ModelSchema input for a TIMESTAMPTZ column. The common Repository
+    /// binder takes a text view, so retain the UTC offset and milliseconds.
+    pub fn encode(date: DateTime) -> Result[PgTimestamptz,SqlError] {
+        ensure(date.year > 0,SqlError.Parameters);
+        var bytes = [0u8;24];
+        let _ = date.format_iso8601_into(bytes.as_mut_slice()) ?? return Err(SqlError.Parameters);
+        bytes[19] = '.';
+        bytes[20] = '0' + (date.millis / 100u16) as u8;
+        bytes[21] = '0' + (date.millis / 10u16 % 10u16) as u8;
+        bytes[22] = '0' + (date.millis % 10u16) as u8;
+        bytes[23] = 'Z';
+        return Ok(PgTimestamptz { bytes });
+    }
+
+    /// The binary registry projects finite timestamps as Unix milliseconds.
+    pub fn decode(ms: i64) -> Result[DateTime,SqlError] {
+        ensure(ms >= -8640000000000000i64 && ms <= 8640000000000000i64,SqlError.InvalidPayload);
+        var seconds = ms / 1000i64;
+        var fraction = ms % 1000i64;
+        if fraction < 0 { seconds -= 1; fraction += 1000; }
+        return Ok(DateTime.from_unix_secs_ms(seconds,fraction as u16) ?? return Err(SqlError.InvalidPayload));
+    }
+
+    pub fn as_slice(self) -> Slice[u8] { return self.bytes[..]; }
+}
+
+pub linear struct PgClient {
+    owner: SqlClientOwner[PgSource],
+    inline_ca: Option[OwnedFd],
+}
+
+// OpenSSL reads a filename on each dial. Keep an immutable, anonymous
+// snapshot alive until the pool and its maintenance worker have stopped.
+pub fn ca_path(file: OwnedFd) -> Result[StrBuf,SqlError] can(Alloc) {
+    var path = StrBuf.new();
+    errdefer (move path).dispose();
+    path.append("/proc/self/fd/");
+    path.write_i64(file.raw_fd() as i64);
+    ensure(!path.failed(),SqlError.OutOfMemory);
+    return Ok(move path);
+}
+
+fn same_name(a: ServiceName,b: ServiceName) -> bool { return ServiceName.same(a,b); }
+
+impl PgClient {
+    pub fn type_id(self) -> Slice[u8] { return PG_CLIENT_TYPE_ID; }
+    pub fn sql(self) -> SqlClient[PgSource] { return self.owner.client(); }
+    pub fn config(self) -> PgClientConfig { return self.pool_config().client; }
+    pub fn pool_config(self) -> PgPoolConfig { return self.owner.with_source::[PgPoolConfig](|source| source.pool.config); }
+
+    pub fn with_config[linear A,cap E](self,read: inout scoped fn(PgResolved) -> A can(E)) -> A can(E) {
+        return self.owner.with_source::[A](|source| source.pool.with_config::[A](read));
+    }
+
+    /// Inner request services shadow earlier bindings only for this call.
+    pub fn with_services[linear A,cap E](self,values: Context[ServiceName,SmallStr[128],4],
+        body: inout scoped fn() -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(E) {
+        return self.owner.with_source::[Result[A,SqlError]](|source| {
+            let previous = source.services.get();
+            let merged = try previous.merge([values]) else |e| return Err(SqlError.Parameters);
+            source.services.set(merged);
+            defer source.services.set(previous);
+            return body();
+        });
+    }
+
+    pub fn trace(self) -> StatementTrace {
+        return self.with_config::[StatementTrace](|connection| {
+            let config = self.config();
+            var attrs = connection.attributes(true);
+            var extra = Attributes.new();
+            if let Some(fields) = config.span_attributes {
+                for i in 0usize..4usize {
+                    let field = fields.at(i) ?? break;
+                    if !attrs.put(field.key.as_slice(),field.value) {
+                        let _ = extra.put(field.key.as_slice(),field.value);
+                    }
+                }
+            }
+            return StatementTrace { attributes: attrs,extra: Some(extra),name: config.span_name,
+                query_text: config.query_text,propagate: config.span_propagation };
+        });
+    }
+
+    pub fn pool_stats(self) -> Stats can(Alloc,Block,Ffi) {
+        return self.owner.with_source::[Stats](|source| {
+            if source.single {
+                return Stats { min: 1,max: 1,idle: 0,used: 1,pending: 0,acquiring: 0,retired: 0,closed: false };
+            }
+            return source.pool.stats();
+        });
+    }
+
+    pub fn json(text: Slice[u8]) -> Fragment { return PgCustom.Json(text).fragment(); }
+
+    fn build(options: PgConfig,config: PgPoolConfig,single: bool) -> Result[PgClient,SqlError] can(Alloc,Block,Ffi) {
+        let root = if options.ssl == Some(PgTls.RequireUnverified) { "" } else { options.root_cert ?? "" };
+        let inline_ca = if slice_starts_with(slice_trim_start(root),"-----BEGIN CERTIFICATE-----") {
+            ensure(options.ssl != Some(PgTls.Disabled) && slice_find_byte(root,0u8) == None,SqlError.Invalid);
+            Some(try memfd_create_sealed("pg-root",root) else |e| return Err(SqlError.System(e)))
+        } else { None };
+        errdefer { if let Some(file) = move inline_ca { let _ = (move file).close(); } }
+        let pool = if let Some(file) = inline_ca {
+            let path = try ca_path(file);
+            defer (move path).dispose();
+            var tls = options;
+            tls.root_cert = Some(path.as_slice());
+            tls.ssl = Some(options.ssl ?? PgTls.VerifyFull);
+            try PgPool.build(tls,config,single)
+        } else { try PgPool.build(options,config,single) };
+        var compiler = pg_compiler(config.client.transform_query_names,config.client.transform_json);
+        compiler.result = config.client.transform_result_names;
+        let settings = ClientOptions { compiler,controls: TransactionControls { prepare: true,..default } };
+        let services = config.client.services ?? Context::[ServiceName,SmallStr[128],4].new(same_name);
+        let source = PgSource { pool: move pool,single,services: Cell::[Context[ServiceName,SmallStr[128],4]].new(services),opened: Cell::[Option[(Duration,Option[PgOpening])]].new(None),transaction: LinearCell::[Option[Weak[Physical]]].new(None) };
+        let owner = try SqlClientOwner::[PgSource].make(move source,settings) else |failed| {
+            (move failed).dispose();
+            return Err(SqlError.Invalid);
+        };
+        return Ok(PgClient { owner: move owner,inline_ca: move inline_ca });
+    }
+
+    pub fn make(options: PgConfig,config: PgPoolConfig) -> Result[PgClient,SqlError] can(Alloc,Block,Ffi) {
+        return PgClient.build(options,config,false);
+    }
+
+    pub fn make_client(options: PgConfig,config: PgClientConfig) -> Result[PgClient,SqlError] can(Alloc,Block,Ffi) {
+        return PgClient.build(options,PgPoolConfig { client: config,min_connections: 1,max_connections: 1,..default },true);
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let PgClient { owner,inline_ca } = move self;
+        (move (move owner).into_source()).dispose();
+        if let Some(file) = move inline_ca { let _ = (move file).close(); }
+    }
+
+    pub fn query_text_values(self,command: PgCommand,deadline: Option[Instant],stop: Cancellation)
+        -> Result[PgResult,SqlError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        return self.query("executeTextValues",command.sql,deadline,stop,|handle,pinned|
+            pg_text(handle,command,deadline,stop,pinned));
+    }
+
+    /// Structured values such as anonymous records and ranges retain their
+    /// binary field OIDs. Decode the owned result using the same registry.
+    pub fn query_parameters(self,sql: Slice[u8],params: Slice[PgParameter],types: PgRegistry,
+        deadline: Option[Instant],stop: Cancellation)
+        -> Result[PgResult,SqlError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        return self.query("executeValues",sql,deadline,stop,|handle,pinned| {
+            let session = handle.upgrade() ?? return Err(SqlError.LostLease);
+            defer (move session).dispose();
+            let bindings = try PgBindings.encode(sql,params,types,deadline,stop) else |e| return Err(match e {
+                PgValueError.Io(error) => Execution.pg_error(error),
+                PgValueError.Codec(_) => SqlError.InvalidPayload,
+            });
+            defer (move bindings).dispose();
+            return session.with::[Result[PgResult,SqlError]](|physical| physical.parameters(bindings,deadline,stop,pinned));
+        });
+    }
+
+    fn query(self,method: Slice[u8],sql: Slice[u8],deadline: Option[Instant],stop: Cancellation,
+        run: scoped fn(Weak[Physical],bool) -> Result[PgResult,SqlError] can(Alloc,Ffi,Block))
+        -> Result[PgResult,SqlError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        if !ActiveSpan.policy().enabled { return self.on_session(deadline,stop,run); }
+        let trace = self.trace();
+        let name = trace.label(0);
+        return trace.client_span::[PgResult](name.as_slice(),None,None,|id| {
+            trace.statement(id,method,[PgCommand { sql,params: [] }]);
+            if trace.propagate {
+                return with_parent_span::[Result[PgResult,SqlError]](Some(id),|| self.on_session(deadline,stop,run));
+            }
+            return self.on_session(deadline,stop,run);
+        });
+    }
+
+    fn on_session(self,deadline: Option[Instant],stop: Cancellation,
+        run: scoped fn(Weak[Physical],bool) -> Result[PgResult,SqlError] can(Alloc,Ffi,Block))
+        -> Result[PgResult,SqlError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        return self.owner.with_source::[Result[PgResult,SqlError]](|source| {
+            if let Some(handle) = source.transaction.replace(None) {
+                defer { if let Some(old) = source.transaction.replace(Some(move handle)) { (move old).dispose(); } }
+                return run(handle,true);
+            }
+            return source.loan::[PgResult](Acquisition.Borrow,deadline,stop,|handle| {
+                if self.config().span_propagation { source.report_connect(); }
+                return run(handle,false);
+            });
+        });
+    }
+
+    pub fn notify(self,channel: Slice[u8],payload: Slice[u8]) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        ensure(channel_name(channel),SqlError.Invalid);
+        with Clock = SystemClock {},Tracer = NullTracer.new(),ActiveSpan = SpanContext.new();
+        let command = PgCommand { sql: "SELECT pg_notify($1, $2)",params: [PgParam.Text(channel),PgParam.Text(payload)] };
+        return self.owner.with_source::[Result[(),SqlError]](|source| {
+            return source.loan::[()](Acquisition.Borrow,None,Cancellation.none(),|handle| {
+                let result = try pg_text(handle,command,None,Cancellation.none(),false);
+                (move result).dispose();
+                return Ok(());
+            });
+        });
+    }
+
+    pub fn listen[linear A,cap E](self,channel: Slice[u8],deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgListener) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Ffi,Block,E,A.dispose) {
+        ensure(channel_name(channel),SqlError.Invalid);
+        with Clock = SystemClock {},Tracer = NullTracer.new(),ActiveSpan = SpanContext.new();
+        return self.owner.with_source::[Result[A,SqlError]](|source| {
+            return source.loan::[A](Acquisition.Stream,deadline,stop,|handle| {
+                let session = handle.upgrade() ?? return Err(SqlError.LostLease);
+                defer (move session).dispose();
+                return session.with::[Result[A,SqlError]](|physical|
+                    PgListener.run::[A](physical,channel,deadline,stop,body));
+            });
+        });
+    }
+
+    pub fn layer_from[linear A,cap E](acquire: inout scoped fn() -> Result[PgClient,SqlError] can(E),
+        body: fn(PgClient,Reactivity) -> Result[A,SqlError] can(Database,Alloc,Block,Ffi))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        let client = try acquire();
+        defer (move client).dispose();
+        let changes = try Reactivity.new();
+        defer (move changes).dispose();
+        with Database = client.sql();
+        return body(client,changes);
+    }
+
+    pub fn layer[linear A](options: PgConfig,config: PgPoolConfig,
+        body: fn(PgClient,Reactivity) -> Result[A,SqlError] can(Database,Alloc,Block,Ffi))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi) {
+        return PgClient.layer_from::[A](|| PgClient.make(options,config),body);
+    }
+
+    pub fn layer_config[linear A,cap E](options: PgConfig,load: inout scoped fn() -> Result[PgPoolConfig,SqlError] can(E),
+        body: fn(PgClient,Reactivity) -> Result[A,SqlError] can(Database,Alloc,Block,Ffi))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        return PgClient.layer::[A](options,try load(),body);
+    }
+}

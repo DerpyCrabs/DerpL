@@ -1,0 +1,640 @@
+import dialects.{StatementDialect};
+import plan.{PlanMode};
+import pg_client.{PgSource};
+import fragments.{QueryView};
+import std.core.effect.{Clock};
+import execution.{Execution};
+import std.core.telemetry.{Tracer,ActiveSpan,SpanContext,NullTracer};
+import std.linux.effect.{SystemClock};
+// A source lends a Client to one scoped operation. Its generic acquire
+// method preserves the caller's effects and the ownership of its result.
+import std.core.sync.{Cell, LinearCell};
+import std.core.identity.{OwnerKey};
+import std.alloc.str.{StrBuf};
+import std.core.time.{Instant};
+import std.core.text.{SmallStr};
+import std.linux.reactor.{Cancellation,WaitError,timeout_ms};
+import std.linux.queue.{Dequeue};
+import postgres.{PgParam, PgCommand};
+import client.{
+    ControlSpan, PlainControl, SqlDispatch, SqlBindings,
+    Client, Database, TransactionConnection, SqliteSession, CheckoutError, Dialect, BatchMode, Preparation, Rows,
+    SqlContext, Reactivity, ReactiveError, ChangeKey, consume_results, ClientPool, CommitHooks, BeginTransaction, TransactionError, sql_failure,
+};
+import diagnostics.{SqlError};
+import queries.{StatementWriter, Statement};
+import resolver.{Projection, Fetch, RowSet};
+import results.{SqlResult};
+import statements.{Compiler, Fragment};
+import driver.{TransactionControls};
+
+pub enum Acquisition { Borrow, Stream, Transaction, Reserve }
+
+fn check_admission(deadline: Option[Instant], stop: Cancellation) -> Result[(),SqlError] can(Ffi) {
+    try stop.check() else |e| return Err(SqlError.Interrupted(e,None));
+    if deadline != None {
+        let left = try timeout_ms(deadline) else |e| return Err(SqlError.System(e));
+        ensure(left != 0,SqlError.Interrupted(WaitError.Timeout,None));
+    }
+    return Ok(());
+}
+
+impl SqliteSession {
+    pub fn dialect(self) -> Dialect { return Dialect.Sqlite; }
+    pub fn driver(self) -> Slice[u8] { return "sqlite3"; }
+
+    pub fn acquire[linear A,cap E](self, purpose: Acquisition, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,CheckoutError] can(Alloc,Ffi,Block,E,A.dispose) {
+        return self.reserve::[A](deadline,stop,body);
+    }
+}
+
+/// Bind a pool key and factory once. The pool retains its own admission,
+/// connection recovery and eviction policies across statement loans.
+pub linear struct PoolSource[K: Send + Sync,const N: usize] {
+    pub pool: ClientPool[K,N],
+    pub key: K,
+    pub kind: Dialect,
+    pub open: fn(K,Cancellation) -> Result[Client,SqlError] can(Alloc,Block,Ffi),
+}
+
+impl[K: Send + Sync,const N: usize] PoolSource[K,N] {
+    pub fn dialect(self) -> Dialect { return self.kind; }
+    pub fn driver(self) -> Slice[u8] {
+        return match self.kind { Dialect.Sqlite => "sqlite3", Dialect.Postgres => "libpq" };
+    }
+
+    pub fn acquire[linear A,cap E](self, purpose: Acquisition, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,CheckoutError] can(Alloc,Ffi,Block,E,A.dispose) {
+        let factory = self.open;
+        return self.pool.with_database::[A](self.key,deadline,stop,|key,signal| factory(key,signal),|client| body(client));
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let PoolSource { pool,key: _,kind: _,open: _ } = move self;
+        (move pool).dispose();
+    }
+}
+
+pub struct ClientOptions {
+    pub compiler: Compiler,
+    pub controls: TransactionControls,
+}
+
+enum State { Idle, Acquiring, Pinned }
+
+@not_sync
+linear struct TransactionState {
+    identity: OwnerKey,
+    slot: Client,
+    state: Cell[State],
+}
+
+/// A transaction tag is independent of the source and compiler. Its owner
+/// keeps the active connection and savepoint stack for all attached views.
+@view
+pub struct TransactionService {
+    binding: Slice[TransactionState],
+}
+
+impl TransactionService {
+    pub fn same(self, other: TransactionService) -> bool {
+        return self.binding[0].identity.same(other.binding[0].identity);
+    }
+
+    pub fn key(self) -> Result[StrBuf,SqlError] can(Alloc) {
+        var out = StrBuf.new();
+        errdefer (move out).dispose();
+        out.append("effect/sql/SqlClient/TransactionConnection/");
+        out.write_u64(self.binding[0].identity.serial());
+        ensure(!out.failed(),SqlError.OutOfMemory);
+        return Ok(move out);
+    }
+
+    /// Register this service's pinned level for independent resolver callers.
+    pub fn with_resolver[cap C](self,bindings: SqlBindings,
+        body: inout scoped fn(SqlDispatch) -> Result[(),SqlError] can(C))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,C) {
+        ensure(self.binding[0].state.get() == State.Pinned,SqlError.WrongTransaction);
+        return bindings.with_client(self.binding[0].slot,body);
+    }
+
+    pub fn active(self) -> Result[Option[SqlContext],SqlError] {
+        if self.binding[0].state.get() != State.Pinned { return Ok(None); }
+        with Database = self.binding[0].slot;
+        if Database.depth() == 0 { return Ok(None); }
+        return Ok(Some(try Database.context()));
+    }
+}
+
+/// One lexical execution flow. Source may route short calls and longer
+/// scopes to separate acquirers. The owner takes the source back on exit.
+@not_sync
+pub linear struct SqlClientOwner[linear Source] {
+    source: Source,
+    options: ClientOptions,
+    transaction: TransactionState,
+}
+
+impl[linear Source] SqlClientOwner[Source] {
+    pub fn new(own source: Source) -> Result[SqlClientOwner[Source],Source] {
+        let compiler = source.dialect().compiler();
+        return SqlClientOwner::[Source].make(move source,ClientOptions { compiler,controls: TransactionControls { ..default } });
+    }
+
+    pub fn make(own source: Source, options: ClientOptions) -> Result[SqlClientOwner[Source],Source] {
+        let identity = OwnerKey.fresh() ?? return Err(move source);
+        let slot = Client.vacant(source.dialect()) ?? return Err(move source);
+        let transaction = TransactionState { identity,slot: move slot,state: Cell::[State].new(State.Idle) };
+        return Ok(SqlClientOwner::[Source] { source: move source,options,transaction: move transaction });
+    }
+
+    /// Inspect or use the source while its owner retains the session.
+    pub fn with_source[linear A,cap E](self, read: inout scoped fn(Source) -> A can(E)) -> A can(E) {
+        return read(self.source);
+    }
+
+    pub fn into_source(own self) -> Source can(Alloc,Ffi,Block) {
+        let SqlClientOwner { source,options: _,transaction } = move self;
+        let TransactionState { identity: _,slot,state: _ } = move transaction;
+        let _ = (move slot).close();
+        return move source;
+    }
+
+    /// One immutable view per compiler policy. The session itself is
+    /// borrowed, so no client can outlive the acquisition source.
+    pub fn client(self) -> SqlClient[Source] {
+        let session = trust(RawPtr) { slice_from_raw(raw_ptr(self),1usize) };
+        let binding = trust(RawPtr) { slice_from_raw(raw_ptr(self.transaction),1usize) };
+        return SqlClient::[Source] { session, binding, policy: self.options.compiler, deadline: None,stop: Cancellation.none() };
+    }
+}
+
+/// Identity of a constructor view. A plan may retain it after the provider
+/// is released, without retaining its source or granting a connection loan.
+pub struct SqlClientId { source: OwnerKey, service: OwnerKey, plain: bool }
+
+@view
+pub struct SqlClient[linear Source] {
+    session: Slice[SqlClientOwner[Source]],
+    binding: Slice[TransactionState],
+    policy: Compiler,
+    deadline: Option[Instant],
+    stop: Cancellation,
+}
+
+/// A reusable constructor result with a fixed checkout source. Exclusive
+/// access permits the plain layout to be compiled and retained on demand.
+@view
+pub struct BoundStatement[linear Source,linear Request,linear Row,const N: usize] {
+    client: SqlClient[Source],
+    plan: Slice[LinearCell[Option[Statement[Request,Row,N]]]],
+}
+
+impl[linear Source,linear Request,linear Row,const N: usize] BoundStatement[Source,Request,Row,N] {
+    fn access[linear A,cap E](self,
+        body: inout scoped fn(inout Statement[Request,Row,N]) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,E) {
+        var current = self.plan[0].replace(None) ?? return Err(SqlError.Invalid);
+        defer {
+            if let Some(old) = self.plan[0].replace(Some(move current)) { (move old).dispose(); }
+        }
+        return body(inout current);
+    }
+
+    // Scoped callbacks retain handlers from their definition site. Create
+    // the operation here, inside the constructor's binding.
+    pub fn first(self, request: Request) -> Result[Row,SqlError] can(Alloc,Block,Ffi) {
+        with Database = self.client;
+        return self.access::[Row](|inout plan| plan.first(request));
+    }
+
+    pub fn all(self, request: Request, options: Fetch) -> Result[RowSet[Row],SqlError] can(Alloc,Block,Ffi) {
+        with Database = self.client;
+        return self.access::[RowSet[Row]](|inout plan| plan.all(request,options));
+    }
+
+    pub fn execute(self, request: Request) -> Result[i64,SqlError] can(Alloc,Block,Ffi) {
+        with Database = self.client;
+        return self.access::[i64](|inout plan| plan.execute(request));
+    }
+
+    pub fn materialize(self, request: Request, method: Preparation) -> Result[SqlResult,SqlError] can(Alloc,Block,Ffi) {
+        with Database = self.client;
+        return self.access::[SqlResult](|inout plan| plan.materialize(request,method));
+    }
+
+    pub fn stream(self, request: Request, projection: Projection, window: usize,
+        visit: inout scoped fn(own Row) -> Result[bool,SqlError] can(Alloc,Block,Ffi))
+        -> Result[usize,SqlError] can(Alloc,Block,Ffi) {
+        with Database = self.client;
+        return self.access::[usize](|inout plan| plan.stream(request,projection,window,visit));
+    }
+}
+
+impl[linear Source] SqlClient[Source] {
+    pub fn transaction_service(self) -> TransactionService {
+        return TransactionService { binding: self.binding };
+    }
+
+    /// Keep this client's compiler and acquisition policy. Only a pinned
+    /// operation follows the shared service instead of acquiring locally.
+    pub fn with_transaction_service[linear A,cap E](self, service: TransactionService,
+        body: inout scoped fn(SqlClient[Source]) -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(E) {
+        let dialect = { with Database = service.binding[0].slot; Database.dialect() };
+        ensure(dialect == self.session[0].source.dialect(),SqlError.WrongTransaction);
+        return body(SqlClient::[Source] { session: self.session,binding: service.binding,
+            policy: self.policy,deadline: self.deadline,stop: self.stop });
+    }
+
+    pub fn without_transforms(self) -> SqlClient[Source] {
+        return SqlClient::[Source] { session: self.session, binding: self.binding, policy: self.policy.without_transform(),deadline: self.deadline,stop: self.stop };
+    }
+
+    pub fn driver(self) -> Slice[u8] { return self.session[0].source.driver(); }
+
+    pub fn compiler(self) -> Compiler { return self.policy; }
+
+    pub fn identity(self) -> SqlClientId {
+        return SqlClientId { source: self.session[0].transaction.identity,
+            service: self.binding[0].identity,plain: self.policy.transforms_disabled };
+    }
+
+    pub fn statement[linear Request,linear Row,const N: usize](self, parts: Slice[Fragment])
+        -> Result[Statement[Request,Row,N],SqlError] can(Alloc) {
+        return Statement::[Request,Row,N].compile_for(self.policy,parts,Some(self.identity()));
+    }
+
+    /// Compile once and keep the original transaction tag, compiler and
+    /// acquisition policy across calls made under other Database bindings.
+    pub fn with_statement[linear Request,linear Row,const N: usize,linear A,cap E](self, parts: Slice[Fragment],
+        use: inout scoped fn(BoundStatement[Source,Request,Row,N]) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,E) {
+        let statement = try self.statement::[Request,Row,N](parts);
+        let slot = LinearCell::[Option[Statement[Request,Row,N]]].new(Some(move statement));
+        defer { if let Some(old) = (move slot).into_inner() { (move old).dispose(); } }
+        let plan = trust(RawPtr) { slice_from_raw(raw_ptr(slot),1usize) };
+        return use(BoundStatement::[Source,Request,Row,N] { client: self,plan });
+    }
+
+    pub fn with_begin[linear A,cap E](self, start: BeginTransaction,
+        body: inout scoped fn() -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(E) {
+        return self.binding[0].slot.with_begin::[A](start,body);
+    }
+
+    /// Retain the application's service record by value. A failed callback
+    /// reports to its own handler and cannot suppress subsequent callbacks.
+    pub fn after_commit_with[S: Send](self, services: S,
+        action: fn(S) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block),
+        report: fn(SqlError) can(Alloc,Ffi,Block)) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        with Database = self;
+        if Database.depth() > 0 { return self.binding[0].slot.enqueue::[S](services,action,report); }
+        if let Err(e) = action(services) { report(e); }
+        return Ok(());
+    }
+
+    /// Lend a client whose ordinary statement borrows, streams, reservations
+    /// and transactions all observe the caller's interruption boundary.
+    pub fn with_execution[linear A,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        use: inout scoped fn(SqlClient[Source]) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        let parent = try Execution.new(self.deadline,self.stop);
+        defer (move parent).dispose();
+        let limits = try parent.combine(deadline,stop,Cancellation.none());
+        defer (move limits).dispose();
+        try limits.check();
+        return limits.with_watch::[Result[A,SqlError]](|signal| {
+            let client = SqlClient::[Source] { session: self.session, binding: self.binding,policy: self.policy,
+                deadline: limits.deadline, stop: signal };
+            return use(client);
+        });
+    }
+
+    fn lend[linear A,cap E](self, scoped_loan: bool, purpose: Acquisition, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Ffi,Block,E,A.dispose) {
+        with Clock = SystemClock {},Tracer = NullTracer.new(),ActiveSpan = SpanContext.new();
+        return self.lend_in_context::[A](scoped_loan,purpose,deadline,stop,body);
+    }
+
+    fn lend_in_context[linear A,cap E](self, scoped_loan: bool, purpose: Acquisition, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Clock,Tracer,ActiveSpan,Alloc,Ffi,Block,E,A.dispose) {
+        if deadline == None && stop.source == None && !stop.signals {
+            return self.checkout::[A](scoped_loan,purpose,self.deadline,self.stop,body);
+        }
+        if self.deadline == None && self.stop.source == None && !self.stop.signals {
+            return self.checkout::[A](scoped_loan,purpose,deadline,stop,body);
+        }
+        return self.with_execution::[A](deadline,stop,|limited|
+            limited.checkout::[A](scoped_loan,purpose,limited.deadline,limited.stop,body));
+    }
+
+    fn checkout[linear A,cap E](self, scoped_loan: bool, purpose: Acquisition, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Clock,Tracer,ActiveSpan,Alloc,Ffi,Block,E,A.dispose) {
+        try check_admission(deadline,stop);
+        let pinned = self.binding[0].state.get() == State.Pinned;
+        // An explicit reservation always takes a separate lease. Leave the
+        // installed slot and the parent transaction's callbacks untouched.
+        if pinned && purpose != Acquisition.Reserve {
+            return self.binding[0].slot.constrained::[A](deadline,stop,|| body(self.binding[0].slot));
+        }
+        if !pinned {
+            ensure(self.binding[0].state.get() == State.Idle,SqlError.Invalid);
+            self.binding[0].state.set(State.Acquiring);
+        }
+        defer { if !pinned { self.binding[0].state.set(State.Idle); } }
+        let dialect = self.session[0].source.dialect();
+        return Ok(try self.session[0].source.acquire::[A](purpose,deadline,stop,|client| {
+            // A custom source can finish opening after the caller has left.
+            // Its loan must still unwind without admitting the operation.
+            try check_admission(deadline,stop);
+            {
+                with Database = client;
+                ensure(Database.dialect() == dialect,SqlError.Invalid);
+                ensure(Database.depth() == 0,SqlError.WrongTransaction);
+                let _ = try Database.context();
+            }
+            let previous = client.configure(self.session[0].options.controls,self.binding[0].slot.begin_mode());
+            defer client.restore_configuration(previous);
+            // Scoped callbacks can re-enter through the original Database
+            // provider. Keep that session installed until they return.
+            if pinned || (!scoped_loan && purpose == Acquisition.Borrow) { return body(client); }
+            self.binding[0].slot.swap_session(client);
+            self.binding[0].state.set(State.Pinned);
+            defer {
+                self.binding[0].state.set(State.Acquiring);
+                self.binding[0].slot.swap_session(client);
+            }
+            return body(self.binding[0].slot);
+        }) else |e| return Err(match e {
+            CheckoutError.Sql(error) => error,
+            CheckoutError.Wait(reason) => SqlError.Interrupted(reason,None),
+        }));
+    }
+
+    pub fn reserve[linear A,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Ffi,Block,E,A.dispose) {
+        return self.lend::[A](false,Acquisition.Reserve,deadline,stop,body);
+    }
+
+    /// The lexical Database inside body is the leased client. Nested
+    /// transaction calls are savepoints and never return to the source.
+    pub fn with_transaction[linear A,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn() -> Result[A,SqlError] can(Database,E))
+        -> Result[A,SqlError] can(Alloc,Ffi,Block,E,A.dispose) {
+        with Database = self;
+        return Ok(try self.with_transaction_result::[A,SqlError](deadline,stop,body) else |e| return Err(sql_failure(e)));
+    }
+
+    pub fn with_transaction_result[linear A,X,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn() -> Result[A,X] can(Database,E))
+        -> Result[A,TransactionError[X]] can(Alloc,Ffi,Block,E,A.dispose) {
+        with Database = self;
+        with Clock = SystemClock {},Tracer = NullTracer.new(),ActiveSpan = SpanContext.new();
+        with ControlSpan = PlainControl {};
+        return self.transaction_scope::[A,X](deadline,stop,|| {},body);
+    }
+
+    pub fn with_dispatch[cap E](self, body: inout scoped fn(SqlDispatch) -> Result[(),SqlError] can(E))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,E) {
+        ensure(self.binding[0].state.get() == State.Pinned,SqlError.WrongTransaction);
+        return self.binding[0].slot.with_dispatch(body);
+    }
+
+    fn report_connect(self) can(Clock,Tracer,ActiveSpan) {
+        comptime if is_same_type::[Source,PgSource]() { self.session[0].source.report_connect(); }
+    }
+
+    fn transaction_scope[linear A,X,cap E,cap C](self, deadline: Option[Instant], stop: Cancellation,
+        acquired: inout scoped fn() can(C),body: inout scoped fn() -> Result[A,X] can(Database,E))
+        -> Result[A,TransactionError[X]] can(Clock,Tracer,ActiveSpan,ControlSpan,Alloc,Ffi,Block,E,C,A.dispose) {
+        with Database = self;
+        var pending = CommitHooks.new();
+        defer (move pending).dispose();
+        // The source only transports SqlError. Keep a typed application
+        // failure outside its release protocol, including failed recovery.
+        var failure: Option[TransactionError[X]] = None;
+        let result = self.lend_in_context::[A](false,Acquisition.Transaction,deadline,stop,|client| {
+            acquired();
+            return Ok(try client.transaction_into::[A,X](inout pending,body) else |e| {
+                failure = Some(e);
+                comptime if is_same_type::[X,SqlError]() {
+                    return Err(sql_failure(e));
+                } else {
+                    if let TransactionError.Control(sql) = e { return Err(sql); }
+                    return Err(SqlError.Aborted);
+                }
+            });
+        });
+        pending.run(self.binding[0].slot);
+        return Ok(try move result else |e| return Err(failure ?? TransactionError::[X].Control(e)));
+    }
+}
+
+impl[linear Source] TransactionConnection for SqlClient[Source] {
+    fn with_active(self, expected: SqlContext, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[(),SqlError] can(Alloc,Block,Ffi))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        ensure(self.binding[0].state.get() == State.Pinned,SqlError.WrongTransaction);
+        with TransactionConnection = self.binding[0].slot;
+        return TransactionConnection.with_active(expected,deadline,stop,body);
+    }
+}
+
+impl[linear Source] Database for SqlClient[Source] {
+    fn execute_plans(self, sources: Slice[Option[QueryView]], commands: Slice[PgCommand], mode: PlanMode,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[bool,SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+        with Database = self;
+        return mode.dispatch(commands,visit);
+    }
+
+
+    fn on_connection(self, stream: bool, propagate: bool,
+        body: inout scoped fn() -> Result[(),SqlError] can(Database,Tracer,Clock,ActiveSpan,Alloc,Ffi,Block))
+        -> Result[(),SqlError] can(Tracer,Clock,ActiveSpan,Alloc,Ffi,Block) {
+        let purpose = if stream { Acquisition.Stream } else { Acquisition.Borrow };
+        return self.lend_in_context::[()](true,purpose,None,Cancellation.none(),|client| {
+            if propagate { self.report_connect(); }
+            with Database = client;
+            return body();
+        });
+    }
+
+    fn statement_dialect(self) -> StatementDialect { return self.policy.dialect; }
+    fn dialect(self) -> Dialect { return self.session[0].source.dialect(); }
+    fn depth(self) -> usize { with Database = self.binding[0].slot; return Database.depth(); }
+    fn context(self) -> Result[SqlContext,SqlError] {
+        // A shared transaction tag only routes to its slot while pinned.
+        // Delayed work captured between loans belongs to the local source.
+        if self.binding[0].state.get() != State.Pinned {
+            return Ok(SqlContext.idle(self.session[0].transaction.identity));
+        }
+        with Database = self.binding[0].slot;
+        return Database.context();
+    }
+    fn transformer(self) -> Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)] {
+        with Database = self.binding[0].slot;
+        return Database.transformer();
+    }
+
+    fn run(self, query: Slice[u8], params: Slice[PgParam], preparation: Preparation,
+        visit: inout scoped fn(Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+        return self.lend::[i64](false,Acquisition.Borrow,None,Cancellation.none(),|client| {
+            with Database = client;
+            return Database.run(query,params,preparation,visit);
+        });
+    }
+
+    fn execute_batch(self, commands: Slice[PgCommand], mode: BatchMode,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+        if commands.is_empty() { return Ok(0); }
+        return self.lend::[i64](false,Acquisition.Borrow,None,Cancellation.none(),|client| {
+            with Database = client;
+            return Database.execute_batch(commands,mode,visit);
+        });
+    }
+
+    fn cursor(self, query: Slice[u8], params: Slice[PgParam], window: usize,
+        visit: inout scoped fn(Rows,i32) -> Result[bool,SqlError] can(Alloc,Ffi,Block))
+        -> Result[usize,SqlError] can(Alloc,Ffi,Block) {
+        return self.lend::[usize](true,Acquisition.Stream,None,Cancellation.none(),|client| {
+            with Database = client;
+            return Database.cursor(query,params,window,visit);
+        });
+    }
+
+    fn stream_scope(self, deadline: Option[Instant], stop: Cancellation, finished: Cancellation,
+        run: inout scoped fn(Option[Instant],Cancellation,Cancellation) can(Database,Alloc,Block,Ffi,Panic))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic) {
+        if self.binding[0].state.get() == State.Pinned {
+            with Database = self.binding[0].slot;
+            return Database.stream_scope(deadline,stop,finished,run);
+        }
+        // Open the cursor only after the statement transformer has accepted
+        // the command. Its span must include the complete connection wait.
+        let parent = try Execution.new(self.deadline,self.stop);
+        defer (move parent).dispose();
+        let limits = try parent.combine(deadline,stop,finished);
+        defer (move limits).dispose();
+        limits.with_watch::[()](|signal| {
+            let scoped = SqlClient::[Source] { session: self.session, binding: self.binding,policy: self.policy,
+                deadline: limits.deadline,stop: signal };
+            with Database = scoped;
+            run(limits.deadline,signal,self.stop);
+        });
+        return Ok(());
+    }
+
+    // BEGIN and FINISH cannot straddle two separate loans. Require a
+    // transaction scope or an explicit reservation for session operations.
+    fn begin(self) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        ensure(self.binding[0].state.get() == State.Pinned,SqlError.WrongTransaction);
+        with Database = self.binding[0].slot;
+        return Database.begin();
+    }
+    fn finish(self, commit: bool) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        ensure(self.binding[0].state.get() == State.Pinned,SqlError.WrongTransaction);
+        with Database = self.binding[0].slot;
+        return Database.finish(commit);
+    }
+    fn disconnected(self) -> Result[bool,SqlError] can(Alloc,Ffi,Block) {
+        ensure(self.binding[0].state.get() == State.Pinned,SqlError.WrongTransaction);
+        with Database = self.binding[0].slot;
+        return Database.disconnected();
+    }
+    fn reconnect(self) -> Result[bool,SqlError] can(Alloc,Ffi,Block) {
+        ensure(self.binding[0].state.get() == State.Pinned,SqlError.WrongTransaction);
+        with Database = self.binding[0].slot;
+        return Database.reconnect();
+    }
+    fn await_notify(self, channel: Slice[u8], deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),ReactiveError] can(Alloc,Ffi,Block) {
+        ensure(self.binding[0].state.get() == State.Pinned,ReactiveError.Query(SqlError.WrongTransaction));
+        with Database = self.binding[0].slot;
+        return Database.await_notify(channel,deadline,stop);
+    }
+
+    fn after_commit(self, action: fn(u64) can(Database,Alloc,Ffi,Block), value: u64) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        if self.binding[0].state.get() == State.Pinned {
+            with Database = self.binding[0].slot;
+            return Database.after_commit(action,value);
+        }
+        with Database = self;
+        action(value);
+        return Ok(());
+    }
+
+    fn invalidate(self, changes: Reactivity, keys: Slice[SmallStr[128]]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        if self.binding[0].state.get() == State.Pinned {
+            with Database = self.binding[0].slot;
+            return Database.invalidate(changes,keys);
+        }
+        return changes.publish(keys);
+    }
+}
+
+// A subscriber shares the thread-safe source, never the caller's mutable
+// slot. Each run returns its loan before offering the result to the queue.
+fn subscribe[linear Source: Sync,linear Queue,linear T: Send,S: Sync,cap E](
+    source: Source, controls: TransactionControls, start: BeginTransaction,
+    queue: Queue, keys: Slice[ChangeKey], capacity: usize, services: S,
+    query: fn(S,Cancellation) -> Result[T,SqlError] can(Database,Alloc,Ffi,Block),
+    body: inout scoped fn(Dequeue[T,SqlError,WaitError,1]) -> Result[(),ReactiveError] can(E))
+    -> Result[(),ReactiveError] can(Alloc,Ffi,Block,Panic,E,T.dispose) {
+    return queue.reactive_mailbox::[T](keys,capacity,|stop| {
+        return Ok(try source.acquire::[T](Acquisition.Borrow,None,stop,|client| {
+            with Database = client;
+            ensure(Database.dialect() == source.dialect() && Database.depth() == 0,SqlError.WrongTransaction);
+            let _ = try Database.context();
+            let previous = client.configure(controls,start);
+            defer client.restore_configuration(previous);
+            return query(services,stop);
+        }) else |e| return Err(match e {
+            CheckoutError.Sql(error) => error,
+            CheckoutError.Wait(reason) => SqlError.Interrupted(reason,None),
+        }));
+    },body);
+}
+
+impl[linear Source: Sync] SqlClient[Source] {
+    /// Queue is a Reactivity registry or a custom scoped mailbox provider.
+    pub fn reactive_mailbox[linear T: Send,S: Sync,linear Queue,cap E](self,
+        queue: Queue, keys: Slice[ChangeKey], capacity: usize, services: S,
+        query: fn(S,Cancellation) -> Result[T,SqlError] can(Database,Alloc,Ffi,Block),
+        body: inout scoped fn(Dequeue[T,SqlError,WaitError,1]) -> Result[(),ReactiveError] can(E))
+        -> Result[(),ReactiveError] can(Alloc,Ffi,Block,Panic,E,T.dispose) {
+        if self.binding[0].state.get() == State.Pinned {
+            return self.binding[0].slot.share_dispatch(|worker| {
+                return queue.reactive_mailbox::[T](keys,capacity,|stop| {
+                    return worker.borrow_session::[T](None,stop,|client| {
+                        with Database = client;
+                        return query(services,stop);
+                    });
+                },body);
+            });
+        }
+        ensure(self.binding[0].state.get() == State.Idle,ReactiveError.Query(SqlError.WrongTransaction));
+        return subscribe::[Source,Queue,T,S](self.session[0].source,self.session[0].options.controls,self.binding[0].slot.begin_mode(),
+            queue,keys,capacity,services,query,body);
+    }
+
+    pub fn reactive[linear T: Send,S: Sync,linear Queue,cap E](self,
+        queue: Queue, keys: Slice[ChangeKey], deadline: Option[Instant], stop: Cancellation, services: S,
+        query: fn(S,Cancellation) -> Result[T,SqlError] can(Database,Alloc,Ffi,Block),
+        visit: inout scoped fn(own T) -> Result[bool,SqlError] can(E))
+        -> Result[usize,ReactiveError] can(Alloc,Ffi,Block,Panic,E,T.dispose) {
+        var count = 0usize;
+        try self.reactive_mailbox::[T,S,Queue](queue,keys,usize.MAX,services,query,|results| {
+            return consume_results::[T](results,deadline,stop,inout count,visit);
+        });
+        return Ok(count);
+    }
+}

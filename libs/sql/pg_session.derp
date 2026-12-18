@@ -1,0 +1,359 @@
+import std.alloc.arc.{Arc};
+import std.alloc.str.{StrBuf};
+import std.core.storage.{Unstored};
+import std.alloc.vec.{LinearVec,Vec};
+import std.core.time.{Instant};
+import std.linux.reactor.{Cancellation};
+import std.linux.mutex.{Mutex};
+import std.linux.coordination.{Semaphore};
+import std.linux.posix.{Rejected};
+import postgres.{PgErr,PgListenerPin,PgBindings,PgCommand,PgConn,PgOperation,PgResult,PgRegistry,PgIoError,PgWire};
+import pg_client.{PgClientConfig};
+import diagnostics.{SqlError};
+import execution.{Execution};
+
+// The pump validates headers before forwarding bytes. A rejected frame
+// otherwise reaches libpq as EOF and loses the actual reason for shutdown.
+pub fn wire_error(wire: PgWire,error: PgIoError) -> SqlError {
+    if wire.closed() && wire.terminal_error() == PgErr.InvalidFrame { return SqlError.Postgres(PgErr.InvalidFrame); }
+    return Execution.pg_error(error);
+}
+
+fn send(wire: PgWire,db: PgConn,op: PgOperation,deadline: Option[Instant],stop: Cancellation,format: i32)
+    -> Result[PgResult,SqlError] can(Alloc,Block,Ffi) {
+    if wire.closed() { return Err(SqlError.Postgres(wire.terminal_error())); }
+    return Ok(try db.query_format(op,deadline,stop,format) else |e| return Err(wire_error(wire,e)));
+}
+
+// Even two logical sessions routed to the same backend need distinct names.
+static NEXT_STATEMENT: AtomicU64 = AtomicU64.new(0);
+
+linear struct Prepared { sql: StrBuf, oids: Vec[u32], format: i32, name: Arc[StrBuf], stale: bool }
+impl Prepared {
+    fn matches(self,sql: Slice[u8],format: i32,oids: Slice[u32]) -> bool {
+        if self.format != format || self.oids.len() != oids.len() || !self.sql.eq_slice(sql) { return false; }
+        for i in 0usize..oids.len() {
+            if self.oids.as_slice()[i] != oids[i] { return false; }
+        }
+        return true;
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Prepared { sql,oids,format: _,name,stale: _ } = move self;
+        (move oids).dispose();
+        (move sql).dispose();
+        (move name).dispose();
+    }
+}
+
+pub linear struct PgStatementCache {
+    cache: LinearVec[Prepared],
+    limit: usize,
+}
+
+impl PgStatementCache {
+    pub fn new(limit: usize) -> PgStatementCache {
+        return PgStatementCache { cache: LinearVec::[Prepared].new(),limit };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let PgStatementCache { cache,limit: _ } = move self;
+        (move cache).dispose();
+    }
+
+    // A late pipeline response only invalidates its own generation. 26000
+    // means the name is already gone. 0A000 leaves it on the backend, so
+    // defer DEALLOCATE until the transaction has recovered and no Bind
+    // still holds the name.
+    fn reject(inout self,name: Arc[StrBuf],error: SqlError) -> bool can(Alloc) {
+        let missing = match error {
+            SqlError.Postgres(PgErr.QueryFailed(info)) => {
+                if info.sqlstate == Some(['2','6','0','0','0']) { true }
+                else if info.sqlstate == Some(['0','A','0','0','0']) { false }
+                else { return false; }
+            }
+            _ => return false,
+        };
+        for i in 0usize..self.cache.len() {
+            if self.cache.at[i].name.ptr_eq(name) {
+                if missing {
+                    if let Some(item) = self.cache.remove(i) { (move item).dispose(); }
+                } else { self.cache.at[i].stale = true; }
+                break;
+            }
+        }
+        return true;
+    }
+
+    // A caller retains the statement name until its wire cycle completes.
+    // The cache lock protects selection and preparation, never a shared Bind.
+    pub fn plan(inout self,query: Slice[u8],format: i32,oids: Slice[u32],idle: scoped fn() -> bool can(Block,Ffi),
+        run: inout scoped fn(PgOperation) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[Option[Arc[StrBuf]],SqlError] can(Alloc,Ffi,Block) {
+        if self.limit == 0 { return Ok(None); }
+        var victim: Option[usize] = None;
+        var replace = false;
+        for i in 0usize..self.cache.len() {
+            if self.cache.at[i].matches(query,format,oids) {
+                if self.cache.at[i].stale {
+                    if self.cache.at[i].name.strong_count() > 1 { return Ok(None); }
+                    victim = Some(i);
+                    replace = true;
+                    break;
+                }
+                let hit = self.cache.remove(i) ?? return Err(SqlError.Invalid);
+                let name = hit.name.clone();
+                try self.cache.push_or_dispose(move hit) else |e| {
+                    if let Some(held) = move name { (move held).dispose(); }
+                    return Err(SqlError.OutOfMemory);
+                };
+                return Ok(move name);
+            }
+            if victim == None && self.cache.at[i].name.strong_count() == 1 { victim = Some(i); }
+        }
+        if replace || self.cache.len() >= self.limit {
+            // When all names are in flight, run this miss unnamed.
+            let index = victim ?? return Ok(None);
+            var close = StrBuf.new();
+            defer (move close).dispose();
+            close.append("DEALLOCATE ");
+            self.cache.at[index].name.with::[()](|name| { close.append(name.as_slice()); });
+            ensure(!close.failed(),SqlError.OutOfMemory);
+            match run(PgOperation.Query(PgCommand { sql: close.as_slice(),params: [] })) {
+                Ok(_) => {},
+                Err(error) => {
+                    // DEALLOCATE ALL may already have removed the victim.
+                    // Drop the local entry even if this aborted a transaction.
+                    if let SqlError.Postgres(PgErr.QueryFailed(info)) = error {
+                        ensure(info.sqlstate == Some(['2','6','0','0','0']),error);
+                    } else { return Err(error); }
+                    if let Some(old) = self.cache.remove(index) { (move old).dispose(); }
+                    ensure(idle(),error);
+                    return Ok(None);
+                }
+            }
+            if let Some(old) = self.cache.remove(index) { (move old).dispose(); }
+        }
+        let sql = try StrBuf.from_slice(query) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move sql).dispose();
+        var signature = Vec::[u32].new();
+        errdefer (move signature).dispose();
+        try signature.extend_from_slice(oids) else |e| return Err(SqlError.OutOfMemory);
+        var name = StrBuf.new();
+        errdefer (move name).dispose();
+        name.append("derp_pg_");
+        name.write_u64(NEXT_STATEMENT.fetch_add(1,Ordering.Relaxed));
+        ensure(!name.failed(),SqlError.OutOfMemory);
+        try self.cache.reserve(1) else |e| return Err(SqlError.OutOfMemory);
+        let shared = try Arc::[StrBuf].new(move name) else |failure| {
+            let Unstored { item,reason: _ } = move failure;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        errdefer (move shared).dispose();
+        try shared.with::[Result[(),SqlError]](|key| run(PgOperation.Prepare(key.as_slice(),query,oids)));
+        let item = Prepared { sql: move sql,oids: move signature,format,name: move shared,stale: false };
+        try self.cache.push_or_dispose(move item) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(self.cache.at[self.cache.len()-1].name.clone());
+    }
+
+    fn query(inout self,wire: PgWire,db: PgConn,sql: Slice[u8],oids: Slice[u32],prepare: bool,deadline: Option[Instant],stop: Cancellation,format: i32,
+        bind: scoped fn(Option[Slice[u8]]) -> Result[PgResult,SqlError] can(Alloc,Ffi,Block))
+        -> Result[PgResult,SqlError] can(Alloc,Ffi,Block) {
+        // A failed transaction rejects DEALLOCATE. Let ROLLBACK reach the server.
+        if prepare && db.transaction_status() != 3 {
+            let plan = try self.plan(sql,format,oids,|| db.transaction_status() == 0,|op| {
+                let row = try send(wire,db,op,deadline,stop,0);
+                (move row).dispose();
+                return Ok(());
+            });
+            if let Some(name) = move plan {
+                defer (move name).dispose();
+                let result = name.with::[Result[PgResult,SqlError]](|key| bind(Some(key.as_slice())));
+                match move result {
+                    Ok(rows) => return Ok(move rows),
+                    Err(error) => {
+                        if !self.reject(name,error) || db.transaction_status() != 0 { return Err(error); }
+                    }
+                }
+            }
+        }
+        return bind(None);
+    }
+}
+
+// A generic pool may detach an invalidated entry before its finalizer
+// finishes. Count the transport until the pump actually joins, including
+// while an invalidated generation still has borrowers.
+pub linear struct TransportSlot { capacity: Arc[Semaphore[1]] }
+
+impl TransportSlot {
+    pub fn take(capacity: Arc[Semaphore[1]],deadline: Option[Instant],stop: Cancellation)
+        -> Result[TransportSlot,SqlError] can(Alloc,Block,Ffi) {
+        let held = capacity.clone() ?? return Err(SqlError.OutOfMemory);
+        errdefer (move held).dispose();
+        try held.with::[Result[(),SqlError]](|gate| {
+            try gate.take(0,1,deadline,stop) else |e| return Err(SqlError.Interrupted(e,None));
+            return Ok(());
+        });
+        return Ok(TransportSlot { capacity: move held });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block) {
+        let TransportSlot { capacity } = move self;
+        capacity.with::[()](|gate| { let _ = gate.release(1); });
+        (move capacity).dispose();
+    }
+}
+
+// A reservation protects the whole transaction. The per-operation lock
+// protects libpq and the cache, then releases before a row callback runs.
+pub linear struct Physical {
+    pub wire: PgWire,
+    slot: Option[TransportSlot],
+    pub retired: AtomicBool,
+    pub multiplex: bool,
+    pub registry: Option[PgRegistry],
+    cache: Mutex[PgStatementCache],
+}
+
+impl Physical {
+    pub fn new(own wire: PgWire,own slot: Option[TransportSlot],options: PgClientConfig,multiplex: bool) -> Result[Physical,SqlError] can(Alloc,Block,Ffi) {
+        errdefer { if let Some(held) = move slot { (move held).dispose(); } }
+        errdefer (move wire).dispose();
+        let limit = if options.prepare { options.prepared_statement_cache_size } else { 0usize };
+        let cache = try Mutex::[PgStatementCache].new(PgStatementCache.new(limit)) else |failure| {
+            let Rejected { code,item } = move failure;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        errdefer (move cache).dispose();
+        let registry = if let Some(configure) = options.types {
+            var types = PgRegistry.new();
+            errdefer (move types).dispose();
+            try configure(inout types) else |e| return Err(SqlError.InvalidPayload);
+            Some(move types)
+        } else { None };
+        return Ok(Physical { wire: move wire,slot: move slot,retired: AtomicBool.new(false),multiplex,registry: move registry,cache: move cache });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Physical { wire,slot,retired: _,multiplex: _,registry,cache } = move self;
+        (move cache).dispose();
+        if let Some(types) = move registry { (move types).dispose(); }
+        (move wire).dispose();
+        if let Some(held) = move slot { (move held).dispose(); }
+    }
+
+    pub fn with_command[linear A,cap E](self,pinned: bool,body: inout scoped fn(PgConn) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Block,Ffi,E) {
+        if pinned {
+            return self.cache.try_with::[Result[A,SqlError]](|inout cache| {
+                return try self.wire.with_session::[Result[A,SqlError]](|inout db| body(db))
+                    else |e| return Err(Execution.pg_error(e));
+            }) ?? Err(SqlError.WrongTransaction);
+        }
+        return self.cache.with::[Result[A,SqlError]](|inout cache| {
+            return try self.wire.with_session::[Result[A,SqlError]](|inout db| body(db))
+                else |e| return Err(Execution.pg_error(e));
+        });
+    }
+
+    pub fn listen[linear A,cap E](self,channel: Slice[u8],deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgListenerPin) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E,A.dispose) {
+        return self.cache.try_with::[Result[A,SqlError]](|inout cache| {
+            if self.retired.load(Ordering.Acquire) { return Err(SqlError.Postgres(self.wire.terminal_error())); }
+            var failure: Option[SqlError] = None;
+            let result = try self.wire.listen::[Result[A,SqlError]](channel,deadline,stop,|pin| {
+                let value = try body(pin) else |e| { failure = Some(e); return Err(e); };
+                return Ok(move value);
+            }) else |e| {
+                if self.wire.closed() { self.retired.store(true,Ordering.Release); }
+                return Err(failure ?? Execution.pg_error(e));
+            };
+            return move result;
+        }) ?? Err(SqlError.WrongTransaction);
+    }
+
+    fn idle(self) -> bool can(Block,Ffi) {
+        return try self.wire.with_session::[bool](|inout db| db.transaction_status() == 0) else |e| return false;
+    }
+
+    fn pipeline(self,operation: PgOperation,format: i32,stop: Cancellation) -> Result[PgResult,SqlError] can(Alloc,Block,Ffi) {
+        return Ok(try self.wire.operation_cancellable(operation,format,stop) else |e| {
+            if let PgIoError.Protocol = e { self.retired.store(true,Ordering.Release); }
+            return Err(wire_error(self.wire,e));
+        });
+    }
+
+    pub fn query(self,command: PgCommand,prepare: bool,deadline: Option[Instant],stop: Cancellation,
+        format: i32,pinned: bool,observe: inout scoped fn(PgConn) can(Ffi))
+        -> Result[PgResult,SqlError] can(Alloc,Block,Ffi) {
+        if self.retired.load(Ordering.Acquire) || self.wire.closed() { return Err(SqlError.Postgres(self.wire.terminal_error())); }
+        try stop.check() else |e| return Err(SqlError.Interrupted(e,None));
+        if self.multiplex && !pinned && deadline == None {
+            if prepare {
+                let plan = try self.cache.with::[Result[Option[Arc[StrBuf]],SqlError]](|inout cache| {
+                    // A queued borrower may have been cancelled behind another
+                    // Parse. Once started, finish cache maintenance atomically
+                    // so a server-side name cannot outlive its local entry.
+                    try stop.check() else |e| return Err(SqlError.Interrupted(e,None));
+                    return cache.plan(command.sql,format,[],|| self.idle(),|op| {
+                        let row = try self.pipeline(op,0,Cancellation.none());
+                        (move row).dispose();
+                        return Ok(());
+                    });
+                });
+                if let Some(name) = move plan {
+                    defer (move name).dispose();
+                    let result = name.with::[Result[PgResult,SqlError]](|key|
+                        self.pipeline(PgOperation.Prepared(key.as_slice(),command.params),format,stop));
+                    match move result {
+                        Ok(rows) => return Ok(move rows),
+                        Err(error) => {
+                            if !self.cache.with::[bool](|inout cache| cache.reject(name,error)) { return Err(error); }
+                            if !self.idle() { return Err(error); }
+                        }
+                    }
+                }
+            }
+            return self.pipeline(PgOperation.Query(command),format,stop);
+        }
+        return self.exclusive_query(pinned,|inout cache,db| {
+            defer observe(db);
+            return cache.query(self.wire,db,command.sql,[],prepare,deadline,stop,format,|name| {
+                let op = if let Some(key) = name { PgOperation.Prepared(key,command.params) } else { PgOperation.Query(command) };
+                return send(self.wire,db,op,deadline,stop,format);
+            });
+        });
+    }
+
+    pub fn parameters(self,bindings: PgBindings,deadline: Option[Instant],stop: Cancellation,pinned: bool)
+        -> Result[PgResult,SqlError] can(Alloc,Block,Ffi) {
+        return self.exclusive_query(pinned,|inout cache,db| {
+            return cache.query(self.wire,db,bindings.sql(),bindings.signature(),true,deadline,stop,1,|name| {
+                if self.wire.closed() { return Err(SqlError.Postgres(self.wire.terminal_error())); }
+                return Ok(try bindings.execute(db,name,deadline,stop) else |e| return Err(wire_error(self.wire,e)));
+            });
+        });
+    }
+
+    fn exclusive_query(self,pinned: bool,body: inout scoped fn(inout PgStatementCache,PgConn) -> Result[PgResult,SqlError] can(Alloc,Block,Ffi))
+        -> Result[PgResult,SqlError] can(Alloc,Block,Ffi) {
+        if self.retired.load(Ordering.Acquire) { return Err(SqlError.Postgres(self.wire.terminal_error())); }
+        if pinned {
+            // A cursor visitor cannot wait on the socket it already holds.
+            return self.cache.try_with::[Result[PgResult,SqlError]](|inout cache| {
+                return try self.wire.with_session::[Result[PgResult,SqlError]](|inout db| {
+                    return body(inout cache,db);
+                }) else |e| return Err(Execution.pg_error(e));
+            }) ?? Err(SqlError.WrongTransaction);
+        }
+        return self.cache.with::[Result[PgResult,SqlError]](|inout cache| {
+            return try self.wire.with_session::[Result[PgResult,SqlError]](|inout db| {
+                return body(inout cache,db);
+            }) else |e| return Err(Execution.pg_error(e));
+        });
+    }
+}

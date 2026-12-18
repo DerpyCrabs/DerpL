@@ -1,0 +1,491 @@
+// A physical connection and its prepared statements have the same lifetime.
+// Pool leases are lexical. The extra gate drains shared users before a pin.
+import std.alloc.arc.{Arc,Weak};
+import std.core.storage.{Unstored};
+import std.core.sync.{Cell,SpinMutex};
+import std.core.effect.{Clock};
+import std.core.telemetry.{SpanContext,ActiveSpan,Tracer,event_time_ns};
+import std.core.text.{SmallStr,slice_starts_with};
+import std.core.time.{Instant,Duration,WallTime};
+import std.linux.time.{monotonic,wall_clock,deadline_after_ms};
+import std.linux.pool.{Pool,Stats,Config,TTL,PoolError,ItemId};
+import std.linux.posix.{Rejected};
+import std.linux.coordination.{Semaphore,Admission};
+import std.linux.reactor.{Cancellation,OwnedCancellation,CancelToken,WaitError,wait_until};
+import std.linux.thread.{spawn,JoinHandle};
+import postgres.{PgConfig,PgOpening,PgResolved,PgConnectError,PgConn,PgCommand,PgResult,PgWire,PgErr,PgFailure};
+import diagnostics.{SqlError};
+import execution.{Execution};
+import pg_session.{Physical,TransportSlot};
+import pg_client.{PgClientConfig,PgListener};
+
+pub const PG_POOL_TYPE_ID: Slice[u8] = "~@effect/sql-pg/PgPool";
+
+// Shared by acquisition and maintenance workers. Reactor deadlines always
+// use the host monotonic epoch, independently of this observation clock.
+pub struct PgPoolClock {
+    pub ticks: fn() -> Result[Instant,i32] can(Ffi,Block),
+    pub wall: fn() -> Result[WallTime,i32] can(Ffi),
+}
+
+impl Clock for PgPoolClock {
+    fn monotonic_ns(self) -> Result[u64,i32] can(Ffi,Block) {
+        let read = self.ticks;
+        return Ok((try read()).as_ns());
+    }
+
+    fn wall_time(self) -> Result[WallTime,i32] can(Ffi) {
+        let read = self.wall;
+        return read();
+    }
+}
+
+pub struct PgPoolConfig {
+    pub clock: Option[PgPoolClock] = None,
+    pub client: PgClientConfig,
+    pub min_connections: usize = 0,
+    pub max_connections: usize = 10,
+    pub idle_timeout_ms: u64 = 60000,
+    pub connection_ttl_ms: Option[u64] = None,
+    pub acquire_timeout_ms: Option[u64] = None,
+    // Receives the number of failed attempts. None stops the retry.
+    pub connect_retry_schedule: Option[fn(usize,SqlError) -> Option[u64]] = None,
+}
+
+fn session_key(a: (),b: ()) -> bool { return true; }
+
+pub fn connection_error(error: PgConnectError) -> SqlError {
+    return match error {
+        PgConnectError.InvalidConfig => SqlError.Invalid,
+        PgConnectError.Authentication(_) => SqlError.Postgres(PgErr.ConnectFailed),
+        PgConnectError.Connection | PgConnectError.TlsRefused => SqlError.Postgres(PgErr.ConnectFailed),
+        PgConnectError.TlsNegotiation(code,cause) => SqlError.TlsNegotiation(code,cause),
+        PgConnectError.Server(code,constraint) => SqlError.Postgres(PgErr.QueryFailed(PgFailure { status: 7,
+            startup: true,sqlstate: Some(code),constraint,..default })),
+        PgConnectError.Protocol => SqlError.InvalidPayload,
+        PgConnectError.Wait(WaitError.Timeout) => SqlError.ConnectTimeout,
+        PgConnectError.Wait(reason) => SqlError.Interrupted(reason,None),
+        PgConnectError.OutOfMemory => SqlError.OutOfMemory,
+    };
+}
+
+fn earlier(left: Option[Instant],right: Option[Instant]) -> Option[Instant] {
+    let a = left ?? return right;
+    let b = right ?? return left;
+    return if a.before(b) { left } else { right };
+}
+
+fn timestamp(clock: PgPoolClock) -> u64 can(Ffi,Block) {
+    with Clock = clock;
+    return try event_time_ns() else |e| return 0u64;
+}
+
+pub linear struct PgEntry {
+    pub session: Arc[Physical],
+    gate: Semaphore[1],
+    created: Instant,
+    opening: Option[PgOpening],
+    used: AtomicUsize,
+}
+
+impl PgEntry {
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let PgEntry { session,gate,created: _,opening: _,used: _ } = move self;
+        (move session).dispose();
+        (move gate).dispose();
+    }
+}
+
+// Borrowed by the checkout callback and any workers it joins. The
+// callback cannot move the lease or its session into detached work.
+pub linear struct PgLease {
+    pub id: ItemId,
+    pub opened: Option[Duration],
+    pub opening: Option[PgOpening],
+    session: Arc[Physical],
+    exclusive: bool,
+}
+
+impl PgLease {
+    fn dispose(own self) can(Alloc,Block,Ffi) {
+        let PgLease { id: _,opened: _,opening: _,session,exclusive: _ } = move self;
+        (move session).dispose();
+    }
+
+    pub fn process_id(self) -> i32 { return self.session.with::[i32](|p| p.wire.process_id()); }
+
+    /// Shared pipelines drain individual cycles. A backend-wide request
+    /// would also be able to cancel another borrower's statement.
+    pub fn interrupt(self) -> Result[(),SqlError] can(Block,Ffi) {
+        return self.session.with::[Result[(),SqlError]](|p| {
+            if p.multiplex && !self.exclusive { return Ok(()); }
+            return Ok(try p.wire.interrupt() else |e| return Err(Execution.pg_error(e)));
+        });
+    }
+
+    pub fn query(self,command: PgCommand) -> Result[PgResult,SqlError] can(Alloc,Ffi,Block) {
+        return self.query_until(command,None,Cancellation.none());
+    }
+
+    pub fn query_until(self,command: PgCommand,deadline: Option[Instant],stop: Cancellation)
+        -> Result[PgResult,SqlError] can(Alloc,Ffi,Block) {
+        return self.session.with::[Result[PgResult,SqlError]](|p|
+            p.query(command,true,deadline,stop,0,self.exclusive,|db| {}));
+    }
+
+    pub fn listen[linear A,cap E](self,channel: Slice[u8],deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgListener) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Ffi,Block,E,A.dispose) {
+        ensure(self.exclusive,SqlError.Invalid);
+        return self.session.with::[Result[A,SqlError]](|p| PgListener.run::[A](p,channel,deadline,stop,body));
+    }
+
+    pub fn with_connection[linear A,cap E](self,body: inout scoped fn(PgConn) -> A can(E))
+        -> Result[A,SqlError] can(Block,Ffi,E) {
+        return self.session.with::[Result[A,SqlError]](|p| {
+            return Ok(try p.wire.with_session::[A](|inout db| {
+                let value = db.pin::[A](|inout connection| body(connection));
+                if db.disconnected() { p.retired.store(true,Ordering.Release); }
+                return move value;
+            }) else |e| {
+                p.retired.store(true,Ordering.Release);
+                return Err(Execution.pg_error(e));
+            });
+        });
+    }
+
+    fn unusable(self) -> bool can(Block,Ffi) {
+        return self.session.with::[bool](|p| {
+            if p.retired.load(Ordering.Acquire) || p.wire.closed() { return true; }
+            // A health probe must not wait behind another pipeline ticket.
+            if p.multiplex && !self.exclusive { return false; }
+            return try p.wire.with_session::[bool](|inout db| db.disconnected() || db.transaction_status() != 0)
+                else |e| return true;
+        });
+    }
+
+    pub fn handle(self) -> Weak[Physical] { return self.session.downgrade(); }
+}
+
+// An opener can serve any queued borrower. Count admission only, including
+// retries and expired leases, and leave before running application code.
+struct Borrowers { traced: usize, untraced: usize }
+
+linear struct Sessions {
+    borrowers: SpinMutex[Borrowers],
+    config: PgPoolConfig,
+    connection: PgResolved,
+    sessions: Pool[(),PgEntry,SqlError,64],
+    capacity: Arc[Semaphore[1]],
+}
+
+impl Sessions {
+    fn new(options: PgConfig, config: PgPoolConfig,single: bool) -> Result[Sessions,SqlError] can(Alloc,Ffi,Block) {
+        let connection = try options.resolve_wire() else |e| return Err(connection_error(e));
+        errdefer (move connection).dispose();
+        let concurrency = if connection.multiplex() { max(1usize,config.client.multiplex_concurrency) } else { 1usize };
+        let duration = Duration.from_ms(config.idle_timeout_ms) ?? return Err(SqlError.Invalid);
+        let settings = Config { min: config.min_connections,max: config.max_connections,
+            concurrency,ttl: Some(TTL.Usage(duration.as_ns())),..default };
+        let gate = try Semaphore::[1].new(config.max_connections,Admission.FirstFit) else |e| return Err(SqlError.System(e));
+        let capacity = try Arc::[Semaphore[1]].new(move gate) else |failure| {
+            let Unstored { item,reason: _ } = move failure;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        errdefer (move capacity).dispose();
+        let sessions = try Pool::[(),PgEntry,SqlError,64].new(settings,session_key) else |e| return Err(SqlError.System(e));
+        let pool = Sessions { config,borrowers: SpinMutex::[Borrowers].new(Borrowers { traced: 0,untraced: 0 }),connection: move connection,sessions: move sessions,capacity: move capacity };
+        errdefer (move pool).dispose();
+        if single {
+            let deadline = try pool.limit(None);
+            let _ = try pool.sessions.warm((),deadline,Cancellation.none(),|key,stop| pool.open(deadline,stop))
+                else |e| return Err(match e { PoolError.Wait(w) => SqlError.Interrupted(w,None),PoolError.Acquire(a) => a });
+        }
+        return Ok(move pool);
+    }
+
+    fn limit(self,deadline: Option[Instant]) -> Result[Option[Instant],SqlError] can(Ffi) {
+        let ms = self.config.acquire_timeout_ms ?? return Ok(deadline);
+        let end = try deadline_after_ms(ms) else |e| return Err(SqlError.System(e));
+        return Ok(earlier(deadline,Some(end)));
+    }
+
+    fn clock(self) -> PgPoolClock {
+        return self.config.clock ?? PgPoolClock { ticks: monotonic,wall: wall_clock };
+    }
+
+    fn leave(self,traced: bool) {
+        self.borrowers.with::[()](|inout n| {
+            if traced { n.traced -= 1; } else { n.untraced -= 1; }
+        });
+    }
+
+    fn connect(self,deadline: Option[Instant],stop: Cancellation,opening: Cell[Option[PgOpening]]) -> Result[PgWire,SqlError] can(Alloc,Ffi,Block) {
+        var attempt = 0usize;
+        loop {
+            var status = SmallStr::[5].new();
+            let enabled = self.borrowers.with::[bool](|inout n| n.untraced == 0 || n.traced != 0);
+            let sink = if enabled { self.config.client.connect_tracer } else { None };
+            let opened = if let Some(sink) = sink {
+                // Only the pool boundary starts a fresh trace. Nested opens
+                // inherit the provider's context on this worker.
+                let local = SpanContext.new();
+                let clock = self.clock();
+                with Clock = clock, ActiveSpan = local, Tracer = sink;
+                self.connection.open_wire_traced(deadline,stop,opening,inout status)
+            } else { self.connection.open_wire_status(deadline,stop,inout status) };
+            let failure = match move opened { Ok(db) => return Ok(move db), Err(e) => e };
+            let code = status.as_slice();
+            if code.len() == 5 && slice_starts_with(code,"28") {
+                // SQLSTATE from the startup ErrorResponse takes precedence
+                // over EOF. A startup rejection is PGRES_FATAL_ERROR (7).
+                return Err(SqlError.Postgres(PgErr.QueryFailed(PgFailure { status: 7,startup: true,
+                    sqlstate: Some([code[0],code[1],code[2],code[3],code[4]]),..default })));
+            }
+            let error = connection_error(failure);
+            if let PgConnectError.Authentication(_) = failure { return Err(error); }
+            if error.retryable() {
+                if let Some(end) = deadline {
+                    let now = try monotonic() else |e| return Err(SqlError.System(e));
+                    ensure(now.before(end),SqlError.Interrupted(WaitError.Timeout,None));
+                }
+                let retry = self.config.connect_retry_schedule ?? return Err(error);
+                attempt += 1;
+                let ms = retry(attempt,error) ?? return Err(error);
+                let next = try deadline_after_ms(ms) else |e| return Err(SqlError.System(e));
+                try wait_until(earlier(deadline,Some(next)),stop) else |e| return Err(SqlError.Interrupted(e,None));
+                if let Some(end) = deadline {
+                    ensure(next.before(end),SqlError.Interrupted(WaitError.Timeout,None));
+                }
+            } else { return Err(error); }
+        }
+        return Err(SqlError.Invalid);
+    }
+
+    fn open(self,deadline: Option[Instant],stop: Cancellation) -> Result[PgEntry,SqlError] can(Alloc,Ffi,Block) {
+        let slot = try TransportSlot.take(self.capacity,deadline,stop);
+        return self.dial(Some(move slot),deadline,stop);
+    }
+
+    fn dial(self,own slot: Option[TransportSlot],deadline: Option[Instant],stop: Cancellation) -> Result[PgEntry,SqlError] can(Alloc,Ffi,Block) {
+        let opening = Cell::[Option[PgOpening]].new(None);
+        let wire = try self.connect(deadline,stop,opening) else |e| {
+            if let Some(held) = move slot { (move held).dispose(); }
+            return Err(e);
+        };
+        let physical = try Physical.new(move wire,move slot,self.config.client,self.connection.multiplex());
+        let session = try Arc::[Physical].new(move physical) else |failure| {
+            let Unstored { item,reason: _ } = move failure;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        errdefer (move session).dispose();
+        let ticks = self.clock().ticks;
+        let created = try ticks() else |e| return Err(SqlError.System(e));
+        let gate = try Semaphore::[1].new(self.sessions.config().concurrency,Admission.FirstFit) else |e| return Err(SqlError.System(e));
+        return Ok(PgEntry { session: move session,gate: move gate,created,opening: opening.get(),used: AtomicUsize.new(0) });
+    }
+
+    fn checkout[linear A,cap E](self, exclusive: bool, traced: bool, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(PgLease) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        let end = try self.limit(deadline);
+        // The pool owns only its own timeout. An earlier caller deadline
+        // remains an interruption, as does a timeout in the callback.
+        let timeout = if end != deadline { SqlError.AcquireTimeout } else { SqlError.Interrupted(WaitError.Timeout,None) };
+        let concurrency = self.sessions.config().concurrency;
+        let counting = Cell::[bool].new(self.config.client.connect_tracer != None);
+        if counting.get() {
+            self.borrowers.with::[()](|inout n| {
+                if traced { n.traced += 1; } else { n.untraced += 1; }
+            });
+        }
+        defer { if counting.get() { self.leave(traced); } }
+        let waiting = if counting.get() { timestamp(self.clock()) } else { 0u64 };
+        loop {
+            // A lexical recorder can measure a local open. A shared recorder
+            // also sees maintenance opens and the checkouts they overlap.
+            let opened = Cell::[Option[Duration]].new(None);
+            let answer = try self.sessions.with_lease::[Result[Option[A],SqlError]]((),true,end,stop,
+                |key,signal| {
+                    let ticks = self.clock().ticks;
+                    let before = ticks();
+                    let entry = try self.open(end,signal);
+                    if let Ok(start) = before { opened.set(entry.created.since(start)); }
+                    return Ok(move entry);
+                },|inout lease| {
+                let id = lease.id();
+                if exclusive && concurrency > 1 { let _ = lease.reserve(); }
+                return lease.with::[Result[Option[A],SqlError]](|entry| {
+                    let permits = if exclusive { concurrency } else { 1usize };
+                    var guard = entry.gate.permit();
+                    defer { let _ = (move guard).release(); }
+                    try guard.take(0,permits,end,stop) else |e| return Err(if e == WaitError.Timeout { timeout } else { SqlError.Interrupted(e,None) });
+                    let first = entry.used.fetch_add(1,Ordering.Relaxed) == 0;
+                    if let Some(ttl) = self.config.connection_ttl_ms {
+                        let ticks = self.clock().ticks;
+                        let now = try ticks() else |e| return Err(SqlError.System(e));
+                        let age = now.since(entry.created) ?? return Err(SqlError.Invalid);
+                        if !first && age.as_ms() >= ttl {
+                            let _ = self.sessions.invalidate(id);
+                            return Ok(None);
+                        }
+                    }
+                    try stop.check() else |e| return Err(SqlError.Interrupted(e,None));
+                    let session = entry.session.clone() ?? return Err(SqlError.OutOfMemory);
+                    var attempt = if first { entry.opening } else { None };
+                    var interval = if first { opened.get() } else { None };
+                    if let Some(t) = attempt {
+                        // The child covers only the overlap. Its duration
+                        // attribute describes the entire connection attempt.
+                        interval = if t.end >= waiting { Some(Duration.from_ns(saturating_sub(t.end,t.start))) } else { None };
+                        attempt = Some(PgOpening { id: t.id,start: max(waiting,t.start),end: t.end });
+                    }
+                    let loan = PgLease { id,session: move session,exclusive,opened: interval,opening: attempt };
+                    defer (move loan).dispose();
+                    if loan.unusable() {
+                        let _ = self.sessions.invalidate(id);
+                        return Ok(None);
+                    }
+                    defer {
+                        if loan.unusable() {
+                            let _ = self.sessions.invalidate(id);
+                        }
+                    }
+                    if counting.replace(false) { self.leave(traced); }
+                    return Ok(Some(try body(loan)));
+                });
+            }) else |e| return Err(match e {
+                PoolError.Wait(WaitError.Timeout) | PoolError.Acquire(SqlError.Interrupted(WaitError.Timeout,None)) => timeout,
+                PoolError.Wait(w) => SqlError.Interrupted(w,None),PoolError.Acquire(error) => error,
+            });
+            if let Some(value) = try move answer { return Ok(move value); }
+        }
+        return Err(SqlError.Invalid);
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Sessions { config: _,borrowers: _,connection,sessions,capacity } = move self;
+        (move capacity).dispose();
+        (move sessions).dispose();
+        (move connection).dispose();
+    }
+}
+
+linear struct Maintenance { state: Arc[Sessions], stop: OwnedCancellation }
+
+impl Maintenance {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Maintenance { state,stop } = move self;
+        let _ = (move stop).close();
+        (move state).dispose();
+    }
+}
+
+fn maintain(own job: Maintenance) can(Alloc,Block,Ffi) {
+    defer (move job).dispose();
+    job.state.with::[()](|state| {
+        let result = state.sessions.maintain((),job.stop.watch(),|key,stop| state.open(None,stop));
+        if let Err(_) = result { state.sessions.shutdown(); }
+    });
+}
+
+linear struct Worker { cancel: CancelToken,thread: JoinHandle }
+
+impl Worker {
+    fn start(state: Arc[Sessions]) -> Result[Worker,SqlError] can(Alloc,Block,Ffi) {
+        let cancel = try CancelToken.new() else |e| return Err(SqlError.System(e));
+        errdefer { let _ = (move cancel).close(); }
+        let shared = state.clone() ?? return Err(SqlError.OutOfMemory);
+        errdefer (move shared).dispose();
+        let stop = try cancel.watch().duplicate() else |e| return Err(SqlError.System(e));
+        let thread = try spawn::[Maintenance](Maintenance { state: move shared,stop: move stop },maintain)
+            else |failure| {
+                let Rejected { code,item } = move failure;
+                (move item).dispose();
+                return Err(SqlError.System(code));
+            };
+        return Ok(Worker { cancel: move cancel,thread: move thread });
+    }
+
+    fn dispose(own self) can(Block,Ffi) {
+        let Worker { cancel,thread } = move self;
+        let _ = cancel.cancel();
+        let _ = (move thread).join();
+        let _ = (move cancel).close();
+    }
+}
+
+pub linear struct PgPool {
+    pub config: PgPoolConfig,
+    state: Arc[Sessions],
+    worker: Option[Worker],
+}
+
+impl PgPool {
+    pub fn type_id(self) -> Slice[u8] { return PG_POOL_TYPE_ID; }
+
+    pub fn make(options: PgConfig,config: PgPoolConfig) -> Result[PgPool,SqlError] can(Alloc,Block,Ffi) {
+        return PgPool.build(options,config,false);
+    }
+
+    pub fn build(options: PgConfig,config: PgPoolConfig,single: bool) -> Result[PgPool,SqlError] can(Alloc,Block,Ffi) {
+        let sessions = try Sessions.new(options,config,single);
+        let state = try Arc::[Sessions].new(move sessions) else |failure| {
+            let Unstored { item,reason: _ } = move failure;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        errdefer (move state).dispose();
+        let worker = if single { None } else { Some(try Worker.start(state)) };
+        return Ok(PgPool { config,state: move state,worker: move worker });
+    }
+
+    pub fn with_config[linear A,cap E](self,read: inout scoped fn(PgResolved) -> A can(E)) -> A can(E) {
+        return self.state.with::[A](|state| read(state.connection));
+    }
+
+    pub fn open(self,deadline: Option[Instant],stop: Cancellation) -> Result[PgEntry,SqlError] can(Alloc,Ffi,Block) {
+        // An explicitly separate stream session is outside the primary pool.
+        return self.state.with::[Result[PgEntry,SqlError]](|state| state.dial(None,deadline,stop));
+    }
+
+    pub fn stats(self) -> Stats can(Block) {
+        return self.state.with::[Stats](|state| state.sessions.stats());
+    }
+
+    pub fn invalidate(self,id: ItemId) -> bool can(Alloc,Block,Ffi) {
+        return self.state.with::[bool](|state| state.sessions.invalidate(id));
+    }
+
+    pub fn checkout[linear A,cap E](self,exclusive: bool,traced: bool,deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgLease) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        return self.state.with::[Result[A,SqlError]](|state| state.checkout::[A](exclusive,traced,deadline,stop,body));
+    }
+
+    pub fn get[linear A,cap E](self,deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgLease) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        return self.checkout::[A](false,true,deadline,stop,body);
+    }
+
+    pub fn reserve[linear A,cap E](self,deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgLease) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        return self.checkout::[A](true,true,deadline,stop,body);
+    }
+
+    pub fn use[linear A,cap E](self,deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgLease) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        return self.checkout::[A](false,true,deadline,stop,body);
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let PgPool { config: _,state,worker } = move self;
+        if let Some(job) = move worker { (move job).dispose(); }
+        (move state).dispose();
+    }
+}

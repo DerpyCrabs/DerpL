@@ -1,0 +1,973 @@
+import std.alloc.str.{StrBuf};
+import std.core.storage.{replace};
+import std.core.cause.{Cause,Reason};
+import std.alloc.vec.{LinearVec, Vec};
+import std.core.text.{
+    slice_eq, slice_contains, slice_find_byte, slice_rfind_byte, slice_ends_with, parse_i64, is_valid_utf8,
+};
+import std.codec.json.{json_dispose_value};
+import postgres.{PgParam, PgCommand};
+import std.codec.json_dom.{json_quote, JsonWriteError};
+import std.linux.fs.{getcwd, read_dir, read_to_strbuf, DirEntryKind};
+import diagnostics.{SqlError, SqlReason};
+import client.{Dialect, Database, exec, transaction, transaction_result, TransactionError};
+import dialects.{IdentifierQuote, StatementDialect};
+import queries.{find_one, query_each};
+import acquisition.{SqlClient};
+import std.core.time.{Instant,WallTime};
+import std.core.text.{SmallStr};
+import std.core.effect.{Clock};
+import std.core.log.{Level};
+import std.core.telemetry.{SpanOptions,ActiveSpan,Tracer,Value,Attributes};
+import std.linux.log.{LogScope,LogMessage};
+import std.linux.log_layer.{CurrentLog,CurrentLoggers,log_current};
+import std.linux.reactor.{Cancellation};
+
+/// Serialize schema discovery and additive upgrades in the same transaction.
+/// SQLite uses BEGIN IMMEDIATE. PostgreSQL uses a transaction-scoped lock
+/// shared with migrate so concurrent first opens cannot race catalog writes.
+pub fn update_journal[cap E](body: inout scoped fn() -> Result[(), SqlError] can(E))
+    -> Result[(), SqlError] can(Database, Alloc, Ffi, Block, E) {
+    return transaction(|| {
+        if Database.dialect() == Dialect.Postgres {
+            let _ = try exec("SELECT pg_advisory_xact_lock(1146245200, 1)", []);
+        }
+        return body();
+    });
+}
+
+struct JournalField { pub present: i64 }
+
+/// Inspect the table resolved on this connection, including temporary tables.
+pub fn column_exists(table: Slice[u8], column: Slice[u8]) -> Result[bool, SqlError] can(Database, Alloc, Ffi, Block) {
+    ensure(table.len() > 0 && column.len() > 0, SqlError.Invalid);
+    let query = match Database.dialect() {
+        Dialect.Sqlite => "SELECT 1 AS present FROM pragma_table_info($1) WHERE name=$2",
+        Dialect.Postgres => "SELECT 1 AS present FROM pg_catalog.pg_attribute WHERE attrelid=pg_catalog.to_regclass(pg_catalog.quote_ident($1)) AND attname=$2 AND attnum>0 AND NOT attisdropped",
+    };
+    let field = try find_one::[JournalField](query, [PgParam.Text(table), PgParam.Text(column)]);
+    return Ok(field != None);
+}
+
+@view
+pub struct Migration { pub version: i64, pub name: Slice[u8], pub sql: Slice[u8] }
+linear struct Applied { pub version: i64, pub name: StrBuf, pub statement: StrBuf }
+
+/// Validate the complete, append-only plan and apply its pending suffix in
+/// the caller's transaction. Store exact SQL to detect edits to earlier steps.
+pub fn migrate(namespace: Slice[u8], plan: Slice[Migration]) -> Result[usize, SqlError] can(Database, Alloc, Ffi, Block) {
+    ensure(namespace.len() != 0, SqlError.Invalid);
+    var last = 0i64;
+    for step in plan {
+        ensure(step.version > last && step.name.len() > 0 && step.sql.len() > 0, SqlError.MigrationConflict);
+        last = step.version;
+    }
+    var done = 0usize;
+    try update_journal(|| {
+        let _ = try exec("CREATE TABLE IF NOT EXISTS derp_migrations(ns TEXT NOT NULL,version BIGINT NOT NULL,name TEXT NOT NULL,statement TEXT NOT NULL,PRIMARY KEY(ns,version))", []);
+        var cursor = 0usize;
+        try query_each::[Applied]("SELECT version,name,statement FROM derp_migrations WHERE ns=$1 ORDER BY version",
+            [PgParam.Text(namespace)], |own record| {
+                defer json_dispose_value::[Applied](move record);
+                ensure(cursor < plan.len(), SqlError.MigrationConflict);
+                let def = plan[cursor];
+                ensure(def.version == record.version && record.name.eq_slice(def.name) && record.statement.eq_slice(def.sql), SqlError.MigrationConflict);
+                cursor += 1usize;
+                return Ok(());
+            });
+        for i in cursor..plan.len() {
+            let step = plan[i];
+            let _ = try exec(step.sql, []);
+            let _ = try exec("INSERT INTO derp_migrations(ns,version,name,statement) VALUES($1,$2,$3,$4)",
+                [PgParam.Text(namespace), PgParam.Int64(step.version), PgParam.Text(step.name), PgParam.Text(step.sql)]);
+            done += 1usize;
+        }
+        return Ok(());
+    });
+    return Ok(done);
+}
+
+// Effect-compatible high-water-mark history is intentionally separate from
+// the append-only, exact-text check in migrate. An installed application can
+// discard old modules without losing its migration history.
+pub enum MigrationKey { Record, Glob, BabelGlob }
+pub enum MigrationKind { BadState, ImportError, Failed, Duplicates, Locked }
+enum ImportIssue { Rejected, Missing, Invalid }
+pub struct MigrationError {
+    pub kind: MigrationKind,
+    pub id: Option[i64] = None,
+    pub cause: Option[SqlError] = None,
+    pub cleanup: Option[SqlError] = None,
+    pub diagnostic: Option[SqlError] = None,
+    issue: ImportIssue = ImportIssue.Rejected,
+    directory: bool = false,
+}
+impl MigrationError {
+    pub fn new(kind: MigrationKind, cause: Option[SqlError]) -> MigrationError {
+        return MigrationError { kind,cause,..default };
+    }
+    pub fn tag(self) -> Slice[u8] { return "MigrationError"; }
+
+    fn describe(self, name: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+        var out = StrBuf.new();
+        errdefer (move out).dispose();
+        if self.directory {
+            out.append("Failed to read migrations directory");
+        } else if self.kind == MigrationKind.Duplicates {
+            out.append("Found duplicate migration id's");
+        } else if self.kind == MigrationKind.Locked {
+            out.append("Migrations already running");
+        } else if !name.is_empty() {
+            if self.kind == MigrationKind.ImportError {
+                out.append(match self.issue {
+                    ImportIssue.Missing => "Default export not found for migration ",
+                    ImportIssue.Invalid => "Default export was not an Effect for migration ",
+                    ImportIssue.Rejected => "Could not import migration ",
+                });
+            } else { out.append("Migration "); }
+            out.write_byte(34u8);
+            out.write_i64(self.id ?? return Err(SqlError.Invalid));
+            out.write_byte('_');
+            out.append(name);
+            out.write_byte(34u8);
+            if self.kind == MigrationKind.Failed { out.append(" failed"); }
+            else if self.issue == ImportIssue.Rejected {
+                if let Some(error) = self.diagnostic {
+                    let detail = try error.message();
+                    defer (move detail).dispose();
+                    out.append("\n\n");
+                    out.append(detail.as_slice());
+                }
+            }
+        } else {
+            out.append(if self.kind == MigrationKind.BadState { "Invalid migration" }
+                else if self.kind == MigrationKind.ImportError { "Could not import migration" } else { "Migration failed" });
+            if let Some(id) = self.id { out.write_byte(' '); out.write_i64(id); }
+            if let Some(error) = self.cause {
+                let detail = try error.message();
+                defer (move detail).dispose();
+                out.append(": ");
+                out.append(detail.as_slice());
+            }
+        }
+        ensure(!out.failed(),SqlError.OutOfMemory);
+        return Ok(move out);
+    }
+}
+
+/// The transaction only needs a compact status. Retain the application
+/// owner and the full name outside it until rollback and span closure.
+pub linear struct MigrationFault[linear D] {
+    pub error: MigrationError,
+    pub message: StrBuf,
+    pub cause: Option[D],
+}
+
+impl[linear D] MigrationFault[D] {
+    pub fn new(kind: MigrationKind, own message: StrBuf, own cause: Option[D]) -> MigrationFault[D] {
+        return MigrationFault::[D] { error: MigrationError.new(kind,None),message: move message,cause: move cause };
+    }
+
+    pub fn tag(self) -> Slice[u8] { return self.error.tag(); }
+
+    pub fn into_cause(own self) -> Option[D] can(Alloc) {
+        let MigrationFault { error: _,message,cause } = move self;
+        (move message).dispose();
+        return move cause;
+    }
+
+    pub fn dispose(own self) can(Alloc,D.dispose) {
+        if let Some(value) = (move self).into_cause() { (move value).dispose(); }
+    }
+
+    fn capture(error: MigrationError, name: StrBuf, own cause: Option[D]) -> MigrationFault[D] can(Alloc) {
+        let message = match error.describe(if name.failed() { "" } else { name.as_slice() }) {
+            Ok(text) => move text,
+            Err(_) => StrBuf.new(),
+        };
+        return MigrationFault::[D] { error,message: move message,cause: move cause };
+    }
+}
+
+fn migration_error(kind: MigrationKind, id: Option[i64], cause: SqlError) -> MigrationError {
+    if kind == MigrationKind.Duplicates || kind == MigrationKind.Locked {
+        return MigrationError { kind,id,diagnostic: Some(cause),..default };
+    }
+    return MigrationError { kind,id,cause: Some(cause),..default };
+}
+
+fn directory_error(error: SqlError) -> MigrationError {
+    return MigrationError { kind: MigrationKind.Failed,cause: Some(error),directory: true,..default };
+}
+
+pub enum MigrationExport { Program(MigrationProgram), Missing, Invalid }
+
+pub struct MigrationProgram {
+    pub run: fn() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers),
+}
+
+@view
+pub enum MigrationSource {
+    Sql(Slice[u8]),
+    File(Slice[u8]),
+    Lazy(fn(Slice[u8]) -> Result[MigrationExport,SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers)),
+}
+
+enum Module {
+    Sql, File, Program(MigrationProgram),
+    Lazy(fn(Slice[u8]) -> Result[MigrationExport,SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers),Option[MigrationPath]),
+}
+
+pub linear struct ResolvedMigration {
+    pub id: i64,
+    pub name: StrBuf,
+    text: StrBuf,
+    source: Module,
+}
+
+impl ResolvedMigration {
+    pub fn dispose(own self) can(Alloc) {
+        let ResolvedMigration { id: _,name,text,source: _ } = move self;
+        (move name).dispose();
+        (move text).dispose();
+    }
+}
+
+struct MigrationIndex { id: i64, pos: usize }
+pub linear struct MigrationLoader { entries: LinearVec[ResolvedMigration] }
+
+// Match the POSIX Path service. Resolve components lexically, without
+// touching a module that might be created after directory discovery.
+fn module_url(path: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+    var full = StrBuf.new();
+    defer (move full).dispose();
+    if path.is_empty() || path[0] != '/' {
+        try getcwd(inout full) else |e| return Err(SqlError.System(e));
+        full.write_byte('/');
+    }
+    full.append(path);
+    ensure(!full.failed(),SqlError.OutOfMemory);
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    out.append("file://");
+    let digits = "0123456789ABCDEF";
+    var start = 0usize;
+    for end in 0usize..full.len()+1usize {
+        if end != full.len() && full.as_slice()[end] != '/' { continue; }
+        let part = full.as_slice()[start..end];
+        start = end+1usize;
+        if part.is_empty() || slice_eq(part,".") { continue; }
+        if slice_eq(part,"..") {
+            if out.len() > 7usize {
+                let slash = slice_rfind_byte(out.as_slice(),'/') ?? return Err(SqlError.Invalid);
+                out.truncate(slash);
+            }
+            continue;
+        }
+        out.write_byte('/');
+        for c in part {
+            if c <= 32u8 || c >= 127u8 || slice_find_byte("\"#%<>?\\^`{}",c) != None {
+                out.write_byte('%');
+                out.write_byte(digits[(c >> 4) as usize]);
+                out.write_byte(digits[(c & 15u8) as usize]);
+            } else { out.write_byte(c); }
+        }
+        ensure(!out.failed(),SqlError.OutOfMemory);
+    }
+    return Ok(move out);
+}
+
+fn migration_path(dir: Slice[u8], name: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+    ensure(!dir.is_empty() && slice_find_byte(dir,0u8) == None,SqlError.Invalid);
+    var path = StrBuf.new();
+    errdefer (move path).dispose();
+    path.append(dir);
+    if !slice_ends_with(dir,"/") { path.write_byte('/'); }
+    path.append(name);
+    ensure(!path.failed(),SqlError.OutOfMemory);
+    return Ok(move path);
+}
+
+/// Join during discovery and resolve the joined path to a file URL on import.
+pub struct MigrationPath {
+    pub join: fn(Slice[u8],Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc),
+    pub to_file_url: fn(Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi),
+}
+
+impl MigrationPath {
+    pub fn posix() -> MigrationPath {
+        return MigrationPath { join: migration_path,to_file_url: module_url };
+    }
+}
+
+fn line_break(text: Slice[u8]) -> bool {
+    return slice_find_byte(text,10u8) != None || slice_find_byte(text,13u8) != None ||
+        slice_contains(text,"\xE2\x80\xA8") || slice_contains(text,"\xE2\x80\xA9");
+}
+
+fn migration_separator(key: Slice[u8]) -> Option[usize] {
+    for i in 0usize..key.len() {
+        let c = key[i];
+        if c == '_' && i > 0 && i+1usize < key.len() { return Some(i); }
+        if c < '0' || c > '9' { break; }
+    }
+    return None;
+}
+
+// The glob prefix is greedy, but a slash can also belong to the name.
+// Keep the rightmost valid split before the first line break in the prefix.
+fn glob_start(stem: Slice[u8]) -> Option[usize] {
+    let minimum = if let Some(dot) = slice_rfind_byte(stem,'.') { dot+1usize } else { 0usize };
+    var start = 0usize;
+    var candidate: Option[usize] = None;
+    loop {
+        if start >= minimum && migration_separator(stem[start..]) != None { candidate = Some(start); }
+        let slash = slice_find_byte(stem[start..],'/') ?? break;
+        if line_break(stem[start..start+slash]) { break; }
+        start += slash+1usize;
+    }
+    return candidate;
+}
+
+impl MigrationLoader {
+    pub fn new() -> MigrationLoader {
+        return MigrationLoader { entries: LinearVec::[ResolvedMigration].new() };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let MigrationLoader { entries } = move self;
+        (move entries).dispose();
+    }
+
+    /// Ignore keys outside the selected pattern. Copy names, file paths and
+    /// SQL so the loader remains reusable after the caller releases its input.
+    pub fn add(inout self, format: MigrationKey, key: Slice[u8], source: MigrationSource)
+        -> Result[bool,MigrationError] can(Alloc) {
+        return match source {
+            MigrationSource.Sql(s) => self.put(format,key,s,Module.Sql),
+            MigrationSource.File(path) => self.put(format,key,path,Module.File),
+            MigrationSource.Lazy(load) => self.put(format,key,key,Module.Lazy(load,None)),
+        };
+    }
+
+    pub fn program(inout self, format: MigrationKey, key: Slice[u8],
+        run: fn() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers)) -> Result[bool,MigrationError] can(Alloc) {
+        return self.put(format,key,"",Module.Program(MigrationProgram { run }));
+    }
+
+    fn put(inout self, format: MigrationKey, key: Slice[u8], data: Slice[u8], source: Module)
+        -> Result[bool,MigrationError] can(Alloc) {
+        var start = 0usize;
+        var end = key.len();
+        if format == MigrationKey.Glob {
+            end = slice_rfind_byte(key,'.') ?? return Ok(false);
+            let ext = key[end..];
+            if !(slice_eq(ext,".js") || slice_eq(ext,".mjs") ||
+                slice_eq(ext,".ts") || slice_eq(ext,".mts")) { return Ok(false); }
+            start = glob_start(key[..end]) ?? return Ok(false);
+        } else if format == MigrationKey.BabelGlob {
+            if key.is_empty() || key[0] != '_' || slice_find_byte(key,'.') != None { return Ok(false); }
+            start = 1usize;
+        } else if line_break(key) { return Ok(false); }
+        let count = migration_separator(key[start..end]) ?? return Ok(false);
+        let digits = key[start..start+count];
+        let first = start + count + 1usize;
+        if format == MigrationKey.BabelGlob {
+            for suffix in ["Js","Ts","Mjs","Mts"] {
+                if end - first > suffix.len() && slice_ends_with(key[first..end],suffix) {
+                    end -= suffix.len();
+                    break;
+                }
+            }
+        }
+        let id = parse_i64(digits) ?? return Err(migration_error(MigrationKind.BadState,None,SqlError.Invalid));
+        let bad = migration_error(MigrationKind.BadState,Some(id),SqlError.Invalid);
+        ensure(is_valid_utf8(key) && slice_find_byte(key,0u8) == None,bad);
+        let oom = migration_error(MigrationKind.Failed,Some(id),SqlError.OutOfMemory);
+        let name = try StrBuf.from_slice(key[first..end]) else |e| return Err(oom);
+        errdefer (move name).dispose();
+        ensure(slice_find_byte(data,0u8) == None,bad);
+        let text = if let Module.Lazy(_,Some(path)) = source {
+            let join = path.join;
+            try join(data,key) else |e| return Err(failed(e))
+        } else { try StrBuf.from_slice(data) else |e| return Err(oom) };
+        errdefer (move text).dispose();
+        ensure(!text.failed(),oom);
+        let unit = ResolvedMigration { id, name: move name, text: move text, source };
+        try self.entries.push_or_dispose(move unit) else |e| return Err(oom);
+        return Ok(true);
+    }
+
+    /// A platform supplies directory entries and path syntax independently.
+    /// The reader and its buffers are released before the plan escapes.
+    pub fn from_file_system[cap E](dir: Slice[u8], path: MigrationPath,
+        read_directory: inout scoped fn(Slice[u8]) -> Result[LinearVec[StrBuf],SqlError] can(E),
+        resolve: fn(Slice[u8]) -> Result[MigrationExport,SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers))
+        -> Result[MigrationLoader,MigrationError] can(Alloc,E) {
+        let files = try read_directory(dir) else |e| return Err(directory_error(e));
+        defer (move files).dispose();
+        var loader = MigrationLoader.new();
+        errdefer (move loader).dispose();
+        for i in 0usize..files.len() {
+            let _ = try loader.put(MigrationKey.Glob,files.at[i].as_slice(),dir,Module.Lazy(resolve,Some(path)));
+        }
+        return Ok(move loader);
+    }
+
+    /// Directory discovery only reads names. Missing or corrupt files matter
+    /// when their migration is pending. A resolver receives absolute module
+    /// file URLs. Without one, the loader reads versioned SQL files directly.
+    pub fn directory(dir: Slice[u8], resolve: Option[fn(Slice[u8]) -> Result[MigrationExport,SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers)]) -> Result[MigrationLoader,MigrationError] can(Alloc,Ffi,Block) {
+        ensure(!dir.is_empty() && slice_find_byte(dir,0u8) == None,migration_error(MigrationKind.BadState,None,SqlError.Invalid));
+        var files = try read_dir(dir) else |e| return Err(directory_error(SqlError.System(e)));
+        defer (move files).dispose();
+        var loader = MigrationLoader.new();
+        errdefer (move loader).dispose();
+        var file = StrBuf.new();
+        defer (move file).dispose();
+        loop {
+            let item = try files.next(inout file) else |e| return Err(directory_error(SqlError.System(e)));
+            let kind = item ?? break;
+            if let Some(load) = resolve {
+                let _ = try loader.put(MigrationKey.Glob,file.as_slice(),dir,Module.Lazy(load,Some(MigrationPath.posix())));
+                continue;
+            }
+            if (kind != DirEntryKind.File && kind != DirEntryKind.Unknown) || !slice_ends_with(file.as_slice(),".sql") { continue; }
+            let key = file.as_slice()[..file.len()-4usize];
+            if slice_find_byte(key,'.') != None { continue; }
+            let path = try migration_path(dir,file.as_slice()) else |e| return Err(migration_error(MigrationKind.Failed,None,e));
+            defer (move path).dispose();
+            let _ = try loader.add(MigrationKey.Record,key,MigrationSource.File(path.as_slice()));
+        }
+        return Ok(move loader);
+    }
+
+    /// Discovery includes duplicate IDs. Only a migration run rejects them.
+    pub fn visit[cap E](self, read: inout scoped fn(ResolvedMigration) -> Result[(),MigrationError] can(E))
+        -> Result[(),MigrationError] can(Alloc,E) {
+        let order = try self.sorted();
+        defer (move order).dispose();
+        for index in order.as_slice() { try read(self.entries.at[index.pos]); }
+        return Ok(());
+    }
+
+    fn sorted(self) -> Result[Vec[MigrationIndex],MigrationError] can(Alloc) {
+        var order = Vec::[MigrationIndex].new();
+        errdefer (move order).dispose();
+        for pos in 0usize..self.entries.len() {
+            let id = self.entries.at[pos].id;
+            try order.push(MigrationIndex { id,pos }) else |e| return Err(migration_error(MigrationKind.Failed,Some(id),SqlError.OutOfMemory));
+        }
+        order.sort_by(|a,b| a.id < b.id || (a.id == b.id && a.pos < b.pos));
+        return Ok(move order);
+    }
+}
+
+linear struct HistoryRow { pub id: i64, pub name: StrBuf, pub stamp: i64 }
+impl HistoryRow {
+    pub fn dispose(own self) can(Alloc) {
+        let HistoryRow { id: _,name,stamp: _ } = move self;
+        (move name).dispose();
+    }
+
+    fn record(own self) -> Result[MigrationRecord,SqlError] can(Alloc) {
+        let HistoryRow { id,name,stamp } = move self;
+        errdefer (move name).dispose();
+        let ms = ((stamp % 1000i64) + 1000i64) % 1000i64;
+        let secs = stamp / 1000i64 - (if stamp < 0 && ms != 0 { 1i64 } else { 0i64 });
+        let created_at = WallTime.from_unix(secs,(ms as u32) * 1000000u32) ?? return Err(SqlError.Invalid);
+        return Ok(MigrationRecord { id,name: move name,created_at });
+    }
+}
+pub linear struct MigrationRecord { pub id: i64, pub name: StrBuf, pub created_at: WallTime }
+impl MigrationRecord {
+    pub fn dispose(own self) can(Alloc) {
+        let MigrationRecord { id: _,name,created_at: _ } = move self;
+        (move name).dispose();
+    }
+}
+
+pub linear struct MigrationBatch {
+    pub applied: LinearVec[MigrationRecord],
+    pub schema_error: Option[SqlError],
+}
+impl MigrationBatch {
+    pub fn dispose(own self) can(Alloc) {
+        let MigrationBatch { applied,schema_error: _ } = move self;
+        (move applied).dispose();
+    }
+}
+
+@view
+pub struct Migrator {
+    pub table: Slice[u8] = "effect_sql_migrations",
+    pub schema_directory: Option[Slice[u8]] = None,
+    pub transform_writes: Option[fn(PgCommand) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block)] = None,
+}
+
+fn history_sql(first: Slice[u8], table: StrBuf, rest: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+    var query = StrBuf.new();
+    errdefer (move query).dispose();
+    query.append(first);
+    query.append(table.as_slice());
+    query.append(rest);
+    ensure(!query.failed(),SqlError.OutOfMemory);
+    return Ok(move query);
+}
+
+fn clickhouse_history() -> bool can(Database) {
+    return Database.statement_dialect() == StatementDialect.ClickHouse;
+}
+
+impl Migrator {
+    fn write(self, query: Slice[u8], params: Slice[PgParam]) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block) {
+        if let Some(transform) = self.transform_writes {
+            return transform(PgCommand { sql: query, params });
+        }
+        let _ = try exec(query,params);
+        return Ok(());
+    }
+
+    fn ensure_history(self, table: StrBuf) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        if clickhouse_history() {
+            let query = try history_sql("CREATE TABLE IF NOT EXISTS ",table,
+                " (migration_id Int32, created_at DateTime DEFAULT now(), name String) ENGINE = MergeTree ORDER BY migration_id");
+            defer (move query).dispose();
+            return self.write(query.as_slice(),[]);
+        }
+        let pg = Database.dialect() == Dialect.Postgres;
+        let exists = "SELECT 1 AS present WHERE pg_catalog.to_regclass($1) IS NOT NULL";
+        if pg && (try find_one::[JournalField](exists,[PgParam.Text(table.as_slice())])) != None { return Ok(()); }
+        let suffix = if pg {
+            "(migration_id BIGINT PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), name TEXT NOT NULL)"
+        } else {
+            "(migration_id INTEGER PRIMARY KEY NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, name TEXT NOT NULL)"
+        };
+        let create = try history_sql(if pg { "CREATE TABLE " } else { "CREATE TABLE IF NOT EXISTS " },table,suffix);
+        defer (move create).dispose();
+        if let Err(e) = self.write(create.as_slice(),[]) {
+            // A concurrent PostgreSQL runner may have won the catalog race.
+            if pg && (try find_one::[JournalField](exists,[PgParam.Text(table.as_slice())])) != None { return Ok(()); }
+            return Err(e);
+        }
+        return Ok(());
+    }
+
+    // One bound array keeps the write indivisible and independent of the
+    // number of modules. Never interpolate a migration name into SQL.
+    fn insert(self, table: StrBuf, loader: MigrationLoader, pending: Slice[MigrationIndex])
+        -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        if clickhouse_history() {
+            ensure(pending.len() == 1,SqlError.Invalid);
+            let query = try history_sql("INSERT INTO ",table,
+                " (migration_id,name) VALUES ({p1:Int32},{p2:String})");
+            defer (move query).dispose();
+            let index = pending[0];
+            return self.write(query.as_slice(),[PgParam.Int64(index.id),PgParam.Text(loader.entries.at[index.pos].name.as_slice())]);
+        }
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        data.write_byte('[');
+        for index in pending {
+            if data.len() > 1 { data.write_byte(','); }
+            data.write_byte('[');
+            data.write_i64(index.id);
+            data.write_byte(',');
+            try json_quote(loader.entries.at[index.pos].name.as_slice(),inout data)
+                else |e| return Err(match e { JsonWriteError.Storage(_) => SqlError.OutOfMemory, _ => SqlError.Invalid });
+            data.write_byte(']');
+        }
+        data.write_byte(']');
+        ensure(!data.failed(),SqlError.OutOfMemory);
+        let suffix = if Database.dialect() == Dialect.Postgres {
+            "(migration_id,name) SELECT (value->>0)::bigint,value->>1 FROM jsonb_array_elements($1::jsonb)"
+        } else {
+            "(migration_id,name) SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each($1)"
+        };
+        let query = try history_sql("INSERT INTO ",table,suffix);
+        defer (move query).dispose();
+        return self.write(query.as_slice(),[PgParam.Text(data.as_slice())]);
+    }
+}
+
+fn read_history(table: StrBuf, suffix: Slice[u8]) -> Result[StrBuf,SqlError] can(Database,Alloc) {
+    let select = if clickhouse_history() {
+        "SELECT toInt64(migration_id) AS id,name,toInt64(toUnixTimestamp(created_at))*1000 AS stamp FROM "
+    } else if Database.dialect() == Dialect.Postgres {
+        "SELECT migration_id AS id,name,CAST(FLOOR(EXTRACT(EPOCH FROM created_at)*1000) AS BIGINT) AS stamp FROM "
+    } else {
+        "SELECT migration_id AS id,name,CAST(strftime('%s',created_at) AS INTEGER)*1000+CAST(substr(strftime('%f',created_at),4) AS INTEGER) AS stamp FROM "
+    };
+    return history_sql(select,table,suffix);
+}
+
+fn latest_version(table: StrBuf, report: bool) -> Result[Option[i64],SqlError] can(Database,Alloc,Ffi,Block,Clock,CurrentLog,CurrentLoggers) {
+    let query = try read_history(table," ORDER BY migration_id DESC LIMIT 1");
+    defer (move query).dispose();
+    let last = (try find_one::[HistoryRow](query.as_slice(),[])) ?? {
+        if report { migration_log(CurrentLog.snapshot(),Level.Debug,"Migrations complete",None); }
+        return Ok(None);
+    };
+    defer (move last).dispose();
+    if report {
+        let scope = annotated(last.id,last.name.as_slice(),true);
+        migration_log(scope,Level.Debug,"Migrations complete",None);
+    }
+    return Ok(Some(last.id));
+}
+
+fn annotated(id: i64, name: Slice[u8], latest: bool) -> LogScope[8] can(CurrentLog,Alloc) {
+    var scope = CurrentLog.snapshot();
+    var number = StrBuf.new();
+    defer (move number).dispose();
+    number.write_i64(id);
+    if !number.failed() {
+        if let Some(text) = SmallStr::[128].from_slice(number.as_slice()) {
+            let _ = scope.annotate(if latest { "latest_migration_id" } else { "migration_id" },Value.Text(text));
+        }
+    }
+    if let Some(text) = SmallStr::[128].from_slice(name) {
+        let _ = scope.annotate(if latest { "latest_migration_name" } else { "migration_name" },Value.Text(text));
+    }
+    return scope;
+}
+
+fn migration_log(scope: LogScope[8], level: Level, message: Slice[u8], cause: Option[Slice[u8]]) can(Clock,CurrentLoggers) {
+    let _ = log_current(scope,level,[LogMessage.Text(message)],cause);
+}
+
+pub enum MigrationBody { Sql(StrBuf), Program(MigrationProgram) }
+impl MigrationBody {
+    pub fn dispose(own self) can(Alloc) {
+        if let MigrationBody.Sql(text) = move self { (move text).dispose(); }
+    }
+
+    pub fn execute(self) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers) {
+        match self {
+            MigrationBody.Program(program) => {
+                let run = program.run;
+                return run();
+            }
+            MigrationBody.Sql(text) => { let _ = try exec(text.as_slice(),[]); }
+        }
+        return Ok(());
+    }
+}
+
+fn import_defect(error: SqlError) -> Cause[(),SqlError,1] {
+    return Cause::[(),SqlError,1].one(Reason::[(),SqlError].Die(error));
+}
+
+impl ResolvedMigration {
+    fn rejection(self, issue: ImportIssue, diagnostic: Option[SqlError]) -> MigrationError {
+        return MigrationError { kind: MigrationKind.ImportError,id: Some(self.id),
+            issue,diagnostic,..default };
+    }
+
+    /// Inspect a filesystem module before choosing or validating its default
+    /// export. The importer receives the platform URL unchanged.
+    pub fn import_file[linear T,cap E](self,
+        importer: inout scoped fn(Slice[u8]) -> Result[T,SqlError] can(E))
+        -> Result[T,Cause[(),SqlError,1]] can(Alloc,Block,Ffi,E) {
+        let path = match self.source {
+            Module.Lazy(_,Some(service)) => service,
+            _ => return Err(import_defect(SqlError.Invalid)),
+        };
+        let convert = path.to_file_url;
+        let url = try convert(self.text.as_slice()) else |e| return Err(import_defect(e));
+        defer (move url).dispose();
+        ensure(!url.failed(),import_defect(SqlError.OutOfMemory));
+        let value = try importer(url.as_slice()) else |e| return Err(import_defect(e));
+        return Ok(move value);
+    }
+
+    pub fn load(self) -> Result[MigrationBody,MigrationError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers) {
+        let text = match self.source {
+            Module.Program(program) => return Ok(MigrationBody.Program(program)),
+            Module.Lazy(load,path) => {
+                let export = if path != None {
+                    try self.import_file::[MigrationExport](|url| load(url))
+                        else |cause| return Err(self.rejection(ImportIssue.Rejected,cause.find_defect()))
+                } else {
+                    try load(self.text.as_slice()) else |e| return Err(self.rejection(ImportIssue.Rejected,Some(e)))
+                };
+                return match export {
+                    MigrationExport.Program(program) => Ok(MigrationBody.Program(program)),
+                    MigrationExport.Missing => Err(self.rejection(ImportIssue.Missing,None)),
+                    MigrationExport.Invalid => Err(self.rejection(ImportIssue.Invalid,None)),
+                };
+            }
+            Module.Sql => try self.text.clone() else |e| return Err(failed(SqlError.OutOfMemory)),
+            Module.File => try read_to_strbuf(self.text.as_slice()) else |e| return Err(self.rejection(ImportIssue.Rejected,Some(SqlError.System(e)))),
+        };
+        errdefer (move text).dispose();
+        ensure(!text.is_empty() && is_valid_utf8(text.as_slice()) && slice_find_byte(text.as_slice(),0u8) == None,
+            self.rejection(ImportIssue.Rejected,Some(SqlError.InvalidPayload)));
+        return Ok(MigrationBody.Sql(move text));
+    }
+
+    fn apply[linear D,linear S](self, program: MigrationBody, inout executor: S, inout cause: Option[D],
+        record: inout scoped fn() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi))
+        -> Result[(),MigrationError] can(Database,Alloc,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers,S.execute,D.dispose,Block,Ffi) {
+        var label = StrBuf.new();
+        defer (move label).dispose();
+        label.append("Migrator ");
+        label.write_i64(self.id);
+        label.write_byte('_');
+        label.append(self.name.as_slice());
+        ensure(!label.failed(),failed(SqlError.OutOfMemory));
+        let options = SpanOptions { ..default };
+        return options.scoped_span::[(),MigrationError](label.as_slice(),|span| {
+            let fields = annotated(self.id,self.name.as_slice(),false);
+            with CurrentLog = fields;
+            migration_log(fields,Level.Debug,"Running migration",None);
+            try executor.execute(self,program) else |e| {
+                let old = replace(inout cause,Some(move e));
+                if let Some(value) = move old { (move value).dispose(); }
+                return Err(MigrationError { kind: MigrationKind.Failed,id: Some(self.id),..default });
+            };
+            try record() else |e| return Err(failed(e));
+            return Ok(());
+        });
+    }
+}
+
+fn failed(cause: SqlError) -> MigrationError {
+    return migration_error(MigrationKind.Failed,None,cause);
+}
+
+fn locked_version(table: StrBuf) -> Result[Option[i64],MigrationError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers) {
+    if !clickhouse_history() && Database.dialect() == Dialect.Postgres {
+        let lock = try history_sql("LOCK TABLE ",table," IN ACCESS EXCLUSIVE MODE") else |e| return Err(failed(e));
+        defer (move lock).dispose();
+        let _ = try exec(lock.as_slice(),[]) else |e| return Err(failed(e));
+    }
+    return Ok(try latest_version(table,false) else |e| return Err(failed(e)));
+}
+
+struct NativePrograms {}
+impl NativePrograms {
+    fn execute(inout self, entry: ResolvedMigration, program: MigrationBody)
+        -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers) {
+        return program.execute();
+    }
+}
+
+fn collect_history(table: StrBuf, loader: MigrationLoader, pending: Slice[MigrationIndex],
+    inout batch: MigrationBatch, per_module: bool) -> Result[(),MigrationError] can(Database,Alloc,Block,Ffi) {
+    if !pending.is_empty() {
+        let condition = if per_module { " WHERE migration_id >= {p1:Int32} ORDER BY migration_id" }
+            else { " WHERE migration_id >= $1 ORDER BY migration_id" };
+        let read = try read_history(table,condition) else |e| return Err(failed(e));
+        defer (move read).dispose();
+        try query_each::[HistoryRow](read.as_slice(),[PgParam.Int64(pending[0].id)],|own row| {
+            let i = batch.applied.len();
+            if i >= pending.len() || row.id != pending[i].id || !row.name.eq_slice(loader.entries.at[pending[i].pos].name.as_slice()) {
+                (move row).dispose();
+                return Err(SqlError.MigrationConflict);
+            }
+            try batch.applied.push_or_dispose(try (move row).record()) else |e| return Err(SqlError.OutOfMemory);
+            return Ok(());
+        }) else |e| return Err(failed(e));
+        ensure(batch.applied.len() == pending.len(),failed(SqlError.MigrationConflict));
+    }
+    return Ok(());
+}
+
+fn run_modules[linear D,linear S](m: Migrator, loader: MigrationLoader, table: StrBuf, latest: Option[i64],
+    inout failed_name: StrBuf, inout executor: S, inout cause: Option[D])
+    -> Result[MigrationBatch,MigrationError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers,S.execute,D.dispose) {
+    let order = try loader.sorted();
+    defer (move order).dispose();
+    var previous: Option[i64] = None;
+    for index in order.as_slice() {
+        ensure(previous != Some(index.id),migration_error(MigrationKind.Duplicates,Some(index.id),SqlError.Duplicate));
+        previous = Some(index.id);
+    }
+    var start = 0usize;
+    if let Some(last) = latest {
+        while start < order.len() && order.at[start].id <= last { start += 1usize; }
+    }
+    let pending = order.as_slice()[start..];
+    var batch = MigrationBatch { applied: LinearVec::[MigrationRecord].new(), schema_error: None };
+    errdefer (move batch).dispose();
+    var loaded = LinearVec::[MigrationBody].new();
+    defer (move loaded).dispose();
+    for index in pending {
+        let item = try loader.entries.at[index.pos].load() else |error| {
+            failed_name.append(loader.entries.at[index.pos].name.as_slice());
+            return Err(error);
+        };
+        try loaded.push_or_dispose(move item) else |e| return Err(failed(SqlError.OutOfMemory));
+    }
+    let per_module = clickhouse_history();
+    if !per_module && !pending.is_empty() {
+        try m.insert(table,loader,pending) else |e| {
+            if e.reason() == SqlReason.Constraint || e.reason() == SqlReason.UniqueViolation {
+                return Err(migration_error(MigrationKind.Locked,None,e));
+            }
+            return Err(failed(e));
+        };
+        try collect_history(table,loader,pending,inout batch,false);
+    }
+    for i in 0usize..pending.len() {
+        try loader.entries.at[pending[i].pos].apply(loaded.at[i],inout executor,inout cause,|| {
+            if per_module { return m.insert(table,loader,pending[i..i+1]); }
+            return Ok(());
+        }) else |error| {
+            failed_name.append(loader.entries.at[pending[i].pos].name.as_slice());
+            return Err(error);
+        };
+    }
+    if per_module { try collect_history(table,loader,pending,inout batch,true); }
+    let _ = try latest_version(table,true) else |e| return Err(failed(e));
+    return Ok(move batch);
+}
+
+impl Migrator {
+    fn history(self) -> Result[StrBuf,MigrationError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers) {
+        ensure(is_valid_utf8(self.table) && slice_find_byte(self.table,0u8) == None,
+            migration_error(MigrationKind.BadState,None,SqlError.Invalid));
+        var table = StrBuf.new();
+        errdefer (move table).dispose();
+        let quote = if clickhouse_history() { IdentifierQuote.Backtick } else { IdentifierQuote.Double };
+        try quote.escape(self.table,true,inout table) else |e| return Err(migration_error(MigrationKind.BadState,None,e));
+        try self.ensure_history(table) else |e| return Err(failed(e));
+        return Ok(move table);
+    }
+
+    fn complete[cap E](self, export_schema: bool, own result: Result[MigrationBatch,TransactionError[MigrationError]],
+        dump: inout scoped fn(Slice[u8],Slice[u8]) -> Result[(),SqlError] can(E))
+        -> Result[MigrationBatch,MigrationError] can(Alloc,Clock,CurrentLog,CurrentLoggers,E) {
+        var batch = try move result else |error| {
+            match error {
+                TransactionError.Control(e) => return Err(failed(e)),
+                TransactionError.Rollback(primary,cleanup) => {
+                    var error = primary;
+                    error.cleanup = Some(cleanup);
+                    return Err(error);
+                }
+                TransactionError.Body(e) => {
+                    if e.kind != MigrationKind.Locked { return Err(e); }
+                    migration_log(CurrentLog.snapshot(),Level.Debug,"Migrations already running",None);
+                    return Ok(MigrationBatch { applied: LinearVec::[MigrationRecord].new(), schema_error: None });
+                }
+            }
+        };
+        if export_schema && !batch.applied.is_empty() {
+            if let Some(dir) = self.schema_directory {
+                if dir.is_empty() { return Ok(move batch); }
+                match migration_path(dir,"_schema.sql") {
+                    Ok(path) => {
+                        defer (move path).dispose();
+                        if let Err(e) = dump(path.as_slice(),self.table) { batch.schema_error = Some(e); }
+                    }
+                    Err(e) => { batch.schema_error = Some(e); }
+                }
+            }
+        }
+        if let Some(error) = batch.schema_error {
+            match error.message() {
+                Ok(detail) => {
+                    defer (move detail).dispose();
+                    migration_log(CurrentLog.snapshot(),Level.Info,"Could not dump schema",Some(detail.as_slice()));
+                }
+                Err(_) => migration_log(CurrentLog.snapshot(),Level.Info,"Could not dump schema",None),
+            }
+        }
+        return Ok(move batch);
+    }
+
+    fn options(self) -> SpanOptions {
+        var fields = Attributes.new();
+        let _ = fields.text("effect.sql.migrator.table",self.table);
+        return SpanOptions { attributes: Some(fields),..default };
+    }
+
+    pub fn run(self, loader: MigrationLoader, exporter: Option[fn(Slice[u8],Slice[u8]) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block)])
+        -> Result[MigrationBatch,MigrationFault[SqlError]] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers) {
+        var executor = NativePrograms {};
+        let batch = try self.run_programs::[SqlError,NativePrograms](loader,exporter,inout executor) else |failure| {
+            var fault = move failure;
+            if fault.cause == None { fault.cause = fault.error.cause; }
+            return Err(move fault);
+        };
+        return Ok(move batch);
+    }
+
+    pub fn run_programs[linear D,linear S](self, loader: MigrationLoader,
+        exporter: Option[fn(Slice[u8],Slice[u8]) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block)],
+        inout executor: S)
+        -> Result[MigrationBatch,MigrationFault[D]] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers,S.execute,D.dispose) {
+        var name = StrBuf.new();
+        defer (move name).dispose();
+        var cause: Option[D] = None;
+        let batch = self.options().scoped_span::[MigrationBatch,MigrationError]("Migrator.run",|span| {
+            let table = try self.history();
+            defer (move table).dispose();
+            if clickhouse_history() {
+                let latest = try locked_version(table);
+                let changed = try run_modules(self,loader,table,latest,inout name,inout executor,inout cause);
+                return self.complete(exporter != None,Ok(move changed),|path,table_name| {
+                    if let Some(dump) = exporter { return dump(path,table_name); }
+                    return Ok(());
+                });
+            }
+            let result = transaction_result::[MigrationBatch,MigrationError](|| {
+                let latest = try locked_version(table);
+                return run_modules(self,loader,table,latest,inout name,inout executor,inout cause);
+            });
+            return self.complete(exporter != None,move result,|path,table_name| {
+                if let Some(dump) = exporter { return dump(path,table_name); }
+                return Ok(());
+            });
+        });
+        let value = try move batch else |error| {
+            return Err(MigrationFault::[D].capture(error,name,move cause));
+        };
+        if let Some(old) = move cause { (move old).dispose(); }
+        return Ok(move value);
+    }
+
+    fn discover[cap E](self,table: StrBuf,inout name: StrBuf,inout executor: NativePrograms,inout cause: Option[SqlError],
+        load: inout scoped fn() -> Result[MigrationLoader,MigrationError] can(Database,E))
+        -> Result[MigrationBatch,MigrationError] can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers,E) {
+        let latest = try locked_version(table);
+        let plan = try load();
+        defer (move plan).dispose();
+        return run_modules(self,plan,table,latest,inout name,inout executor,inout cause);
+    }
+
+    /// Build the plan on the leased transaction after locking the history.
+    /// The exporter can borrow again once the transaction loan has ended.
+    pub fn run_with[linear Source,cap E,cap D](self, sql: SqlClient[Source], deadline: Option[Instant], stop: Cancellation,
+        load: inout scoped fn() -> Result[MigrationLoader,MigrationError] can(Database,E),
+        dump: inout scoped fn(Slice[u8],Slice[u8]) -> Result[(),SqlError] can(Database,D))
+        -> Result[MigrationBatch,MigrationFault[SqlError]] can(Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers,E,D) {
+        var executor = NativePrograms {};
+        var cause: Option[SqlError] = None;
+        with Database = sql;
+        var name = StrBuf.new();
+        defer (move name).dispose();
+        let batch = self.options().scoped_span::[MigrationBatch,MigrationError]("Migrator.run",|span| {
+            let table = try self.history();
+            defer (move table).dispose();
+            if clickhouse_history() {
+                let result = try sql.with_execution::[Result[MigrationBatch,MigrationError]](deadline,stop,|limited| {
+                    with Database = limited;
+                    return Ok(self.discover(table,inout name,inout executor,inout cause,load));
+                }) else |e| return Err(failed(e));
+                let changed = try move result;
+                return self.complete(true,Ok(move changed),|path,table_name| dump(path,table_name));
+            }
+            let result = sql.with_transaction_result::[MigrationBatch,MigrationError](deadline,stop,|| {
+                return self.discover(table,inout name,inout executor,inout cause,load);
+            });
+            return self.complete(true,move result,|path,table_name| dump(path,table_name));
+        });
+        let value = try move batch else |error| {
+            return Err(MigrationFault::[SqlError].capture(error,name,if cause != None { cause } else { error.cause }));
+        };
+        return Ok(move value);
+    }
+}

@@ -1,0 +1,428 @@
+// Bounded delivery of owned rows from a cursor to a joined consumer.
+import std.core.time.{Instant};
+import std.linux.reactor.{Cancellation, CancelToken, Interest, WaitError, timeout_ms, wait_for};
+import std.linux.fd.{Event};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{Rejected};
+import std.core.storage.{Unstored};
+import std.codec.json.{json_dispose_value};
+import std.core.cause.{Exit as QueryExit};
+import std.core.stream.{Overflow};
+import std.linux.queue.{AsyncQueue, ReadError, Enqueue, QueueStatus};
+import std.linux.concurrency.{Unsent};
+import std.alloc.deque.{Deque};
+import std.linux.task.{concurrent, TaskError};
+import diagnostics.{SqlError};
+import client.{Database, Dialect};
+import queries.{Statement};
+import resolver.{RowSet, Projection};
+
+// The borrowed visitor is used only by the joined consumer.
+
+@trusted_sync
+struct BorrowedRowVisitor { ptr: *u8 }
+
+pub enum SqlStreamError[E] { Source(SqlError), Consumer(E), Wait(WaitError) }
+pub enum Pressure { Pause, Resume }
+
+// Row projections have field-wise JSON disposal, even for an application
+// struct with no explicit dispose method. Unread and rejected rows use it too.
+linear struct BufferedRow[linear T] { value: T }
+impl[linear T] BufferedRow[T] {
+    pub fn dispose(own self) can(Alloc) {
+        let BufferedRow { value } = move self;
+        json_dispose_value::[T](move value);
+    }
+}
+
+// The queue holds both admitted rows and pending offers in FIFO order.
+// An offer that starts at capacity owns the next resume. Later offers
+// cannot move its admission boundary, even if they arrive while paused.
+struct Pending {
+    capacity: usize,
+    queued: usize = 0,
+    waiting: usize = 0,
+    publishing: bool = false,
+    stopped: bool = false,
+}
+
+@trusted_sync
+struct PressureCallback { ptr: *u8 }
+
+linear struct Push {
+    window: Mutex[Pending],
+    callback: PressureCallback,
+}
+
+impl Push {
+    fn notify(self, event: Pressure) can(Alloc,Ffi,Block) {
+        let f = self.callback.ptr as *sync scoped fn(Pressure) can(Alloc,Block,Ffi);
+        trust(RawPtr) { (*f)(event); }
+    }
+
+    fn reserve(self, count: usize) -> bool can(Alloc,Ffi,Block) {
+        let pause = self.window.with::[bool](|inout w| {
+            if w.stopped { return false; }
+            let full = w.queued >= w.capacity;
+            w.queued += count;
+            if !full || w.waiting != 0 || w.publishing { return false; }
+            w.waiting = w.queued - w.capacity;
+            w.publishing = true;
+            return true;
+        });
+        if pause { self.notify(Pressure.Pause); }
+        return pause;
+    }
+
+    fn published(self, paused: bool) can(Alloc,Ffi,Block) {
+        if !paused { return; }
+        // The reader can drain previous rows during the pause callback.
+        if self.window.with::[bool](|inout w| {
+            w.publishing = false;
+            return w.waiting == 0;
+        }) { self.notify(Pressure.Resume); }
+    }
+
+    // Effect takes an entire ready buffer before visiting its first row.
+    // Reserve that prefix in place, keeping the queue as its sole owner.
+    fn taken(self, available: usize) -> usize can(Alloc,Ffi,Block) {
+        let (remaining,resume) = self.window.with::[(usize,bool)](|inout w| {
+            let extra = min(available,max(1usize,w.capacity) - 1usize);
+            let n = 1usize + extra;
+            w.queued -= n;
+            if w.waiting == 0 { return (extra,false); }
+            w.waiting -= min(n,w.waiting);
+            return (extra,w.waiting == 0 && !w.publishing);
+        });
+        if resume { self.notify(Pressure.Resume); }
+        return remaining;
+    }
+
+    fn stop(self) can(Alloc,Ffi,Block) {
+        if self.window.with::[bool](|inout w| {
+            w.stopped = true;
+            let resume = w.waiting != 0 && !w.publishing;
+            w.waiting = 0usize;
+            return resume;
+        }) { self.notify(Pressure.Resume); }
+    }
+}
+
+@view
+pub struct RowEmitter[linear T: Send] {
+    queue: Enqueue[BufferedRow[T],SqlError,WaitError,1],
+    deadline: Option[Instant],
+    stop: Cancellation,
+    parent: Cancellation,
+    local: Cancellation,
+    feedback: Slice[Feedback],
+}
+
+impl[linear T: Send] RowEmitter[T] {
+    fn failed(self, reason: WaitError) -> bool can(Alloc,Ffi,Block) {
+        let _ = self.queue.complete(QueryExit::[(),SqlError,WaitError,1].die(reason));
+        return false;
+    }
+
+    pub fn end(self) -> bool can(Alloc,Ffi,Block) {
+        return self.queue.complete(QueryExit::[(),SqlError,WaitError,1].Success(()));
+    }
+
+    pub fn fail(self, error: SqlError) -> bool can(Alloc,Ffi,Block) {
+        return self.queue.complete(QueryExit::[(),SqlError,WaitError,1].fail(error));
+    }
+
+    pub fn single(self, own item: T) -> bool can(Alloc,Ffi,Block) {
+        if self.queue.stats().status != QueueStatus.Open { json_dispose_value::[T](move item); return false; }
+        if let Feedback.Push(push) = self.feedback[0] {
+            let paused = push.reserve(1usize);
+            let offered = self.queue.offer(BufferedRow::[T] { value: move item },self.deadline,self.stop);
+            push.published(paused);
+            if let Err(failure) = move offered {
+                let Unsent { item: rejected, reason } = move failure;
+                (move rejected).dispose();
+                return self.failed(reason);
+            }
+            return true;
+        }
+        json_dispose_value::[T](move item);
+        return false;
+    }
+
+    // Cursor drivers can stop fetching immediately, so never grow a
+    // pending suffix for them. Bound each step by actual queue capacity.
+    fn offer_cursor[cap C](self, own item: T, pressure: inout scoped fn(Pressure) can(C))
+        -> bool can(Alloc,Ffi,Block,C) {
+        let state = self.queue.stats();
+        if state.status != QueueStatus.Open { json_dispose_value::[T](move item); return false; }
+        if state.full {
+            pressure(Pressure.Pause);
+            // Pause may cancel synchronously. Check the original sources
+            // before a waiting reader can accept the row ahead of the relay.
+            let ready = match self.parent.check() { Ok(_) => self.local.check(), Err(e) => Err(e) };
+            if let Err(reason) = ready {
+                pressure(Pressure.Resume);
+                json_dispose_value::[T](move item);
+                return self.failed(reason);
+            }
+        }
+        let offered = self.queue.offer(BufferedRow::[T] { value: move item },self.deadline,self.stop);
+        if state.full { pressure(Pressure.Resume); }
+        if let Err(failure) = move offered {
+            let Unsent { item: rejected, reason } = move failure;
+            (move rejected).dispose();
+            return self.failed(reason);
+        }
+        return true;
+    }
+
+    pub fn array(self, own rows: RowSet[T]) -> bool can(Alloc,Ffi,Block) {
+        if rows.items.len() == 0 { (move rows).dispose(); return true; }
+        let state = self.queue.stats();
+        if state.status != QueueStatus.Open { (move rows).dispose(); return false; }
+        var batch = Deque::[BufferedRow[T]].new();
+        defer (move batch).dispose();
+        let RowSet { items } = move rows;
+        var failed = false;
+        // into_each drains in reverse order.
+        (move items).into_each(|own value| {
+            let row = BufferedRow::[T] { value: move value };
+            if failed { (move row).dispose(); return; }
+            if let Err(err) = batch.push_front(move row) {
+                let Unstored { item, reason: _ } = move err;
+                (move item).dispose();
+                failed = true;
+            }
+        });
+        if failed {
+            let _ = self.queue.complete(QueryExit::[(),SqlError,WaitError,1].fail(SqlError.OutOfMemory));
+            return false;
+        }
+        if let Feedback.Push(push) = self.feedback[0] {
+            let paused = push.reserve(batch.len());
+            let offered = self.queue.offer_all(inout batch,self.deadline,self.stop);
+            push.published(paused);
+            if let Err(reason) = offered { return self.failed(reason); }
+            return true;
+        }
+        return false;
+    }
+}
+
+// A PostgreSQL CancelRequest racing a completed FETCH can leave the
+// session unusable. Overlap delivery within a page, then require demand
+// for the next page. SQLite can safely interrupt a concurrent step.
+enum Feedback { Push(Push), Lite(CancelToken), Pg(Event,usize,AtomicBool) }
+
+impl Feedback {
+    fn cursor(window: usize) -> Result[Feedback,i32] can(Database,Ffi) {
+        if Database.dialect() == Dialect.Postgres {
+            return Ok(Feedback.Pg(try Event.new(),window,AtomicBool.new(false)));
+        }
+        return Ok(Feedback.Lite(try CancelToken.new()));
+    }
+
+    fn dispose(own self) can(Alloc,Ffi,Block) {
+        match move self {
+            Feedback.Push(push) => {
+                let Push { window, callback: _ } = move push;
+                (move window).dispose();
+            },
+            Feedback.Lite(stop) => { let _ = (move stop).close(); },
+            Feedback.Pg(page,_,_) => { let _ = (move page).close(); },
+        }
+    }
+
+    fn stop(self) can(Alloc,Ffi,Block) {
+        match self {
+            Feedback.Push(push) => push.stop(),
+            Feedback.Lite(token) => { let _ = token.cancel(); },
+            Feedback.Pg(page,_,closed) => {
+                closed.store(true,Ordering.Release);
+                let _ = page.signal();
+            }
+        }
+    }
+
+    fn next(self, count: usize, deadline: Option[Instant], stop: Cancellation)
+        -> Result[bool,SqlError] can(Block,Ffi) {
+        if let Feedback.Pg(page,window,closed) = self {
+            if count % window == 0 {
+                try wait_for(Interest.read(page.borrow()),stop,deadline) else |e| return Err(SqlError.Interrupted(e,None));
+                try page.clear() else |e| return Err(SqlError.System(e));
+                return Ok(!closed.load(Ordering.Acquire));
+            }
+        }
+        return Ok(true);
+    }
+
+    fn scope(self, deadline: Option[Instant], stop: Cancellation,
+        run: inout scoped fn(Option[Instant],Cancellation,Cancellation) can(Database,Alloc,Block,Ffi,Panic))
+        -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+        if let Feedback.Lite(token) = self { return Database.stream_scope(deadline,stop,token.watch(),run); }
+        return Database.stream_scope(deadline,stop,Cancellation.none(),run);
+    }
+}
+
+/// A source runs on the caller, preserving lexical database and transaction
+/// bindings. Its result completes the queue behind the accepted prefix.
+/// Pressure callbacks are scoped to this registration. Offers transfer
+/// ownership without waiting for the visitor to accept pending rows.
+pub fn async_pause_resume[linear T: Send,E: Send + Sync,cap C](capacity: usize, deadline: Option[Instant], stop: Cancellation,
+    pressure: sync scoped fn(Pressure) can(Alloc,Block,Ffi),
+    source: inout scoped fn(RowEmitter[T]) -> Result[(),SqlError] can(C),
+    visit: sync scoped fn(own T,Cancellation) -> Result[bool,E] can(Alloc,Block,Ffi,LockLevel <= 65535))
+    -> Result[usize,SqlStreamError[E]] can(Alloc,Block,Ffi,Panic,C) {
+    let callback = PressureCallback { ptr: trust(RawPtr) { raw_ptr(pressure) as *u8 } };
+    let window = try Mutex::[Pending].new(Pending { capacity,..default }) else |e| {
+        let Rejected { item: _,code } = move e;
+        return Err(SqlStreamError::[E].Wait(WaitError.System(code)));
+    };
+    let idle = Feedback.Push(Push { window: move window,callback });
+    defer (move idle).dispose();
+    return pump::[T,E](usize.MAX,deadline,stop,Cancellation.none(),Cancellation.none(),idle,source,visit);
+}
+
+fn pump[linear T: Send,E: Send + Sync,cap C](capacity: usize, deadline: Option[Instant], stop: Cancellation,
+    parent: Cancellation, local: Cancellation, feedback: Feedback,
+    source: inout scoped fn(RowEmitter[T]) -> Result[(),SqlError] can(C),
+    visit: sync scoped fn(own T,Cancellation) -> Result[bool,E] can(Alloc,Block,Ffi,LockLevel <= 65535))
+    -> Result[usize,SqlStreamError[E]] can(Alloc,Block,Ffi,Panic,C) {
+    try stop.check() else |e| return Err(SqlStreamError::[E].Wait(e));
+    let left = try timeout_ms(deadline) else |e| return Err(SqlStreamError::[E].Wait(WaitError.System(e)));
+    ensure(left != 0,SqlStreamError::[E].Wait(WaitError.Timeout));
+    let cancel = try stop.duplicate() else |e| return Err(SqlStreamError::[E].Wait(WaitError.System(e)));
+    defer { let _ = (move cancel).close(); }
+    let queue = try AsyncQueue::[BufferedRow[T],SqlError,WaitError,1].new(capacity,Overflow.Backpressure)
+        else |e| return Err(SqlStreamError::[E].Wait(WaitError.System(e)));
+    defer (move queue).dispose();
+    let callback = BorrowedRowVisitor { ptr: trust(RawPtr) { raw_ptr(visit) as *u8 } };
+    let pair = concurrent::[usize,(),SqlStreamError[E]](|sibling| {
+        let visitor = callback.ptr as *sync scoped fn(own T,Cancellation) -> Result[bool,E] can(Alloc,Block,Ffi,LockLevel <= 65535);
+        defer { let _ = queue.shutdown(); feedback.stop(); }
+        var remaining = 0usize;
+        var count = 0usize;
+        loop {
+            let row = try queue.take(deadline,cancel.watch()) else |err| {
+                return match err {
+                    ReadError.Done => Ok(count),
+                    ReadError.Wait(e) => Err(SqlStreamError::[E].Wait(e)),
+                    ReadError.Failed(cause) => {
+                        if let Some(e) = cause.find_error() { return Err(SqlStreamError::[E].Source(e)); }
+                        Err(SqlStreamError::[E].Wait(cause.find_defect() ?? WaitError.Closed))
+                    }
+                };
+            };
+            let BufferedRow { value } = move row;
+            count += 1usize;
+            if let Feedback.Push(push) = feedback {
+                if remaining > 0 { remaining -= 1usize; }
+                else { remaining = push.taken(queue.stats().size); }
+            }
+            let outcome = trust(RawPtr) { (*visitor)(move value,cancel.watch()) };
+            if let Ok(true) = outcome {
+                if let Feedback.Pg(page,window,_) = feedback {
+                    if count % window == 0 { let _ = page.signal(); }
+                }
+                continue;
+            }
+            let _ = try outcome else |e| return Err(SqlStreamError::[E].Consumer(e));
+            return Ok(count);
+        }
+        return Ok(count);
+    },|sibling| {
+        let borrowed = trust(RawPtr) { slice_from_raw(raw_ptr(feedback),1usize) };
+        let emitter = RowEmitter::[T] { queue: queue.as_enqueue(), deadline, stop, parent, local,feedback: borrowed };
+        let status = source(emitter);
+        let done = match status {
+            Ok(_) => QueryExit::[(),SqlError,WaitError,1].Success(()),
+            Err(e) => QueryExit::[(),SqlError,WaitError,1].fail(e),
+        };
+        // Preserve a cursor cleanup failure even if the visitor has
+        // already finished and there is no reader left for this exit.
+        if !queue.complete(done) {
+            if let Err(SqlError.Interrupted(reason,None)) = status { return Err(SqlStreamError::[E].Wait(reason)); }
+            if let Err(e) = status { return Err(SqlStreamError::[E].Source(e)); }
+        }
+        return Ok(());
+    });
+    let (count,_) = try move pair else |e| return Err(match e {
+        TaskError.Failed(failure) => failure,
+        TaskError.Wait(reason) => SqlStreamError::[E].Wait(reason),
+    });
+    return Ok(count);
+}
+
+@view
+pub struct CursorOptions {
+    pub projection: Projection,
+    pub window: usize = 128,
+    pub capacity: usize = 128,
+    pub deadline: Option[Instant] = None,
+    pub stop: Cancellation,
+}
+
+impl[linear Request,linear Row: Send,const N: usize] Statement[Request,Row,N] {
+    /// The fetch window bounds the cursor page. Capacity bounds rows
+    /// transferred to the visitor independently of that page.
+    pub fn stream_async[E: Send + Sync](self, request: Request, options: CursorOptions,
+        pressure: inout scoped fn(Pressure) can(Alloc,Ffi,Block),
+        visit: sync scoped fn(own Row,Cancellation) -> Result[bool,E] can(Alloc,Block,Ffi,LockLevel <= 65535))
+        -> Result[usize,SqlStreamError[E]] can(Database,Alloc,Block,Ffi,Panic) {
+        let sink = try Feedback.cursor(options.window) else |e| return Err(SqlStreamError::[E].Wait(WaitError.System(e)));
+        defer (move sink).dispose();
+        var result: Result[usize,SqlStreamError[E]] = Err(SqlStreamError::[E].Wait(WaitError.Closed));
+        try sink.scope(options.deadline,options.stop,|deadline,signal,parent| {
+            result = pump::[Row,E](options.capacity,deadline,signal,parent,options.stop,sink,|emitter| {
+                var count = 0usize;
+                let status = self.stream(request,options.projection,options.window,|own row| {
+                    if !emitter.offer_cursor(move row,pressure) { return Ok(false); }
+                    count += 1usize;
+                    return sink.next(count,deadline,signal);
+                });
+                if let Err(SqlError.Interrupted(WaitError.Cancelled,_)) = status {
+                    if let Feedback.Lite(done) = sink {
+                        if done.watch().check() == Err(WaitError.Cancelled) { return Ok(()); }
+                    }
+                }
+                let _ = try status;
+                return Ok(());
+            },visit);
+        }) else |e| {
+            if let SqlError.Interrupted(reason,_) = e { return Err(SqlStreamError::[E].Wait(reason)); }
+            return Err(SqlStreamError::[E].Source(e));
+        };
+        return result;
+    }
+}
+
+/// An owned, repeatable query. Only a run borrows the current Database.
+/// A new execution installs its own limits and closes the cursor on every exit.
+pub linear struct SqlStream[linear Row,const N: usize] {
+    statement: Statement[(),Row,N],
+    projection: Projection,
+    window: usize,
+}
+
+impl[linear Row,const N: usize] SqlStream[Row,N] {
+    fn new(own statement: Statement[(),Row,N], projection: Projection, window: usize) -> SqlStream[Row,N] {
+        return SqlStream::[Row,N] { statement: move statement,projection,window };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let SqlStream { statement,projection: _,window: _ } = move self;
+        (move statement).dispose();
+    }
+
+    pub fn run(self, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(own Row) -> Result[bool,SqlError] can(Alloc,Block,Ffi))
+        -> Result[usize,SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+        ensure(self.window > 0 && self.window <= i32.MAX as usize,SqlError.Invalid);
+        try stop.check() else |e| return Err(SqlError.Interrupted(e,None));
+        var result: Result[usize,SqlError] = Err(SqlError.Aborted);
+        try Database.stream_scope(deadline,stop,Cancellation.none(),|limit,signal,parent| {
+            result = self.statement.stream((),self.projection,self.window,visit);
+        });
+        return result;
+    }
+}

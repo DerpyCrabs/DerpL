@@ -1,0 +1,606 @@
+// Resolve once before pool checkout. Passwords never enter the exported
+// conninfo string, a diagnostic or an interpolated command.
+import std.alloc.str.{StrBuf};
+import std.core.sync.{Cell};
+import std.core.effect.{Clock};
+import std.core.telemetry.{Tracer,ActiveSpan,SpanContext,NullTracer};
+import std.linux.effect.{SystemClock};
+import std.core.text.{SmallStr,slice_contains, slice_eq, slice_eq_ascii_ci, slice_starts_with, slice_find_byte,
+    slice_rfind_byte, parse_u64, ascii_to_lower, is_valid_utf8};
+import std.core.time.{Instant};
+import std.linux.ffi.{cstr_eq, cstr_len, cstr_to_slice};
+import std.linux.fd.{BorrowedFd,OwnedFd};
+import std.linux.posix.{explicit_bzero_slice};
+import std.linux.reactor.{Cancellation, WaitError, Interest, timeout_ms, wait_for};
+import std.linux.time.{deadline_after_ms,TimerFd};
+import std.linux.reactor.{WakePair,CancelToken,OwnedCancellation,Selection,Selector};
+import std.linux.thread.{spawn};
+import std.linux.posix.{Rejected};
+import protocol.{DEFAULT_MAX_MESSAGE_SIZE};
+import auth.{PgAuth,PgAuthError};
+import postgres.{PgConn,PgDiagnostic};
+
+@view
+pub struct PgSecret { bytes: Slice[u8] }
+
+impl PgSecret {
+    pub fn new(bytes: Slice[u8]) -> PgSecret { return PgSecret { bytes }; }
+}
+
+@view
+pub struct PgSetting { pub name: Slice[u8], pub value: Slice[u8] }
+
+// RequireUnverified is explicit only. URI "require" continues to verify.
+pub enum PgTls { Disabled, VerifyFull, Prefer, RequireUnverified }
+pub enum PgConnectError {
+    InvalidConfig, Authentication(PgAuthError), Wait(WaitError), Connection, TlsRefused, Protocol, OutOfMemory,
+    Server([u8;5],Option[SmallStr[63]]),
+    TlsNegotiation([u8;5],Option[SmallStr[128]]),
+}
+
+impl PgConnectError {
+    // Network errors must not expose credentials or raw peer text.
+    pub fn message(self) -> Slice[u8] {
+        return match self {
+            PgConnectError.TlsNegotiation(_,_) => "PgConnection: Failed to negotiate TLS",
+            PgConnectError.TlsRefused => "PgConnection: Server refused TLS",
+            PgConnectError.Protocol => "PgConnection: Unexpected startup message",
+            PgConnectError.Wait(WaitError.Timeout) => "PgConnection: Connection timed out",
+            PgConnectError.Wait(_) => "PgConnection: Connection interrupted",
+            PgConnectError.InvalidConfig => "PgConnection: Invalid configuration",
+            PgConnectError.Authentication(error) => error.message(),
+            PgConnectError.Connection | PgConnectError.Server(_,_) => "PgConnection: Connection failed",
+            PgConnectError.OutOfMemory => "PgConnection: Out of memory",
+        };
+    }
+}
+
+@view
+pub struct PgConfig {
+    pub url: Option[PgSecret] = None,
+    pub host: Option[Slice[u8]] = None,
+    pub port: Option[u16] = None,
+    pub path: Option[Slice[u8]] = None,
+    pub database: Option[Slice[u8]] = None,
+    pub username: Option[Slice[u8]] = None,
+    pub password: Option[PgSecret] = None,
+    pub password_provider: Option[fn(Option[Instant],Cancellation) -> Result[StrBuf,PgConnectError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan)] = None,
+    pub stream: Option[fn(Option[Instant],Cancellation) -> Result[OwnedFd,PgConnectError] can(Alloc,Ffi,Block)] = None,
+    pub server_name: Option[Slice[u8]] = None,
+    pub max_message_size: Option[usize] = None,
+    pub multiplex: bool = false,
+    pub auth: PgAuth = PgAuth.Negotiated,
+    pub ssl: Option[PgTls] = None,
+    pub root_cert: Option[Slice[u8]] = None,
+    pub connect_timeout_ms: Option[u64] = None,
+    pub keep_alive_ms: Option[u64] = None,
+    pub application_name: Option[Slice[u8]] = None,
+    pub startup_options: Option[Slice[u8]] = None,
+    pub startup_parameters: Slice[PgSetting] = [],
+}
+
+pub linear struct PgResolved {
+    info: StrBuf,
+    password: StrBuf,
+    provider: Option[fn(Option[Instant],Cancellation) -> Result[StrBuf,PgConnectError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan)],
+    hostname: StrBuf,
+    dbname: StrBuf,
+    server_port: u16,
+    timeout: Option[u64],
+    tls: PgTls,
+    wire: bool,
+    dumpable: bool,
+    common: usize,
+    named: StrBuf,
+    socket_path: StrBuf,
+    ca: StrBuf,
+    peer_name: StrBuf,
+    keep_alive: Option[u64],
+    factory: Option[fn(Option[Instant],Cancellation) -> Result[OwnedFd,PgConnectError] can(Alloc,Ffi,Block)],
+    parallel: bool,
+    limit: usize,
+}
+
+@repr(C)
+struct ConnOption {
+    keyword: *u8, envvar: *u8, compiled: *u8, value: *mut u8,
+    label: *u8, display: *u8, size: i32,
+}
+@extern("C") fn PQconninfoParse(uri: *u8, error: *mut *mut u8) -> *mut ConnOption;
+@extern("C") fn PQconninfoFree(options: *mut ConnOption);
+@extern("C") fn PQconnectStartParams(keys: **u8, values: **u8, expand: i32) -> *mut u8;
+@extern("C") fn PQconnectPoll(db: *mut u8) -> i32;
+@extern("C") fn PQerrorMessage(db: *mut u8) -> *u8;
+@extern("C") fn PQconnectionNeedsPassword(db: *mut u8) -> i32;
+@extern("C") fn PQconnectionUsedPassword(db: *mut u8) -> i32;
+@extern("C") fn PQsslInUse(db: *mut u8) -> i32;
+@extern("C") fn PQbackendPID(db: *mut u8) -> i32;
+@extern("C") fn PQsocket(db: *mut u8) -> i32;
+@extern("C") fn PQstatus(db: *mut u8) -> i32;
+@extern("C") fn PQfinish(db: *mut u8);
+
+// libpq allocates a terminated array even for an empty URI. Only the
+// supported connection keys are forwarded. Never expand a database value.
+linear struct ParsedUrl { options: *mut ConnOption }
+
+fn valid(text: Slice[u8]) -> bool { return slice_find_byte(text,0u8) == None && is_valid_utf8(text); }
+
+fn wipe(own bytes: StrBuf) can(Alloc,Ffi) {
+    var value = move bytes;
+    explicit_bzero_slice(value.as_mut_slice());
+    (move value).dispose();
+}
+
+impl ParsedUrl {
+    fn parse(url: Option[PgSecret]) -> Result[ParsedUrl,PgConnectError] can(Alloc,Ffi) {
+        let uri = url ?? return Ok(ParsedUrl { options: null_mut::[ConnOption]() });
+        ensure(valid(uri.bytes) && (slice_starts_with(uri.bytes,"postgres://") ||
+            slice_starts_with(uri.bytes,"postgresql://")),PgConnectError.InvalidConfig);
+        let text = try StrBuf.from_slice(uri.bytes) else |e| return Err(PgConnectError.OutOfMemory);
+        defer wipe(move text);
+        let options = PQconninfoParse(text.as_ptr(),null_mut::[*mut u8]());
+        ensure(!ptr_is_null(options),PgConnectError.InvalidConfig);
+        return Ok(ParsedUrl { options });
+    }
+
+    fn get(self, name: Slice[u8]) -> Option[Slice[u8]] can(Ffi) {
+        if ptr_is_null(self.options) { return None; }
+        var i = 0usize;
+        loop {
+            let item = trust(RawPtr) { *ptr_add(self.options,i) };
+            if ptr_is_null(item.keyword) { return None; }
+            if cstr_eq(item.keyword,name) {
+                if ptr_is_null(item.value) { return None; }
+                return Some(trust(RawPtr) { cstr_to_slice(item.value) });
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    fn dispose(own self) can(Ffi) {
+        let ParsedUrl { options } = move self;
+        if ptr_is_null(options) { return; }
+        var i = 0usize;
+        loop {
+            let item = trust(RawPtr) { *ptr_add(options,i) };
+            if ptr_is_null(item.keyword) { break; }
+            if !ptr_is_null(item.value) && cstr_eq(item.display,"*") {
+                explicit_bzero_slice(trust(RawPtr) { mut_slice_from_raw(item.value,cstr_len(item.value)) });
+            }
+            i += 1;
+        }
+        PQconninfoFree(options);
+    }
+}
+
+fn option(inout out: StrBuf, name: Slice[u8], value: Slice[u8]) -> Result[(),PgConnectError] can(Alloc) {
+    ensure(valid(value),PgConnectError.InvalidConfig);
+    out.write_byte(' ');
+    out.append(name);
+    out.append("='");
+    for b in value {
+        if b == '\'' || b == '\\' { out.write_byte('\\'); }
+        out.write_byte(b);
+    }
+    out.write_byte('\'');
+    ensure(!out.failed(),PgConnectError.OutOfMemory);
+    return Ok(());
+}
+
+fn port_number(text: Slice[u8]) -> Result[u16,PgConnectError] {
+    let n = parse_u64(text) ?? return Err(PgConnectError.InvalidConfig);
+    ensure(n > 0 && n <= 65535,PgConnectError.InvalidConfig);
+    return Ok(n as u16);
+}
+
+fn tls_mode(mode: Slice[u8]) -> Result[PgTls,PgConnectError] {
+    if slice_eq(mode,"disable") { return Ok(PgTls.Disabled); }
+    if slice_eq(mode,"allow") || slice_eq(mode,"prefer") { return Ok(PgTls.Prefer); }
+    if slice_eq(mode,"require") || slice_eq(mode,"verify-ca") || slice_eq(mode,"verify-full") {
+        return Ok(PgTls.VerifyFull);
+    }
+    return Err(PgConnectError.InvalidConfig);
+}
+
+fn startup(inout info: StrBuf,inout named: StrBuf,config: PgConfig,url: ParsedUrl,wire: bool)
+    -> Result[usize,PgConnectError] can(Alloc,Ffi) {
+    var options = StrBuf.new();
+    defer (move options).dispose();
+    let raw = config.startup_options ?? url.get("options") ?? "";
+    ensure(valid(raw),PgConnectError.InvalidConfig);
+    options.append(raw);
+    var app = url.get("application_name") ?? "@effect/sql-pg";
+    for setting in config.startup_parameters {
+        let name = setting.name;
+        let value = setting.value;
+        ensure(name.len() > 0 && valid(value),PgConnectError.InvalidConfig);
+        for b in name {
+            let c = ascii_to_lower(b);
+            ensure((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.',
+                PgConnectError.InvalidConfig);
+        }
+        ensure(!slice_eq_ascii_ci(name,"user") && !slice_eq_ascii_ci(name,"database") &&
+            !slice_eq_ascii_ci(name,"replication") && !slice_eq_ascii_ci(name,"options"),PgConnectError.InvalidConfig);
+        if slice_eq_ascii_ci(name,"application_name") { app = value; continue; }
+        if slice_eq_ascii_ci(name,"client_encoding") {
+            ensure(slice_eq_ascii_ci(value,"utf8") || slice_eq_ascii_ci(value,"utf-8"),PgConnectError.InvalidConfig);
+            continue;
+        }
+        // libpq conninfo understands arbitrary settings only through -c.
+        // On the wire keep distinct startup keys and leave options opaque.
+        if wire {
+            try named.push_ascii_lower(name) else |e| return Err(PgConnectError.OutOfMemory);
+            named.write_byte(0);
+            named.append(value);
+            named.write_byte(0);
+        }
+        options.append(" -c ");
+        try options.push_ascii_lower(name) else |e| return Err(PgConnectError.OutOfMemory);
+        options.write_byte('=');
+        // PostgreSQL splits the options field on unescaped whitespace.
+        for b in value {
+            if b == '\\' || b == ' ' || (b >= 9u8 && b <= 13u8) { options.write_byte('\\'); }
+            options.write_byte(b);
+        }
+    }
+    try option(inout info,"application_name",config.application_name ?? app);
+    let common = info.len();
+    if !named.is_empty() && raw.len() > 0 {
+        named.append("options\0");
+        named.append(raw);
+        named.write_byte(0);
+    }
+    ensure(!options.failed() && !named.failed(),PgConnectError.OutOfMemory);
+    if options.len() > 0 { try option(inout info,"options",options.as_slice()); }
+    return Ok(if named.is_empty() { info.len() } else { common });
+}
+
+impl PgConfig {
+    pub fn resolve(self) -> Result[PgResolved,PgConnectError] can(Alloc,Ffi) {
+        return self.resolve_for(false);
+    }
+
+    pub fn resolve_wire(self) -> Result[PgResolved,PgConnectError] can(Alloc,Ffi) {
+        return self.resolve_for(true);
+    }
+
+    // A scoped transport supplies its own already-negotiated endpoint. The
+    // direct libpq API cannot silently ignore wire policy or injected I/O.
+    fn resolve_for(self,wire: bool) -> Result[PgResolved,PgConnectError] can(Alloc,Ffi) {
+        let url = try ParsedUrl.parse(self.url);
+        defer (move url).dispose();
+        let target = self.host ?? url.get("host") ?? "localhost";
+        var host = target;
+        var port = try port_number(url.get("port") ?? "5432");
+        if let Some(p) = self.port { port = p; }
+        let peer = self.server_name ?? host;
+        let tls = self.ssl ?? (try tls_mode(url.get("sslmode") ?? "disable"));
+        var dumpable = self.stream == None && self.server_name == None;
+        if let Some(path) = self.path {
+            if self.stream == None {
+                ensure(path.len() > 0 && valid(path),PgConnectError.InvalidConfig);
+                var standard = false;
+                if let Some(slash) = slice_rfind_byte(path,'/') {
+                    let name = path[slash+1..];
+                    if slice_starts_with(path,"/") && slice_starts_with(name,".s.PGSQL.") && name.len() > 9 && name[9] != '0' {
+                        if let Ok(p) = port_number(name[9..]) {
+                            host = path[..if slash == 0 { 1usize } else { slash }];
+                            port = p;
+                            standard = true;
+                        }
+                    }
+                }
+                dumpable = dumpable && standard;
+            }
+        }
+        ensure(port != 0 && host.len() > 0 && !slice_contains(host,","),PgConnectError.InvalidConfig);
+        if tls != PgTls.Disabled && slice_starts_with(host,"/") { dumpable = false; }
+        ensure(wire || (dumpable && tls != PgTls.Prefer && self.max_message_size == None && !self.multiplex),PgConnectError.InvalidConfig);
+        let user = self.username ?? url.get("user") ?? "";
+        let database = self.database ?? url.get("dbname") ?? user;
+        var timeout: Option[u64] = Some(5000u64);
+        if let Some(raw) = url.get("connect_timeout") {
+            let sec = parse_u64(raw) ?? return Err(PgConnectError.InvalidConfig);
+            timeout = if sec == 0 { None } else { Some(checked_mul(sec,1000u64) ?? return Err(PgConnectError.InvalidConfig)) };
+        }
+        if let Some(ms) = self.connect_timeout_ms { timeout = Some(ms); }
+        var info = StrBuf.new();
+        errdefer (move info).dispose();
+        info.append("client_encoding=UTF8 gssencmode=disable");
+        // libpq ignores connect_timeout while PQconnectPoll is driven by
+        // the caller. Blocking consumers of dump_info use whole seconds.
+        if let Some(ms) = timeout {
+            info.append(" connect_timeout=");
+            info.write_u64(if ms == 0 { 1u64 } else { (ms-1u64)/1000u64+1u64 });
+        }
+        if user.len() > 0 { try option(inout info,"user",user); }
+        if database.len() > 0 { try option(inout info,"dbname",database); }
+        if let Some(ms) = self.keep_alive_ms {
+            let sec = ms / 1000u64;
+            ensure(sec >= 1 && sec <= 2147483647,PgConnectError.InvalidConfig);
+            info.append(" keepalives=1 keepalives_count=10 keepalives_interval=1 keepalives_idle=");
+            info.write_u64(sec);
+        } else { info.append(" keepalives=0"); }
+        ensure(self.password_provider == None || self.password == None,PgConnectError.InvalidConfig);
+        let secret = if self.password_provider != None { "" } else if let Some(s) = self.password { s.bytes } else { url.get("password") ?? "" };
+        ensure(valid(secret),PgConnectError.InvalidConfig);
+        // Keep ambient password files and environment credentials out of
+        // sessions that were opened without an explicit password.
+        if secret.len() == 0 && self.password_provider == None {
+            ensure(self.auth == PgAuth.Negotiated,PgConnectError.Authentication(PgAuthError.MissingPassword));
+            info.append(" require_auth=none");
+        } else {
+            info.append(match self.auth {
+                PgAuth.Negotiated => " require_auth=none,password,md5,scram-sha-256",
+                PgAuth.ScramSha256 => " require_auth=scram-sha-256",
+                PgAuth.Md5 => " require_auth=md5",
+            });
+        }
+        var named = StrBuf.new();
+        errdefer (move named).dispose();
+        let common = try startup(inout info,inout named,self,url,wire);
+        ensure(!info.failed(),PgConnectError.OutOfMemory);
+        let root = self.root_cert ?? url.get("sslrootcert") ?? "system";
+        if dumpable {
+            try option(inout info,"host",host);
+            info.append(" port=");
+            info.write_u64(port as u64);
+            // libpq cannot combine certificate verification and fallback.
+            // A schema dump must fail if this endpoint declines TLS.
+            if tls == PgTls.RequireUnverified {
+                // In require mode libpq implicitly verifies if a root file
+                // exists. Use an absent entry in Linux procfs to exclude
+                // ambient user certificates on both direct opens and dumps.
+                info.append(" sslmode=require sslrootcert='/proc/self/derpl-no-cert'");
+                info.append(" sslcert='/proc/self/derpl-no-cert' sslkey='/proc/self/derpl-no-cert'");
+            } else if tls != PgTls.Disabled {
+                info.append(" sslmode=verify-full");
+                try option(inout info,"sslrootcert",root);
+            } else { info.append(" sslmode=disable"); }
+            ensure(!info.failed(),PgConnectError.OutOfMemory);
+        }
+        let socket_path = try StrBuf.from_slice(self.path ?? "") else |e| return Err(PgConnectError.OutOfMemory);
+        errdefer (move socket_path).dispose();
+        let ca = try StrBuf.from_slice(root) else |e| return Err(PgConnectError.OutOfMemory);
+        errdefer (move ca).dispose();
+        let peer_name = try StrBuf.from_slice(peer) else |e| return Err(PgConnectError.OutOfMemory);
+        errdefer (move peer_name).dispose();
+        // An empty server_name suppresses SNI only. Preserve the verification
+        // target even if a standard Unix path supplied a libpq directory.
+        let hostname = try StrBuf.from_slice(if peer.len() == 0 { target } else { host })
+            else |e| return Err(PgConnectError.OutOfMemory);
+        errdefer (move hostname).dispose();
+        let dbname = try StrBuf.from_slice(database) else |e| return Err(PgConnectError.OutOfMemory);
+        errdefer (move dbname).dispose();
+        let password = try StrBuf.from_slice(secret) else |e| return Err(PgConnectError.OutOfMemory);
+        return Ok(PgResolved { provider: self.password_provider,info: move info, password: move password, hostname: move hostname,
+            dbname: move dbname, server_port: port, timeout, tls, wire,dumpable,common,named: move named,socket_path: move socket_path,
+            ca: move ca,peer_name: move peer_name,keep_alive: self.keep_alive_ms,factory: self.stream,
+            parallel: self.multiplex,limit: self.max_message_size ?? DEFAULT_MAX_MESSAGE_SIZE });
+    }
+
+    pub fn open(self, stop: Cancellation) -> Result[PgConn,PgConnectError] can(Alloc,Ffi,Block) {
+        let resolved = try self.resolve();
+        defer (move resolved).dispose();
+        return resolved.open(stop);
+    }
+}
+
+impl PgResolved {
+    pub fn host(self) -> Slice[u8] { return self.hostname.as_slice(); }
+    pub fn port(self) -> u16 { return self.server_port; }
+    pub fn database(self) -> Option[Slice[u8]] {
+        if self.dbname.len() == 0 { return None; }
+        return Some(self.dbname.as_slice());
+    }
+    pub fn is_dumpable(self) -> bool { return self.dumpable; }
+    pub fn dump_info(self) -> Slice[u8] {
+        if !self.dumpable { return ""; }
+        return self.info.as_slice();
+    }
+    pub fn multiplex(self) -> bool { return self.parallel; }
+    pub fn max_message_size(self) -> usize { return self.limit; }
+
+    pub fn with_password[linear T,cap E](self, body: inout scoped fn(Option[Slice[u8]]) -> T can(E)) -> T can(E) {
+        if self.password.len() == 0 { return body(None); }
+        return body(Some(self.password.as_slice()));
+    }
+
+    pub fn with_current_password[linear A,cap E](self,body: inout scoped fn(Option[Slice[u8]]) -> A can(E))
+        -> Result[A,PgConnectError] can(E,Alloc,Ffi,Block) {
+        if self.provider == None { return Ok(self.with_password::[A](body)); }
+        let stop = Cancellation.none();
+        let secret = try self.provide(try self.connect_deadline(None,stop),stop);
+        defer wipe(move secret);
+        return Ok(body(Some(secret.as_slice())));
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi) {
+        let PgResolved { info, password, provider: _, hostname, dbname, server_port: _, timeout: _, tls: _,
+            wire: _,dumpable: _,common: _,named,socket_path,ca,peer_name,keep_alive: _,factory: _,parallel: _,limit: _ } = move self;
+        (move named).dispose();
+        (move socket_path).dispose();
+        (move ca).dispose();
+        (move peer_name).dispose();
+        wipe(move password);
+        (move info).dispose();
+        (move hostname).dispose();
+        (move dbname).dispose();
+    }
+
+    pub fn open(self, stop: Cancellation) -> Result[PgConn,PgConnectError] can(Alloc,Ffi,Block) {
+        return self.open_until(None,stop);
+    }
+
+    pub fn open_until(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[PgConn,PgConnectError] can(Alloc,Ffi,Block) {
+        ensure(!self.wire,PgConnectError.InvalidConfig);
+        let end = try self.connect_deadline(deadline,stop);
+        let provided = try self.provide(end,stop);
+        defer wipe(move provided);
+        let db = try self.begin(end,stop,provided,self.info);
+        return self.finish(db,end,stop);
+    }
+
+    fn connect_deadline(self,deadline: Option[Instant],stop: Cancellation) -> Result[Option[Instant],PgConnectError] can(Ffi) {
+        var end = deadline;
+        if let Some(ms) = self.timeout {
+            let t = try deadline_after_ms(ms) else |e| return Err(PgConnectError.Wait(WaitError.System(e)));
+            if end == None || t.before(end ?? t) { end = Some(t); }
+        }
+        try check_connect(end,stop);
+        return Ok(end);
+    }
+
+    fn provide(self,end: Option[Instant],stop: Cancellation) -> Result[StrBuf,PgConnectError] can(Alloc,Ffi,Block) {
+        let clock = SystemClock {};
+        let local = SpanContext.new();
+        let tracer = NullTracer.new();
+        with Clock = clock, ActiveSpan = local, Tracer = tracer;
+        return self.provide_in_context(end,stop);
+    }
+
+    fn provide_in_context(self,end: Option[Instant],stop: Cancellation)
+        -> Result[StrBuf,PgConnectError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        let provider = self.provider ?? return Ok(StrBuf.new());
+        // A provider waiting only on cancellation must also wake on expiry.
+        // Leave the provider on this thread with its caller's span context.
+        let resolved = if end == None { provider(end,stop) }
+            else if stop.paired() { self.provide_paired(end,stop) }
+            else {
+                var timer = try TimerFd.new() else |e| return Err(PgConnectError.Wait(WaitError.System(e)));
+                defer { let _ = (move timer).close(); }
+                try timer.arm(end) else |e| return Err(PgConnectError.Wait(WaitError.System(e)));
+                let alarm = Cancellation { source: Some(Interest.read(timer.borrow())),signals: false };
+                let pair = WakePair { left: stop,right: alarm };
+                provider(end,pair.combined() ?? return Err(PgConnectError.InvalidConfig))
+            };
+        let secret = try move resolved else |e| {
+            try check_connect(end,stop);
+            return Err(e);
+        };
+        errdefer wipe(move secret);
+        try check_connect(end,stop);
+        ensure(!secret.failed(),PgConnectError.OutOfMemory);
+        ensure(valid(secret.as_slice()),PgConnectError.InvalidConfig);
+        ensure(secret.len() > 0,PgConnectError.Authentication(PgAuthError.MissingPassword));
+        return Ok(move secret);
+    }
+
+    // A reactor watch has room for two descriptors. Relay only when both
+    // are already occupied and a deadline needs a third wake source.
+    fn provide_paired(self,end: Option[Instant],stop: Cancellation)
+        -> Result[StrBuf,PgConnectError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        let provider = self.provider ?? return Err(PgConnectError.InvalidConfig);
+        let done = try CancelToken.new() else |e| return Err(PgConnectError.Wait(WaitError.System(e)));
+        defer { let _ = (move done).close(); }
+        let relay = try ProviderAlarm.new(end,stop,done.watch()) else |e| return Err(PgConnectError.Wait(WaitError.System(e)));
+        let signal = try relay.signal.watch().duplicate() else |e| {
+            (move relay).dispose();
+            return Err(PgConnectError.Wait(WaitError.System(e)));
+        };
+        defer { let _ = (move signal).close(); }
+        let worker = try spawn::[ProviderAlarm](move relay,provider_alarm) else |error| {
+            let Rejected { code,item } = move error;
+            (move item).dispose();
+            return Err(PgConnectError.Wait(WaitError.System(code)));
+        };
+        defer { let _ = done.cancel(); let _ = (move worker).join(); }
+        return provider(end,signal.watch());
+    }
+
+    fn begin(self,end: Option[Instant],stop: Cancellation,provided: StrBuf,info: StrBuf)
+        -> Result[*mut u8,PgConnectError] can(Ffi) {
+        try check_connect(end,stop);
+        let keys = [c_literal("dbname"),c_literal("password"),null_ptr::[u8]()];
+        let secret = if self.provider == None { self.password.as_ptr() } else { provided.as_ptr() };
+        let values = [info.as_ptr(),secret,null_ptr::[u8]()];
+        let db = trust(RawPtr) { PQconnectStartParams(raw_ptr(keys[0]),raw_ptr(values[0]),1i32) };
+        ensure(!ptr_is_null(db),PgConnectError.OutOfMemory);
+        return Ok(db);
+    }
+
+    fn finish(self,db: *mut u8,end: Option[Instant],stop: Cancellation)
+        -> Result[PgConn,PgConnectError] can(Ffi,Block) {
+        errdefer PQfinish(db);
+        var writing = true;
+        loop {
+            try check_connect(end,stop);
+            if PQstatus(db) == 1i32 { return Err(connect_error(db,self.provider == None && self.password.len() == 0)); }
+            let fd = BorrowedFd.from_raw(PQsocket(db)) ?? return Err(PgConnectError.Connection);
+            let source = if writing { Interest.write(fd) } else { Interest.read(fd) };
+            try wait_for(source,stop,end) else |e| return Err(PgConnectError.Wait(e));
+            match PQconnectPoll(db) {
+                1 => { writing = false; }
+                2 => { writing = true; }
+                3 => break,
+                _ => return Err(connect_error(db,self.provider == None && self.password.len() == 0)),
+            }
+        }
+        try check_connect(end,stop);
+        ensure(self.wire || self.tls == PgTls.Disabled || PQsslInUse(db) != 0,PgConnectError.Connection);
+        return Ok(PgConn.connected(db));
+    }
+}
+
+linear struct ProviderAlarm {
+    end: Option[Instant], stop: OwnedCancellation, done: OwnedCancellation, signal: CancelToken,
+}
+
+impl ProviderAlarm {
+    fn new(end: Option[Instant],stop: Cancellation,done: Cancellation) -> Result[ProviderAlarm,i32] can(Ffi,Block) {
+        let caller = try stop.duplicate();
+        errdefer { let _ = (move caller).close(); }
+        let finished = try done.duplicate();
+        errdefer { let _ = (move finished).close(); }
+        let signal = try CancelToken.new();
+        return Ok(ProviderAlarm { end,stop: move caller,done: move finished,signal: move signal });
+    }
+
+    fn dispose(own self) can(Ffi,Block) {
+        let ProviderAlarm { end: _,stop,done,signal } = move self;
+        let _ = (move stop).close();
+        let _ = (move done).close();
+        let _ = (move signal).close();
+    }
+}
+
+fn provider_alarm(own alarm: ProviderAlarm) can(Ffi,Block) {
+    defer (move alarm).dispose();
+    var selector = Selector::[2].new();
+    if let Some(done) = alarm.done.watch().source {
+        if selector.wait([done],alarm.end,alarm.stop.watch()) == Ok(Selection.Source(0)) { return; }
+    }
+    let _ = alarm.signal.cancel();
+}
+
+fn check_connect(end: Option[Instant], stop: Cancellation) -> Result[(),PgConnectError] can(Ffi) {
+    try stop.check() else |e| return Err(PgConnectError.Wait(e));
+    let left = try timeout_ms(end) else |e| return Err(PgConnectError.Wait(WaitError.System(e)));
+    ensure(left != 0,PgConnectError.Wait(WaitError.Timeout));
+    return Ok(());
+}
+
+fn connect_error(db: *mut u8, missing: bool) -> PgConnectError can(Ffi) {
+    if PQconnectionNeedsPassword(db) != 0 { return PgConnectError.Authentication(PgAuthError.MissingPassword); }
+    // A require_auth rejection precedes the password exchange. libpq has
+    // no SQLSTATE for local policy errors. Never propagate the raw text.
+    let text = trust(RawPtr) { cstr_to_slice(PQerrorMessage(db)) };
+    if slice_contains(text,"authentication method requirement") {
+        return PgConnectError.Authentication(if missing { PgAuthError.MissingPassword } else { PgAuthError.Rejected });
+    }
+    if PQconnectionUsedPassword(db) != 0 && (slice_contains(text,"authentication failed") ||
+        slice_contains(text,"SCRAM") || slice_contains(text,"SASL")) {
+        return PgConnectError.Authentication(PgAuthError.Rejected);
+    }
+    return PgConnectError.Connection;
+}
+
+impl PgConn {
+    fn connected(handle: *mut u8) -> PgConn {
+        return PgConn { handle, wire_tls: None,pinned: false, listening: Cell::[bool].new(false), unsynchronized: Cell::[bool].new(false), diagnostic: Cell::[Option[PgDiagnostic]].new(None) };
+    }
+    pub fn process_id(self) -> i32 can(Ffi) { return PQbackendPID(self.handle); }
+    pub fn encrypted(self) -> bool can(Ffi) { return self.wire_tls ?? (PQsslInUse(self.handle) != 0); }
+}

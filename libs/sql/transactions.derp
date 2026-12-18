@@ -1,0 +1,454 @@
+// Transactions whose connection need not implement the SQL wire protocol.
+// The loan never escapes the driver release scope. A child borrows the same
+// connection and has its own sibling gate and deferred action list.
+import std.alloc.vec.{LinearVec};
+import std.core.storage.{Unstored,replace};
+import std.alloc.arc.{Arc};
+import std.core.context.{Environment,Services};
+import std.core.time.{Instant};
+import std.linux.reactor.{Cancellation};
+import std.linux.mutex.{Mutex};
+import std.linux.coordination.{Semaphore, Admission};
+import std.linux.posix.{Rejected};
+import diagnostics.{SqlError};
+import client.{TransactionError, ControlSpan, BeginTransaction, ChangeKey, PendingChange, Reactivity};
+import std.core.cause.{Cause,Reason};
+import driver.{TransactionControl};
+import execution.{Execution};
+
+pub enum TransactionFault[X] { Body(X), Control(SqlError) }
+
+fn preserve[X](fault: TransactionFault[X]) -> TransactionFault[X] { return fault; }
+
+/// Each enclosing control boundary adds room for one more defect.
+pub struct TransactionFailure[X,const N: usize] {
+    pub cause: Cause[TransactionFault[X],TransactionFault[X],N],
+}
+
+impl[X,const N: usize] TransactionFailure[X,N] {
+    fn failure(fault: TransactionFault[X]) -> TransactionFailure[X,N] {
+        let cause = Cause::[TransactionFault[X],TransactionFault[X],N].one(Reason::[TransactionFault[X],TransactionFault[X]].Fail(fault));
+        return TransactionFailure::[X,N] { cause };
+    }
+
+    pub fn body(error: X) -> TransactionFailure[X,N] {
+        return TransactionFailure::[X,N].failure(TransactionFault::[X].Body(error));
+    }
+
+    pub fn control(e: SqlError) -> TransactionFailure[X,N] {
+        return TransactionFailure::[X,N].failure(TransactionFault::[X].Control(e));
+    }
+
+    fn defect(e: SqlError) -> TransactionFailure[X,N] {
+        let cause = Cause::[TransactionFault[X],TransactionFault[X],N].one(Reason::[TransactionFault[X],TransactionFault[X]].Die(TransactionFault::[X].Control(e)));
+        return TransactionFailure::[X,N] { cause };
+    }
+
+    fn widen[const M: usize](self) -> TransactionFailure[X,M] {
+        return TransactionFailure::[X,M] { cause: self.cause.widen::[M]() };
+    }
+
+    pub fn cleanup(self, e: SqlError) -> Cause[TransactionFault[X],TransactionFault[X],N+1] {
+        var cause = self.cause.widen::[N+1]();
+        let _ = cause.append::[1](TransactionFailure::[X,1].defect(e).cause);
+        return cause.elect_defects(preserve::[X]);
+    }
+}
+
+/// Preserve the application value and elect both failures as defects when
+/// rollback fails. The transaction tracer uses the same cause as the caller.
+impl[X] TransactionError[X] {
+    pub fn failure(self) -> TransactionFailure[X,2] {
+        return match self {
+            TransactionError.Control(e) => TransactionFailure::[X,2].control(e),
+            TransactionError.Body(e) => TransactionFailure::[X,2].body(e),
+            TransactionError.Rollback(body,cleanup) => TransactionFailure::[X,2] {
+                cause: TransactionFailure::[X,1].body(body).cleanup(cleanup),
+            },
+        };
+    }
+}
+
+interface Committed {
+    fn run(self) can(Alloc,Block,Ffi);
+}
+
+struct SavedAction[T] {
+    value: T,
+    action: fn(T) -> Result[(),SqlError] can(Alloc,Block,Ffi),
+    report: fn(SqlError) can(Alloc,Block,Ffi),
+}
+
+impl[T] Committed for SavedAction[T] {
+    fn run(self) can(Alloc,Block,Ffi) {
+        let action = self.action;
+        if let Err(e) = action(self.value) {
+            let report = self.report;
+            report(e);
+        }
+    }
+}
+
+enum Action { Call(Box[dyn Committed]), Invalidate(PendingChange) }
+
+impl Action {
+    fn run(self) can(Alloc,Block,Ffi) {
+        match self {
+            Action.Call(item) => item.run(),
+            Action.Invalidate(change) => change.publish(),
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        match move self {
+            Action.Call(item) => (move item).dispose(),
+            Action.Invalidate(change) => (move change).dispose(),
+        }
+    }
+}
+
+// The sibling gate admits only one pending release per parent. A callback
+// registered on the parent during driver I/O must leave those slots free.
+linear struct Actions {
+    items: LinearVec[Action],
+    reserved: usize,
+}
+
+linear struct Level {
+    gate: Semaphore[1],
+    pending: Mutex[Actions],
+    open: Arc[AtomicBool],
+    ancestors: LinearVec[Arc[AtomicBool]],
+}
+
+impl Level {
+    fn make(parent: Slice[Level]) -> Result[Level,SqlError] can(Alloc,Block,Ffi) {
+        var ancestors = LinearVec::[Arc[AtomicBool]].new();
+        errdefer (move ancestors).dispose();
+        if parent.len() > 0 {
+            for i in 0usize..parent[0].ancestors.len() {
+                let flag = (parent[0].ancestors.with::[Option[Arc[AtomicBool]]](i,|f| f.clone()) ?? None) ?? return Err(SqlError.OutOfMemory);
+                try ancestors.push_or_dispose(move flag) else |e| return Err(SqlError.OutOfMemory);
+            }
+            let flag = parent[0].open.clone() ?? return Err(SqlError.OutOfMemory);
+            try ancestors.push_or_dispose(move flag) else |e| return Err(SqlError.OutOfMemory);
+        }
+        let open = try Arc::[AtomicBool].new(AtomicBool.new(true)) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move open).dispose();
+        let gate = try Semaphore::[1].new(1,Admission.FirstFit) else |e| return Err(SqlError.System(e));
+        errdefer (move gate).dispose();
+        let pending = try Mutex::[Actions].new(Actions { items: LinearVec::[Action].new(), reserved: 0usize }) else |e| {
+            let Rejected { code,item } = move e;
+            let Actions { items, reserved: _ } = move item;
+            (move items).dispose();
+            return Err(SqlError.System(code));
+        };
+        return Ok(Level { gate: move gate, pending: move pending,open: move open,ancestors: move ancestors });
+    }
+
+    fn new(parent: Slice[Level]) -> Result[Arc[Level],SqlError] can(Alloc,Block,Ffi) {
+        let level = try Level.make(parent);
+        return Ok(try Arc::[Level].new(move level) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Level { gate,pending,ancestors,open } = move self;
+        (move gate).dispose();
+        let Actions { items,reserved: _ } = (move pending).into_inner();
+        (move items).dispose();
+        (move ancestors).dispose();
+        (move open).dispose();
+    }
+
+    fn active(self) -> bool {
+        return self.open.with::[bool](|flag| flag.load(Ordering.Acquire)) && self.ancestors_open();
+    }
+
+    fn ancestors_open(self) -> bool {
+        for i in 0usize..self.ancestors.len() {
+            if self.ancestors.with::[bool](i,|f| f.with::[bool](|flag| flag.load(Ordering.Acquire))) != Some(true) { return false; }
+        }
+        return true;
+    }
+
+    // Serialize the end of registration with the last append. No lock is
+    // held across driver calls, user code or publication.
+    fn seal(self) can(Block) {
+        self.pending.with::[()](|inout queue| self.open.with::[()](|flag| flag.store(false,Ordering.Release)));
+    }
+
+    fn drain(self,publish: bool) can(Alloc,Block,Ffi) {
+        let actions = self.pending.with::[LinearVec[Action]](|inout queue|
+            replace::[LinearVec[Action]](inout queue.items,LinearVec::[Action].new()));
+        defer (move actions).dispose();
+        if publish {
+            for i in 0usize..actions.len() {
+                let _ = actions.with::[()](i,|item| item.run());
+            }
+        }
+    }
+}
+
+pub struct TransactionProgram[linear S] {
+    pub control: fn(S,TransactionControl,BeginTransaction) -> Result[(),SqlError] can(Alloc,Ffi,Block),
+    pub release_savepoint: bool = true,
+    pub on_commit_failure: bool = false,
+}
+
+@view
+pub struct TransactionScope[linear S] {
+    owner: Slice[S],
+    current: Slice[Arc[Level]],
+    level: Slice[Level],
+    program: TransactionProgram[S],
+    depth: usize,
+}
+
+impl[linear S] TransactionProgram[S] {
+    fn bind[linear R,cap E](self,value: S,current: Arc[Level],depth: usize,
+        use: inout scoped fn(TransactionScope[S]) -> R can(E)) -> R can(E) {
+        return current.with::[R](|level| {
+            let owner = trust(RawPtr) { slice_from_raw(raw_ptr(value),1usize) };
+            let shared = trust(RawPtr) { slice_from_raw(raw_ptr(current),1usize) };
+            let local = trust(RawPtr) { slice_from_raw(raw_ptr(level),1usize) };
+            return use(TransactionScope::[S] { owner,current:shared,level:local,program:self,depth });
+        });
+    }
+
+    pub fn run[linear A,X,const N: usize,cap E,cap F,cap G](self, start: BeginTransaction,
+        deadline: Option[Instant], stop: Cancellation,
+        acquire: inout scoped fn(Option[Instant],Cancellation) -> Result[S,SqlError] can(F),
+        release: inout scoped fn(own S,bool) -> Result[(),SqlError] can(G),
+        use: inout scoped fn(TransactionScope[S]) -> Result[A,TransactionFailure[X,N]] can(E))
+        -> Result[A,TransactionFailure[X,N+2]] can(ControlSpan,Alloc,Ffi,Block,E,F,G,A.dispose) {
+        let handle = self.control;
+        return self.execute::[A,X,N](start,deadline,stop,acquire,release,|value,op| handle(value,op,start),use);
+    }
+
+    /// The caller snapshot wins conflicts during the body. The environment
+    /// installed by BEGIN remains current after the body exits.
+    pub fn run_with_context[linear A,X,const N: usize,K,V,const M: usize,cap E,cap F,cap G](self,
+        services: Environment[K,V,M], key: K, binding: V, start: BeginTransaction,
+        deadline: Option[Instant], stop: Cancellation,
+        acquire: inout scoped fn(Option[Instant],Cancellation) -> Result[S,SqlError] can(F),
+        release: inout scoped fn(own S,bool) -> Result[(),SqlError] can(G),
+        begin: inout scoped fn(S,BeginTransaction,Environment[K,V,M]) -> Result[(),SqlError] can(Alloc,Ffi,Block),
+        use: inout scoped fn(TransactionScope[S]) -> Result[A,TransactionFailure[X,N]] can(E))
+        -> Result[A,TransactionFailure[X,N+2]] can(ControlSpan,Alloc,Ffi,Block,E,F,G,A.dispose) {
+        let caller = services.snapshot();
+        return self.execute::[A,X,N](start,deadline,stop,acquire,release,|value,op| begin(value,start,services),|scope| {
+            let context = try caller.bind(key,Some(binding)) else |e| return Err(TransactionFailure::[X,N].control(SqlError.Invalid));
+            return try services.provide::[Result[A,TransactionFailure[X,N]]]([context],|| use(scope))
+                else |e| return Err(TransactionFailure::[X,N].control(SqlError.Invalid));
+        });
+    }
+
+    fn execute[linear A,X,const N: usize,cap E,cap F,cap G](self,start: BeginTransaction,
+        deadline: Option[Instant], stop: Cancellation,
+        acquire: inout scoped fn(Option[Instant],Cancellation) -> Result[S,SqlError] can(F),
+        release: inout scoped fn(own S,bool) -> Result[(),SqlError] can(G),
+        begin: inout scoped fn(S,TransactionControl) -> Result[(),SqlError] can(Alloc,Ffi,Block),
+        use: inout scoped fn(TransactionScope[S]) -> Result[A,TransactionFailure[X,N]] can(E))
+        -> Result[A,TransactionFailure[X,N+2]] can(ControlSpan,Alloc,Ffi,Block,E,F,G,A.dispose) {
+        let watch = try Execution.new(deadline,stop) else |e| return Err(TransactionFailure::[X,N+2].control(e));
+        defer (move watch).dispose();
+        try watch.check() else |e| return Err(TransactionFailure::[X,N+2].control(e));
+        let level = try Level.new([]) else |e| return Err(TransactionFailure::[X,N+2].control(e));
+        defer (move level).dispose();
+        var committed = false;
+        defer level.with::[()](|root| root.drain(committed));
+        let value = try acquire(deadline,stop) else |e| return Err(TransactionFailure::[X,N+2].control(e));
+        let op = if start == BeginTransaction.Default { TransactionControl.Begin } else { TransactionControl.BeginOverride };
+        let result: Result[A,TransactionFailure[X,N+1]] = match ControlSpan.observe(op,|| begin(value,op)) {
+            Err(e) => Err(TransactionFailure::[X,N+1].control(e)),
+            Ok(_) => self.bind::[Result[A,TransactionFailure[X,N+1]]](value,level,0,|scope| scope.entered::[A,X,N]([],watch,use)),
+        };
+        if let Ok(_) = result { committed = true; }
+        let cleanup = release(move value,committed);
+        let output = try move result else |failure| {
+            if let Err(e) = cleanup { return Err(TransactionFailure::[X,N+2] { cause: failure.cleanup(e) }); }
+            return Err(failure.widen::[N+2]());
+        };
+        errdefer (move output).dispose();
+        try cleanup else |e| return Err(TransactionFailure::[X,N+2].defect(e));
+        return Ok(move output);
+    }
+}
+
+impl[linear S] TransactionScope[S] {
+    pub fn depth(self) -> usize { return self.depth; }
+
+    pub fn with_connection[linear A,cap E](self, use: inout scoped fn(S) -> A can(E)) -> Result[A,SqlError] can(E) {
+        ensure(self.level[0].active(),SqlError.TransactionEnded);
+        return Ok(use(self.owner[0]));
+    }
+
+    fn enqueue(self, own item: Action) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        var next = Some(move item);
+        defer { if let Some(left) = move next { (move left).dispose(); } }
+        return self.level[0].pending.with::[Result[(),SqlError]](|inout queue| {
+            ensure(self.level[0].active(),SqlError.TransactionEnded);
+            if queue.reserved > 0 {
+                try queue.items.reserve(queue.reserved + 1) else |e| return Err(SqlError.OutOfMemory);
+            }
+            let action = replace::[Option[Action]](inout next,None) ?? return Err(SqlError.Invalid);
+            try queue.items.push_or_dispose(move action) else |e| return Err(SqlError.OutOfMemory);
+            return Ok(());
+        });
+    }
+
+    pub fn after_commit[X,T: Send](self, services: T,
+        action: fn(T) -> Result[(),SqlError] can(Alloc,Block,Ffi),
+        report: fn(SqlError) can(Alloc,Block,Ffi)) -> Result[(),TransactionFailure[X,1]] can(Alloc,Block,Ffi) {
+        ensure(self.level[0].active(),TransactionFailure::[X,1].defect(SqlError.TransactionEnded));
+        let item = try box_dyn::[Committed](SavedAction::[T] { value: services,action,report })
+            else |e| return Err(TransactionFailure::[X,1].control(SqlError.OutOfMemory));
+        try self.enqueue(Action.Call(move item)) else |e| {
+            if e == SqlError.TransactionEnded { return Err(TransactionFailure::[X,1].defect(e)); }
+            return Err(TransactionFailure::[X,1].control(e));
+        };
+        return Ok(());
+    }
+
+    pub fn invalidate(self, changes: Reactivity, keys: Slice[ChangeKey]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        if keys.len() == 0 { return Ok(()); }
+        ensure(self.level[0].active(),SqlError.TransactionEnded);
+        let change = try PendingChange.from_keys(changes,keys);
+        return self.enqueue(Action.Invalidate(move change));
+    }
+
+    pub fn mutation[linear T,cap E](self, changes: Reactivity, keys: Slice[ChangeKey],
+        body: inout scoped fn() -> Result[T,SqlError] can(E))
+        -> Result[T,SqlError] can(Alloc,Block,Ffi,E,T.dispose) {
+        ensure(self.level[0].active(),SqlError.TransactionEnded);
+        let change = try PendingChange.from_keys(changes,keys);
+        let result = try body() else |e| { (move change).dispose(); return Err(e); };
+        errdefer (move result).dispose();
+        try self.enqueue(Action.Invalidate(move change));
+        return Ok(move result);
+    }
+
+    fn issue(self, op: TransactionControl) -> Result[(),SqlError] can(ControlSpan,Alloc,Block,Ffi) {
+        let handle = self.program.control;
+        return ControlSpan.observe(op,|| {
+            // An observer may suspend before forwarding the command.
+            if let TransactionControl.Savepoint(_) = op {
+                ensure(self.level[0].active(),SqlError.TransactionEnded);
+            } else if !self.level[0].ancestors_open() { return Ok(()); }
+            return handle(self.owner[0],op,BeginTransaction.Default);
+        });
+    }
+
+    fn rollback[X,const N: usize](self,failure: TransactionFailure[X,N]) -> TransactionFailure[X,N+1] can(ControlSpan,Alloc,Block,Ffi) {
+        if !self.level[0].ancestors_open() { return failure.widen::[N+1](); }
+        let op = if self.depth == 0 { TransactionControl.Rollback } else { TransactionControl.RollbackTo(self.depth) };
+        if let Err(e) = self.issue(op) { return TransactionFailure::[X,N+1] { cause: failure.cleanup(e) }; }
+        if self.depth > 0 && self.program.release_savepoint && self.level[0].ancestors_open() {
+            if let Err(e) = self.issue(TransactionControl.Release(self.depth)) { return TransactionFailure::[X,N+1] { cause: failure.cleanup(e) }; }
+        }
+        return failure.widen::[N+1]();
+    }
+
+    fn entered[linear A,X,const N: usize,cap E](self, parent: Slice[Level],watch: Execution,
+        use: inout scoped fn(TransactionScope[S]) -> Result[A,TransactionFailure[X,N]] can(E))
+        -> Result[A,TransactionFailure[X,N+1]] can(ControlSpan,Alloc,Block,Ffi,E,A.dispose) {
+        let level = self.level;
+        ensure(level[0].ancestors_open(),TransactionFailure::[X,N+1].control(SqlError.TransactionEnded));
+        let result = match watch.check() {
+            Err(e) => Err(TransactionFailure::[X,N].control(e)),
+            Ok(_) => use(self),
+        };
+        level[0].seal();
+        let item = try move result else |failure| return Err(self.rollback::[X,N](failure));
+        errdefer (move item).dispose();
+        ensure(level[0].ancestors_open(),TransactionFailure::[X,N+1].control(SqlError.TransactionEnded));
+        try watch.check() else |e| return Err(self.rollback::[X,N](TransactionFailure::[X,N].control(e)));
+        if self.depth == 0 {
+            try self.issue(TransactionControl.Commit) else |e| {
+                let failed = TransactionFailure::[X,N].control(e);
+                if self.program.on_commit_failure {
+                    if let Err(other) = self.issue(TransactionControl.CommitFailure) { return Err(TransactionFailure::[X,N+1] { cause: failed.cleanup(other) }); }
+                }
+                return Err(failed.widen::[N+1]());
+            };
+        } else {
+            try self.merge::[X,N](parent[0]);
+        }
+        return Ok(move item);
+    }
+
+    fn merge[X,const N: usize](self,parent: Level) -> Result[(),TransactionFailure[X,N+1]] can(ControlSpan,Alloc,Block,Ffi) {
+        let count = self.level[0].pending.with::[usize](|inout child| child.items.len());
+        try parent.pending.with::[Result[(),SqlError]](|inout queue| {
+            ensure(parent.active(),SqlError.TransactionEnded);
+            try queue.items.reserve(count) else |e| return Err(SqlError.OutOfMemory);
+            queue.reserved = count;
+            return Ok(());
+        }) else |e| return Err(self.rollback::[X,N](TransactionFailure::[X,N].control(e)));
+        defer parent.pending.with::[()](|inout queue| { queue.reserved = 0; });
+        if self.program.release_savepoint {
+            ensure(parent.active(),TransactionFailure::[X,N+1].control(SqlError.TransactionEnded));
+            try self.issue(TransactionControl.Release(self.depth)) else |e| return Err(TransactionFailure::[X,N+1].defect(e));
+        }
+        try self.level[0].pending.with::[Result[(),SqlError]](|inout child| {
+            return parent.pending.with::[Result[(),SqlError]](|inout queue| {
+                ensure(parent.active(),SqlError.TransactionEnded);
+                try queue.items.append(inout child.items) else |e| return Err(SqlError.OutOfMemory);
+                return Ok(());
+            });
+        }) else |e| return Err(TransactionFailure::[X,N+1].control(e));
+        return Ok(());
+    }
+
+    pub fn savepoint[linear A,X,const N: usize,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        use: inout scoped fn(TransactionScope[S]) -> Result[A,TransactionFailure[X,N]] can(E))
+        -> Result[A,TransactionFailure[X,N+1]] can(ControlSpan,Alloc,Block,Ffi,E,A.dispose) {
+        let parent = self.level;
+        return try parent[0].gate.with_permits::[Result[A,TransactionFailure[X,N+1]]](0,1,deadline,stop,|| {
+            ensure(parent[0].active(),TransactionFailure::[X,N+1].control(SqlError.TransactionEnded));
+            let watch = try Execution.new(deadline,stop) else |e| return Err(TransactionFailure::[X,N+1].control(e));
+            defer (move watch).dispose();
+            let child = try Level.new(parent) else |e| return Err(TransactionFailure::[X,N+1].control(e));
+            defer (move child).dispose();
+            defer child.with::[()](|level| level.drain(false));
+            let id = self.depth + 1;
+            try self.issue(TransactionControl.Savepoint(id)) else |e| return Err(TransactionFailure::[X,N+1].control(e));
+            return self.program.bind::[Result[A,TransactionFailure[X,N+1]]](self.owner[0],child,id,|scope|
+                scope.entered::[A,X,N](parent,watch,use));
+        }) else |e| return Err(TransactionFailure::[X,N+1].control(SqlError.Interrupted(e,None)));
+    }
+
+    pub fn waiting(self) -> usize can(Block) { return self.level[0].gate.stats().waiting; }
+}
+
+pub linear struct TransactionWorker[linear T: Send + Sync] {
+    owner: Arc[T],
+    current: Arc[Level],
+    program: TransactionProgram[Arc[T]],
+    depth: usize,
+}
+
+impl[linear T: Send + Sync] TransactionWorker[T] {
+    /// Only an owned, shareable driver can cross the caller's release boundary.
+    pub fn capture(scope: TransactionScope[Arc[T]]) -> Result[TransactionWorker[T],SqlError] can(Alloc,Block,Ffi) {
+        ensure(scope.level[0].active(),SqlError.TransactionEnded);
+        let current = scope.current[0].clone() ?? return Err(SqlError.OutOfMemory);
+        errdefer (move current).dispose();
+        let owner = scope.owner[0].clone() ?? return Err(SqlError.OutOfMemory);
+        return Ok(TransactionWorker::[T] { owner:move owner,current:move current,program:scope.program,depth:scope.depth });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi,T.dispose) {
+        let TransactionWorker { owner,current,program: _,depth: _ } = move self;
+        (move current).dispose();
+        (move owner).dispose();
+    }
+
+    pub fn with_scope[linear R,cap E](self,use: inout scoped fn(TransactionScope[Arc[T]]) -> R can(E)) -> R can(E) {
+        return self.program.bind::[R](self.owner,self.current,self.depth,use);
+    }
+}

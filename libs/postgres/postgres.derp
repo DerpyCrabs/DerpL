@@ -7,17 +7,34 @@
 //   - Thread-safe (`Sync`) `PgPool` with `Condvar` wait queue and configurable checkout timeout
 //   - Async `LISTEN` / `NOTIFY` consumption (`consume_input` / `poll_notify`)
 
+pub import auth.{PgAuth,PgAuthError,PgAuthBytes,ScramFirst,ScramFinal,ScramState,ScramSaltedPassword,
+    md5_password,scram_init,scram_continue,scram_finish};
+pub import connection.{PgSecret,PgSetting,PgConfig,PgResolved,PgTls,PgConnectError};
+pub import pg_transport.{PgWire,PgPinKey,PgConnection,PgOpening,PgListenerPin,PgBatchSession};
+pub import connection_session.{PG_CONNECTION_TYPE_ID,PgListener,PgValues};
+pub import types.{PG_PARAMETER_TYPE_ID, PgCodecError, PgInterval, PgObjectField, PgRange, PgValue, PgParameter, PgOid,
+    PgArrayType, PgRegisterOptions, PgCodec, PgRegistry, PgDatum, PgDecoded, PgColumn, PgFieldReader, write_parameter, is_text_format};
+pub import protocol.{
+    DEFAULT_MAX_MESSAGE_SIZE, ParseError, EncodeError, ParserError, BindError,
+    FrontendMessage, DescribeTarget, BindParameter, BindEncoder, ValueSink, LengthToken,
+    StartupParameter, StartupParameters, BackendKeyData, BackendMessage, TransactionStatus,
+    FieldDescription, ErrorFields, RawField, FieldReader, Parser, make_parser, make_bind_encoder,
+    encode, encode_parse, encode_bind, encode_execute, encode_describe, encode_close,
+    encode_sync, encode_flush, encode_terminate, encode_password_message,
+    encode_sasl_initial_response, encode_sasl_response, encode_ssl_request,
+    decode_ssl_response, encode_startup_message, encode_cancel_request,
+};
 import std.alloc.str.{StrBuf};
 import std.alloc.deque.{Deque};
 import std.alloc.vec.{LinearVec, Vec};
 import std.core.float.{parse_f64};
 import std.core.storage.{Unstored};
 import std.core.sync.{Cell};
-import std.core.text.{SmallStr, PathBytes, parse_i64, slice_eq, slice_starts_with, slice_contains};
+import std.core.text.{is_valid_utf8, SmallStr, PathBytes, parse_i64, slice_eq, slice_starts_with, slice_contains};
 import std.core.time.{Duration};
 import std.linux.ffi.{cstr_len, cstr_to_slice};
 import std.linux.mutex.{Condvar, RawMutex};
-import std.linux.time.{monotonic};
+import std.linux.time.{monotonic, deadline_after_ms};
 
 @repr(C)
 struct PgNotifyRaw {
@@ -88,14 +105,14 @@ pub struct PgFailure {
     pub status: i32,
     pub sqlstate: Option[[u8;5]] = None,
     pub statement_timeout: bool = false,
+    pub startup: bool = false,
+    pub constraint: Option[SmallStr[63]] = None,
 }
 
-/// The latest server diagnostic stays on this connection, outside the
-/// compact PgErr passed through hot result paths. Overlong fields are absent.
+/// Only the free-form driver message stays on the connection.
 pub struct PgDiagnostic {
     pub failure: PgFailure,
     pub message: Option[SmallStr[256]],
-    pub constraint: Option[SmallStr[63]],
 }
 
 fn diagnostic_field[const N:usize](result: *mut u8, code: i32) -> Option[SmallStr[N]] can(Ffi) {
@@ -108,8 +125,7 @@ fn capture_failure(result: *mut u8, status: i32, slot: Cell[Option[PgDiagnostic]
     let reason = failure(result,status);
     // Pipeline-aborted results carry no additional error fields.
     if status != 11i32 {
-        slot.set(Some(PgDiagnostic { failure: reason, message: diagnostic_field::[256](result,'M' as i32),
-            constraint: diagnostic_field::[63](result,'n' as i32) }));
+        slot.set(Some(PgDiagnostic { failure: reason, message: diagnostic_field::[256](result,'M' as i32) }));
     }
     return reason;
 }
@@ -121,6 +137,7 @@ fn failure(result: *mut u8, status: i32) -> PgFailure can(Ffi) {
     let text = trust(RawPtr) { cstr_to_slice(code) };
     if text.len() != 5 { return info; }
     info.sqlstate = Some([text[0],text[1],text[2],text[3],text[4]]);
+    info.constraint = diagnostic_field::[63](result,'n' as i32);
     if slice_eq(text,"57014") {
         let reason = PQresultErrorField(result,'M' as i32);
         if !ptr_is_null(reason) {
@@ -134,6 +151,7 @@ fn failure(result: *mut u8, status: i32) -> PgFailure can(Ffi) {
 pub enum PgErr {
     RecoveryFailed(i32, i32),
     ConnectFailed,
+    InvalidFrame,
     InvalidText,
     TooManyParameters,
     AlreadyInTransaction,
@@ -143,6 +161,25 @@ pub enum PgErr {
     TypeMismatch,
     SyncError(i32),
     OutOfMemory,
+}
+
+impl PgErr {
+    pub fn message(self) -> Slice[u8] {
+        return match self {
+            PgErr.InvalidFrame => "PgConnection: Failed to parse server messages",
+            PgErr.ConnectFailed => "PgConnection: Connection failed",
+            PgErr.QueryFailed(_) => "PgConnection: Query failed",
+            PgErr.InvalidText => "PgConnection: Invalid text",
+            PgErr.TooManyParameters => "PgConnection: Too many parameters",
+            PgErr.AlreadyInTransaction => "PgConnection: Already in transaction",
+            PgErr.RolledBack => "PgConnection: Transaction rolled back",
+            PgErr.RecoveryFailed(_,_) => "PgConnection: Recovery failed",
+            PgErr.InvalidColumn => "PgConnection: Invalid column",
+            PgErr.TypeMismatch => "PgConnection: Type mismatch",
+            PgErr.SyncError(_) => "PgConnection: Synchronization failed",
+            PgErr.OutOfMemory => "PgConnection: Out of memory",
+        };
+    }
 }
 
 @view
@@ -164,6 +201,10 @@ pub fn libpq_version() -> i32 can(Ffi) {
 pub linear struct PgConn {
     handle: *mut u8,
     diagnostic: Cell[Option[PgDiagnostic]],
+    unsynchronized: Cell[bool],
+    pinned: bool,
+    listening: Cell[bool],
+    wire_tls: Option[bool],
 }
 
 @trusted_send
@@ -353,11 +394,17 @@ impl PgConn {
             PQfinish(h);
             return Err(PgErr.ConnectFailed);
         }
-        return Ok(PgConn { handle: h, diagnostic: Cell::[Option[PgDiagnostic]].new(None) });
+        return Ok(PgConn.connected(h));
+    }
+
+    fn record_command(self,own result: PgResult) -> PgResult can(Ffi) {
+        if self.pinned && slice_eq(result.command(),"LISTEN") { self.listening.set(true); }
+        return move result;
     }
 
     pub fn exec(self, sql: Slice[u8]) -> Result[PgResult, PgErr] can(Alloc, Ffi, Block) {
-        return execute(self.handle, sql,self.diagnostic);
+        ensure(!self.unsynchronized.get(),PgErr.ConnectFailed);
+        return Ok(self.record_command(try execute(self.handle,sql,self.diagnostic)));
     }
 
     pub fn exec_param1(self, sql: Slice[u8], p1: Slice[u8]) -> Result[PgResult, PgErr] can(Alloc, Ffi, Block) {
@@ -366,6 +413,7 @@ impl PgConn {
     }
 
     pub fn exec_params(self, sql: Slice[u8], params: Slice[PgParam]) -> Result[PgResult, PgErr] can(Alloc, Ffi, Block) {
+        ensure(!self.unsynchronized.get(),PgErr.ConnectFailed);
         try text_argument(sql);
         let command = try StrBuf.from_slice(sql) else |e| return Err(PgErr.OutOfMemory);
         defer (move command).dispose();
@@ -381,10 +429,11 @@ impl PgConn {
             marshaled.formats.as_ptr(),
             0i32,
         );
-        return check_result(r,self.diagnostic);
+        return Ok(self.record_command(try check_result(r,self.diagnostic)));
     }
 
     pub fn prepare(self, name: Slice[u8], sql: Slice[u8]) -> Result[(), PgErr] can(Alloc, Ffi, Block) {
+        ensure(!self.unsynchronized.get(),PgErr.ConnectFailed);
         try text_argument(name);
         try text_argument(sql);
         let stmt_name = try StrBuf.from_slice(name) else |e| return Err(PgErr.OutOfMemory);
@@ -398,6 +447,7 @@ impl PgConn {
     }
 
     pub fn exec_prepared(self, name: Slice[u8], params: Slice[PgParam]) -> Result[PgResult, PgErr] can(Alloc, Ffi, Block) {
+        ensure(!self.unsynchronized.get(),PgErr.ConnectFailed);
         try text_argument(name);
         let stmt_name = try StrBuf.from_slice(name) else |e| return Err(PgErr.OutOfMemory);
         defer (move stmt_name).dispose();
@@ -412,10 +462,11 @@ impl PgConn {
             marshaled.formats.as_ptr(),
             0i32,
         );
-        return check_result(r,self.diagnostic);
+        return Ok(self.record_command(try check_result(r,self.diagnostic)));
     }
 
     pub fn consume_input(self) -> Result[(), PgErr] can(Ffi, Block) {
+        ensure(!self.unsynchronized.get(),PgErr.ConnectFailed);
         if PQconsumeInput(self.handle) == 0i32 {
             return Err(PgErr.QueryFailed(PgFailure { status: -1i32, ..default }));
         }
@@ -423,6 +474,7 @@ impl PgConn {
     }
 
     pub fn poll_notify(self) -> Result[Option[PgNotification], PgErr] can(Alloc, Ffi) {
+        ensure(!self.unsynchronized.get(),PgErr.ConnectFailed);
         let raw = PQnotifies(self.handle);
         if ptr_is_null(raw) {
             return Ok(None);
@@ -457,6 +509,12 @@ impl PgConn {
     /// read the message into libpq before the socket became idle.
     pub fn next_notify(self, deadline: Option[Instant], stop: Cancellation)
         -> Result[PgNotification,PgIoError] can(Alloc,Ffi,Block) {
+        return self.receive(deadline,stop,None);
+    }
+
+    fn receive(self,deadline: Option[Instant],stop: Cancellation,closed: Option[Interest])
+        -> Result[PgNotification,PgIoError] can(Alloc,Ffi,Block) {
+        var selector = Selector::[3].new();
         loop {
             try stop.check() else |e| return Err(PgIoError.Wait(e));
             let left = try timeout_ms(deadline) else |e| return Err(PgIoError.Wait(WaitError.System(e)));
@@ -465,7 +523,13 @@ impl PgConn {
                 return Ok(move message);
             }
             let fd = BorrowedFd.from_raw(PQsocket(self.handle)) ?? return Err(PgIoError.Protocol);
-            try wait_for(Interest.read(fd),stop,deadline) else |e| return Err(PgIoError.Wait(e));
+            let sources = [Interest.read(fd),closed ?? Interest.read(fd)];
+            let count = if closed == None { 1usize } else { 2usize };
+            match try selector.wait(sources[..count],deadline,stop) else |code| return Err(PgIoError.Wait(WaitError.System(code))) {
+                Selection.Source(0) => {},
+                Selection.Timer => return Err(PgIoError.Wait(WaitError.Timeout)),
+                _ => return Err(PgIoError.Wait(WaitError.Cancelled)),
+            }
             try self.consume_input() else |e| return Err(PgIoError.Client(e));
         }
         return Err(PgIoError.Protocol);
@@ -507,15 +571,20 @@ impl PgConn {
     /// until the next I/O operation reports it.
     // A borrowed batch that lost its sync marker also requires a reset.
     pub fn disconnected(self) -> bool can(Ffi) {
-        return PQstatus(self.handle) != CONNECTION_OK || PQpipelineStatus(self.handle) != 0;
+        return self.unsynchronized.get() || PQstatus(self.handle) != CONNECTION_OK || PQpipelineStatus(self.handle) != 0;
     }
 
     /// Keep the original connection parameters. A reset loses all server
     /// session state. Never issue it for an open, usable connection.
     pub fn reconnect(self) -> Result[bool,PgErr] can(Ffi,Block) {
         if !self.disconnected() { return Ok(false); }
+        // A transport connection owns its endpoint and worker outside
+        // libpq. Reopening requires a fresh factory and password attempt.
+        ensure(self.wire_tls == None,PgErr.ConnectFailed);
         self.diagnostic.set(None);
         PQreset(self.handle);
+        self.unsynchronized.set(false);
+        self.listening.set(false);
         ensure(!self.disconnected(),PgErr.ConnectFailed);
         return Ok(true);
     }
@@ -530,7 +599,7 @@ impl PgConn {
     }
 
     pub fn dispose(own self) can(Ffi) {
-        let PgConn { handle, diagnostic: _ } = move self;
+        let PgConn { handle, diagnostic: _, unsynchronized: _, pinned: _, listening: _, wire_tls: _ } = move self;
         if !ptr_is_null(handle) {
             PQfinish(handle);
         }
@@ -551,6 +620,7 @@ fn error_code(error: PgErr) -> i32 {
         PgErr.InvalidColumn => -8i32,
         PgErr.TypeMismatch => -9i32,
         PgErr.SyncError(_) => -10i32,
+        PgErr.InvalidFrame => -11i32,
     };
 }
 
@@ -948,6 +1018,9 @@ import std.linux.reactor.{Interest, Selection, Selector, Cancellation, WaitError
 @extern("C") fn PQsocket(db: *mut u8) -> i32;
 @extern("C") fn PQsendQueryParams(db: *mut u8, query: *u8, count: i32, types: *u32,
     values: **u8, lengths: *i32, formats: *i32, result_format: i32) -> i32;
+@extern("C") fn PQsendPrepare(db: *mut u8, name: *u8, sql: *u8, count: i32, types: *u32) -> i32;
+@extern("C") fn PQsendQueryPrepared(db: *mut u8, name: *u8, count: i32,
+    values: **u8, lengths: *i32, formats: *i32, result_format: i32) -> i32;
 @extern("C") fn PQflush(db: *mut u8) -> i32;
 @extern("C") fn PQisBusy(db: *mut u8) -> i32;
 @extern("C") fn PQgetResult(db: *mut u8) -> *mut u8;
@@ -968,7 +1041,13 @@ const PGRES_PIPELINE_SYNC: i32 = 10i32;
 @view
 pub struct PgCommand { pub sql: Slice[u8], pub params: Slice[PgParam] }
 
-pub enum PgIoError { Client(PgErr), Wait(WaitError), Protocol, CancelDispatch }
+@view
+pub enum PgOperation { Query(PgCommand), Prepare(Slice[u8],Slice[u8],Slice[u32]), Prepared(Slice[u8],Slice[PgParam]) }
+
+enum Drain { Running, Grace, Finishing, CancelSent }
+
+pub enum PgIoError { Client(PgErr), Wait(WaitError), Interrupted(WaitError,PgFailure), Protocol, CancelDispatch }
+pub enum PgValueError { Io(PgIoError), Codec(PgCodecError) }
 pub enum PgEvent {
     Pending(bool), // Always read; also wait for writable when true.
     Row(usize, PgResult),
@@ -991,14 +1070,14 @@ struct ExchangeState {
     finished: bool,
 }
 
-fn send_params(db: *mut u8, sql: Slice[u8], params: Slice[PgParam]) -> Result[(), PgErr] can(Alloc, Ffi) {
+fn send_params(db: *mut u8, sql: Slice[u8], params: Slice[PgParam], result_format: i32) -> Result[(), PgErr] can(Alloc, Ffi) {
     try text_argument(sql);
     let command = try StrBuf.from_slice(sql) else |e| return Err(PgErr.OutOfMemory);
     defer (move command).dispose();
     let values = try marshal_params(params);
     defer (move values).dispose();
     let sent = PQsendQueryParams(db, command.as_ptr(), params.len() as i32, null_ptr::[u32](),
-        values.values.as_ptr(), values.lengths.as_ptr(), values.formats.as_ptr(), 0i32);
+        values.values.as_ptr(), values.lengths.as_ptr(), values.formats.as_ptr(), result_format);
     ensure(sent == 1i32, PgErr.QueryFailed(PgFailure { status: -1i32, ..default }));
     return Ok(());
 }
@@ -1008,8 +1087,9 @@ impl PgConn {
     // been read. No pool can reuse a connection with a pending command.
     pub fn stream(own self, sql: Slice[u8], params: Slice[PgParam]) -> Result[PgExchange, PgIoError] can(Alloc, Ffi) {
         errdefer (move self).dispose();
+        ensure(!self.unsynchronized.get(),PgIoError.Protocol);
         ensure(PQsetnonblocking(self.handle, 1i32) == 0i32, PgIoError.Protocol);
-        try send_params(self.handle, sql, params) else |e| return Err(PgIoError.Client(e));
+        try send_params(self.handle, sql, params,0i32) else |e| return Err(PgIoError.Client(e));
         ensure(PQsetSingleRowMode(self.handle) == 1i32, PgIoError.Protocol);
         return Ok(PgExchange { db: move self, state: ExchangeState { pipeline: false, single: true, completed: 0usize, expected: 1usize, finished: false } });
     }
@@ -1017,51 +1097,368 @@ impl PgConn {
     // One synchronization boundary for a bounded, caller-supplied batch.
     pub fn pipeline(own self, commands: Slice[PgCommand]) -> Result[PgExchange, PgIoError] can(Alloc, Ffi) {
         errdefer (move self).dispose();
-        let state = try self.start_pipeline(commands,true);
+        let state = try self.start_pipeline(commands,true,0);
         return Ok(PgExchange { db: move self, state: state });
     }
 
-    fn start_pipeline(self, commands: Slice[PgCommand], single: bool) -> Result[ExchangeState,PgIoError] can(Alloc,Ffi) {
-        // Reject malformed arguments before the first send. Text values
-        // travel as NUL-terminated strings. Binary parameters retain NULs.
-        for command in commands {
-            try text_argument(command.sql) else |e| return Err(PgIoError.Client(e));
-            ensure(command.params.len() <= 65535usize,PgIoError.Client(PgErr.TooManyParameters));
-            for arg in command.params {
-                match arg {
-                    PgParam.Text(t) => try text_argument(t) else |e| return Err(PgIoError.Client(e)),
-                    PgParam.Bytes(b) => { ensure(b.len() <= i32.MAX as usize,PgIoError.Client(PgErr.TooManyParameters)); }
-                    _ => {},
-                }
+    // Validate before entering pipeline mode. A client-side rejection must
+    // neither strand a partial batch nor poison neighboring callers.
+    fn validate(self,op: PgOperation) -> Result[(),PgIoError] {
+        let params = match op {
+            PgOperation.Query(command) => {
+                try text_argument(command.sql) else |e| return Err(PgIoError.Client(e));
+                command.params
+            }
+            PgOperation.Prepare(name,sql,oids) => {
+                ensure(oids.len() <= 65535,PgIoError.Client(PgErr.TooManyParameters));
+                try text_argument(name) else |e| return Err(PgIoError.Client(e));
+                try text_argument(sql) else |e| return Err(PgIoError.Client(e));
+                return Ok(());
+            }
+            PgOperation.Prepared(name,items) => {
+                try text_argument(name) else |e| return Err(PgIoError.Client(e));
+                items
+            }
+        };
+        ensure(params.len() <= 65535usize,PgIoError.Client(PgErr.TooManyParameters));
+        for arg in params {
+            match arg {
+                PgParam.Text(t) => try text_argument(t) else |e| return Err(PgIoError.Client(e)),
+                PgParam.Bytes(b) => { ensure(b.len() <= i32.MAX as usize,PgIoError.Client(PgErr.TooManyParameters)); }
+                _ => {},
             }
         }
+        return Ok(());
+    }
+
+    fn start_pipeline(self, commands: Slice[PgCommand], single: bool, format: i32) -> Result[ExchangeState,PgIoError] can(Alloc,Ffi) {
+        ensure(!self.unsynchronized.get(),PgIoError.Protocol);
+        for command in commands { try self.validate(PgOperation.Query(command)); }
         ensure(commands.len() > 0usize && PQsetnonblocking(self.handle, 1i32) == 0i32, PgIoError.Protocol);
         if PQenterPipelineMode(self.handle) != 1i32 {
             let _ = PQsetnonblocking(self.handle,0i32);
             return Err(PgIoError.Protocol);
         }
+        errdefer self.unsynchronized.set(true);
         for command in commands {
-            try send_params(self.handle, command.sql, command.params) else |e| return Err(PgIoError.Client(e));
+            try send_params(self.handle, command.sql, command.params,format) else |e| return Err(PgIoError.Client(e));
         }
         ensure(PQpipelineSync(self.handle) == 1i32, PgIoError.Protocol);
         if single { ensure(PQsetSingleRowMode(self.handle) == 1i32, PgIoError.Protocol); }
         return Ok(ExchangeState { pipeline: true, single: single, completed: 0usize, expected: commands.len(), finished: false });
     }
 
+    fn dispatch_cancel(self, deadline: Option[Instant]) -> Result[(),PgIoError] can(Ffi,Block) {
+        let cancel = PQcancelCreate(self.handle);
+        ensure(!ptr_is_null(cancel), PgIoError.CancelDispatch);
+        defer PQcancelFinish(cancel);
+        return PgConn.poll_cancel(cancel,deadline);
+    }
+
+    fn poll_cancel(cancel: *mut u8,deadline: Option[Instant]) -> Result[(),PgIoError] can(Ffi,Block) {
+        ensure(PQcancelStart(cancel) == 1i32, PgIoError.CancelDispatch);
+        var writing = true;
+        loop {
+            let fd = BorrowedFd.from_raw(PQcancelSocket(cancel)) ?? return Err(PgIoError.CancelDispatch);
+            let source = if writing { Interest.write(fd) } else { Interest.read(fd) };
+            try wait_for(source, Cancellation.none(), deadline) else |e| return Err(PgIoError.Wait(e));
+            match PQcancelPoll(cancel) {
+                1 => { writing = false; }
+                2 => { writing = true; }
+                3 => return Ok(()),
+                _ => return Err(PgIoError.CancelDispatch),
+            }
+        }
+        return Err(PgIoError.CancelDispatch);
+    }
+
+    fn send(self, operation: PgOperation, result_format: i32) -> Result[(),PgErr] can(Alloc,Ffi) {
+        let sent = match operation {
+            PgOperation.Query(command) => return send_params(self.handle,command.sql,command.params,result_format),
+            PgOperation.Prepare(name,sql,oids) => {
+                ensure(oids.len() <= 65535,PgErr.TooManyParameters);
+                try text_argument(name);
+                try text_argument(sql);
+                let label = try StrBuf.from_slice(name) else |e| return Err(PgErr.OutOfMemory);
+                defer (move label).dispose();
+                let text = try StrBuf.from_slice(sql) else |e| return Err(PgErr.OutOfMemory);
+                defer (move text).dispose();
+                let types = if oids.len() == 0 { null_ptr::[u32]() } else { trust(RawPtr) { raw_ptr(oids[0]) } };
+                PQsendPrepare(self.handle,label.as_ptr(),text.as_ptr(),oids.len() as i32,types)
+            }
+            PgOperation.Prepared(name,params) => {
+                try text_argument(name);
+                let label = try StrBuf.from_slice(name) else |e| return Err(PgErr.OutOfMemory);
+                defer (move label).dispose();
+                let values = try marshal_params(params);
+                defer (move values).dispose();
+                PQsendQueryPrepared(self.handle,label.as_ptr(),params.len() as i32,
+                    values.values.as_ptr(),values.lengths.as_ptr(),values.formats.as_ptr(),result_format)
+            }
+        };
+        ensure(sent == 1i32,PgErr.QueryFailed(PgFailure { status: -1i32, ..default }));
+        return Ok(());
+    }
+
+    pub fn query_until(self, operation: PgOperation, deadline: Option[Instant], stop: Cancellation)
+        -> Result[PgResult,PgIoError] can(Alloc,Block,Ffi) {
+        return self.query_format(operation,deadline,stop,0i32);
+    }
+
+    pub fn query_format(self, operation: PgOperation, deadline: Option[Instant], stop: Cancellation, result_format: i32)
+        -> Result[PgResult,PgIoError] can(Alloc,Block,Ffi) {
+        ensure(result_format == 0 || result_format == 1,PgIoError.Protocol);
+        try check_wait(deadline,stop);
+        var results = Deque::[PgResult].new();
+        defer (move results).dispose();
+        try results.reserve(1) else |e| return Err(PgIoError.Client(PgErr.OutOfMemory));
+        ensure(!self.disconnected() && PQsetnonblocking(self.handle,1i32) == 0i32,PgIoError.Protocol);
+        try self.send(operation,result_format) else |e| {
+            let _ = PQsetnonblocking(self.handle,0i32);
+            return Err(PgIoError.Client(e));
+        };
+        var state = ExchangeState { pipeline: false, single: false, completed: 0, expected: 1, finished: false };
+        try self.collect(inout state,deadline,stop,inout results,|row| {});
+        return Ok(results.pop() ?? return Err(PgIoError.Protocol));
+    }
+
+    /// Deliver binary single-row results while retaining the exclusive
+    /// session. A codec error stops delivery but drains through ReadyForQuery.
+    pub fn stream_values(inout self,command: PgCommand,deadline: Option[Instant],stop: Cancellation,
+        visit: inout scoped fn(PgResult) -> Result[(),PgCodecError] can(Alloc,Ffi,Block))
+        -> Result[(),PgValueError] can(Alloc,Block,Ffi) {
+        try check_wait(deadline,stop) else |e| return Err(PgValueError.Io(e));
+        var results = Deque::[PgResult].new();
+        defer (move results).dispose();
+        try results.reserve(1) else |e| return Err(PgValueError.Io(PgIoError.Client(PgErr.OutOfMemory)));
+        ensure(!self.disconnected() && PQsetnonblocking(self.handle,1) == 0,PgValueError.Io(PgIoError.Protocol));
+        try self.send(PgOperation.Query(command),1) else |e| {
+            let _ = PQsetnonblocking(self.handle,0);
+            return Err(PgValueError.Io(PgIoError.Client(e)));
+        };
+        self.unsynchronized.set(true);
+        ensure(PQsetSingleRowMode(self.handle) == 1,PgValueError.Io(PgIoError.Protocol));
+        var state = ExchangeState { pipeline: false,single: true,completed: 0,expected: 1,finished: false };
+        var error: Option[PgCodecError] = None;
+        try self.collect(inout state,deadline,stop,inout results,|row| {
+            if error == None {
+                if let Err(e) = visit(row) { error = Some(e); }
+            }
+        }) else |e| return Err(PgValueError.Io(e));
+        if let Some(e) = error { return Err(PgValueError.Codec(e)); }
+        return Ok(());
+    }
+
+    /// OIDs and binary encodings come from the same registry as the result
+    /// decoder. OID zero delegates type selection to PostgreSQL using text.
+    pub fn query_parameters(self,sql: Slice[u8],params: Slice[PgParameter],types: PgRegistry,
+        deadline: Option[Instant],stop: Cancellation) -> Result[PgResult,PgValueError] can(Alloc,Block,Ffi) {
+        let bindings = try PgBindings.encode(sql,params,types,deadline,stop);
+        defer (move bindings).dispose();
+        return Ok(try bindings.execute(self,None,deadline,stop) else |e| return Err(PgValueError.Io(e)));
+    }
+}
+
+// Untyped string arrays must arrive as one PostgreSQL array literal.
+// Quote every string so delimiters, whitespace and "NULL" survive parsing.
+fn write_binding(inout sink: ValueSink,p: PgParameter,types: PgRegistry) -> Result[(),PgCodecError] can(Alloc) {
+    if p.is_text_format() {
+        if let PgValue.Array(items) = p.value {
+            sink.uint8('{');
+            for i in 0usize..items.len() {
+                if i != 0 { sink.uint8(','); }
+                if items[i].is_null() { sink.raw("NULL"); continue; }
+                let text = match items[i] {
+                    PgValue.Scalar(PgParam.Text(value)) => value,
+                    _ => return Err(PgCodecError.new("Expected strings or NULL in untyped array")),
+                };
+                ensure(is_valid_utf8(text),PgCodecError.new("Invalid UTF-8 in text value"));
+                sink.uint8('"');
+                for b in text {
+                    if b == '"' || b == '\\' { sink.uint8('\\'); }
+                    sink.uint8(b);
+                }
+                sink.uint8('"');
+            }
+            sink.uint8('}');
+            return Ok(());
+        }
+    }
+    return types.write_parameter(inout sink,p);
+}
+
+// Encode once before selecting a plan. The byte owners outlive the pointer
+// vectors and the same Bind can be retried unnamed after a stale plan.
+pub linear struct PgBindings {
+    text: StrBuf,
+    storage: LinearVec[StrBuf],
+    oids: Vec[u32],
+    values: Vec[*u8],
+    lengths: Vec[i32],
+    formats: Vec[i32],
+}
+impl PgBindings {
+    pub fn dispose(own self) can(Alloc) {
+        let PgBindings { text,storage,oids,values,lengths,formats } = move self;
+        (move formats).dispose();
+        (move lengths).dispose();
+        (move values).dispose();
+        (move oids).dispose();
+        (move storage).dispose();
+        (move text).dispose();
+    }
+
+    pub fn sql(self) -> Slice[u8] { return self.text.as_slice(); }
+    pub fn signature(self) -> Slice[u32] { return self.oids.as_slice(); }
+
+    pub fn encode(sql: Slice[u8],params: Slice[PgParameter],types: PgRegistry,deadline: Option[Instant],stop: Cancellation)
+        -> Result[PgBindings,PgValueError] can(Alloc,Ffi) {
+        try check_wait(deadline,stop) else |e| return Err(PgValueError.Io(e));
+        try text_argument(sql) else |e| return Err(PgValueError.Io(PgIoError.Client(e)));
+        ensure(params.len() <= 65535,PgValueError.Io(PgIoError.Client(PgErr.TooManyParameters)));
+        let oom = PgValueError.Io(PgIoError.Client(PgErr.OutOfMemory));
+        let text = try StrBuf.from_slice(sql) else |e| return Err(oom);
+        errdefer (move text).dispose();
+        var storage = LinearVec::[StrBuf].new();
+        errdefer (move storage).dispose();
+        var oids = Vec::[u32].new();
+        errdefer (move oids).dispose();
+        var values = Vec::[*u8].new();
+        errdefer (move values).dispose();
+        var lengths = Vec::[i32].new();
+        errdefer (move lengths).dispose();
+        var formats = Vec::[i32].new();
+        errdefer (move formats).dispose();
+        for p in params {
+            var data = null_ptr::[u8]();
+            var size = 0i32;
+            if !p.value.is_null() {
+                var sink = ValueSink.new();
+                try write_binding(inout sink,p,types) else |e| {
+                    (move sink).dispose();
+                    return Err(PgValueError.Codec(e));
+                };
+                let bytes = try (move sink).finish() else |e| return Err(PgValueError.Codec(PgCodecError.new(e.message.as_slice())));
+                if bytes.len() > i32.MAX as usize {
+                    (move bytes).dispose();
+                    return Err(PgValueError.Io(PgIoError.Client(PgErr.TooManyParameters)));
+                }
+                if p.is_text_format() && text_argument(bytes.as_slice()) != Ok(()) {
+                    (move bytes).dispose();
+                    return Err(PgValueError.Io(PgIoError.Client(PgErr.InvalidText)));
+                }
+                size = bytes.len() as i32;
+                data = bytes.as_ptr();
+                try storage.push_or_dispose(move bytes) else |e| return Err(oom);
+            }
+            try oids.push(p.oid) else |e| return Err(oom);
+            try values.push(data) else |e| return Err(oom);
+            try lengths.push(size) else |e| return Err(oom);
+            try formats.push(if p.is_text_format() { 0i32 } else { 1i32 }) else |e| return Err(oom);
+        }
+        return Ok(PgBindings { text: move text,storage: move storage,oids: move oids,values: move values,
+            lengths: move lengths,formats: move formats });
+    }
+
+    pub fn execute(self,db: PgConn,prepared: Option[Slice[u8]],deadline: Option[Instant],stop: Cancellation)
+        -> Result[PgResult,PgIoError] can(Alloc,Ffi,Block) {
+        var results = Deque::[PgResult].new();
+        defer (move results).dispose();
+        let oom = PgIoError.Client(PgErr.OutOfMemory);
+        try results.reserve(1) else |e| return Err(oom);
+        let name = prepared ?? "";
+        try text_argument(name) else |e| return Err(PgIoError.Client(e));
+        let label = try StrBuf.from_slice(name) else |e| return Err(oom);
+        defer (move label).dispose();
+        try check_wait(deadline,stop);
+        ensure(!db.disconnected() && PQsetnonblocking(db.handle,1) == 0,PgIoError.Protocol);
+        let count = self.oids.len() as i32;
+        let sent = if prepared == None {
+            PQsendQueryParams(db.handle,self.text.as_ptr(),count,self.oids.as_ptr(),self.values.as_ptr(),
+                self.lengths.as_ptr(),self.formats.as_ptr(),1)
+        } else {
+            PQsendQueryPrepared(db.handle,label.as_ptr(),count,self.values.as_ptr(),self.lengths.as_ptr(),self.formats.as_ptr(),1)
+        };
+        if sent != 1 {
+            let _ = PQsetnonblocking(db.handle,0);
+            return Err(PgIoError.Client(PgErr.QueryFailed(PgFailure { status: -1,..default })));
+        }
+        var state = ExchangeState { pipeline: false,single: false,completed: 0,expected: 1,finished: false };
+        try db.collect(inout state,deadline,stop,inout results,|row| {});
+        return Ok(results.pop() ?? return Err(PgIoError.Protocol));
+    }
+}
+
+impl PgConn {
     /// One owned PGresult per command, in submission order, after the sync.
-    /// On a server error drain the remaining aborted commands and retain the
-    /// first SQLSTATE. A lost synchronization boundary requires reconnection.
     pub fn batch(self, commands: Slice[PgCommand]) -> Result[Deque[PgResult],PgIoError] can(Alloc,Block,Ffi) {
+        return self.batch_until(commands,None,Cancellation.none());
+    }
+
+    pub fn batch_until(self, commands: Slice[PgCommand], deadline: Option[Instant], stop: Cancellation)
+        -> Result[Deque[PgResult],PgIoError] can(Alloc,Block,Ffi) {
+        return self.collect_batch(commands,deadline,stop,0);
+    }
+
+    pub fn collect_batch(self,commands: Slice[PgCommand],deadline: Option[Instant],stop: Cancellation,format: i32)
+        -> Result[Deque[PgResult],PgIoError] can(Alloc,Block,Ffi) {
+        ensure(format == 0 || format == 1,PgIoError.Protocol);
         var results = Deque::[PgResult].new();
         errdefer (move results).dispose();
         if commands.len() == 0 { return Ok(move results); }
+        try check_wait(deadline,stop);
         try results.reserve(commands.len()) else |e| return Err(PgIoError.Client(PgErr.OutOfMemory));
-        var state = try self.start_pipeline(commands,false);
+        var state = try self.start_pipeline(commands,false,format);
+        try self.collect(inout state,deadline,stop,inout results,|row| {});
+        return Ok(move results);
+    }
+
+    // Only a drained exchange is reusable. Sending CancelRequest alone cannot
+    // establish which statement it hit. Require the cancellation result too.
+    fn collect(self, inout state: ExchangeState, deadline: Option[Instant], stop: Cancellation,
+        inout results: Deque[PgResult],visit: inout scoped fn(PgResult) can(Alloc,Ffi,Block)) -> Result[(),PgIoError] can(Alloc,Block,Ffi) {
+        self.unsynchronized.set(true);
         var failure: Option[PgFailure] = None;
+        var interrupted: Option[WaitError] = None;
+        var drain = Drain.Running;
+        var end = deadline;
         loop {
-            match try state.next_until(self,None,Cancellation.none()) {
+            let signal = if drain == Drain.Running { stop } else { Cancellation.none() };
+            let event = try state.next_until(self,end,signal) else |e| {
+                if let PgIoError.Wait(reason) = e {
+                    if drain == Drain.Running {
+                        // The backend may already have completed the command.
+                        // Let a trailing response reach Sync before sending a
+                        // CancelRequest that could land on the next owner.
+                        let grace = state.completed < state.expected && failure == None;
+                        drain = if grace { Drain.Grace } else { Drain.Finishing };
+                        if grace { interrupted = Some(reason); }
+                        end = Some(try deadline_after_ms(if grace { 10u64 } else { 2000u64 })
+                            else |code| return Err(PgIoError.Wait(WaitError.System(code))));
+                        continue;
+                    }
+                    if drain == Drain.Grace && reason == WaitError.Timeout {
+                        drain = Drain.Finishing;
+                        end = Some(try deadline_after_ms(2000) else |code| return Err(PgIoError.Wait(WaitError.System(code))));
+                        if state.completed < state.expected && failure == None {
+                            try self.dispatch_cancel(end);
+                            drain = Drain.CancelSent;
+                        }
+                        continue;
+                    }
+                }
+                // A FATAL ErrorResponse has no ReadyForQuery. Preserve the
+                // original server error but leave the session retired.
+                if e == PgIoError.Protocol {
+                    if let Some(info) = failure {
+                        if info.sqlstate != None { return Err(PgIoError.Client(PgErr.QueryFailed(info))); }
+                    }
+                }
+                return Err(e);
+            };
+            match move event {
                 PgEvent.Complete(_,row) => {
-                    if let Err(lost) = results.push(move row) {
+                    if let Err(lost) = results.push(self.record_command(move row)) {
                         let Unstored { item, reason: _ } = move lost;
                         (move item).dispose();
                         return Err(PgIoError.Protocol);
@@ -1069,15 +1466,42 @@ impl PgConn {
                 }
                 PgEvent.Failed(_,reason) => { if failure == None { failure = Some(reason); } }
                 PgEvent.Done => break,
-                PgEvent.Row(_,row) => { (move row).dispose(); return Err(PgIoError.Protocol); }
+                PgEvent.Row(_,row) => {
+                    defer (move row).dispose();
+                    ensure(state.single,PgIoError.Protocol);
+                    if drain == Drain.Running { visit(row); }
+                }
                 PgEvent.Pending(_) => return Err(PgIoError.Protocol),
             }
         }
         ensure(PQsetnonblocking(self.handle,0i32) == 0i32,PgIoError.Protocol);
+        if let Some(wait) = interrupted {
+            if drain != Drain.CancelSent {
+                self.unsynchronized.set(false);
+                if let Some(info) = failure { return Err(PgIoError.Client(PgErr.QueryFailed(info))); }
+                return Err(PgIoError.Wait(wait));
+            }
+            if let Some(info) = failure {
+                if info.sqlstate == Some(['5','7','0','1','4']) && !info.statement_timeout {
+                    self.unsynchronized.set(false);
+                    return Err(PgIoError.Interrupted(wait,info));
+                }
+                return Err(PgIoError.Client(PgErr.QueryFailed(info)));
+            }
+            return Err(PgIoError.Wait(wait));
+        }
+        self.unsynchronized.set(false);
         if let Some(reason) = failure { return Err(PgIoError.Client(PgErr.QueryFailed(reason))); }
-        ensure(results.len() == commands.len(),PgIoError.Protocol);
-        return Ok(move results);
+        ensure(results.len() == state.expected,PgIoError.Protocol);
+        return Ok(());
     }
+}
+
+fn check_wait(deadline: Option[Instant], stop: Cancellation) -> Result[(),PgIoError] can(Ffi) {
+    try stop.check() else |e| return Err(PgIoError.Wait(e));
+    let left = try timeout_ms(deadline) else |e| return Err(PgIoError.Wait(WaitError.System(e)));
+    ensure(left != 0i32,PgIoError.Wait(WaitError.Timeout));
+    return Ok(());
 }
 
 impl PgExchange {
@@ -1097,10 +1521,23 @@ impl PgExchange {
     }
 }
 
+impl PgConn {
+    // Multiplexed commands each have their own Sync. Keep the pipeline
+    // active until the last outstanding cycle consumes its boundary.
+    fn poll_cycle(self,received: usize,expected: usize,last: bool) -> Result[PgEvent,PgIoError] can(Ffi) {
+        var state = ExchangeState { pipeline: true,single: false,completed: received,expected,finished: false };
+        return state.poll_boundary(self,last);
+    }
+}
+
 impl ExchangeState {
     /// Drive one result. Reads only when the current libpq input buffer runs
     /// dry. Never wait for the OS while an already buffered row is available.
     fn poll(inout self, conn: PgConn) -> Result[PgEvent, PgIoError] can(Ffi) {
+        return self.poll_boundary(conn,true);
+    }
+
+    fn poll_boundary(inout self,conn: PgConn,last: bool) -> Result[PgEvent,PgIoError] can(Ffi) {
         let db = conn.handle;
         if self.finished { return Ok(PgEvent.Done); }
         var advanced = false;
@@ -1131,7 +1568,7 @@ impl ExchangeState {
             if status == PGRES_SINGLE_TUPLE { return Ok(PgEvent.Row(self.completed, PgResult { handle: r })); }
             if status == PGRES_PIPELINE_SYNC {
                 PQclear(r);
-                ensure(self.pipeline && self.completed == self.expected && PQexitPipelineMode(db) == 1i32, PgIoError.Protocol);
+                ensure(self.pipeline && self.completed == self.expected && (!last || PQexitPipelineMode(db) == 1i32), PgIoError.Protocol);
                 self.finished = true;
                 return Ok(PgEvent.Done);
             }
@@ -1155,9 +1592,7 @@ impl ExchangeState {
         let db = conn.handle;
         var selector = Selector::[3].new();
         loop {
-            try stop.check() else |e| return Err(PgIoError.Wait(e));
-            let left = try timeout_ms(deadline) else |e| return Err(PgIoError.Wait(WaitError.System(e)));
-            ensure(left != 0i32, PgIoError.Wait(WaitError.Timeout));
+            try check_wait(deadline,stop);
             let write = match try self.poll(conn) {
                 PgEvent.Pending(w) => w,
                 PgEvent.Row(i, r) => return Ok(PgEvent.Row(i, move r)),
@@ -1187,23 +1622,7 @@ impl PgExchange {
     pub fn cancel_until(own self, deadline: Option[Instant]) -> Result[(), PgIoError] can(Ffi, Block) {
         defer (move self).dispose();
         if self.state.finished { return Ok(()); }
-        let cancel = PQcancelCreate(self.db.handle);
-        ensure(!ptr_is_null(cancel), PgIoError.CancelDispatch);
-        defer PQcancelFinish(cancel);
-        ensure(PQcancelStart(cancel) == 1i32, PgIoError.CancelDispatch);
-        var writing = true;
-        loop {
-            let fd = BorrowedFd.from_raw(PQcancelSocket(cancel)) ?? return Err(PgIoError.CancelDispatch);
-            let source = if writing { Interest.write(fd) } else { Interest.read(fd) };
-            try wait_for(source, Cancellation.none(), deadline) else |e| return Err(PgIoError.Wait(e));
-            match PQcancelPoll(cancel) {
-                1 => { writing = false; }
-                2 => { writing = true; }
-                3 => return Ok(()),
-                _ => return Err(PgIoError.CancelDispatch),
-            }
-        }
-        return Err(PgIoError.CancelDispatch);
+        return self.db.dispatch_cancel(deadline);
     }
 
     pub fn finish(own self) -> Result[PgConn, PgIoError] can(Ffi) {

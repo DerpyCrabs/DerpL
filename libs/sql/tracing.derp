@@ -1,0 +1,570 @@
+import dialects.{StatementDialect};
+import plan.{PlanMode,StatementSource};
+import fragments.{QueryView};
+import acquisition.{SqlClient};
+import driver.{TransactionControl};
+import transactions.{TransactionFailure,TransactionFault};
+import std.alloc.str.{StrBuf};
+import std.core.sync.{Cell};
+import std.core.time.{Instant};
+import std.linux.reactor.{Cancellation,WaitError};
+import std.core.cause.{Cause,Reason};
+import std.core.text.{SmallStr, is_valid_utf8, slice_eq};
+import postgres.{PgParam, PgCommand};
+import std.core.effect.{Clock};
+import std.core.telemetry.{ActiveSpan, TraceSnapshot, SpanId, Tracer, SpanOptions, TracerIface, SpanExit, SpanFailure, SpanError, SpanValue, snapshot_cause, SpanUpdate, SpanStatus, SpanKind, Attributes, Value, with_parent_span, event_time_ns};
+import diagnostics.{SqlError};
+import client.{TransactionError,ControlSpan,Dialect, Preparation, Rows, SqlContext, Database, BatchMode, ReactiveError, Reactivity, SqlDispatch, SqlReply};
+import queries.{StatementWriter, transformed, SqlSubmission};
+import resolver.{Resolved};
+import std.linux.cache.{RequestBatch, CacheError};
+
+// Use the span timestamp itself. The injected wall clock can move in
+// either direction, independently of the monotonic deadline clock.
+fn wait_start(propagate: bool) -> Option[u64] can(Clock,ActiveSpan) {
+    let policy = ActiveSpan.policy();
+    if !propagate || !policy.enabled || !policy.timing { return None; }
+    return Some(try event_time_ns() else |e| return None);
+}
+
+fn connection_wait(span: SpanId, start: u64) can(Clock,Tracer) {
+    let end = try event_time_ns() else |e| return;
+    let nanos = if end >= start { (end - start) as f64 } else { -((start - end) as f64) };
+    let _ = span.attribute("db.client.connection.wait_time_ms",Value.Double(nanos / 1000000.0));
+}
+
+/// Statement span configuration for one execution flow.
+/// Record compiled SQL by default. Set query_text to false for sensitive
+/// literal SQL. The tracer never renders bound arguments.
+pub struct StatementTrace {
+    pub attributes: Attributes,
+    pub propagate: bool = false,
+    pub query_text: bool = true,
+    pub extra: Option[Attributes] = None,
+    pub name: Option[fn(Attributes) -> SmallStr[128]] = None,
+}
+
+fn span_text(fields: Attributes, key: Slice[u8]) -> Option[SmallStr[128]] {
+    if let Some(Value.Text(text)) = fields.get(key) {
+        if !text.is_empty() { return Some(text); }
+    }
+    return None;
+}
+
+// A cancelled wait is an interruption. Preserve the driver's original error
+// for the caller, including cancellation diagnostics and any cleanup failure.
+fn cancelled[X](error: X) -> bool {
+    comptime if is_same_type::[X,SqlError]() {
+        if let SqlError.Interrupted(WaitError.Cancelled,_) = error { return true; }
+    } else if is_instance_of::[X,TransactionFailure]() {
+        if error.cause.len() == 1 {
+            if let Some(TransactionFault.Control(e)) = error.cause.find_error() { return cancelled::[SqlError](e); }
+            comptime if is_same_type::[X.type_arg[0],SqlError]() {
+                if let Some(TransactionFault.Body(e)) = error.cause.find_error() { return cancelled::[SqlError](e); }
+            }
+        }
+    } else if is_instance_of::[X,TransactionError]() {
+        if let TransactionError.Control(e) = error { return cancelled::[SqlError](e); }
+        comptime if is_same_type::[X,TransactionError[SqlError]]() {
+            if let TransactionError.Body(e) = error { return cancelled::[SqlError](e); }
+        }
+    }
+    return false;
+}
+
+fn sql_value(error: SqlError) -> SpanValue can(Alloc) {
+    let text = try error.message() else |e| return SpanValue.Opaque;
+    defer (move text).dispose();
+    return SpanValue.Error(SpanError.new("SqlError",text.as_slice()) ?? return SpanValue.Opaque);
+}
+
+fn body_value[X](value: X) -> SpanValue can(Alloc) {
+    comptime if is_same_type::[X,SqlError]() { return sql_value(value); }
+    else {
+        let cause = Cause::[X,(),1].one(Reason::[X,()].Fail(value));
+        return snapshot_cause::[X,(),1](cause).find_error() ?? SpanValue.Opaque;
+    }
+}
+
+fn fault_value[X](fault: TransactionFault[X]) -> SpanValue can(Alloc) {
+    return match fault {
+        TransactionFault.Body(value) => body_value::[X](value),
+        TransactionFault.Control(error) => sql_value(error),
+    };
+}
+
+impl[X,const N: usize] TransactionFailure[X,N] {
+    fn snapshot(self) -> SpanFailure can(Alloc,ActiveSpan) {
+        let stack = ActiveSpan.binding().stack;
+        var failure = SpanFailure.capture::[TransactionFault[X],TransactionFault[X],N](self.cause,stack);
+        for i in 0usize..failure.reasons.len() {
+            var entry = failure.reasons[i] ?? break;
+            entry.reason = match self.cause.reasons()[i] {
+                Reason.Fail(error) => Reason::[SpanValue,SpanValue].Fail(fault_value::[X](error)),
+                Reason.Die(error) => Reason::[SpanValue,SpanValue].Die(fault_value::[X](error)),
+                Reason.Interrupt(id) => Reason::[SpanValue,SpanValue].Interrupt(id),
+            };
+            failure.reasons[i] = Some(entry);
+        }
+        return failure;
+    }
+}
+
+// Capture the original reasons before the generic Result tracer erases
+// application enums. Each observer replaces only its own terminal update.
+struct SqlExit { failed: Cell[Option[(SpanId,SpanFailure)]] }
+
+impl SqlExit {
+    fn new() -> SqlExit { return SqlExit { failed: Cell::[Option[(SpanId,SpanFailure)]].new(None) }; }
+
+    fn observe[linear A,X](self,id: SpanId,own result: Result[A,X]) -> Result[A,X] can(ActiveSpan,Alloc) {
+        if let Err(error) = result {
+            if cancelled::[X](error) {
+                let cause = Cause::[(),(),1].one(Reason::[(),()].Interrupt(None));
+                self.failed.set(Some((id,SpanFailure.capture::[(),(),1](cause,ActiveSpan.binding().stack))));
+            } else {
+                comptime if is_instance_of::[X,TransactionFailure]() {
+                    self.failed.set(Some((id,error.snapshot())));
+                } else if is_same_type::[X,SqlError]() {
+                    self.failed.set(Some((id,TransactionFailure::[(),1].control(error).snapshot())));
+                } else if is_instance_of::[X,TransactionError]() {
+                    self.failed.set(Some((id,error.failure().snapshot())));
+                }
+            }
+        }
+        return move result;
+    }
+
+    fn failure(self,id: SpanId) -> Option[SpanFailure] {
+        let (target,failure) = self.failed.get() ?? return None;
+        return if id == target { Some(failure) } else { None };
+    }
+}
+
+impl TracerIface for SqlExit {
+    fn start_span(self,name: Slice[u8],options: SpanOptions) -> SpanId can(Tracer) {
+        return Tracer.start_span(name,options);
+    }
+
+    fn record(self,id: SpanId,update: SpanUpdate) -> bool can(Tracer,ActiveSpan) {
+        if let SpanUpdate.End(end) = update {
+            if let Some(failure) = self.failure(id) {
+                var terminal = end;
+                terminal.exit = SpanExit.Failure(failure);
+                return Tracer.record(id,SpanUpdate.End(terminal));
+            }
+        }
+        return Tracer.record(id,update);
+    }
+
+    fn end_span(self,id: SpanId,status: SpanStatus,duration: Result[u64,i32]) can(Tracer) {
+        if let Some(failure) = self.failure(id) {
+            Tracer.end_span(id,SpanExit.Failure(failure).status(),duration);
+        } else { Tracer.end_span(id,status,duration); }
+    }
+}
+
+impl StatementTrace {
+    // The four resolved PG fields can fill the entire initial attribute set.
+    // Append custom fields and operation metadata to the span itself.
+    fn annotate(self,id: SpanId) can(Tracer) {
+        for fields in [Some(self.attributes),self.extra] {
+            let attrs = fields ?? break;
+            for i in 0usize..4usize {
+                let field = attrs.at(i) ?? break;
+                if !slice_eq(field.key.as_slice(),"db.query.text") {
+                    let _ = id.attribute(field.key.as_slice(),field.value);
+                }
+            }
+        }
+    }
+
+    fn statement(self,id: SpanId,method: Slice[u8],commands: Slice[PgCommand]) can(Tracer) {
+        self.annotate(id);
+        if let Some(label) = SmallStr::[128].from_slice(method) {
+            let _ = id.attribute("effect.sql.method",Value.Text(label));
+        }
+        if !self.query_text { return; }
+        var text = SmallStr::[128].new();
+        for i in 0usize..commands.len() {
+            if (i > 0 && !text.push_slice("; ")) || !text.push_slice(commands[i].sql) { return; }
+        }
+        if is_valid_utf8(text.as_slice()) { let _ = id.attribute("db.query.text",Value.Text(text)); }
+    }
+
+    fn client_span[linear A,cap E](self,name: Slice[u8],start: Option[u64],parent: Option[SpanId],
+        body: inout scoped fn(SpanId) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Tracer,Clock,ActiveSpan,Alloc,E) {
+        let options = SpanOptions { kind: Some(SpanKind.Client),start_ns: start,parent,..default };
+        let exit = SqlExit.new();
+        with Tracer = exit;
+        return options.use_span::[A,SqlError](name,|id| exit.observe::[A,SqlError](id,body(id)));
+    }
+
+    pub fn span_target(self) -> Option[SmallStr[264]] can(Alloc) {
+        if let Some(ns) = span_text(self.attributes,"db.namespace") {
+            return SmallStr::[264].from_slice(ns.as_slice());
+        }
+        let address = span_text(self.attributes,"server.address") ?? return None;
+        var target = SmallStr::[264].from_slice(address.as_slice()) ?? return None;
+        if let Some(port) = self.attributes.get("server.port") {
+            let _ = target.push_byte(':');
+            match port {
+                Value.Text(text) => { let _ = target.push_slice(text.as_slice()); }
+                Value.Texts(list) => {
+                    var first = true;
+                    list.for_each(|part| {
+                        if !first { let _ = target.push_byte(','); }
+                        let _ = target.push_slice(part);
+                        first = false;
+                    });
+                }
+                Value.Bool(enabled) => { let _ = target.push_slice(if enabled { "true" } else { "false" }); }
+                _ => {
+                    var value = StrBuf.new();
+                    defer (move value).dispose();
+                    if let Value.Int(n) = port { value.write_i64(n); }
+                    if let Value.Double(n) = port { value.write_f64(if n == 0.0 { 0.0 } else { n }); }
+                    if value.failed() { return None; }
+                    let _ = target.push_slice(value.as_slice());
+                }
+            }
+        }
+        return Some(target);
+    }
+
+    pub fn span_name(self) -> SmallStr[264] can(Alloc) {
+        if let Some(target) = self.span_target() { return target; }
+        var name = SmallStr::[264].new();
+        if let Some(system) = span_text(self.attributes,"db.system.name") {
+            let _ = name.push_slice(system.as_slice());
+        } else { let _ = name.push_slice("sql.execute"); }
+        return name;
+    }
+
+    fn label(self, batch_size: usize) -> SmallStr[264] can(Alloc) {
+        var name = SmallStr::[264].new();
+        if batch_size > 1 {
+            let _ = name.push_slice("BATCH");
+            if let Some(target) = self.span_target() {
+                let _ = name.push_byte(' ');
+                let _ = name.push_slice(target.as_slice());
+            }
+            return name;
+        }
+        if batch_size == 0 {
+            if let Some(generate) = self.name {
+                let custom = generate(self.attributes);
+                if is_valid_utf8(custom.as_slice()) {
+                    let _ = name.push_slice(custom.as_slice());
+                    return name;
+                }
+            }
+        }
+        return self.span_name();
+    }
+}
+
+// A PG checkout also runs the acquisition hook. It needs the consuming
+// fiber's tracer and parent even when no connection wait is recorded.
+fn admitted[A](stream: bool,span: Option[SpanId],start: Option[u64],commands: Slice[PgCommand],
+    run: inout scoped fn(Slice[PgCommand]) -> Result[A,SqlError] can(Database,Alloc,Block,Ffi))
+    -> Result[A,SqlError] can(Database,Alloc,Block,Ffi,Tracer,Clock,ActiveSpan) {
+    if start == None && Database.dialect() != Dialect.Postgres { return run(commands); }
+    var answer: Option[A] = None;
+    try Database.on_connection(stream,span != None,|| {
+        if let Some(id) = span { if let Some(t0) = start { connection_wait(id,t0); } }
+        answer = Some(try run(commands));
+        return Ok(());
+    });
+    return Ok(answer ?? return Err(SqlError.Invalid));
+}
+
+/// S is the application's copyable service record, including checked handles
+/// for resources whose owners stay in the surrounding scope.
+pub struct SqlServices[S] {
+    pub values: S,
+    pub trace: StatementTrace,
+    pub safe_integers: bool = false,
+    pub transformer: Option[fn(StatementSource,inout StatementWriter,S,SpanId)
+        -> Result[(),SqlError] can(Database,ActiveSpan,Tracer,Clock,Alloc,Block,Ffi)] = None,
+}
+
+@not_sync
+pub struct SqlFiber[S] { current: Cell[SqlServices[S]] }
+
+impl[S] SqlFiber[S] {
+    pub fn new(services: SqlServices[S]) -> SqlFiber[S] {
+        return SqlFiber::[S] { current: Cell::[SqlServices[S]].new(services) };
+    }
+
+    pub fn services(self) -> SqlServices[S] { return self.current.get(); }
+
+    pub fn locally[linear A,cap E](self, services: SqlServices[S], body: inout scoped fn() -> A can(E)) -> A can(E) {
+        let saved = self.current.replace(services);
+        defer self.current.set(saved);
+        return body();
+    }
+
+    pub fn capture[P](self, payload: P) -> SqlEntry[P,S] can(ActiveSpan) {
+        return SqlEntry::[P,S] { payload, services: self.services(), parent: TraceSnapshot.capture() };
+    }
+
+    fn observe[A](self, sources: Slice[Option[QueryView]], method: Slice[u8], commands: Slice[PgCommand], batch_size: usize,
+        run: inout scoped fn(Slice[PgCommand]) -> Result[A,SqlError] can(Database,Alloc,Block,Ffi))
+        -> Result[A,SqlError] can(Database,Alloc,Block,Ffi,Tracer,Clock,ActiveSpan) {
+        let services = self.services();
+        let trace = services.trace;
+        let policy = ActiveSpan.policy();
+        let stream = slice_eq(method,"executeStream");
+        if !policy.enabled && services.transformer == None { return admitted::[A](stream,None,None,commands,run); }
+        let name = trace.label(batch_size);
+        let start = wait_start(trace.propagate);
+        return trace.client_span::[A](name.as_slice(),start,None,|id| {
+            return transformed::[A,S,128,1024](sources,commands,services,id,|ready| {
+                if !policy.enabled { return admitted::[A](stream,None,None,ready,run); }
+                // The transformer sees a fresh span. Client attributes win
+                // collisions only after all transformations have succeeded.
+                trace.statement(id,method,ready);
+                if batch_size > 1 {
+                    if let Some(label) = SmallStr::[128].from_slice("BATCH") {
+                        let _ = id.attribute("db.operation.name",Value.Text(label));
+                    }
+                    let _ = id.attribute("db.operation.batch.size",Value.Int(batch_size as i64));
+                }
+                if trace.propagate {
+                    return with_parent_span::[Result[A,SqlError]](Some(id),||
+                        admitted::[A](stream,Some(id),start,ready,run));
+                }
+                return admitted::[A](stream,None,None,ready,run);
+            });
+        });
+    }
+}
+
+/// A resolver payload with the calling fiber's immutable services and trace.
+pub struct SqlEntry[P,S] { pub payload: P, services: SqlServices[S], parent: TraceSnapshot }
+
+impl[P,S] SqlEntry[P,S] {
+    pub fn encode[linear R](self, fiber: SqlFiber[S],
+        encode: fn(P,S) -> Result[R,SqlError] can(Database,ActiveSpan,Tracer,Clock,Alloc,Block,Ffi))
+        -> Result[R,SqlError] can(Database,ActiveSpan,Tracer,Clock,Alloc,Block,Ffi) {
+        // The provider captures the worker's ActiveSpan at binding. Update that
+        // context too, so queries issued by the encoder see the caller's parent.
+        let local = self.parent.context();
+        let caller = with ActiveSpan = local { ActiveSpan.binding() };
+        let settings = with ActiveSpan = local { ActiveSpan.settings() };
+        let saved = ActiveSpan.install(caller);
+        defer { let _ = ActiveSpan.install(saved); }
+        let previous = ActiveSpan.configure(settings);
+        defer { let _ = ActiveSpan.configure(previous); }
+        with ActiveSpan = local;
+        return fiber.locally::[Result[R,SqlError]](self.services,|| encode(self.payload,self.services.values));
+    }
+
+    /// Run a collected group on its bound client. Ignore stale entries when
+    /// selecting the execution context, before any request encoding.
+    pub fn dispatch[linear T](items: Slice[SqlSubmission[SqlEntry[P,S]]],
+        execute: fn(SqlFiber[S],Slice[SqlSubmission[SqlEntry[P,S]]]) -> Result[Resolved[T],SqlError]
+            can(Database,ActiveSpan,Tracer,Clock,Alloc,Block,Ffi))
+        -> Result[Resolved[T],SqlError] can(Database,Tracer,Clock,Alloc,Block,Ffi) {
+        let (services,parent) = try SqlEntry::[P,S].leading(items);
+        let local = parent.context();
+        let fiber = SqlFiber::[S].new(services);
+        with ActiveSpan = local;
+        with Database = fiber;
+        return execute(fiber,items);
+    }
+
+    fn leading(items: Slice[SqlSubmission[SqlEntry[P,S]]]) -> Result[(SqlServices[S],TraceSnapshot),SqlError] can(Database) {
+        let context = try Database.context();
+        for item in items {
+            if context.same(item.context()) { return Ok((item.payload.services,item.payload.parent)); }
+        }
+        return Err(SqlError.WrongTransaction);
+    }
+}
+
+// Match node:sqlite conversion before the visitor selects any columns.
+// A cached statement must not retain this mode across calls or failures.
+fn with_integer_mode[A,cap E](rows: Rows, exact: bool, visit: inout scoped fn() -> Result[A,SqlError] can(E))
+    -> Result[A,SqlError] can(Ffi,E) {
+    if let Rows.Lite(st,mode) = rows {
+        if !exact {
+            for col in 0i32..st.column_count() {
+                let kind = try st.storage_class(col) else |e| return Err(SqlError.Sqlite(e));
+                if kind == 1 {
+                    let n = st.col_i64(col);
+                    ensure(n >= -9007199254740991i64 && n <= 9007199254740991i64,SqlError.UnsafeInteger(n));
+                }
+            }
+        }
+        let prior = mode.replace(exact);
+        defer mode.set(prior);
+        return visit();
+    }
+    return visit();
+}
+
+// Forward to the enclosing provider. A pool lease, transaction identity
+// and pending commit hooks all remain owned by that original provider.
+impl[S] Database for SqlFiber[S] {
+    fn execute_plans(self, sources: Slice[Option[QueryView]], commands: Slice[PgCommand], mode: PlanMode,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[bool,SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Database,Alloc,Ffi,Block,Tracer,Clock,ActiveSpan) {
+        ensure(sources.is_empty() || sources.len() == commands.len(),SqlError.Parameters);
+        let batch_size = if let PlanMode.Batch(_) = mode { commands.len() } else { 0usize };
+        if commands.is_empty() { return Ok(0); }
+        let exact = self.services().safe_integers;
+        return self.observe::[i64](sources,mode.method(),commands,batch_size,|ready|
+            mode.dispatch(ready,|index,rows,i| with_integer_mode::[bool](rows,exact,|| visit(index,rows,i))));
+    }
+
+    fn on_connection(self, stream: bool, propagate: bool,
+        body: inout scoped fn() -> Result[(),SqlError] can(Database,Tracer,Clock,ActiveSpan,Alloc,Ffi,Block))
+        -> Result[(),SqlError] can(Database,Tracer,Clock,ActiveSpan,Alloc,Ffi,Block) {
+        return Database.on_connection(stream,propagate,|| {
+            with Database = self;
+            return body();
+        });
+    }
+
+    fn statement_dialect(self) -> StatementDialect can(Database) { return Database.statement_dialect(); }
+    fn dialect(self) -> Dialect can(Database) { return Database.dialect(); }
+    fn depth(self) -> usize can(Database) { return Database.depth(); }
+    fn transformer(self) -> Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)] can(Database) { return Database.transformer(); }
+    fn context(self) -> Result[SqlContext,SqlError] can(Database) { return Database.context(); }
+    fn disconnected(self) -> Result[bool,SqlError] can(Database,Alloc,Ffi,Block) { return Database.disconnected(); }
+    fn reconnect(self) -> Result[bool,SqlError] can(Database,Alloc,Ffi,Block) { return Database.reconnect(); }
+    fn await_notify(self, channel: Slice[u8], deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),ReactiveError] can(Database,Alloc,Ffi,Block) {
+        return Database.await_notify(channel,deadline,stop);
+    }
+    fn begin(self) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block) { return Database.begin(); }
+    fn finish(self, commit: bool) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block) { return Database.finish(commit); }
+    fn invalidate(self, changes: Reactivity, keys: Slice[SmallStr[128]]) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        return Database.invalidate(changes,keys);
+    }
+    fn after_commit(self, action: fn(u64) can(Database,Alloc,Ffi,Block), value: u64) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block) {
+        return Database.after_commit(action,value);
+    }
+    fn run(self, query: Slice[u8], params: Slice[PgParam], preparation: Preparation,
+        visit: inout scoped fn(Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Database,Alloc,Ffi,Block,Tracer,Clock,ActiveSpan) {
+        let exact = self.services().safe_integers;
+        let method = preparation.method();
+        return self.observe::[i64]([],method,[PgCommand { sql: query, params }],0,|ready|
+            Database.run(ready[0].sql,ready[0].params,preparation,|rows,i|
+                with_integer_mode::[()](rows,exact,|| visit(rows,i))));
+    }
+    fn stream_scope(self, deadline: Option[Instant], stop: Cancellation, finished: Cancellation,
+        run: inout scoped fn(Option[Instant],Cancellation,Cancellation) can(Database,Alloc,Block,Ffi,Panic))
+        -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic,Tracer,Clock,ActiveSpan) {
+        return Database.stream_scope(deadline,stop,finished,|limit,signal,parent| {
+            with Database = self;
+            run(limit,signal,parent);
+        });
+    }
+    fn cursor(self, query: Slice[u8], params: Slice[PgParam], window: usize,
+        visit: inout scoped fn(Rows,i32) -> Result[bool,SqlError] can(Alloc,Ffi,Block))
+        -> Result[usize,SqlError] can(Database,Alloc,Ffi,Block,Tracer,Clock,ActiveSpan) {
+        let exact = self.services().safe_integers;
+        return self.observe::[usize]([],"executeStream",[PgCommand { sql: query, params }],0,|ready|
+            Database.cursor(ready[0].sql,ready[0].params,window,|rows,i|
+                with_integer_mode::[bool](rows,exact,|| visit(rows,i))));
+    }
+    fn execute_batch(self, commands: Slice[PgCommand], mode: BatchMode,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Database,Alloc,Ffi,Block,Tracer,Clock,ActiveSpan) {
+        if commands.len() == 0 { return Ok(0); }
+        let exact = self.services().safe_integers;
+        return self.observe::[i64]([],"executeBatch",commands,commands.len(),|ready|
+            Database.execute_batch(ready,mode,|index,rows,i| with_integer_mode::[()](rows,exact,|| visit(index,rows,i))));
+    }
+}
+
+impl SqlDispatch {
+    /// claim_live has already removed departed callers when we select the
+    /// leading entry. The tracer and clock are shared, its mutable parent is local.
+    pub fn resolve_entries[P: Send + Sync,S: Send + Sync,linear T: Send + Sync,const N: usize](self,
+        inout batch: RequestBatch[SqlSubmission[SqlEntry[P,S]],SqlReply[T],SqlError,N], stop: Cancellation,
+        execute: fn(SqlFiber[S],Slice[SqlSubmission[SqlEntry[P,S]]]) -> Result[Resolved[T],SqlError]
+            can(Database,ActiveSpan,Tracer,Clock,Alloc,Block,Ffi))
+        -> Result[(),CacheError[SqlError]] can(Tracer,Clock,Alloc,Block,Ffi) {
+        return self.resolve::[SqlEntry[P,S],T,N](inout batch,stop,|client,items| {
+            with Database = client;
+            return SqlEntry::[P,S].dispatch::[T](items,execute);
+        });
+    }
+}
+
+pub struct TraceControl {
+    trace: StatementTrace,
+    transaction: SpanId,
+    start: Option[u64],
+}
+
+impl ControlSpan for TraceControl {
+    fn observe(self, op: TransactionControl, run: inout scoped fn() -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[(),SqlError] can(Tracer,Clock,ActiveSpan,Alloc,Ffi,Block) {
+        if !ActiveSpan.policy().enabled { return run(); }
+        if op == TransactionControl.Begin || op == TransactionControl.BeginOverride {
+            if let Some(start) = self.start { connection_wait(self.transaction,start); }
+        }
+        let operation = match op {
+            TransactionControl.Begin => "BEGIN",
+            TransactionControl.BeginOverride => "BEGIN",
+            TransactionControl.Commit => "COMMIT",
+            TransactionControl.Rollback => "ROLLBACK",
+            TransactionControl.CommitFailure => "ROLLBACK",
+            TransactionControl.Savepoint(_) => "SAVEPOINT",
+            TransactionControl.Release(_) => "RELEASE SAVEPOINT",
+            TransactionControl.RollbackTo(_) => "ROLLBACK TO SAVEPOINT",
+        };
+        var label = SmallStr::[288].from_slice(operation) ?? return run();
+        if let Some(target) = self.trace.span_target() {
+            let _ = label.push_byte(' ');
+            let _ = label.push_slice(target.as_slice());
+        }
+        return self.trace.client_span::[()](label.as_slice(),None,Some(self.transaction),|id| {
+            self.trace.annotate(id);
+            if let Some(value) = SmallStr::[128].from_slice(operation) {
+                let _ = id.attribute("db.operation.name",Value.Text(value));
+            }
+            return run();
+        });
+    }
+}
+
+impl StatementTrace {
+    /// Scope a transaction over either an SQL session or an application
+    /// connection. A nested call creates its own transaction span.
+    pub fn transaction[linear A,X,cap E](self,
+        body: inout scoped fn(TraceControl) -> Result[A,X] can(E))
+        -> Result[A,X] can(Tracer,Clock,ActiveSpan,Alloc,Block,Ffi,E,A.dispose) {
+        let start = wait_start(self.propagate);
+        let options = SpanOptions { kind: Some(SpanKind.Internal),start_ns: start,..default };
+        let exit = SqlExit.new();
+        with Tracer = exit;
+        return options.scoped_span::[A,X]("sql.transaction",|id| {
+            if ActiveSpan.policy().enabled { self.annotate(id); }
+            return exit.observe::[A,X](id,body(TraceControl { trace: self,transaction: id,start }));
+        });
+    }
+}
+
+impl[linear Source] SqlClient[Source] {
+    /// Trace the whole loan. Each control closes on its own exit, before
+    /// recovery runs. Savepoint scopes attach to the active transaction.
+    pub fn transaction_traced[linear A,X,cap E](self, trace: StatementTrace, deadline: Option[Instant],
+        stop: Cancellation, body: inout scoped fn() -> Result[A,X] can(Database,E))
+        -> Result[A,TransactionError[X]] can(Tracer,Clock,ActiveSpan,Alloc,Block,Ffi,E,A.dispose) {
+        with Database = self;
+        return trace.transaction::[A,TransactionError[X]](|controls| {
+            with ControlSpan = controls;
+            return self.transaction_scope::[A,X](deadline,stop,|| {
+                if trace.propagate { self.report_connect(); }
+            },body);
+        });
+    }
+}

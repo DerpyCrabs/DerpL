@@ -1,0 +1,715 @@
+// SQL fragments, dialect-specific rendering and result name transformations.
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec};
+import std.core.time.{WallTime};
+import std.core.text.{slice_eq, slice_find_byte, is_valid_utf8, trim_unicode, slice_eq_ascii_ci, js_property_rank};
+import postgres.{PgParam};
+import std.codec.json_dom.{JsonDoc, JSON_ARRAY, JSON_OBJECT, JsonWriteError};
+import diagnostics.{SqlError};
+import dialects.{StatementDialect, IdentifierQuote, DialectCases, default_escape};
+import queries.{StatementWriter, RecordShape, RecordBinds};
+import fragments.{QueryView, Segment, SegmentKind, PendingRecord};
+import resolver.{Projection};
+import results.{SqlResult};
+
+/// Primitive bindings retain their native SQL representation. Int64 is
+/// distinct from a floating point number even for exactly representable IDs.
+pub enum PrimitiveKind { Null, Integer, Number, Boolean, String, Bytes, SignedBytes, Date }
+
+impl PrimitiveKind {
+    pub fn name(self) -> Slice[u8] {
+        return match self {
+            PrimitiveKind.Null => "null", PrimitiveKind.Integer => "bigint",
+            PrimitiveKind.Number => "number", PrimitiveKind.Boolean => "boolean",
+            PrimitiveKind.String => "string", PrimitiveKind.Bytes => "Uint8Array",
+            PrimitiveKind.SignedBytes => "Int8Array", PrimitiveKind.Date => "Date",
+        };
+    }
+}
+
+/// Classify a native value without encoding it. Byte slices are text unless
+/// explicitly bound as PgParam.Bytes. Byte vectors represent binary data.
+pub fn primitive_kind[linear T](value: T) -> PrimitiveKind {
+    comptime if is_same_type::[T,PgParam]() {
+        return parameter_kind(value);
+    } else if is_option::[T]() {
+        if let Some(inner) = value { return primitive_kind::[option_elem[T]](inner); }
+        return PrimitiveKind.Null;
+    } else if is_same_type::[T,()]() { return PrimitiveKind.Null; }
+    else if is_same_type::[T,bool]() { return PrimitiveKind.Boolean; }
+    else if is_int::[T]() { return PrimitiveKind.Integer; }
+    else if is_float::[T]() { return PrimitiveKind.Number; }
+    else if is_same_type::[T,WallTime]() { return PrimitiveKind.Date; }
+    else if is_same_type::[T,Vec[u8]]() { return PrimitiveKind.Bytes; }
+    else if is_same_type::[T,Vec[i8]]() || is_same_type::[T,Slice[i8]]() { return PrimitiveKind.SignedBytes; }
+    else { return PrimitiveKind.String; }
+}
+
+fn parameter_kind(value: PgParam) -> PrimitiveKind {
+    return match value {
+        PgParam.Int64(_) => PrimitiveKind.Integer,
+        PgParam.Float64(_) => PrimitiveKind.Number,
+        PgParam.Bool(_) => PrimitiveKind.Boolean,
+        PgParam.Text(_) => PrimitiveKind.String,
+        PgParam.Bytes(_) => PrimitiveKind.Bytes,
+        PgParam.Null => PrimitiveKind.Null,
+    };
+}
+
+@view
+pub struct Custom {
+    pub kind: Slice[u8],
+    pub a: PgParam,
+    pub b: PgParam,
+    pub c: PgParam,
+    /// Records carried in the segment are distinct from binary parameters.
+    pub structured: u8 = 0,
+}
+
+@view
+pub enum ParameterSlot { Field(usize), Fixed(PgParam), Custom(Custom) }
+pub enum RecordKind { Insert, Values, Update }
+
+impl RecordKind {
+    fn output_clause(self, dialect: StatementDialect) -> Slice[u8] {
+        if self == RecordKind.Update && dialect == StatementDialect.MsSql { return " OUTPUT "; }
+        return " RETURNING ";
+    }
+}
+
+/// Compile SQL identifiers and optionally map returned labels to row fields.
+/// Callbacks write a plain name. Quoting is applied after the transformation.
+pub struct Compiler {
+    pub dialect: StatementDialect,
+    pub quote: Option[IdentifierQuote] = None,
+    pub identifier: Option[fn(Slice[u8], inout StrBuf) -> Result[(), SqlError] can(Alloc)] = None,
+    /// Rebuild named results before decoding. Streaming drivers lend one
+    /// row at a time. Values and raw projections never invoke this hook.
+    pub transform_rows: Option[fn(SqlResult,inout SqlResult) -> Result[(),SqlError] can(Alloc)] = None,
+    pub result: Option[fn(Slice[u8], inout StrBuf) -> Result[(), SqlError] can(Alloc)] = None,
+    pub custom: Option[fn(Custom, inout StatementWriter) -> Result[(),SqlError] can(Alloc)] = None,
+    pub placeholder: Option[fn(usize, ParameterSlot, inout StrBuf) -> Result[(),SqlError] can(Alloc)] = None,
+    /// Replace a single update before allocating assignment markers.
+    pub update_single: Option[fn(RecordShape, inout StrBuf, inout RecordBinds) -> Result[(),SqlError] can(Alloc)] = None,
+    /// Decorate the generated SQL of records without a replacement.
+    pub records: Option[fn(RecordShape, inout StrBuf, inout RecordBinds) -> Result[(),SqlError] can(Alloc)] = None,
+    pub transforms_disabled: bool = false,
+    pub nested: bool = true,
+}
+
+// The upstream standalone SQLite constructor supplies these renderers.
+// Session compilers have numbered markers and a native VALUES relation.
+fn sqlite_empty_custom(value: Custom, inout writer: StatementWriter) -> Result[(),SqlError] can(Alloc) {
+    return Ok(());
+}
+
+fn sqlite_record(shape: RecordShape, inout out: StrBuf, inout binds: RecordBinds) -> Result[(),SqlError] can(Alloc) {
+    if shape.kind == RecordKind.Values { binds.clear(); return Ok(()); }
+    out.append(shape.generated);
+    shape.append_returning(inout out);
+    return Ok(());
+}
+
+fn sqlite_quote(name: Slice[u8], plain: bool, inout out: StrBuf) -> Result[(),SqlError] can(Alloc) {
+    let escaped = try default_escape("\"",name);
+    defer (move escaped).dispose();
+    out.append(escaped.as_slice());
+    return Ok(());
+}
+
+impl Compiler {
+    fn replaces(self, kind: RecordKind) -> bool {
+        return kind == RecordKind.Update && self.update_single != None;
+    }
+
+    pub fn sqlite(rename: Option[fn(Slice[u8],inout StrBuf) -> Result[(),SqlError] can(Alloc)]) -> Compiler {
+        return Compiler { dialect: StatementDialect.Sqlite,identifier: rename,quote: Some(IdentifierQuote.Render(sqlite_quote)),
+            custom: Some(sqlite_empty_custom),records: Some(sqlite_record),..default };
+    }
+
+    fn mapping(self, projection: Projection) -> Option[Compiler] {
+        if self.result == None || projection == Projection.Values || !self.nested { return None; }
+        return Some(self);
+    }
+
+    pub fn without_transform(self) -> Compiler {
+        var result = self;
+        result.identifier = None;
+        result.result = None;
+        result.transform_rows = None;
+        result.transforms_disabled = true;
+        return result;
+    }
+}
+
+pub enum JsonProjection { Value, Object, Rows }
+
+struct JsonKey { child: u32, start: usize, end: usize, rank: u64 }
+
+// Move each object member exactly once between its old name and its new
+// name. Defer all insertions so swaps and collisions use source order.
+linear struct JsonKeys { rename: fn(Slice[u8],inout StrBuf) -> Result[(),SqlError] can(Alloc),
+    keys: Vec[JsonKey], text: StrBuf, scratch: StrBuf }
+
+impl JsonKeys {
+    fn dispose(own self) can(Alloc) {
+        let JsonKeys { rename: _,keys,text,scratch } = move self;
+        (move keys).dispose();
+        (move text).dispose();
+        (move scratch).dispose();
+    }
+
+    // Stable insertion keeps ordinary strings and collisions in encounter
+    // order. Sorted or string-only objects never move a key.
+    fn order(inout self, base: usize, index: usize, item: JsonKey) {
+        var i = index;
+        while i > base {
+            let prev = self.keys.at[i-1];
+            if prev.rank <= item.rank { break; }
+            self.keys.at[i] = prev;
+            i -= 1usize;
+        }
+        self.keys.at[i] = item;
+    }
+
+    fn transform(inout self, inout doc: JsonDoc, node: u32, mode: JsonProjection, nested: bool) -> Result[(),SqlError] can(Alloc) {
+        if doc.kind(node) == JSON_ARRAY {
+            var next = doc.array_first_child(node);
+            if mode == JsonProjection.Value {
+                let first = next ?? return Ok(());
+                if doc.kind(first) != JSON_OBJECT || doc.obj_get(first,"constructor") != None { return Ok(()); }
+            }
+            while let Some(item) = next {
+                next = doc.node_next_sibling(item);
+                try self.transform(inout doc,item,JsonProjection.Rows,nested);
+            }
+            return Ok(());
+        }
+        if doc.kind(node) != JSON_OBJECT { return Ok(()); }
+        if mode == JsonProjection.Value && doc.obj_get(node,"constructor") != None { return Ok(()); }
+        let count = self.keys.len();
+        let base = self.text.len();
+        // Detaching clears the key in the DOM. Save the original name and
+        // enumerate in source order before calling the user's transform.
+        while let Some(child) = doc.obj_first_child(node) {
+            let start = self.text.len();
+            try self.text.push_slice(doc.node_key_slice(child)) else |e| return Err(SqlError.OutOfMemory);
+            let name = self.text.as_slice()[start..];
+            ensure(doc.obj_remove(node,name),SqlError.InvalidPayload);
+            let entry = JsonKey { child,start,end: self.text.len(),rank: js_property_rank(name) };
+            let index = self.keys.len();
+            try self.keys.push(entry) else |e| return Err(SqlError.OutOfMemory);
+            self.order(count,index,entry);
+        }
+        for i in count..self.keys.len() {
+            let source = self.keys.at[i];
+            self.scratch.clear();
+            let rename = self.rename;
+            try rename(self.text.as_slice()[source.start..source.end],inout self.scratch);
+            ensure(!self.scratch.failed(),SqlError.OutOfMemory);
+            let start = self.text.len();
+            try self.text.push_slice(self.scratch.as_slice()) else |e| return Err(SqlError.OutOfMemory);
+            let entry = JsonKey { child: source.child,start,end: self.text.len(),rank: js_property_rank(self.scratch.as_slice()) };
+            self.order(count,i,entry);
+            if mode != JsonProjection.Rows || nested {
+                try self.transform(inout doc,source.child,JsonProjection.Value,nested);
+            }
+        }
+        for i in count..self.keys.len() {
+            let item = self.keys.at[i];
+            let assigned = try doc.obj_set(node,self.text.as_slice()[item.start..item.end],item.child)
+                else |e| return Err(match e { JsonWriteError.Storage(_) => SqlError.OutOfMemory, _ => SqlError.InvalidPayload });
+            ensure(assigned,SqlError.InvalidPayload);
+        }
+        self.keys.truncate(count);
+        self.text.truncate(base);
+        return Ok(());
+    }
+}
+
+impl Compiler {
+    /// Apply the result-name transformer to an owned JSON value or array of
+    /// result rows. Input ownership is consumed even when a key map fails.
+    pub fn transform_json(self, own input: JsonDoc, mode: JsonProjection) -> Result[JsonDoc,SqlError] can(Alloc) {
+        let rename = self.result ?? return Ok(move input);
+        var doc = move input;
+        errdefer (move doc).dispose();
+        var state = JsonKeys { rename, keys: Vec::[JsonKey].new(), text: StrBuf.new(), scratch: StrBuf.new() };
+        defer (move state).dispose();
+        let root = doc.root();
+        try state.transform(inout doc,root,mode,self.nested);
+        return Ok(move doc);
+    }
+}
+
+/// Quote one identifier, including embedded double quotes. Dots are literal.
+pub fn quote_identifier(name: Slice[u8]) -> Result[StrBuf, SqlError] can(Alloc) {
+    ensure(name.len() != 0, SqlError.Invalid);
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    out.write_byte('"');
+    for b in name {
+        ensure(b != 0u8, SqlError.Invalid);
+        if b == '"' { out.write_byte('"'); }
+        out.write_byte(b);
+    }
+    out.write_byte('"');
+    ensure(!out.failed(), SqlError.OutOfMemory);
+    return Ok(move out);
+}
+
+// Borrow fragments only during compilation. The resulting statement owns
+// both its SQL and every fixed value. A field names a fresh request binding.
+@view
+pub enum Fragment {
+    Literal(Slice[u8]),
+    Unsafe(Slice[u8], Slice[PgParam]),
+    Custom(Custom),
+    Identifier(Slice[u8]),
+    Parameter(PgParam),
+    Field(Slice[u8]),
+    Nested(Slice[Fragment]),
+    Query(QueryView),
+    Template(Slice[u8], Slice[Fragment]),
+    Chunks(Slice[SqlChunk], Slice[Fragment]),
+    OnDialect(DialectCases),
+    Join(Slice[Fragment], Slice[u8], bool, Slice[u8]),
+    And(Slice[Fragment]),
+    Or(Slice[Fragment]),
+    Csv(Option[Slice[u8]], Slice[Fragment]),
+    In(Slice[u8], Slice[PgParam]),
+    Array(Slice[PgParam]),
+    Insert,
+    Update(Slice[Fragment]),
+    Returning(Slice[Fragment]),
+    // Row-major cells. Each contributes one primitive from its leading
+    // segment, including when a compiled statement supplies the fragment.
+    Record(Records, Slice[Fragment], Slice[Fragment]),
+    Rows(Records, Slice[RecordRow]),
+}
+
+@view
+pub struct SqlChunk { pub text: Slice[u8] }
+
+@view
+pub struct RecordRow {
+    pub columns: Slice[Fragment],
+    pub cells: Slice[Fragment],
+}
+
+impl RecordRow {
+    fn check(self) -> Result[(),SqlError] {
+        ensure(self.columns.len() == self.cells.len(),SqlError.Parameters);
+        for j in 0usize..self.columns.len() {
+            let name = match self.columns[j] { Fragment.Identifier(n) => n, _ => return Err(SqlError.Parameters) };
+            ensure(!name.is_empty(),SqlError.Parameters);
+            for k in 0usize..j {
+                if let Fragment.Identifier(other) = self.columns[k] { ensure(!slice_eq(name,other),SqlError.Parameters); }
+            }
+        }
+        return Ok(());
+    }
+
+    fn lookup(self, column: Fragment) -> Option[usize] {
+        if let Fragment.Identifier(key) = column {
+            for j in 0usize..self.columns.len() {
+                if let Fragment.Identifier(name) = self.columns[j] {
+                    if slice_eq(name,key) { return Some(j); }
+                }
+            }
+        }
+        return None;
+    }
+}
+
+impl Fragment {
+    // Match Statement.extractPrimitive before rendering: SQL after the
+    // first segment cannot introduce binds or execute a custom handler.
+    fn cell_head(self, dialect: StatementDialect, depth: usize) -> Result[Fragment,SqlError] {
+        let head = try self.first_segment(dialect,depth);
+        return Ok(head ?? return Err(SqlError.Parameters));
+    }
+
+    // An empty splice contributes no segment. An explicit empty literal
+    // still occupies the first position and therefore selects SQL NULL.
+    fn first_segment(self, dialect: StatementDialect, depth: usize) -> Result[Option[Fragment],SqlError] {
+        ensure(depth < 64,SqlError.Parameters);
+        match self {
+            Fragment.Query(source) => return source.cell_head(dialect),
+            Fragment.Nested(parts) => {
+                for part in parts {
+                    if let Some(head) = try part.first_segment(dialect,depth+1) { return Ok(Some(head)); }
+                }
+                return Ok(None);
+            }
+            Fragment.OnDialect(cases) => {
+                let parts = try cases.choose(dialect);
+                return Fragment.Nested(parts).first_segment(dialect,depth+1);
+            }
+            Fragment.Chunks(chunks,args) => {
+                ensure(chunks.len() == args.len()+1,SqlError.Parameters);
+                for i in 0usize..args.len() {
+                    if !chunks[i].text.is_empty() { return Ok(Some(self)); }
+                    if let Some(head) = try args[i].first_segment(dialect,depth+1) { return Ok(Some(head)); }
+                }
+                if chunks[args.len()].text.is_empty() { return Ok(None); }
+            }
+            Fragment.Template(pattern,args) => {
+                var i = 0usize;
+                var count = 0usize;
+                var leading = 0usize;
+                while i < pattern.len() {
+                    if pattern[i] != '{' && pattern[i] != '}' { i += 1; continue; }
+                    if try template_slot(pattern,i) {
+                        count += 1;
+                        if i == leading*2 { leading += 1; }
+                    }
+                    i += 2;
+                }
+                ensure(count == args.len(),SqlError.Parameters);
+                for k in 0usize..leading {
+                    if let Some(head) = try args[k].first_segment(dialect,depth+1) { return Ok(Some(head)); }
+                }
+                if pattern.len() == leading*2 { return Ok(None); }
+            }
+            Fragment.Join(parts,_,parens,_) => {
+                if parts.len() == 1 { return parts[0].first_segment(dialect,depth+1); }
+                if parts.len() > 1 && !parens {
+                    if let Some(head) = try parts[0].first_segment(dialect,depth+1) { return Ok(Some(head)); }
+                }
+            }
+            Fragment.And(parts) => { if parts.len() == 1 { return parts[0].first_segment(dialect,depth+1); } }
+            Fragment.Or(parts) => { if parts.len() == 1 { return parts[0].first_segment(dialect,depth+1); } }
+            Fragment.Csv(prefix,parts) => {
+                if prefix == None && parts.len() > 0 {
+                    let head = try parts[0].first_segment(dialect,depth+1);
+                    if parts.len() == 1 { return Ok(head); }
+                    if let Some(_) = head { return Ok(head); }
+                }
+            }
+            _ => {}
+        }
+        return Ok(Some(self));
+    }
+
+    /// A single segment carries a tag. A composition (including a
+    /// one-element Nested or a compiled query) splices a sequence instead.
+    pub fn segment_kind(self) -> Option[SegmentKind] {
+        return Some(match self {
+            Fragment.Literal(_) => SegmentKind.Literal,
+            Fragment.Unsafe(_,_) => SegmentKind.Literal,
+            Fragment.Identifier(_) => SegmentKind.Identifier,
+            Fragment.Parameter(_) => SegmentKind.Parameter,
+            Fragment.Field(_) => SegmentKind.Parameter,
+            Fragment.Custom(_) => SegmentKind.Custom,
+            Fragment.Array(_) => SegmentKind.Array,
+            Fragment.Insert => SegmentKind.Insert,
+            Fragment.Update(_) => SegmentKind.Update,
+            Fragment.Record(mode,_,_) => mode.segment_kind(),
+            Fragment.Rows(mode,_) => mode.segment_kind(),
+            _ => return None,
+        });
+    }
+
+    pub fn is_custom(self, kind: Slice[u8]) -> bool {
+        return match self { Fragment.Custom(value) => slice_eq(value.kind,kind), _ => false };
+    }
+}
+
+@view
+pub enum Records {
+    Insert,
+    Update,
+    // A named VALUES relation at the start of a WITH clause.
+    Values(Slice[u8]),
+}
+
+impl Records {
+    fn segment_kind(self) -> SegmentKind {
+        return match self {
+            Records.Insert => SegmentKind.Insert,
+            Records.Update => SegmentKind.Update,
+            Records.Values(_) => SegmentKind.Values,
+        };
+    }
+}
+
+fn template_slot(pattern: Slice[u8], i: usize) -> Result[bool,SqlError] {
+    ensure(i + 1 < pattern.len(),SqlError.Parameters);
+    if pattern[i] == pattern[i+1] { return Ok(false); }
+    ensure(pattern[i] == '{' && pattern[i+1] == '}',SqlError.Parameters);
+    return Ok(true);
+}
+
+fn ends_word(sql: Slice[u8], word: Slice[u8]) -> bool {
+    if sql.len() < word.len() { return false; }
+    let start = sql.len() - word.len();
+    if !slice_eq_ascii_ci(sql[start..],word) { return false; }
+    if start == 0 { return true; }
+    let c = sql[start-1];
+    return !(('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') || c == '_');
+}
+
+// ECMAScript whitespace includes the byte order mark and excludes NEL.
+// Keep the original byte offsets for a possible PostgreSQL rewrite.
+fn trim_keyword_space(text: Slice[u8]) -> Slice[u8] {
+    var end = text.len();
+    while end > 0 {
+        var at = end-1;
+        while at > 0 && end-at < 4 && (text[at] & 192u8) == 128u8 { at -= 1; }
+        let ch = text[at..end];
+        if slice_eq(ch,"\xc2\x85") { break; }
+        if !slice_eq(ch,"\xef\xbb\xbf") && !trim_unicode(ch).is_empty() { break; }
+        end = at;
+    }
+    return text[..end];
+}
+
+struct InKeyword { start: usize, negative: bool }
+
+// Match the empty-list context of Effect's array helper. Only inspect the
+// trailing keyword and its line, never rewrite a preceding identifier.
+fn in_keyword(text: Slice[u8]) -> Option[InKeyword] {
+    let sql = trim_keyword_space(text);
+    if !ends_word(sql,"IN") { return None; }
+    let start = sql.len() - 2;
+    let left = trim_keyword_space(sql[..start]);
+    let negative = ends_word(left,"NOT");
+    let offset = if negative { left.len() - 3 } else { start };
+    var i = offset;
+    while i > 0 && sql[i-1] != '\n' {
+        if i >= 2 && sql[i-1] == '-' && sql[i-2] == '-' { return None; }
+        i -= 1;
+    }
+    return Some(InKeyword { start: offset, negative });
+}
+
+impl StatementWriter {
+    fn array(inout self, values: Slice[PgParam]) -> Result[(), SqlError] can(Alloc) {
+        let at = self.text.len();
+        if values.is_empty() {
+            if let Some(keyword) = in_keyword(self.text.as_slice()) {
+                if self.compiler.dialect == StatementDialect.Postgres {
+                    return self.replace_keyword(keyword.start,keyword.negative);
+                }
+                self.text.append("(SELECT NULL WHERE 1=0)");
+            } else { self.text.append("()"); }
+            return self.mark(at,Segment.EmptyArray);
+        }
+        let base = self.binds.len();
+        let before = self.span_count();
+        self.text.write_byte('(');
+        for i in 0usize..values.len() {
+            if i > 0 { self.text.write_byte(','); }
+            try self.parameter(values[i]);
+        }
+        self.text.write_byte(')');
+        return self.close_array(at,base,before);
+    }
+
+    fn columns(inout self, fields: Slice[Slice[u8]]) -> Result[(), SqlError] can(Alloc) {
+        ensure(fields.len() > 0, SqlError.Parameters);
+        self.text.write_byte('(');
+        for i in 0usize..fields.len() {
+            if i > 0 { self.text.write_byte(','); }
+            try self.identifier(fields[i]);
+        }
+        self.text.write_byte(')');
+        return Ok(());
+    }
+
+    fn begin_record(inout self, mode: Records, names: Slice[Fragment], rows: usize)
+        -> Result[RecordKind,SqlError] can(Alloc) {
+        let kind = match mode {
+            Records.Update => {
+                ensure(rows == 1,SqlError.Parameters);
+                self.collecting = self.compiler.replaces(RecordKind.Update);
+                return Ok(RecordKind.Update);
+            }
+            Records.Insert => RecordKind.Insert,
+            // A VALUES alias belongs to the query, not to the storage schema.
+            Records.Values(alias) => { try self.alias(alias); RecordKind.Values }
+        };
+        self.text.write_byte('(');
+        for i in 0usize..names.len() {
+            if i > 0 { self.text.write_byte(','); }
+            if let Fragment.Identifier(name) = names[i] { try self.identifier(name); }
+            else { return Err(SqlError.Parameters); }
+        }
+        self.text.write_byte(')');
+        self.text.append(if kind == RecordKind.Values { " AS (VALUES " } else { " VALUES " });
+        return Ok(kind);
+    }
+
+    fn start_cell(inout self, kind: RecordKind, names: Slice[Fragment], row: usize, col: usize)
+        -> Result[(),SqlError] can(Alloc) {
+        if kind == RecordKind.Update {
+            if col > 0 { self.text.append(", "); }
+            if let Fragment.Identifier(name) = names[col] { try self.identifier(name); }
+            else { return Err(SqlError.Parameters); }
+            self.text.append(" = ");
+        } else if col == 0 { self.text.append(if row > 0 { ",(" } else { "(" }); }
+        else { self.text.write_byte(','); }
+        return Ok(());
+    }
+
+    fn end_row(inout self, kind: RecordKind, last: bool) can(Alloc) {
+        if kind == RecordKind.Update { self.collecting = false; }
+        else { self.text.write_byte(')'); }
+        if kind == RecordKind.Values && last { self.text.write_byte(')'); }
+    }
+
+    fn records(inout self, mode: Records, names: Slice[Fragment], cells: Slice[Fragment], rows: Slice[RecordRow],
+        fields: Slice[Slice[u8]], casts: Slice[Slice[u8]]) -> Result[PendingRecord,SqlError] can(Alloc) {
+        ensure(names.len() > 0,SqlError.Parameters);
+        let count = if rows.len() > 0 { rows.len() } else { cells.len()/names.len() };
+        ensure(count > 0 && count <= (self.limit - self.binds.len())/names.len(),SqlError.Parameters);
+        if rows.len() == 0 {
+            ensure(cells.len() % names.len() == 0,SqlError.Parameters);
+            let first = RecordRow { columns: names,cells: cells[..names.len()] };
+            try first.check();
+        } else {
+            for row in rows { try row.check(); }
+        }
+        let header = try self.open_record();
+        let base = self.binds.len();
+        let kind = try self.begin_record(mode,names,count);
+        let cast = kind == RecordKind.Values && self.compiler.dialect == StatementDialect.Postgres;
+        for i in 0usize..count {
+            for j in 0usize..names.len() {
+                try self.start_cell(kind,names,i,j);
+                let value = if rows.len() == 0 { cells[i * names.len() + j] }
+                    else if i == 0 { rows[0].cells[j] } else if let Some(k) = rows[i].lookup(names[j]) { rows[i].cells[k] }
+                    else { Fragment.Parameter(PgParam.Null) };
+                try self.cell(value,fields,casts,cast,kind,0);
+            }
+            self.end_row(kind,i + 1 == count);
+        }
+        return Ok(PendingRecord { header,kind,columns: names.len(),rows: count,base });
+    }
+
+    fn returning(inout self, kind: RecordKind, parts: Slice[Fragment], fields: Slice[Slice[u8]], casts: Slice[Slice[u8]], depth: usize)
+        -> Result[(),SqlError] can(Alloc) {
+        try self.literal(kind.output_clause(self.compiler.dialect));
+        let start = self.text.len();
+        if kind == RecordKind.Update && self.compiler.dialect == StatementDialect.MsSql && parts.len() == 1 {
+            if let Fragment.Literal(text) = parts[0] {
+                if slice_eq(text,"*") { self.text.append("INSERTED."); }
+            }
+        }
+        try self.emit(parts,fields,casts,depth,None,false,"");
+        ensure(self.text.len() > start,SqlError.Invalid);
+        return Ok(());
+    }
+
+    fn emit(inout self, parts: Slice[Fragment], fields: Slice[Slice[u8]], casts: Slice[Slice[u8]], depth: usize,
+        separator: Option[Slice[u8]], parens: bool, fallback: Slice[u8]) -> Result[(), SqlError] can(Alloc) {
+        ensure(depth < 64, SqlError.Invalid);
+        if parts.is_empty() {
+            if separator == None { return Ok(()); }
+            return self.literal(fallback);
+        }
+        let wrap = parens && parts.len() > 1;
+        if wrap { try self.literal("("); }
+        var consumed = 0usize;
+        for i in 0usize..parts.len() {
+            if i < consumed { continue; }
+            var pending: Option[PendingRecord] = None;
+            if i > 0 { if let Some(sep) = separator { try self.literal(sep); } }
+            match parts[i] {
+                Fragment.Literal(s) => try self.literal(s),
+                Fragment.Unsafe(sql,params) => {
+                    ensure(is_valid_utf8(sql) && slice_find_byte(sql, 0u8) == None, SqlError.Parameters);
+                    let at = self.text.len();
+                    let base = self.binds.len();
+                    self.text.append(sql);
+                    for value in params { try self.store(value,false); }
+                    try self.mark(at,Segment.Unsafe(base,params.len(),None));
+                }
+                Fragment.Custom(segment) => try self.extension(segment,None),
+                Fragment.Query(source) => try self.splice(source,fields,casts),
+                Fragment.Identifier(name) => try self.identifier(name),
+                Fragment.Parameter(value) => try self.parameter(value),
+                Fragment.Field(name) => try self.field(fields,casts,name),
+                Fragment.Record(mode,names,cells) => { pending = Some(try self.records(mode,names,cells,[],fields,casts)); }
+                Fragment.Rows(mode,rows) => {
+                    ensure(rows.len() > 0,SqlError.Parameters);
+                    pending = Some(try self.records(mode,rows[0].columns,[],rows,fields,casts));
+                }
+                Fragment.Nested(children) => try self.emit(children, fields, casts, depth + 1, None, false, ""),
+                Fragment.Chunks(chunks,args) => {
+                    ensure(chunks.len() == args.len()+1,SqlError.Parameters);
+                    // Empty chunks add no literal segment. Keep adjacent
+                    // helpers together so a record consumes its RETURNING.
+                    var start = 0usize;
+                    for k in 0usize..chunks.len() {
+                        if chunks[k].text.is_empty() && k < args.len() { continue; }
+                        if start < k { try self.emit(args[start..k],fields,casts,depth+1,None,false,""); }
+                        if !chunks[k].text.is_empty() { try self.literal(chunks[k].text); }
+                        start = k;
+                    }
+                }
+                Fragment.Template(pattern,args) => {
+                    var chunk = self.text.len();
+                    var offset = 0usize;
+                    var slot = 0usize;
+                    var pos = 0usize;
+                    while pos < pattern.len() {
+                        if pattern[pos] != '{' && pattern[pos] != '}' { pos += 1; continue; }
+                        try self.append_literal(pattern[offset..pos]);
+                        if try template_slot(pattern,pos) {
+                            if chunk < self.text.len() { try self.mark(chunk,Segment.Literal(None)); }
+                            let start = slot;
+                            slot += 1;
+                            while pos+3 < pattern.len() && pattern[pos+2] == '{' && pattern[pos+3] == '}' {
+                                pos += 2;
+                                slot += 1;
+                            }
+                            ensure(slot <= args.len(),SqlError.Parameters);
+                            try self.emit(args[start..slot],fields,casts,depth + 1,None,false,"");
+                            chunk = self.text.len();
+                        } else { self.text.write_byte(pattern[pos]); }
+                        pos += 2;
+                        offset = pos;
+                    }
+                    ensure(slot == args.len(),SqlError.Parameters);
+                    try self.append_literal(pattern[offset..]);
+                    if chunk < self.text.len() { try self.mark(chunk,Segment.Literal(None)); }
+                }
+                Fragment.OnDialect(cases) => {
+                    let chosen = try cases.choose(self.compiler.dialect);
+                    try self.emit(chosen, fields, casts, depth + 1, None, false, "");
+                }
+                Fragment.Join(children, sep, group, empty) => try self.emit(children,fields,casts,depth+1,Some(sep),group,empty),
+                Fragment.And(children) => try self.emit(children, fields, casts, depth + 1, Some(" AND "), true, "1=1"),
+                Fragment.Or(children) => try self.emit(children, fields, casts, depth + 1, Some(" OR "), true, "1=1"),
+                Fragment.Csv(prefix, children) => {
+                    if !children.is_empty() {
+                        if let Some(text) = prefix {
+                            let start = self.text.len();
+                            try self.append_literal(text);
+                            self.text.write_byte(' ');
+                            try self.mark(start,Segment.Literal(None));
+                        }
+                    }
+                    try self.emit(children, fields, casts, depth + 1, Some(","), false, "");
+                }
+                Fragment.In(column, values) => {
+                    if values.len() == 0 { try self.literal("1=0"); }
+                    else { try self.identifier(column); try self.literal(" IN "); try self.array(values); }
+                }
+                Fragment.Array(values) => try self.array(values),
+                Fragment.Insert => { pending = Some(try self.record(fields, casts, false, [])); }
+                Fragment.Update(omit) => { pending = Some(try self.record(fields, casts, true, omit)); }
+                Fragment.Returning(children) => try self.returning(RecordKind.Insert,children,fields,casts,depth+1),
+            }
+            if let Some(record) = pending {
+                let suffix = if separator == None { parts[i+1..] } else { parts[parts.len()..] };
+                consumed = i + 1 + try self.finish_record(record,suffix,fields,casts,depth+1);
+            }
+        }
+        if wrap { try self.literal(")"); }
+        ensure(!self.text.failed(), SqlError.OutOfMemory);
+        return Ok(());
+    }
+}

@@ -1,0 +1,2680 @@
+import dialects.{StatementDialect};
+import reactivity_handlers.{Handlers,ReactiveHandler,Registration};
+import plan.{PlanMode};
+import fragments.{QueryView};
+import std.core.effect.{Clock};
+import std.core.telemetry.{Tracer,ActiveSpan};
+// A client owns the session, its transaction stack and the notifications awaiting commit.
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec, Vec};
+import std.core.identity.{OwnerKey};
+import std.core.time.{Instant};
+import std.linux.time.{monotonic,deadline_after_ms};
+import std.linux.mutex.{Mutex};
+import std.linux.pool.{Pool, Config, Stats, PoolError};
+import std.linux.posix.{Rejected, EINVAL};
+import std.linux.reactor.{Cancellation, WaitError, CancelToken, Interest, wait_for, wait_until};
+import std.core.sync.{LinearCell, Cell};
+import std.core.storage.{replace, Unstored};
+import std.core.text.{
+    slice_eq, SmallStr, slice_find_byte, is_valid_utf8,
+};
+import sqlite.{
+    SqliteDb, SqliteErr, BackupMetadata, Stmt, StepResult, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
+    SQLITE_OPEN_EXRESCODE,
+};
+import postgres.{PgConn, PgResult, PgParam, PgErr, PgCommand, PgIoError, PgOperation};
+import execution.{Execution};
+import std.alloc.arc.{Arc};
+import std.core.cause.{Exit as QueryExit};
+import std.core.stream.{Overflow};
+import std.linux.fd.{Event, POLLIN, poll_fd};
+import std.linux.thread.{scoped};
+import std.linux.queue.{AsyncQueue, Dequeue, ReadError};
+import std.linux.concurrency.{Unsent};
+import diagnostics.{TransactionCause, SqlError, SqlReason, SqlDiagnostic, SqlOperation, sqlite_constraint};
+import queries.{StatementWriter, SqlSubmission};
+import results.{SqlResult};
+import driver.{SqlConnection, ConnectionStatus, TransactionControl, TransactionControls};
+import resolver.{Resolved, RowSet, Group};
+import std.core.batch.{Batching};
+import std.core.fixed.{FixedVec};
+import std.linux.cache.{RequestResolver, RequestBatch, CacheError};
+
+pub enum Dialect { Sqlite, Postgres }
+// Keep the requested method through Database decorators. Both drivers
+// reduce it to their cache policy only at the physical connection.
+pub enum Preparation { Cached, Unprepared, Values, ValuesUnprepared, Raw, WithoutTransform }
+
+impl Preparation {
+    fn driver(self) -> Preparation {
+        return match self {
+            Preparation.Unprepared => Preparation.Unprepared,
+            Preparation.ValuesUnprepared => Preparation.Unprepared,
+            _ => Preparation.Cached,
+        };
+    }
+
+    fn method(self) -> Slice[u8] {
+        return match self {
+            Preparation.Cached => "execute",
+            Preparation.Unprepared => "executeUnprepared",
+            Preparation.Values => "executeValues",
+            Preparation.ValuesUnprepared => "executeValuesUnprepared",
+            Preparation.Raw => "executeRaw",
+            Preparation.WithoutTransform => "executeWithoutTransform",
+        };
+    }
+}
+
+impl Client {
+    // Capture before reset, finalization or a recovery command can overwrite
+    // sqlite3_errmsg. Errors returned by a visitor never read the handle.
+    fn sqlite_error(self, db: SqliteDb, failure: SqliteErr, operation: SqlOperation) -> SqlError can(Alloc,Ffi) {
+        let error = SqlError.Sqlite(failure);
+        if !self.monitoring.get() { return error; }
+        var result = SqlDiagnostic { error, operation: Some(operation), ..default };
+        if let SqliteErr.Code(code) = failure {
+            // SQLITE_MISUSE also represents local validation failures.
+            if code != 21 {
+                var text = StrBuf.new();
+                defer (move text).dispose();
+                db.append_last_error(inout text);
+                if !text.failed() {
+                    result.cause = SmallStr::[256].from_slice(text.as_slice());
+                    if error.reason() == SqlReason.UniqueViolation {
+                        let name = sqlite_constraint(text.as_slice()) ?? "unknown";
+                        result.constraint = SmallStr::[256].from_slice(name);
+                    }
+                }
+            }
+        }
+        self.diagnostic.set(Some(result));
+        return error;
+    }
+
+    fn pg_error(self, db: PgConn, error: SqlError) {
+        let info = match error {
+            SqlError.Postgres(PgErr.QueryFailed(value)) => value,
+            SqlError.Interrupted(_,Some(TransactionCause.Postgres(PgErr.QueryFailed(value)))) => value,
+            _ => return,
+        };
+        let details = db.take_diagnostic() ?? return;
+        if details.failure != info { return; }
+        var result = SqlError.Postgres(PgErr.QueryFailed(info)).diagnostic();
+        result.error = error;
+        result.cause = details.message;
+        self.diagnostic.set(Some(result));
+    }
+}
+
+/// Driver rows are borrowed only for the duration of a visit.
+pub enum Rows { Lite(Stmt,Cell[bool]), Pg(PgResult), Data(SqlResult) }
+
+fn bind(client: Client, db: SqliteDb, st: Stmt, params: Slice[PgParam]) -> Result[(), SqlError] can(Alloc,Ffi) {
+    ensure(params.len() == st.parameter_count() as usize, SqlError.Parameters);
+    for i in 0usize..params.len() {
+        let index = i as i32 + 1i32;
+        let n = st.dollar_parameter(index) ?? return Err(SqlError.Parameters);
+        ensure(n > 0usize && n <= params.len(), SqlError.Parameters);
+        let result = match params[n - 1usize] {
+            PgParam.Int64(n) => st.bind_i64(index, n),
+            PgParam.Float64(x) => st.bind_f64(index, x),
+            PgParam.Bool(b) => st.bind_i64(index, if b { 1i64 } else { 0i64 }),
+            PgParam.Text(t) => st.bind_text(index, t),
+            PgParam.Bytes(b) => st.bind_blob(index, b),
+            PgParam.Null => st.bind_null(index),
+        };
+        try result else |e| return Err(client.sqlite_error(db,e,SqlOperation.Execute));
+    }
+    return Ok(());
+}
+
+/// A delayed operation may run only in the exact session and transaction
+/// level in which it was created. Savepoints with equal depth are distinct.
+pub struct SqlContext { key: OwnerKey, level: usize }
+
+impl SqlContext {
+    fn idle(key: OwnerKey) -> SqlContext { return SqlContext { key,level: 0 }; }
+    pub fn depth(self) -> usize { return self.level; }
+    pub fn same(self, other: SqlContext) -> bool { return self.key.same(other.key); }
+
+    // Only the active levels in one lexical execution participate. Each
+    // BEGIN and SAVEPOINT receives a fresh serial and closing restores its
+    // parent. A newer idle connection must never hide an active level.
+    fn nested(self, current: Option[SqlContext]) -> Option[SqlContext] {
+        if self.level == 0 { return current; }
+        if let Some(prior) = current {
+            if prior.key.serial() > self.key.serial() { return current; }
+        }
+        return Some(self);
+    }
+
+    pub fn check(self) -> Result[(),SqlError] can(Database) {
+        ensure(self.same(try Database.context()),SqlError.WrongTransaction);
+        return Ok(());
+    }
+}
+
+/// Bind distinct instances with `effect Orders = TransactionConnection`.
+/// A copied context alone cannot extend the connection's lifetime.
+pub interface TransactionConnection {
+    fn with_active(self, expected: SqlContext, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[(),SqlError] can(Alloc,Block,Ffi))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi);
+}
+
+impl TransactionConnection for Client {
+    fn with_active(self, expected: SqlContext, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[(),SqlError] can(Alloc,Block,Ffi))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        with Database = self;
+        ensure(expected.depth() > 0,SqlError.WrongTransaction);
+        try expected.check();
+        ensure(self.level.get().state != LevelState.Ended,SqlError.TransactionEnded);
+        return self.constrained::[()](deadline,stop,|| body(self));
+    }
+}
+
+pub interface Database {
+    fn execute_plans(self, sources: Slice[Option[QueryView]], commands: Slice[PgCommand], mode: PlanMode,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[bool,SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block);
+    fn dialect(self) -> Dialect;
+    fn statement_dialect(self) -> StatementDialect;
+    fn disconnected(self) -> Result[bool,SqlError] can(Alloc,Ffi,Block);
+    fn reconnect(self) -> Result[bool,SqlError] can(Alloc,Ffi,Block);
+    fn await_notify(self, channel: Slice[u8], deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),ReactiveError] can(Alloc,Ffi,Block);
+    // Lend a physical session to a traced statement. The observer samples
+    // the clock after admission and before the first driver operation.
+    fn on_connection(self, stream: bool, propagate: bool,
+        body: inout scoped fn() -> Result[(),SqlError] can(Database,Tracer,Clock,ActiveSpan,Alloc,Ffi,Block))
+        -> Result[(),SqlError] can(Tracer,Clock,ActiveSpan,Alloc,Ffi,Block);
+    fn run(self, query: Slice[u8], params: Slice[PgParam], preparation: Preparation,
+        visit: inout scoped fn(Rows, i32) -> Result[(), SqlError] can(Alloc, Ffi, Block))
+        -> Result[i64, SqlError] can(Alloc, Ffi, Block);
+    fn stream_scope(self, deadline: Option[Instant], stop: Cancellation, finished: Cancellation,
+        run: inout scoped fn(Option[Instant],Cancellation,Cancellation) can(Database,Alloc,Block,Ffi,Panic))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic);
+    fn cursor(self, query: Slice[u8], params: Slice[PgParam], window: usize,
+        visit: inout scoped fn(Rows, i32) -> Result[bool, SqlError] can(Alloc, Ffi, Block))
+        -> Result[usize, SqlError] can(Alloc, Ffi, Block);
+    fn execute_batch(self, commands: Slice[PgCommand], mode: BatchMode,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block);
+    fn begin(self) -> Result[(), SqlError] can(Alloc, Ffi, Block);
+    fn finish(self, commit: bool) -> Result[(), SqlError] can(Alloc, Ffi, Block);
+    fn invalidate(self, changes: Reactivity, keys: Slice[SmallStr[128]]) -> Result[(),SqlError] can(Alloc,Block,Ffi);
+    fn after_commit(self, action: fn(u64) can(Database, Alloc, Ffi, Block), value: u64) -> Result[(), SqlError] can(Alloc, Ffi, Block);
+    fn depth(self) -> usize;
+    fn context(self) -> Result[SqlContext, SqlError];
+    fn transformer(self) -> Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)];
+}
+
+enum Backend { Lite(SqliteDb,Option[Execution]), Pg(PgConn), Driver(Box[dyn SqlConnection]) }
+
+impl Backend {
+    fn status(self) -> ConnectionStatus can(Ffi) {
+        return match self {
+            Backend.Driver(db) => db.status(),
+            Backend.Lite(db,_) => if db.transaction_active() { ConnectionStatus.Active } else { ConnectionStatus.Idle },
+            Backend.Pg(db) => if db.disconnected() { ConnectionStatus.Disconnected } else {
+                match db.transaction_status() {
+                    0 => ConnectionStatus.Idle, 2 => ConnectionStatus.Active, _ => ConnectionStatus.Failed,
+                }
+            },
+        };
+    }
+}
+struct CommitAction {
+    call: fn(u64) can(Database,Alloc,Ffi,Block),
+    value: u64,
+    start: BeginTransaction,
+    transformer: Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)],
+}
+interface CommitCallback {
+    fn run(self) can(Database,Alloc,Ffi,Block);
+}
+
+struct Captured[S] {
+    services: S,
+    action: fn(S) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block),
+    report: fn(SqlError) can(Alloc,Ffi,Block),
+}
+
+impl[S] CommitCallback for Captured[S] {
+    fn run(self) can(Database,Alloc,Ffi,Block) {
+        let action = self.action;
+        if let Err(e) = action(self.services) {
+            let report = self.report;
+            report(e);
+        }
+    }
+}
+
+enum Hook {
+    Call(CommitAction), Invalidate(PendingChange),
+    Captured(Box[dyn CommitCallback],BeginTransaction,
+        Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)]),
+}
+
+impl Hook {
+    fn run(self, client: Client) can(Database,Alloc,Ffi,Block) {
+        match self {
+            Hook.Call(action) => {
+                let start = client.start.replace(action.start);
+                defer client.start.set(start);
+                let transformer = client.transformer.replace(action.transformer);
+                defer client.transformer.set(transformer);
+                let callback = action.call;
+                callback(action.value);
+            }
+            Hook.Captured(task,mode,render) => {
+                let start = client.start.replace(mode);
+                defer client.start.set(start);
+                let transformer = client.transformer.replace(render);
+                defer client.transformer.set(transformer);
+                task.run();
+            }
+            Hook.Invalidate(change) => change.publish(),
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        match move self {
+            Hook.Call(_) => {},
+            Hook.Captured(task,_,_) => (move task).dispose(),
+            Hook.Invalidate(change) => (move change).dispose(),
+        }
+    }
+}
+// A transaction opened by a source releases its lease before running
+// committed work. Keep the queue outside the lease, including when
+// returning a successfully committed connection reports an error.
+pub linear struct CommitHooks { items: LinearVec[Hook] }
+
+impl CommitHooks {
+    fn new() -> CommitHooks { return CommitHooks { items: LinearVec::[Hook].new() }; }
+
+    fn take(inout self, inout conn: Connection) can(Alloc,Block,Ffi) {
+        let hooks = replace::[LinearVec[Hook]](inout conn.hooks,LinearVec::[Hook].new());
+        let old = replace::[LinearVec[Hook]](inout self.items,move hooks);
+        (move old).dispose();
+    }
+
+    fn run(self, client: Client) can(Database,Alloc,Block,Ffi) {
+        for i in 0usize..self.items.len() {
+            let _ = self.items.with::[()](i,|hook| hook.run(client));
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let CommitHooks { items } = move self;
+        (move items).dispose();
+    }
+}
+
+@not_sync
+pub linear struct Client {
+    inner: LinearCell[Option[Connection]],
+    shared: LinearCell[Option[Arc[SqlDispatch]]],
+    kind: Dialect,
+    level: Cell[Level],
+    start: Cell[BeginTransaction],
+    controls: Cell[TransactionControls],
+    transformer: Cell[Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)]],
+    monitoring: Cell[bool],
+    diagnostic: Cell[Option[SqlDiagnostic]],
+}
+
+// Retired resolver contexts retain their identity for codecs. A live
+// callback whose driver rolled back cannot even capture new work.
+enum LevelState { Active, Aborted, RolledBack, Ended }
+
+impl LevelState {
+    fn check(self) -> Result[(),SqlError] {
+        if self == LevelState.RolledBack { return Err(SqlError.TransactionEnded); }
+        ensure(self != LevelState.Aborted,SqlError.Aborted);
+        return Ok(());
+    }
+}
+struct Level { depth: usize, key: Option[OwnerKey], state: LevelState }
+struct Checkpoint { mark: usize, parent: Option[OwnerKey] }
+linear struct Connection {
+    execution: Execution,
+    policy: Option[PreparePolicy],
+    local: LinearVec[Entry[Rows]],
+    prepared: LinearVec[Entry[StrBuf]],
+    backend: Backend,
+    checkpoints: Vec[Checkpoint],
+    key: Option[OwnerKey],
+    hooks: LinearVec[Hook],
+    poisoned: bool,
+}
+
+impl Client {
+    fn create(own db: Backend) -> Client {
+        return Client.activate(Idle { backend: move db, prepared: LinearVec::[Entry[StrBuf]].new() });
+    }
+
+    fn activate(own idle: Idle) -> Client {
+        let Idle { backend: db, prepared } = move idle;
+        let key = OwnerKey.fresh();
+        let conn = Connection { execution: Execution.empty(), policy: None, local: LinearVec::[Entry[Rows]].new(), prepared: move prepared, backend: move db, key: key, checkpoints: Vec::[Checkpoint].new(), hooks: LinearVec::[Hook].new(), poisoned: false };
+        return Client.attach(move conn, Level { depth: 0, key: key, state: LevelState.Active });
+    }
+
+    fn attach(own conn: Connection, level: Level) -> Client {
+        let kind = match conn.backend { Backend.Lite(_,_) => Dialect.Sqlite, Backend.Pg(_) => Dialect.Postgres, Backend.Driver(db) => db.dialect() };
+        return Client.slot(kind,Some(move conn),level);
+    }
+
+    fn vacant(kind: Dialect) -> Option[Client] {
+        let key = OwnerKey.fresh() ?? return None;
+        return Some(Client.slot(kind,None,Level { depth: 0,key: Some(key),state: LevelState.Active }));
+    }
+
+    fn slot(kind: Dialect, own connection: Option[Connection], level: Level) -> Client {
+        return Client { shared: LinearCell::[Option[Arc[SqlDispatch]]].new(None), controls: Cell::[TransactionControls].new(TransactionControls { ..default }), transformer: Cell::[Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)]].new(None),
+            monitoring: Cell::[bool].new(false), diagnostic: Cell::[Option[SqlDiagnostic]].new(None), inner: LinearCell::[Option[Connection]].new(move connection), kind: kind, start: Cell::[BeginTransaction].new(BeginTransaction.Default), level: Cell::[Level].new(level) };
+    }
+
+    fn begin_mode(self) -> BeginTransaction { return self.start.get(); }
+
+    fn configure(self, controls: TransactionControls, start: BeginTransaction) -> (TransactionControls,BeginTransaction) {
+        let previous = self.start.get();
+        if start != BeginTransaction.Default { self.start.set(start); }
+        return (self.controls.replace(controls),previous);
+    }
+
+    fn restore_configuration(self, previous: (TransactionControls,BeginTransaction)) {
+        let (controls,start) = previous;
+        self.start.set(start);
+        self.controls.set(controls);
+    }
+
+    // Exchange complete session state with a vacant slot for a lexical
+    // transaction or stream. Both sides stay on the same thread. Keeping
+    // the slot in the provider also covers callbacks that captured it.
+    fn swap_session(self, other: Client) can(Alloc,Block,Ffi) {
+        let mine = self.inner.replace(None);
+        let theirs = other.inner.replace(move mine);
+        let empty = self.inner.replace(move theirs);
+        // No callback can run between the three exchanges.
+        if let Some(extra) = move empty { let _ = (move extra).close(); }
+        self.level.set(other.level.replace(self.level.get()));
+        self.start.set(other.start.replace(self.start.get()));
+        self.controls.set(other.controls.replace(self.controls.get()));
+        self.transformer.set(other.transformer.replace(self.transformer.get()));
+        self.monitoring.set(other.monitoring.replace(self.monitoring.get()));
+        self.diagnostic.set(other.diagnostic.replace(self.diagnostic.get()));
+    }
+
+    /// The boxed state travels with a loan. The driver closes its external
+    /// handle before the box releases its memory.
+    pub fn from_connection[linear D: SqlConnection + Send](own driver: D) -> Result[Client,SqlError] can(Alloc) {
+        let db = try box_dyn::[SqlConnection](move driver) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(Client.create(Backend.Driver(move db)));
+    }
+
+    pub fn from_sqlite(own db: SqliteDb) -> Client { return Client.create(Backend.Lite(move db,None)); }
+    pub fn from_postgres(own db: PgConn) -> Client { return Client.create(Backend.Pg(move db)); }
+
+    /// Own the busy wait on this named connection so a peer can release
+    /// its lock even when both clients share one scheduler thread.
+    pub fn sqlite_shared_memory(name: Slice[u8], deadline: Option[Instant], stop: Cancellation)
+        -> Result[Client,SqlError] can(Alloc,Ffi,Block) {
+        let wait = try Execution.new(deadline,stop);
+        errdefer (move wait).dispose();
+        let db = try SqliteDb.open_shared_memory(name) else |e| return Err(SqlError.Sqlite(e));
+        errdefer { let _ = (move db).close(); }
+        try db.busy_timeout_ms(0) else |e| return Err(SqlError.Sqlite(e));
+        return Ok(Client.create(Backend.Lite(move db,Some(move wait))));
+    }
+
+    pub fn sqlite(path: Slice[u8]) -> Result[Client, SqlError] can(Alloc, Ffi, Block) {
+        let db = try SqliteDb.open_timed(path,SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXRESCODE) else |e| return Err(SqlError.Sqlite(e));
+        return Ok(Client.from_sqlite(move db));
+    }
+
+    pub fn memory() -> Result[Client, SqlError] can(Alloc, Ffi, Block) {
+        return Client.sqlite(":memory:");
+    }
+
+    pub fn postgres(source: Slice[u8]) -> Result[Client, SqlError] can(Alloc, Ffi, Block) {
+        let db = try PgConn.connect(source) else |e| return Err(SqlError.Postgres(e));
+        return Ok(Client.from_postgres(move db));
+    }
+
+    fn use_connection[T, cap E](self, body: inout scoped fn(inout Connection) -> Result[T, SqlError] can(E))
+        -> Result[T, SqlError] can(Alloc, Block, Ffi, E) {
+        let shared = self.shared.replace(None) ?? return self.use_local::[T](body);
+        // Keep the alias out of reach during a row visitor. Reentrancy must
+        // reject the busy loan rather than waiting on its own mutex.
+        defer { if let Some(old) = self.shared.replace(Some(move shared)) { (move old).dispose(); } }
+        return shared.with::[Result[T,SqlError]](|worker| {
+            defer { let _ = worker.available.signal(); }
+            return worker.slot.with::[Result[T,SqlError]](|inout slot| {
+                let current = (move slot) ?? {
+                    slot = None;
+                    return Err(SqlError.Invalid);
+                };
+                try self.restore_dispatch(Some(move current)) else |e| { slot = None; return Err(e); };
+                let result = self.use_local::[T](body);
+                if let Some(conn) = self.inner.replace(None) {
+                    slot = Some(Transfer.take(move conn,self.level.get(),self.diagnostic.get()));
+                } else { slot = None; }
+                return result;
+            });
+        });
+    }
+
+    fn use_local[T, cap E](self, body: inout scoped fn(inout Connection) -> Result[T, SqlError] can(E))
+        -> Result[T, SqlError] can(Alloc, Block, Ffi, E) {
+        var conn = self.inner.replace(None) ?? {
+            if self.level.get().state == LevelState.Ended { return Err(SqlError.TransactionEnded); }
+            return Err(SqlError.Invalid);
+        };
+        let monitored = self.monitoring.get();
+        if monitored {
+            if let Backend.Pg(db) = conn.backend { let _ = db.take_diagnostic(); }
+        }
+        let result = body(inout conn);
+        if let Err(error) = result {
+            if let Backend.Pg(db) = conn.backend {
+                if db.disconnected() { conn.poisoned = true; }
+                if monitored { self.pg_error(db,error); }
+            }
+        }
+        // Publish the live state before a callback can capture more work.
+        // An automatic rollback can end a transaction while depth is still positive.
+        self.level.set(Level { depth: conn.checkpoints.len(), key: conn.key, state: conn.readiness() });
+        if let Some(old) = self.inner.replace(Some(move conn)) {
+            try (move old).close();
+            return Err(SqlError.Invalid);
+        }
+        return result;
+    }
+
+    /// Capture the last matching database failure before transaction cleanup.
+    /// No driver message is looked up for successful calls or outside this scope.
+    pub fn diagnose[linear A,cap E](self, body: inout scoped fn() -> Result[A,SqlError] can(E))
+        -> Result[A,SqlDiagnostic] can(E) {
+        let prior = self.monitoring.replace(true);
+        let saved = self.diagnostic.replace(None);
+        let outcome = body();
+        self.monitoring.set(prior);
+        let latest = self.diagnostic.replace(saved);
+        match move outcome {
+            Ok(value) => return Ok(move value),
+            Err(error) => {
+                if let Some(details) = latest {
+                    if details.error == error { return Err(details); }
+                    let nested = match error {
+                        SqlError.Interrupted(_,driver) => driver,
+                        SqlError.RecoveryFailed(_,cleanup) => Some(cleanup),
+                        _ => None,
+                    };
+                    if let Some(native) = nested {
+                        if native != TransactionCause.Aborted && cause(details.error) == native {
+                            var snapshot = details;
+                            snapshot.error = error;
+                            return Err(snapshot);
+                        }
+                    }
+                }
+                return Err(SqlDiagnostic { error, ..default });
+            }
+        }
+    }
+
+    fn into_connection(own self) -> Option[Connection] can(Alloc,Ffi,Block) {
+        let Client { inner, shared, kind: _, level: _, start: _, controls: _, transformer: _, monitoring: _, diagnostic: _ } = move self;
+        if let Some(active) = (move shared).into_inner() { (move active).dispose(); }
+        return (move inner).into_inner();
+    }
+
+    pub fn close(own self) -> Result[(), SqlError] can(Alloc, Block, Ffi) {
+        let conn = (move self).into_connection() ?? return Err(SqlError.Invalid);
+        return (move conn).close();
+    }
+}
+
+// A resolver lends the active connection to a joined worker. Only the
+// database handle, PostgreSQL plan names and transaction state can travel.
+// SQLite statements must be finalized on the thread that prepared them.
+linear struct Transfer {
+    policy: Option[PreparePolicy],
+    execution: Execution,
+    backend: Backend,
+    prepared: LinearVec[Entry[StrBuf]],
+    checkpoints: Vec[Checkpoint],
+    hooks: LinearVec[Hook],
+    poisoned: bool,
+    level: Level,
+    diagnostic: Option[SqlDiagnostic],
+}
+
+impl Transfer {
+    fn take(own conn: Connection, level: Level, diagnostic: Option[SqlDiagnostic]) -> Transfer can(Alloc,Block,Ffi) {
+        let Connection { execution, local, policy, backend, prepared, checkpoints, hooks, poisoned, key: _ } = move conn;
+        (move local).dispose();
+        return Transfer { policy, execution: move execution, backend: move backend, prepared: move prepared, checkpoints: move checkpoints,
+            hooks: move hooks, poisoned, level, diagnostic };
+    }
+
+    fn restore(own self) -> Connection {
+        let Transfer { policy, execution, backend, prepared, checkpoints, hooks, poisoned, level, diagnostic: _ } = move self;
+        return Connection { policy, execution: move execution, local: LinearVec::[Entry[Rows]].new(), backend: move backend, prepared: move prepared,
+            checkpoints: move checkpoints, hooks: move hooks, poisoned, key: level.key };
+    }
+}
+
+pub linear struct SqlDispatch {
+    slot: Mutex[Option[Transfer]],
+    available: Event,
+    execution: Execution,
+    pub context: SqlContext,
+    start: BeginTransaction,
+    controls: TransactionControls,
+    monitoring: bool,
+    transformer: Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)],
+}
+
+impl Client {
+    /// Lend the current transaction, including uncommitted changes and hooks.
+    /// The original client cannot issue SQL until the scope returns.
+    pub fn with_dispatch[cap E](self, body: inout scoped fn(SqlDispatch) -> Result[(),SqlError] can(E))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,E) {
+        let worker = try self.take_dispatch();
+        let result = body(worker);
+        try self.return_dispatch(move worker);
+        return result;
+    }
+
+    // A pinned subscription keeps one exclusive session for the complete
+    // transaction. The caller and its joined workers take turns with it.
+    fn share_dispatch[cap E](self, body: inout scoped fn(SqlDispatch) -> Result[(),ReactiveError] can(E))
+        -> Result[(),ReactiveError] can(Alloc,Block,Ffi,E) {
+        if let Some(active) = self.shared.replace(None) {
+            let nested = active.clone();
+            if let Some(old) = self.shared.replace(Some(move active)) { (move old).dispose(); }
+            let worker = (move nested) ?? return Err(ReactiveError.Query(SqlError.OutOfMemory));
+            defer (move worker).dispose();
+            return worker.with::[Result[(),ReactiveError]](body);
+        }
+        let worker = try self.take_dispatch() else |e| return Err(ReactiveError.Query(e));
+        let owner = try Arc::[SqlDispatch].new(move worker) else |failure| {
+            let Unstored { item,reason: _ } = move failure;
+            try self.return_dispatch(move item) else |e| return Err(ReactiveError.Query(e));
+            return Err(ReactiveError.Query(SqlError.OutOfMemory));
+        };
+        let alias = owner.clone() ?? {
+            let item = (move owner).into_last() ?? return Err(ReactiveError.Query(SqlError.Invalid));
+            try self.return_dispatch(move item) else |e| return Err(ReactiveError.Query(e));
+            return Err(ReactiveError.Query(SqlError.OutOfMemory));
+        };
+        if let Some(old) = self.shared.replace(Some(move alias)) { (move old).dispose(); }
+        let result = owner.with::[Result[(),ReactiveError]](body);
+        if let Some(active) = self.shared.replace(None) { (move active).dispose(); }
+        let completed = (move owner).into_last() ?? return Err(ReactiveError.Query(SqlError.Invalid));
+        try self.return_dispatch(move completed) else |e| return Err(ReactiveError.Query(e));
+        return result;
+    }
+
+    fn take_dispatch(self) -> Result[SqlDispatch,SqlError] can(Alloc,Block,Ffi) {
+        let context = { with Database = self; try Database.context() };
+        let available = try Event.new() else |e| return Err(SqlError.System(e));
+        let conn = self.inner.replace(None) ?? {
+            let _ = (move available).close();
+            return Err(SqlError.Invalid);
+        };
+        let execution = try conn.execution.combine(None,Cancellation.none(),Cancellation.none()) else |e| {
+            let _ = (move available).close();
+            try self.restore_dispatch(Some(Transfer.take(move conn,self.level.get(),self.diagnostic.get())));
+            return Err(e);
+        };
+        let state = Transfer.take(move conn,self.level.get(),self.diagnostic.get());
+        let slot = try Mutex::[Option[Transfer]].new(Some(move state)) else |e| {
+            let Rejected { code, item } = move e;
+            let _ = (move available).close();
+            (move execution).dispose();
+            try self.restore_dispatch(move item);
+            return Err(SqlError.System(code));
+        };
+        let worker = SqlDispatch { controls: self.controls.get(), slot: move slot, context, start: self.start.get(),
+            available: move available, execution: move execution,
+            monitoring: self.monitoring.get(), transformer: self.transformer.get() };
+        return Ok(move worker);
+    }
+
+    fn return_dispatch(self, own worker: SqlDispatch) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let context = worker.context;
+        let SqlDispatch { slot: completed, available: wake, execution: limits, context: _, start: _, controls: _, monitoring: _, transformer: _ } = move worker;
+        let _ = (move wake).close();
+        (move limits).dispose();
+        try self.restore_dispatch((move completed).into_inner());
+        with Database = self;
+        return context.check();
+    }
+
+    fn restore_dispatch(self, own value: Option[Transfer]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let state = (move value) ?? return Err(SqlError.Invalid);
+        self.level.set(state.level);
+        self.diagnostic.set(state.diagnostic);
+        if let Some(old) = self.inner.replace(Some((move state).restore())) {
+            try (move old).close();
+            return Err(SqlError.Invalid);
+        }
+        return Ok(());
+    }
+}
+
+fn same_context[P](a: SqlSubmission[P], b: SqlSubmission[P]) -> bool {
+    return a.same_batch(b);
+}
+
+impl[P: Send + Sync] SqlSubmission[P] {
+    /// Keep equal payloads independent until the SQL matching policy is known.
+    pub fn batched[linear T: Send + Sync,const N: usize,cap C](fill: SqlSubmission[P], delay_ns: u64, batch_size: usize,
+        resolve: sync scoped fn(inout RequestBatch[SqlSubmission[P],SqlReply[T],SqlError,N],Cancellation)
+            -> Result[(),CacheError[SqlError]] can(Alloc,Block,Ffi,LockLevel <= 65535),
+        body: inout scoped fn(RequestResolver[SqlSubmission[P],SqlReply[T],SqlError,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,C) {
+        let policy = Batching::[SqlSubmission[P]] { delay_ns, batch_size, group: Some(same_context::[P]), ..default };
+        return RequestResolver::[SqlSubmission[P],SqlReply[T],SqlError,N].scoped(fill,policy,resolve,body);
+    }
+}
+
+/// Each observer borrows only its own range. Equal keys can share linear
+/// results without cloning the records or transferring ownership twice.
+pub linear struct SqlReply[linear T: Send + Sync] {
+    rows: Arc[RowSet[T]],
+    group: Group,
+}
+
+impl[linear T: Send + Sync] SqlReply[T] {
+    pub fn len(self) -> usize { return self.group.count; }
+
+    pub fn with[linear R,cap E](self, index: usize, read: inout scoped fn(T) -> R can(E)) -> Option[R] can(E) {
+        if index >= self.group.count { return None; }
+        return self.rows.with::[Option[R]](|rows| rows.items.with::[R](self.group.start + index,read));
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let SqlReply { rows, group: _ } = move self;
+        (move rows).dispose();
+    }
+}
+
+fn dispatch_failure(error: SqlError) -> CacheError[SqlError] {
+    if let SqlError.Interrupted(reason,None) = error { return CacheError::[SqlError].Wait(reason); }
+    return CacheError::[SqlError].Failed(error);
+}
+
+impl TransactionConnection for SqlDispatch {
+    fn with_active(self, expected: SqlContext, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[(),SqlError] can(Alloc,Block,Ffi))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        ensure(expected.depth() > 0 && self.context.same(expected),SqlError.WrongTransaction);
+        return self.borrow_session::[()](deadline,stop,body);
+    }
+}
+
+impl SqlDispatch {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let SqlDispatch { slot,available,execution,context: _,start: _,controls: _,monitoring: _,transformer: _ } = move self;
+        let _ = (move available).close();
+        (move execution).dispose();
+        if let Some(state) = (move slot).into_inner() {
+            let conn = (move state).restore();
+            let _ = (move conn).close();
+        }
+    }
+
+    /// Hold the loan across a complete operation, including nested dispatch.
+    pub fn borrow_session[linear T,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[T,SqlError] can(E))
+        -> Result[T,SqlError] can(Alloc,Block,Ffi,E) {
+        let limits = try self.execution.combine(deadline,stop,Cancellation.none());
+        defer (move limits).dispose();
+        let result = limits.with_watch::[Result[T,CacheError[SqlError]]](|signal|
+            self.acquire::[T](limits,signal,|inout slot| self.lend::[T](inout slot,limits,signal,body)));
+        return Ok(try move result else |e| return Err(match e {
+            CacheError.Failed(error) => error,
+            CacheError.Wait(reason) => SqlError.Interrupted(reason,None),
+        }));
+    }
+
+    /// Apply both the session and caller limits while the job is queued.
+    /// The caller token is never installed on the shared connection.
+    pub fn request[P: Send + Sync,linear T: Send + Sync,const N: usize,linear R,cap E](self,
+        resolver: RequestResolver[SqlSubmission[P],SqlReply[T],SqlError,N], payload: P,
+        deadline: Option[Instant], stop: Cancellation, visit: inout scoped fn(SqlReply[T]) -> R can(E))
+        -> Result[R,CacheError[SqlError]] can(Alloc,Block,Ffi,E) {
+        let limits = try self.execution.combine(deadline,stop,Cancellation.none()) else |e| return Err(dispatch_failure(e));
+        defer (move limits).dispose();
+        return limits.with_watch::[Result[R,CacheError[SqlError]]](|signal|
+            resolver.request::[R](self.context.request::[P](payload),limits.deadline,signal,visit));
+    }
+
+    // Clear before probing. A release racing the probe either leaves the
+    // slot unlocked or signals the event for every blocked dispatcher.
+    fn acquire[linear R,cap E](self, limits: Execution, stop: Cancellation,
+        run: inout scoped fn(inout Option[Transfer]) -> Result[R,CacheError[SqlError]] can(E))
+        -> Result[R,CacheError[SqlError]] can(Block,Ffi,E) {
+        loop {
+            try limits.check() else |e| return Err(dispatch_failure(e));
+            try self.available.clear() else |e| return Err(CacheError::[SqlError].Wait(WaitError.System(e)));
+            if let Some(result) = self.slot.try_with::[Result[R,CacheError[SqlError]]](run) {
+                let _ = self.available.signal();
+                return move result;
+            }
+            try wait_for(Interest.read(self.available.borrow()),stop,limits.deadline)
+                else |e| return Err(CacheError::[SqlError].Wait(e));
+        }
+        return Err(CacheError::[SqlError].Wait(WaitError.Closed));
+    }
+
+    // The exclusive loan covers the complete savepoint, including rollback,
+    // release and hook transfer. Rebuild the slot before exposing any failure.
+    fn lend[linear R,cap E](self, inout slot: Option[Transfer], limits: Execution, signal: Cancellation,
+        body: inout scoped fn(Client) -> Result[R,SqlError] can(E))
+        -> Result[R,CacheError[SqlError]] can(Alloc,Block,Ffi,E) {
+        let state = (move slot) ?? {
+            slot = None;
+            return Err(CacheError::[SqlError].Failed(SqlError.WrongTransaction));
+        };
+        let level = state.level;
+        let diagnostic = state.diagnostic;
+        let client = Client.attach((move state).restore(),level);
+        client.start.set(self.start);
+        client.controls.set(self.controls);
+        client.monitoring.set(self.monitoring);
+        client.diagnostic.set(diagnostic);
+        client.transformer.set(self.transformer);
+        let result = {
+            with Database = client;
+            match self.context.check() {
+                Ok(_) => client.with_execution::[R](limits.deadline,signal,|| body(client)),
+                Err(e) => Err(e),
+            }
+        };
+        let current = client.level.get();
+        let latest = client.diagnostic.get();
+        if let Some(conn) = (move client).into_connection() {
+            slot = Some(Transfer.take(move conn,current,latest));
+        } else { slot = None; }
+        return Ok(try move result else |e| return Err(CacheError::[SqlError].Failed(e)));
+    }
+
+    fn run[P: Send + Sync,linear T: Send + Sync,const N: usize,cap E](self,
+        batch: RequestBatch[SqlSubmission[P],SqlReply[T],SqlError,N], stop: Cancellation,
+        inout slots: FixedVec[usize,N], claimed: Option[FixedVec[usize,N]],
+        execute: inout scoped fn(Client,Slice[SqlSubmission[P]]) -> Result[Resolved[T],SqlError] can(E))
+        -> Result[Resolved[T],CacheError[SqlError]] can(Alloc,Block,Ffi,E) {
+        let limits = try self.execution.combine(None,stop,Cancellation.none()) else |e| return Err(dispatch_failure(e));
+        defer (move limits).dispose();
+        return limits.with_watch::[Result[Resolved[T],CacheError[SqlError]]](|signal|
+            self.acquire::[Resolved[T]](limits,signal,|inout slot| {
+                try stop.check() else |e| return Err(CacheError::[SqlError].Wait(e));
+                var requests = FixedVec::[SqlSubmission[P],N].new(batch.keys()[0]);
+                let live = claimed ?? batch.claim_live();
+                for i in live.as_slice() {
+                    let item = batch.keys()[i];
+                    if let Some(indices) = claimed {
+                        // A routed window can include different idle clients.
+                        // Preserve each payload and use the first live binding.
+                        let first = batch.keys()[indices.as_slice()[0]];
+                        ensure(self.context.same(first.context()) && item.same_transactions(first),
+                            CacheError::[SqlError].Failed(SqlError.WrongTransaction));
+                        let _ = requests.push(first.with_payload(item.payload));
+                    } else {
+                        ensure(self.context.same(item.context()) && item.same_batch(batch.keys()[0]),
+                            CacheError::[SqlError].Failed(SqlError.WrongTransaction));
+                        let _ = requests.push(item);
+                    }
+                    let _ = slots.push(i);
+                }
+                if requests.len() == 0 { return Ok(Resolved::[T].new()); }
+                return self.lend::[Resolved[T]](inout slot,limits,signal,|client| execute(client,requests.as_slice()));
+            }));
+    }
+
+    /// Filter detached requests after acquiring the session. Release the
+    /// session before publishing replies to the waiting fibers.
+    pub fn resolve[P: Send + Sync,linear T: Send + Sync,const N: usize,cap E](self,
+        inout batch: RequestBatch[SqlSubmission[P],SqlReply[T],SqlError,N], stop: Cancellation,
+        execute: inout scoped fn(Client,Slice[SqlSubmission[P]]) -> Result[Resolved[T],SqlError] can(E))
+        -> Result[(),CacheError[SqlError]] can(Alloc,Block,Ffi,E) {
+        return self.deliver::[P,T,N](inout batch,stop,None,execute);
+    }
+
+    fn deliver[P: Send + Sync,linear T: Send + Sync,const N: usize,cap E](self,
+        inout batch: RequestBatch[SqlSubmission[P],SqlReply[T],SqlError,N], stop: Cancellation,
+        claimed: Option[FixedVec[usize,N]],
+        execute: inout scoped fn(Client,Slice[SqlSubmission[P]]) -> Result[Resolved[T],SqlError] can(E))
+        -> Result[(),CacheError[SqlError]] can(Alloc,Block,Ffi,E) {
+        var slots = FixedVec::[usize,N].new(0);
+        let result = try self.run::[P,T,N](batch,stop,inout slots,claimed,execute);
+        return SqlDispatch.publish::[P,T,N](inout batch,slots,move result);
+    }
+
+    fn publish[P: Send + Sync,linear T: Send + Sync,const N: usize](
+        inout batch: RequestBatch[SqlSubmission[P],SqlReply[T],SqlError,N], slots: FixedVec[usize,N], own result: Resolved[T])
+        -> Result[(),CacheError[SqlError]] can(Alloc,Block,Ffi) {
+        let Resolved { groups, rows } = move result;
+        defer (move groups).dispose();
+        let data = try Arc::[RowSet[T]].new(move rows) else |failure| {
+            let Unstored { item, reason: _ } = move failure;
+            (move item).dispose();
+            return Err(CacheError::[SqlError].Failed(SqlError.OutOfMemory));
+        };
+        defer (move data).dispose();
+        ensure(groups.len() == slots.len(),CacheError::[SqlError].Failed(SqlError.ResultLength(slots.len(),groups.len())));
+        for i in 0usize..slots.len() {
+            let slot = slots.as_slice()[i];
+            if !batch.pending(slot) { continue; }
+            match groups.at[i] {
+                Err(e) => { let _ = batch.complete(slot,Err(CacheError::[SqlError].Failed(e))); }
+                Ok(group) => {
+                    let owner = data.clone() ?? return Err(CacheError::[SqlError].Failed(SqlError.OutOfMemory));
+                    let _ = batch.complete(slot,Ok(SqlReply::[T] { rows: move owner, group }));
+                }
+            }
+        }
+        return Ok(());
+    }
+}
+
+// An idle connection can cross workers. SQLite statements cannot. Keep
+// the PostgreSQL names paired with their server session, and create a
+// fresh transaction identity and local statement cache on every lease.
+linear struct Idle { backend: Backend, prepared: LinearVec[Entry[StrBuf]] }
+
+impl Idle {
+    fn close(own self) -> Result[(), SqlError] can(Alloc, Ffi, Block) {
+        let Idle { backend, prepared } = move self;
+        (move prepared).dispose();
+        match move backend {
+            Backend.Lite(db,wait) => {
+                if let Some(mode) = move wait { (move mode).dispose(); }
+                try (move db).close() else |e| return Err(SqlError.Sqlite(e));
+            }
+            Backend.Pg(db) => (move db).dispose(),
+            Backend.Driver(db) => {
+                defer (move db).dispose();
+                try db.close();
+            }
+        }
+        return Ok(());
+    }
+
+    fn recover(own client: Client) -> Result[Idle, SqlError] can(Alloc, Block, Ffi) {
+        let conn = (move client).into_connection() ?? return Err(SqlError.Invalid);
+        let clean = !conn.poisoned && conn.checkpoints.len() == 0usize && conn.backend.status() == ConnectionStatus.Idle;
+        if !clean {
+            try (move conn).close();
+            return Err(SqlError.Aborted);
+        }
+        return Ok((move conn).detach());
+    }
+}
+
+linear struct Session { idle: Option[Idle] }
+impl Session {
+    fn open(own client: Client) -> Result[Mutex[Session], SqlError] can(Alloc, Block, Ffi) {
+        let session = Session { idle: Some(try Idle.recover(move client)) };
+        let mutex = try Mutex::[Session].new(move session) else |rejected| {
+            let Rejected { code, item } = move rejected;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        return Ok(move mutex);
+    }
+
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Session { idle } = move self;
+        if let Some(conn) = move idle { let _ = (move conn).close(); }
+    }
+}
+
+pub enum CheckoutError { Wait(WaitError), Sql(SqlError) }
+
+impl CheckoutError {
+    fn from_pool(error: PoolError[SqlError]) -> CheckoutError {
+        return match error {
+            PoolError.Acquire(e) => CheckoutError.Sql(e),
+            PoolError.Wait(e) => CheckoutError.Wait(e),
+        };
+    }
+}
+
+/// Exclusive, keyed sessions for the Database effect. Keys identify a
+/// session configuration, including credentials, database and tenant.
+pub linear struct ClientPool[K: Send + Sync, const N: usize] {
+    sessions: Pool[K, Mutex[Session], SqlError, N],
+}
+
+impl[K: Send + Sync, const N: usize] ClientPool[K, N] {
+    pub fn new(config: Config, equal: fn(K, K) -> bool) -> Result[ClientPool[K, N], i32] can(Alloc) {
+        ensure(config.concurrency == 1usize, EINVAL);
+        let sessions = try Pool::[K, Mutex[Session], SqlError, N].new(config, equal);
+        return Ok(ClientPool { sessions: move sessions });
+    }
+
+    pub fn warm[cap E](self, key: K, deadline: Option[Instant], stop: Cancellation,
+        open: inout scoped fn(K, Cancellation) -> Result[Client, SqlError] can(Alloc, Block, Ffi, E))
+        -> Result[usize, CheckoutError] can(Alloc, Block, Ffi, E) {
+        return Ok(try self.sessions.warm(key, deadline, stop, |k, signal| {
+            let client = try open(k, signal);
+            return Session.open(move client);
+        }) else |e| return Err(CheckoutError.from_pool(e)));
+    }
+
+    /// Calls open only on a miss. Bind Database only while the caller owns
+    /// the session. An unfinished transaction evicts the session, even when
+    /// issued through raw SQL. Preserve a body error if cleanup also fails.
+    pub fn with_database[linear R, cap E](self, key: K, deadline: Option[Instant], stop: Cancellation,
+        open: inout scoped fn(K, Cancellation) -> Result[Client, SqlError] can(Alloc, Block, Ffi, E),
+        body: inout scoped fn(Client) -> Result[R, SqlError] can(Alloc, Block, Ffi, E))
+        -> Result[R, CheckoutError] can(Alloc, Block, Ffi, E, R.dispose) {
+        let result = try self.sessions.with_lease::[Result[R, SqlError]](key, true, deadline, stop, |k, signal| {
+            let client = try open(k, signal);
+            return Session.open(move client);
+        }, |inout lease| {
+            return lease.with::[Result[R, SqlError]](|mutex| {
+                return mutex.with::[Result[R, SqlError]](|inout session| {
+                    let idle = replace::[Option[Idle]](inout session.idle, None) ?? return Err(SqlError.Invalid);
+                    let client = Client.activate(move idle);
+                    let value = client.with_execution::[R](deadline,stop,|| body(client));
+                    let clean = try Idle.recover(move client) else |e| {
+                        let _ = self.sessions.invalidate(lease.id());
+                        match move value {
+                            Err(primary) => return Err(primary),
+                            Ok(output) => { (move output).dispose(); return Err(e); }
+                        }
+                    };
+                    if let Some(old) = replace::[Option[Idle]](inout session.idle, Some(move clean)) { let _ = (move old).close(); }
+                    return move value;
+                });
+            });
+        }) else |e| return Err(CheckoutError.from_pool(e));
+        return Ok(try move result else |e| return Err(CheckoutError.Sql(e)));
+    }
+
+    pub fn invalidate_key(self, key: K) -> usize can(Alloc, Block, Ffi) { return self.sessions.invalidate_key(key); }
+    pub fn stats(self) -> Stats can(Block) { return self.sessions.stats(); }
+    pub fn shutdown(self) can(Alloc, Block, Ffi) { self.sessions.shutdown(); }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let ClientPool { sessions } = move self;
+        (move sessions).dispose();
+    }
+}
+
+/// Scope a transaction start policy to one client. PostgreSQL's deferrable
+/// option is useful only for a serializable, read-only snapshot.
+pub enum Isolation { Default, ReadUncommitted, ReadCommitted, RepeatableRead, Serializable }
+pub enum Access { Default, ReadWrite, ReadOnly, Deferrable }
+pub enum BeginTransaction { Default, Deferred, Immediate, Exclusive, Postgres(Isolation,Access), Sql(SmallStr[512]) }
+
+pub interface ControlSpan {
+    fn observe(self, op: TransactionControl, run: inout scoped fn() -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[(),SqlError] can(Alloc,Ffi,Block);
+}
+
+pub struct PlainControl {}
+impl ControlSpan for PlainControl {
+    fn observe(self, op: TransactionControl, run: inout scoped fn() -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[(),SqlError] can(Alloc,Ffi,Block) { return run(); }
+}
+
+impl BeginTransaction {
+    fn start(self, inout connection: Connection, client: Client) -> Result[(),SqlError] can(ControlSpan,Alloc,Ffi,Block) {
+        let op = if self == BeginTransaction.Default { TransactionControl.Begin } else { TransactionControl.BeginOverride };
+        if let BeginTransaction.Sql(statement) = self {
+            return connection.transaction_control(client,op,statement.as_slice());
+        }
+        if client.kind == Dialect.Sqlite {
+            return connection.transaction_control(client,op,match self {
+                BeginTransaction.Default => "BEGIN IMMEDIATE",
+                BeginTransaction.Immediate => "BEGIN IMMEDIATE",
+                BeginTransaction.Deferred => "BEGIN DEFERRED",
+                BeginTransaction.Exclusive => "BEGIN EXCLUSIVE",
+                _ => return Err(SqlError.Invalid),
+            });
+        }
+        if self == BeginTransaction.Default { return connection.transaction_control(client,op,"BEGIN"); }
+        if let BeginTransaction.Postgres(isolation,access) = self {
+            let mode = match isolation {
+                Isolation.Default => "BEGIN",
+                Isolation.ReadUncommitted => "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
+                Isolation.ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
+                Isolation.RepeatableRead => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+                Isolation.Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            };
+            let suffix = match access {
+                Access.Default => "",
+                Access.ReadWrite => " READ WRITE",
+                Access.ReadOnly => " READ ONLY",
+                Access.Deferrable => {
+                    ensure(isolation == Isolation.Serializable,SqlError.Invalid);
+                    " READ ONLY DEFERRABLE"
+                }
+            };
+            var sql = SmallStr::[80].from_slice(mode) ?? return Err(SqlError.Invalid);
+            ensure(sql.push_slice(suffix),SqlError.Invalid);
+            return connection.transaction_control(client,op,sql.as_slice());
+        }
+        return Err(SqlError.Invalid);
+    }
+}
+
+impl Client {
+    fn finish_into(self, commit: bool, inout pending: CommitHooks) -> Result[(),SqlError] can(ControlSpan,Alloc,Ffi,Block) {
+        return self.use_connection::[()](|inout c| {
+            try c.finish(self,commit);
+            if commit && c.checkpoints.len() == 0 && c.hooks.len() > 0 { pending.take(inout c); }
+            return Ok(());
+        });
+    }
+
+    fn constrained[linear A,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn() -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(Alloc,Ffi,Block,E) {
+        if deadline == None && stop.source == None && !stop.signals { return body(); }
+        var previous = Execution.empty();
+        defer (move previous).dispose();
+        try self.exchange_execution(inout previous);
+        defer { let _ = self.exchange_execution(inout previous); }
+        let limits = try previous.combine(deadline,stop,Cancellation.none());
+        defer (move limits).dispose();
+        return limits.with_watch::[Result[A,SqlError]](|signal| self.with_execution::[A](limits.deadline,signal,body));
+    }
+
+    fn exchange_execution(self, inout mode: Execution) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        return self.use_connection::[()](|inout conn| {
+            let old = replace::[Execution](inout conn.execution,Execution.empty());
+            let next = replace::[Execution](inout mode,move old);
+            let empty = replace::[Execution](inout conn.execution,move next);
+            (move empty).dispose();
+            return Ok(());
+        });
+    }
+
+    /// Scope statement interruption to this client. Nested calls restore
+    /// the previous policy on either exit, including after a worker loan.
+    pub fn with_execution[linear A,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn() -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        var mode = try Execution.new(deadline,stop);
+        defer (move mode).dispose();
+        try mode.check();
+        try self.exchange_execution(inout mode);
+        defer { let _ = self.exchange_execution(inout mode); }
+        return body();
+    }
+
+    /// Install a statement policy for this client during the callback.
+    /// None temporarily suppresses an outer policy on the same connection.
+    pub fn with_transformer[linear A,cap E](self, render: Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)],
+        body: inout scoped fn() -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(E) {
+        let saved = self.transformer.replace(render);
+        defer self.transformer.set(saved);
+        return body();
+    }
+
+    /// Changes only top-level starts on this client while body is running.
+    /// A nested savepoint keeps the outer transaction's isolation.
+    pub fn with_begin[linear A,cap E](self, start: BeginTransaction,
+        body: inout scoped fn() -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(E) {
+        let saved = self.start.get();
+        self.start.set(start);
+        defer self.start.set(saved);
+        return body();
+    }
+}
+
+impl Idle {
+    pub fn dispose(own self) can(Alloc,Ffi,Block) { let _ = (move self).close(); }
+}
+
+/// One physical connection for an in-memory database, temporary tables or
+/// a SQLite configuration that must survive a failed transaction. The slot
+/// owns the handle while idle. Only the lease holder may access it.
+pub linear struct SqliteSession { slot: AsyncQueue[Idle,(),(),1] }
+
+impl SqliteSession {
+    pub fn new(own db: SqliteDb) -> Result[SqliteSession,SqlError] can(Alloc,Ffi,Block) {
+        if db.transaction_active() {
+            let _ = (move db).close();
+            return Err(SqlError.WrongTransaction);
+        }
+        return SqliteSession.open_slot(Idle { backend: Backend.Lite(move db,None), prepared: LinearVec::[Entry[StrBuf]].new() });
+    }
+
+    /// The driver reports the real transaction state after every control.
+    /// A failed recovery keeps the same owner in the slot for the next checkout.
+    pub fn from_connection[linear D: SqlConnection + Send](own driver: D) -> Result[SqliteSession,SqlError] can(Alloc,Ffi,Block) {
+        let client = try Client.from_connection(move driver);
+        if client.kind != Dialect.Sqlite {
+            let _ = (move client).close();
+            return Err(SqlError.Invalid);
+        }
+        let idle = try Idle.recover(move client);
+        return SqliteSession.open_slot(move idle);
+    }
+
+    fn open_slot(own idle: Idle) -> Result[SqliteSession,SqlError] can(Alloc,Ffi,Block) {
+        let slot = try AsyncQueue::[Idle,(),(),1].new(1,Overflow.Backpressure) else |e| {
+            (move idle).dispose();
+            return Err(SqlError.System(e));
+        };
+        errdefer (move slot).dispose();
+        try slot.try_offer(move idle) else |e| {
+            let Unsent { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        return Ok(SqliteSession { slot: move slot });
+    }
+
+    fn recover(backend: Backend) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        let state = backend.status();
+        if state == ConnectionStatus.Idle { return Ok(()); }
+        ensure(state != ConnectionStatus.Disconnected,SqlError.Aborted);
+        match backend {
+            Backend.Lite(db,_) => try db.exec("ROLLBACK") else |e| return Err(SqlError.Sqlite(e)),
+            Backend.Driver(db) => {
+                let cmd = PgCommand { sql: "ROLLBACK",params: [] };
+                let _ = try db.execute(cmd,Preparation.Unprepared,None,Cancellation.none(),|rows,i| Ok(()));
+            }
+            Backend.Pg(_) => return Err(SqlError.Invalid),
+        }
+        ensure(backend.status() == ConnectionStatus.Idle,SqlError.Aborted);
+        return Ok(());
+    }
+
+    fn release(self, own idle: Idle) -> Result[(),CheckoutError] can(Alloc,Ffi,Block) {
+        try self.slot.try_offer(move idle) else |e| {
+            let Unsent { item,reason } = move e;
+            (move item).dispose();
+            let _ = self.slot.shutdown();
+            return Err(CheckoutError.Wait(reason));
+        };
+        return Ok(());
+    }
+
+    /// The deadline and cancellation token govern acquisition and SQL. The body
+    /// keeps its permit until cleanup has either finished or failed.
+    pub fn reserve[linear A,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,CheckoutError] can(Alloc,Ffi,Block,E,A.dispose) {
+        let idle = try self.slot.take(deadline,stop) else |e| {
+            if let ReadError.Wait(reason) = e { return Err(CheckoutError.Wait(reason)); }
+            return Err(CheckoutError.Wait(WaitError.Closed));
+        };
+        // A failed cleanup may have left the handle inside a transaction.
+        // Retry exactly once per checkout before running any caller code.
+        try SqliteSession.recover(idle.backend) else |e| {
+            let _ = self.release(move idle);
+            return Err(CheckoutError.Sql(e));
+        };
+        let client = Client.activate(move idle);
+        let value = client.with_execution::[A](deadline,stop,|| body(client));
+        let connection = (move client).into_connection() ?? {
+            let _ = self.slot.shutdown();
+            if let Ok(result) = move value { (move result).dispose(); }
+            return Err(CheckoutError.Sql(SqlError.Invalid));
+        };
+        var cleanup: Result[(),CheckoutError] = Ok(());
+        if connection.poisoned || connection.checkpoints.len() != 0 { cleanup = Err(CheckoutError.Sql(SqlError.Aborted)); }
+        if !connection.poisoned && connection.backend.status() != ConnectionStatus.Idle {
+            // A raw unfinished transaction cannot be handed to the next owner.
+            cleanup = match SqliteSession.recover(connection.backend) {
+                Err(e) => Err(CheckoutError.Sql(e)),
+                Ok(_) => Err(CheckoutError.Sql(SqlError.Aborted)),
+            };
+        }
+        let returned = self.release((move connection).detach());
+        let output = try move value else |e| return Err(CheckoutError.Sql(e));
+        errdefer (move output).dispose();
+        try cleanup;
+        try returned;
+        return Ok(move output);
+    }
+
+    pub fn close(own self) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        let SqliteSession { slot } = move self;
+        defer (move slot).dispose();
+        let idle = try slot.try_take() else |e| return Err(SqlError.Aborted);
+        return (move idle).close();
+    }
+}
+
+impl Database for Client {
+    fn execute_plans(self, sources: Slice[Option[QueryView]], commands: Slice[PgCommand], mode: PlanMode,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[bool,SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+        with Database = self;
+        return mode.dispatch(commands,visit);
+    }
+
+
+    fn on_connection(self, stream: bool, propagate: bool,
+        body: inout scoped fn() -> Result[(),SqlError] can(Database,Tracer,Clock,ActiveSpan,Alloc,Ffi,Block))
+        -> Result[(),SqlError] can(Tracer,Clock,ActiveSpan,Alloc,Ffi,Block) {
+        with Database = self;
+        return body();
+    }
+
+    fn statement_dialect(self) -> StatementDialect { return self.kind.compiler().dialect; }
+    fn dialect(self) -> Dialect { return self.kind; }
+    fn disconnected(self) -> Result[bool,SqlError] can(Alloc,Ffi,Block) {
+        return self.use_connection::[bool](|inout c| {
+            return Ok(c.backend.status() == ConnectionStatus.Disconnected);
+        });
+    }
+
+    /// Rebuild only a failed PostgreSQL session, preserving its original
+    /// connection parameters. Never replay a command or a transaction here.
+    fn reconnect(self) -> Result[bool,SqlError] can(Alloc,Ffi,Block) {
+        return self.use_connection::[bool](|inout c| {
+            ensure(c.checkpoints.len() == 0,SqlError.WrongTransaction);
+            if let Backend.Pg(db) = c.backend {
+                if !db.disconnected() { return Ok(false); }
+                let identity = OwnerKey.fresh() ?? return Err(SqlError.Invalid);
+                let _ = try db.reconnect() else |e| return Err(SqlError.Postgres(e));
+                c.prepared.clear();
+                c.hooks.clear();
+                c.key = Some(identity);
+                c.poisoned = false;
+                return Ok(true);
+            }
+            return Ok(false);
+        });
+    }
+
+    /// Consume notifications on a dedicated PostgreSQL listener until the
+    /// requested channel arrives. Unrelated messages are discarded.
+    fn await_notify(self, channel: Slice[u8], deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),ReactiveError] can(Alloc,Ffi,Block) {
+        ensure(channel.len() > 0 && channel.len() <= 63,ReactiveError.Query(SqlError.Invalid));
+        let result = try self.use_connection::[Result[(),WaitError]](|inout c| {
+            ensure(c.checkpoints.len() == 0,SqlError.WrongTransaction);
+            try c.readiness().check();
+            if let Backend.Pg(db) = c.backend {
+                let limits = try c.execution.combine(deadline,stop,Cancellation.none()) else |e| {
+                    if let SqlError.Interrupted(reason,_) = e { return Ok(Err(reason)); }
+                    return Err(e);
+                };
+                defer (move limits).dispose();
+                return limits.with_watch::[Result[Result[(),WaitError],SqlError]](|signal| {
+                    loop {
+                        let note = try db.next_notify(limits.deadline,signal) else |e| {
+                            return match e {
+                                PgIoError.Wait(wait) => Ok(Err(wait)),
+                                PgIoError.Client(reason) => Err(SqlError.Postgres(reason)),
+                                _ => Err(SqlError.Aborted),
+                            };
+                        };
+                        defer (move note).dispose();
+                        if note.channel.eq_slice(channel) { return Ok(Ok(())); }
+                    }
+                    return Ok(Err(WaitError.Closed));
+                });
+            }
+            return Err(SqlError.Invalid);
+        }) else |e| return Err(ReactiveError.Query(e));
+        try result else |e| return Err(ReactiveError.Wait(e));
+        return Ok(());
+    }
+
+    fn depth(self) -> usize { return self.level.get().depth; }
+    fn transformer(self) -> Option[fn(PgCommand,inout StatementWriter) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi)] { return self.transformer.get(); }
+    fn context(self) -> Result[SqlContext, SqlError] {
+        let state = self.level.get();
+        try state.state.check();
+        let key = state.key ?? return Err(SqlError.Invalid);
+        return Ok(SqlContext { key, level: state.depth });
+    }
+
+    fn run(self, query: Slice[u8], params: Slice[PgParam], preparation: Preparation,
+        visit: inout scoped fn(Rows, i32) -> Result[(), SqlError] can(Alloc, Ffi, Block))
+        -> Result[i64, SqlError] can(Alloc, Ffi, Block) {
+        return self.use_connection::[i64](|inout c| c.run(self,query, params, preparation, visit));
+    }
+    fn stream_scope(self, deadline: Option[Instant], stop: Cancellation, finished: Cancellation,
+        run: inout scoped fn(Option[Instant],Cancellation,Cancellation) can(Database,Alloc,Block,Ffi,Panic))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic) {
+        var current = Execution.empty();
+        defer (move current).dispose();
+        try self.exchange_execution(inout current);
+        defer { let _ = self.exchange_execution(inout current); }
+        let limits = try current.combine(deadline,stop,finished);
+        defer (move limits).dispose();
+        return current.with_watch::[Result[(),SqlError]](|parent|
+            limits.with_watch::[Result[(),SqlError]](|signal|
+                self.with_execution::[()](limits.deadline,signal,|| {
+                    with Database = self;
+                    run(limits.deadline,signal,parent);
+                    return Ok(());
+                })));
+    }
+    fn cursor(self, query: Slice[u8], params: Slice[PgParam], window: usize,
+        visit: inout scoped fn(Rows, i32) -> Result[bool, SqlError] can(Alloc, Ffi, Block))
+        -> Result[usize, SqlError] can(Alloc, Ffi, Block) {
+        ensure(window > 0 && window <= i32.MAX as usize, SqlError.Invalid);
+        ensure(is_valid_utf8(query) && slice_find_byte(query, 0u8) == None, SqlError.Parameters);
+        return self.use_connection::[usize](|inout c| c.cursor(self,query, params, window, visit));
+    }
+    fn execute_batch(self, commands: Slice[PgCommand], mode: BatchMode,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+        with Database = self;
+        if commands.len() == 0 { return Ok(0); }
+        if mode == BatchMode.Bound { return run_batch(commands,visit); }
+        if mode == BatchMode.Atomic {
+            return Ok(try transaction_result::[i64,SqlError](|| self.driver_batch(commands,visit))
+                else |e| return Err(sql_failure(e)));
+        }
+        return self.driver_batch(commands,visit);
+    }
+    fn begin(self) -> Result[(), SqlError] can(Alloc, Ffi, Block) {
+        with ControlSpan = PlainControl {};
+        return self.use_connection::[()](|inout c| c.begin(self,self.start.get()));
+    }
+    fn finish(self, commit: bool) -> Result[(), SqlError] can(Alloc, Ffi, Block) {
+        var pending = CommitHooks.new();
+        defer (move pending).dispose();
+        with ControlSpan = PlainControl {};
+        try self.finish_into(commit,inout pending);
+        if pending.items.len() == 0 { return Ok(()); }
+        // Committed hooks run on the restored connection, even if the
+        // original deadline elapsed during COMMIT.
+        with Database = self;
+        return self.with_execution::[()](None,Cancellation.none(),|| {
+            pending.run(self);
+            return Ok(());
+        });
+    }
+    fn invalidate(self, changes: Reactivity, keys: Slice[SmallStr[128]]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        if keys.len() == 0 { return Ok(()); }
+        let immediate = try self.use_connection::[bool](|inout c| {
+            try c.readiness().check();
+            try c.execution.check();
+            if c.checkpoints.len() == 0 { return Ok(true); }
+            var saved = Vec::[SmallStr[128]].new();
+            errdefer (move saved).dispose();
+            try saved.extend_from_slice(keys) else |e| return Err(SqlError.OutOfMemory);
+            let change = try PendingChange.capture(changes,move saved);
+            try c.hooks.push_or_dispose(Hook.Invalidate(move change)) else |e| return Err(SqlError.OutOfMemory);
+            return Ok(false);
+        });
+        if immediate { return changes.publish(keys); }
+        return Ok(());
+    }
+
+    fn after_commit(self, action: fn(u64) can(Database, Alloc, Ffi, Block), value: u64) -> Result[(), SqlError] can(Alloc, Ffi, Block) {
+        let run_now = try self.use_connection::[bool](|inout c| {
+            try c.readiness().check();
+            try c.execution.check();
+            if c.checkpoints.len() == 0 { return Ok(true); }
+            try c.hooks.push_or_dispose(Hook.Call(CommitAction {
+                call: action, value, start: self.start.get(), transformer: self.transformer.get(),
+            })) else |e| return Err(SqlError.OutOfMemory);
+            return Ok(false);
+        });
+        if run_now {
+            with Database = self;
+            action(value);
+        }
+        return Ok(());
+    }
+}
+
+const CACHE_LIMIT: usize = 32usize;
+
+pub struct PreparePolicy { pub capacity: usize, pub ttl_ns: u64 }
+
+impl Client {
+    fn driver_batch(self, commands: Slice[PgCommand],
+        visit: inout scoped fn(usize,Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+        let result = try self.use_connection::[Option[i64]](|inout c| {
+            if let Backend.Pg(_) = c.backend { return Ok(Some(try c.pg_batch(commands,visit))); }
+            if let Backend.Driver(db) = c.backend {
+                try c.readiness().check();
+                try c.execution.check();
+                var visited = false;
+                let handled = try c.execution.with_watch::[Result[Option[i64],SqlError]](|stop|
+                    db.execute_batch(commands,c.execution.deadline,stop,|index,rows,i| {
+                        visited = true;
+                        ensure(index < commands.len(),SqlError.Invalid);
+                        try c.execution.check();
+                        return visit(index,rows,i);
+                    }));
+                ensure(!visited || handled != None,SqlError.Invalid);
+                return Ok(handled);
+            }
+            return Ok(None);
+        });
+        if let Some(count) = result { return Ok(count); }
+        with Database = self;
+        return run_batch(commands,visit);
+    }
+
+    pub fn prepare_policy(self, policy: PreparePolicy) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        return self.use_connection::[()](|inout conn| {
+            ensure(conn.local.len() == 0,SqlError.Invalid);
+            conn.policy = Some(policy);
+            return Ok(());
+        });
+    }
+
+    // Keep the prepared statements on this thread, but never reuse a
+    // reservation's context. Retry failed cleanup before the next loan.
+    fn sqlite_handoff(self, acquire: bool) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        return self.use_connection::[()](|inout conn| {
+            ensure(conn.checkpoints.len() == 0,SqlError.Aborted);
+            conn.key = None;
+            conn.poisoned = true;
+            try SqliteSession.recover(conn.backend);
+            if acquire {
+                let key = OwnerKey.fresh() ?? return Err(SqlError.Invalid);
+                conn.key = Some(key);
+            }
+            conn.poisoned = false;
+            return Ok(());
+        });
+    }
+
+    fn sqlite_last_insert_rowid(self) -> Result[i64,SqlError] can(Alloc,Block,Ffi) {
+        return self.use_connection::[i64](|inout conn| {
+            if let Backend.Lite(db,_) = conn.backend { return Ok(db.last_insert_rowid()); }
+            return Err(SqlError.Invalid);
+        });
+    }
+
+    pub fn sqlite_backup(self, path: Slice[u8]) -> Result[BackupMetadata,SqlError] can(Alloc,Block,Ffi) {
+        return self.use_connection::[BackupMetadata](|inout conn| {
+            if let Backend.Lite(db,_) = conn.backend {
+                return Ok(try db.backup(path) else |e| return Err(SqlError.Sqlite(e)));
+            }
+            return Err(SqlError.Invalid);
+        });
+    }
+
+    pub fn sqlite_load_extension(self, path: Slice[u8]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        return self.use_connection::[()](|inout conn| {
+            if let Backend.Lite(db,_) = conn.backend {
+                try db.load_extension(path) else |e| return Err(SqlError.Sqlite(e));
+                return Ok(());
+            }
+            return Err(SqlError.Invalid);
+        });
+    }
+}
+
+linear struct Entry[linear S] { sql: StrBuf, stmt: S, created: u64 }
+impl[linear S] Entry[S] {
+    pub fn dispose(own self) can(Alloc, S.dispose) {
+        let Entry { sql, stmt, created: _ } = move self;
+        (move sql).dispose();
+        (move stmt).dispose();
+    }
+}
+
+// A full cache does not introduce a DEALLOCATE round trip inside a transaction.
+fn cached_index[linear S](cache: LinearVec[Entry[S]], query: Slice[u8]) -> Option[usize] {
+    for i in 0usize..cache.len() {
+        if cache.at[i].sql.eq_slice(query) { return Some(i); }
+    }
+    return None;
+}
+
+// A fresh connection may first need a schema read. After preparation
+// retry only the same sqlite3_step, never a row visitor or a whole query.
+// Check autocommit on both sides since an error can end a transaction.
+fn sqlite_call[linear T](client: Client, db: SqliteDb, wait: Option[Execution], execution: Execution,
+    operation: SqlOperation, call: scoped fn() -> Result[T,SqliteErr] can(Alloc,Ffi,Block))
+    -> Result[T,SqlError] can(Alloc,Ffi,Block) {
+    var end: Option[Instant] = None;
+    loop {
+        let active = if let Some(_) = wait { db.transaction_active() } else { false };
+        let failure = match call() {
+            Ok(value) => return Ok(move value),
+            Err(error) => error,
+        };
+        if let Some(mode) = wait {
+            if failure == SqliteErr.Code(5) && !active && !db.transaction_active() {
+                try mode.check();
+                try execution.check();
+                let budget = end ?? (try deadline_after_ms(5000) else |e| return Err(SqlError.System(e)));
+                end = Some(budget);
+                var next = try deadline_after_ms(1) else |e| return Err(SqlError.System(e));
+                if !next.before(budget) { return Err(client.sqlite_error(db,failure,operation)); }
+                if let Some(limit) = mode.deadline { if limit.before(next) { next = limit; } }
+                if let Some(limit) = execution.deadline { if limit.before(next) { next = limit; } }
+                try mode.with_watch::[Result[(),WaitError]](|stop| wait_until(Some(next),stop))
+                    else |e| return Err(SqlError.Interrupted(e,None));
+                try mode.check();
+                try execution.check();
+                continue;
+            }
+        }
+        return Err(client.sqlite_error(db,failure,operation));
+    }
+    return Err(SqlError.Invalid);
+}
+
+fn visit_sqlite(client: Client, db: SqliteDb, wait: Option[Execution], execution: Execution, rows: Rows, params: Slice[PgParam],
+    visit: inout scoped fn(Rows, i32) -> Result[(), SqlError] can(Alloc, Ffi, Block))
+    -> Result[i64, SqlError] can(Alloc, Ffi, Block) {
+    let before = db.total_changes();
+    if let Rows.Lite(st,_) = rows {
+        errdefer { let _ = st.reset(); }
+        try bind(client,db,st,params);
+        while (try sqlite_call::[StepResult](client,db,wait,execution,SqlOperation.Execute,|| st.step())) == StepResult.Row {
+            try visit(rows, 0i32);
+        }
+        try st.reset() else |e| return Err(client.sqlite_error(db,e,SqlOperation.Execute));
+        return Ok(if before == db.total_changes() { 0i64 } else { db.changes() as i64 });
+    }
+    return Err(SqlError.Invalid);
+}
+
+fn sqlite_query(client: Client, db: SqliteDb, wait: Option[Execution], execution: Execution, inout cache: LinearVec[Entry[Rows]], policy: Option[PreparePolicy], query: Slice[u8],
+    params: Slice[PgParam], preparation: Preparation,
+    visit: inout scoped fn(Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+    -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+    return execution.sqlite::[i64](db,|| sqlite_statement(client,db,wait,execution,inout cache,policy,query,params,preparation,|rows,i| {
+        try execution.check();
+        return visit(rows,i);
+    }));
+}
+
+fn sqlite_statement(client: Client, db: SqliteDb, wait: Option[Execution], execution: Execution, inout cache: LinearVec[Entry[Rows]], policy: Option[PreparePolicy], query: Slice[u8], params: Slice[PgParam], preparation: Preparation,
+    visit: inout scoped fn(Rows, i32) -> Result[(), SqlError] can(Alloc, Ffi, Block))
+    -> Result[i64, SqlError] can(Alloc, Ffi, Block) {
+    var limit = CACHE_LIMIT;
+    var idx = if preparation == Preparation.Cached { cached_index::[Rows](cache, query) } else { None };
+    if let Some(options) = policy {
+        limit = if options.ttl_ns == 0 { 0usize } else { options.capacity };
+        if let Some(index) = idx {
+            let now = (try monotonic() else |e| return Err(SqlError.System(e))).as_ns();
+            let item = cache.remove(index) ?? return Err(SqlError.Invalid);
+            if now - item.created >= options.ttl_ns {
+                (move item).dispose();
+                idx = None;
+            } else {
+                try cache.push_or_dispose(move item) else |e| return Err(SqlError.OutOfMemory);
+                idx = Some(cache.len() - 1usize);
+            }
+        }
+    }
+    let slot = match idx {
+        Some(i) => i,
+        None => {
+            let st = try sqlite_call::[Stmt](client,db,wait,execution,SqlOperation.Prepare,|| db.prepare_single(query));
+            let rows = Rows.Lite(move st,Cell::[bool].new(true));
+            if preparation == Preparation.Unprepared || limit == 0 || (policy == None && cache.len() >= limit) {
+                defer (move rows).dispose();
+                return visit_sqlite(client,db,wait,execution,rows,params,visit);
+            }
+            errdefer (move rows).dispose();
+            let key = try StrBuf.from_slice(query) else |e| return Err(SqlError.OutOfMemory);
+            // The preparation itself can wait on a schema lock. Expiry starts at success.
+            let now = if policy == None { 0u64 } else {
+                (try monotonic() else |e| { (move key).dispose(); return Err(SqlError.System(e)); }).as_ns()
+            };
+            let entry = Entry::[Rows] { created: now, sql: move key, stmt: move rows };
+            if cache.len() >= limit {
+                if let Some(prior) = cache.remove(0) { (move prior).dispose(); }
+            }
+            try cache.push_or_dispose(move entry) else |e| return Err(SqlError.OutOfMemory);
+            cache.len() - 1usize
+        }
+    };
+    return visit_sqlite(client,db,wait,execution,cache.at[slot].stmt,params,visit);
+}
+
+fn pg_query(db: PgConn, execution: Execution, inout cache: LinearVec[Entry[StrBuf]], query: Slice[u8], params: Slice[PgParam], preparation: Preparation)
+    -> Result[PgResult, SqlError] can(Alloc, Ffi, Block) {
+    let idx = if preparation == Preparation.Cached { cached_index::[StrBuf](cache, query) } else { None };
+    let slot = match idx {
+        Some(i) => i,
+        None => {
+            if preparation == Preparation.Unprepared || cache.len() >= CACHE_LIMIT {
+                return execution.pg(db,PgOperation.Query(PgCommand { sql: query, params }));
+            }
+            try cache.reserve(1usize) else |e| return Err(SqlError.OutOfMemory);
+            let key = try StrBuf.from_slice(query) else |e| return Err(SqlError.OutOfMemory);
+            errdefer (move key).dispose();
+            var name = try StrBuf.from_slice("derp_sql_") else |e| return Err(SqlError.OutOfMemory);
+            errdefer (move name).dispose();
+            try name.push_u64(cache.len() as u64) else |e| return Err(SqlError.OutOfMemory);
+            try execution.prepare(db,name.as_slice(),query);
+            let entry = Entry::[StrBuf] { created: 0, sql: move key, stmt: move name };
+            try cache.push_or_dispose(move entry) else |e| return Err(SqlError.OutOfMemory);
+            cache.len() - 1usize
+        }
+    };
+    return execution.pg(db,PgOperation.Prepared(cache.at[slot].stmt.as_slice(),params));
+}
+
+// Limit the lifetime of each result to the current fetch. A consumer
+// returning false releases the cursor immediately, without a second fetch.
+pub fn pg_cursor(db: PgConn, execution: Execution, query: Slice[u8], params: Slice[PgParam], window: usize,
+    visit: inout scoped fn(Rows, i32) -> Result[bool, SqlError] can(Alloc, Ffi, Block),
+    binary: Option[Cancellation])
+    -> Result[usize, SqlError] can(Alloc, Ffi, Block) {
+    var sql = StrBuf.new();
+    defer (move sql).dispose();
+    sql.append("DECLARE derp_sql_stream NO SCROLL CURSOR FOR ");
+    sql.append(query);
+    ensure(!sql.failed(), SqlError.OutOfMemory);
+    let declared = try execution.pg(db,PgOperation.Query(PgCommand { sql: sql.as_slice(), params }));
+    (move declared).dispose();
+    sql.clear();
+    sql.append("FETCH FORWARD ");
+    sql.write_u64(window as u64);
+    sql.append(" FROM derp_sql_stream");
+    ensure(!sql.failed(), SqlError.OutOfMemory);
+    var count = 0usize;
+    loop {
+        let fetch = PgOperation.Query(PgCommand { sql: sql.as_slice(), params: [] });
+        let page = if let Some(stop) = binary {
+            try db.query_format(fetch,execution.deadline,stop,1) else |e| return Err(Execution.pg_error(e))
+        } else { try execution.pg(db,fetch) };
+        let n = page.ntuples();
+        let rows = Rows.Pg(move page);
+        defer (move rows).dispose();
+        for i in 0i32..n {
+            try execution.check();
+            count = checked_add(count, 1usize) ?? return Err(SqlError.Invalid);
+            if !(try visit(rows, i)) { return Ok(count); }
+        }
+        if n as usize < window { return Ok(count); }
+    }
+}
+
+fn lite_cursor(client: Client, db: SqliteDb, wait: Option[Execution], execution: Execution, query: Slice[u8], params: Slice[PgParam],
+    visit: inout scoped fn(Rows, i32) -> Result[bool, SqlError] can(Alloc, Ffi, Block))
+    -> Result[usize, SqlError] can(Alloc, Ffi, Block) {
+    // Use a subquery to reject DML before the first step, even RETURNING.
+    var sql = StrBuf.new();
+    defer (move sql).dispose();
+    sql.append("SELECT * FROM (\n");
+    sql.append(query);
+    sql.append("\n)");
+    ensure(!sql.failed(), SqlError.OutOfMemory);
+    let stmt = try sqlite_call::[Stmt](client,db,wait,execution,SqlOperation.Prepare,|| db.prepare_single(sql.as_slice()));
+    let rows = Rows.Lite(move stmt,Cell::[bool].new(true));
+    defer (move rows).dispose();
+    if let Rows.Lite(st,_) = rows {
+        try bind(client,db,st,params);
+        var count = 0usize;
+        while (try sqlite_call::[StepResult](client,db,wait,execution,SqlOperation.Execute,|| st.step())) == StepResult.Row {
+            try execution.check();
+            count = checked_add(count, 1usize) ?? return Err(SqlError.Invalid);
+            if !(try visit(rows, 0)) { break; }
+        }
+        return Ok(count);
+    }
+    return Err(SqlError.Invalid);
+}
+
+fn cause(e: SqlError) -> TransactionCause {
+    return match e {
+        SqlError.Sqlite(s) => TransactionCause.Sqlite(s),
+        SqlError.Postgres(p) => TransactionCause.Postgres(p),
+        SqlError.TransactionEnded => TransactionCause.Ended,
+        SqlError.SchemaError(_,cause) => cause,
+        _ => TransactionCause.Aborted,
+    };
+}
+
+impl Connection {
+    // A managed transaction can end in the driver before the callback
+    // returns. SQLite would otherwise silently autocommit subsequent writes
+    // or start a fresh transaction underneath a nested SAVEPOINT.
+    fn readiness(self) -> LevelState can(Ffi) {
+        if self.poisoned { return LevelState.Aborted; }
+        if self.checkpoints.len() == 0 || self.backend.status() == ConnectionStatus.Active { return LevelState.Active; }
+        if let Backend.Lite(_,_) = self.backend { return LevelState.RolledBack; }
+        return LevelState.Aborted;
+    }
+
+    fn recovery_error(inout self, result: Result[(), SqlError], failure: SqlError) -> SqlError {
+        self.poisoned = true;
+        if let Err(first) = result { return SqlError.RecoveryFailed(cause(first), cause(failure)); }
+        return failure;
+    }
+
+    fn control(self, client: Client, query: Slice[u8]) -> Result[(), SqlError] can(Alloc, Block, Ffi) {
+        match self.backend {
+            Backend.Driver(db) => {
+                let _ = try db.execute(PgCommand { sql: query,params: [] },Preparation.Unprepared,None,Cancellation.none(),|rows,i| Ok(()));
+            }
+            Backend.Lite(db,_) => try db.exec(query) else |e| return Err(client.sqlite_error(db,e,SqlOperation.Execute)),
+            Backend.Pg(db) => {
+                let r = try db.exec(query) else |e| return Err(SqlError.Postgres(e));
+                (move r).dispose();
+            }
+        }
+        return Ok(());
+    }
+
+    fn command(inout self, client: Client, query: Slice[u8], method: Preparation)
+        -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        ensure(!query.is_empty() && slice_find_byte(query,0u8) == None && is_valid_utf8(query),SqlError.Parameters);
+        if method == Preparation.Unprepared { return self.control(client,query); }
+        match self.backend {
+            Backend.Driver(db) => {
+                let _ = try db.execute(PgCommand { sql: query,params: [] },method,None,Cancellation.none(),|rows,i| Ok(()));
+            }
+            Backend.Lite(db,wait) => {
+                let masked = Execution.empty();
+                defer (move masked).dispose();
+                let _ = try sqlite_statement(client,db,wait,masked,inout self.local,self.policy,query,[],method,|rows,i| Ok(()));
+            }
+            Backend.Pg(db) => {
+                let masked = Execution.empty();
+                defer (move masked).dispose();
+                let result = try pg_query(db,masked,inout self.prepared,query,[],method);
+                (move result).dispose();
+            }
+        }
+        return Ok(());
+    }
+
+    fn transaction_control(inout self, client: Client, op: TransactionControl, query: Slice[u8])
+        -> Result[(),SqlError] can(ControlSpan,Alloc,Block,Ffi) {
+        let options = client.controls.get();
+        let fixed = match op {
+            TransactionControl.Begin => true, TransactionControl.Savepoint(_) => true, TransactionControl.Commit => true,
+            TransactionControl.Release(_) => {
+                if !options.release_savepoint { return Ok(()); }
+                false
+            }
+            _ => false,
+        };
+        let method = if fixed && options.prepare { Preparation.Cached } else { Preparation.Unprepared };
+        return ControlSpan.observe(op,|| {
+            if let Some(handle) = options.handle {
+                return handle(op,query,method,|text| self.command(client,text,method));
+            }
+            return self.command(client,query,method);
+        });
+    }
+
+    pub fn close(own self) -> Result[(), SqlError] can(Alloc, Block, Ffi) {
+        let idle = (move self).detach();
+        return (move idle).close();
+    }
+
+    fn detach(own self) -> Idle can(Alloc, Block, Ffi) {
+        let Connection { execution, local, policy: _, prepared, backend, checkpoints, key: _, hooks, poisoned: _ } = move self;
+        (move local).dispose();
+        (move execution).dispose();
+        (move checkpoints).dispose();
+        (move hooks).dispose();
+        if let Backend.Pg(db) = backend { let _ = db.take_diagnostic(); }
+        return Idle { backend: move backend, prepared: move prepared };
+    }
+
+    fn run(inout self, client: Client, query: Slice[u8], params: Slice[PgParam], preparation: Preparation,
+        visit: inout scoped fn(Rows, i32) -> Result[(), SqlError] can(Alloc, Ffi, Block))
+        -> Result[i64, SqlError] can(Alloc, Ffi, Block) {
+        try self.readiness().check();
+        // Preserve the requested operation on user connections. Native
+        // sessions without a configured statement policy bypass the cache for parameterless queries.
+        let method = if params.is_empty() && self.policy == None { Preparation.Unprepared } else { preparation.driver() };
+        match self.backend {
+            Backend.Driver(db) => {
+                try self.execution.check();
+                return self.execution.with_watch::[Result[i64,SqlError]](|stop|
+                    db.execute(PgCommand { sql: query,params },preparation,self.execution.deadline,stop,|rows,i| {
+                        try self.execution.check();
+                        return visit(rows,i);
+                    }));
+            }
+            Backend.Lite(db,wait) => return sqlite_query(client,db,wait,self.execution,inout self.local,self.policy,query,params,method,visit),
+            Backend.Pg(db) => {
+                let res = try pg_query(db, self.execution, inout self.prepared, query, params, method);
+                let rows = Rows.Pg(move res);
+                defer (move rows).dispose();
+                if let Rows.Pg(r) = rows {
+                    for i in 0i32..r.ntuples() { try self.execution.check(); try visit(rows, i); }
+                    return Ok(try r.affected_rows() else |e| return Err(SqlError.Postgres(e)));
+                }
+                return Err(SqlError.Invalid);
+            }
+        }
+    }
+
+    fn pg_batch(inout self, commands: Slice[PgCommand],
+        visit: inout scoped fn(usize,Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+        try self.readiness().check();
+        if let Backend.Pg(db) = self.backend {
+            var results = try self.execution.batch(db,commands) else |e| return Err(Execution.pg_error(e));
+            defer (move results).dispose();
+            var changed = 0i64;
+            for k in 0usize..commands.len() {
+                let item = results.pop() ?? return Err(SqlError.Invalid);
+                let rows = Rows.Pg(move item);
+                defer (move rows).dispose();
+                if let Rows.Pg(res) = rows {
+                    let count = try res.affected_rows() else |e| return Err(SqlError.Postgres(e));
+                    changed = checked_add(changed,count) ?? return Err(SqlError.Invalid);
+                    for i in 0i32..res.ntuples() { try self.execution.check(); try visit(k,rows,i); }
+                }
+            }
+            return Ok(changed);
+        }
+        return Err(SqlError.Invalid);
+    }
+
+    fn cursor(inout self, client: Client, query: Slice[u8], params: Slice[PgParam], window: usize,
+        visit: inout scoped fn(Rows, i32) -> Result[bool, SqlError] can(Alloc, Ffi, Block))
+        -> Result[usize, SqlError] can(Alloc, Ffi, Block) {
+        try self.readiness().check();
+        if let Backend.Lite(db,wait) = self.backend {
+            return self.execution.sqlite::[usize](db,|| lite_cursor(client,db,wait,self.execution,query,params,visit));
+        }
+        if let Backend.Driver(db) = self.backend {
+            try self.execution.check();
+            return self.execution.with_watch::[Result[usize,SqlError]](|stop|
+                db.stream(PgCommand { sql: query,params },window,self.execution.deadline,stop,|rows,i| {
+                    try self.execution.check();
+                    return visit(rows,i);
+                }));
+        }
+        // PostgreSQL cursors live within a transaction. The savepoint inside
+        // an outer transaction isolates DECLARE, FETCH and visitor failures.
+        with ControlSpan = PlainControl {};
+        try self.begin(client,BeginTransaction.Default);
+        let result = match self.backend {
+            Backend.Pg(db) => pg_cursor(db,self.execution,query,params,window,visit,None),
+            _ => Err(SqlError.Invalid),
+        };
+        if let Ok(count) = result {
+            try self.control(client,"CLOSE derp_sql_stream") else |e| { try self.finish(client,false); return Err(e); };
+            try self.finish(client,true);
+            return Ok(count);
+        }
+        // ROLLBACK also closes cursors opened since the savepoint.
+        try self.finish(client,false);
+        return result;
+    }
+
+    fn begin(inout self, client: Client, start: BeginTransaction) -> Result[(), SqlError] can(ControlSpan,Alloc, Ffi, Block) {
+        try self.readiness().check();
+        try self.execution.check();
+        let top = self.checkpoints.len() == 0usize;
+        if top {
+            ensure(self.backend.status() == ConnectionStatus.Idle,SqlError.Invalid);
+        }
+        let key = OwnerKey.fresh() ?? return Err(SqlError.Invalid);
+        try self.checkpoints.push(Checkpoint { mark: self.hooks.len(), parent: self.key }) else |e| return Err(SqlError.OutOfMemory);
+        errdefer { let _ = self.checkpoints.pop(); }
+        if !top { try self.savepoint(client,TransactionControl.Savepoint(self.checkpoints.len()-1)); }
+        else {
+            // A multi-step driver begin can fail after opening a transaction.
+            if let Err(error) = start.start(inout self,client) {
+                let state = self.backend.status();
+                if state == ConnectionStatus.Active || state == ConnectionStatus.Failed {
+                    if let Err(e) = self.transaction_control(client,TransactionControl.Rollback,"ROLLBACK") {
+                        return Err(self.recovery_error(Err(error),e));
+                    }
+                }
+                return Err(error);
+            }
+        }
+        ensure(self.backend.status() == ConnectionStatus.Active,SqlError.Aborted);
+        self.key = Some(key);
+        return Ok(());
+    }
+
+    fn savepoint(inout self, client: Client, op: TransactionControl) -> Result[(),SqlError] can(ControlSpan,Alloc,Ffi,Block) {
+        let prefix = match op {
+            TransactionControl.Savepoint(_) => "SAVEPOINT ",
+            TransactionControl.RollbackTo(_) => "ROLLBACK TO ",
+            TransactionControl.Release(_) => "RELEASE ",
+            _ => return Err(SqlError.Invalid),
+        };
+        var text = StrBuf.new();
+        defer (move text).dispose();
+        text.append(prefix);
+        text.append("derp_nested");
+        // Distinct names are essential when a driver omits RELEASE.
+        let id = match op {
+            TransactionControl.Savepoint(n) => n, TransactionControl.RollbackTo(n) => n,
+            TransactionControl.Release(n) => n, _ => return Err(SqlError.Invalid),
+        };
+        if id > 1 { text.write_u64(id as u64); }
+        ensure(!text.failed(),SqlError.OutOfMemory);
+        return self.transaction_control(client,op,text.as_slice());
+    }
+
+    fn finish(inout self, client: Client, commit: bool) -> Result[(), SqlError] can(ControlSpan,Alloc, Ffi, Block) {
+        let checkpoint = self.checkpoints.pop() ?? return Err(SqlError.Invalid);
+        self.key = checkpoint.parent;
+        let top = self.checkpoints.len() == 0usize;
+        let depth = self.checkpoints.len();
+        // A swallowed SQLite conflict still reaches the outer COMMIT. Let
+        // SQLite supply its native diagnostic. Never run a custom command
+        // or a savepoint against a transaction the driver has already ended.
+        var valid = !self.poisoned && self.backend.status() == ConnectionStatus.Active;
+        if top && !self.poisoned && client.controls.get().handle == None {
+            if let Backend.Lite(_,_) = self.backend { valid = true; }
+        }
+        // Observe interruption before committing. Control and recovery SQL
+        // run outside the statement handler even when the token is set.
+        var outcome: Result[(), SqlError] = if !commit { Ok(()) } else if valid { self.execution.check() } else { Err(SqlError.Aborted) };
+        let success = commit && outcome == Ok(());
+        if success {
+            outcome = if top { self.transaction_control(client,TransactionControl.Commit,"COMMIT") }
+                else { self.savepoint(client,TransactionControl.Release(depth)) };
+        }
+        if success && outcome == Ok(()) {
+            let expected = if top { ConnectionStatus.Idle } else { ConnectionStatus.Active };
+            if self.backend.status() != expected { outcome = Err(SqlError.Aborted); }
+        }
+        if !success || outcome != Ok(()) {
+            let _ = self.hooks.drain_from(checkpoint.mark,|own hook| (move hook).dispose());
+            // The driver can reject COMMIT and end the transaction itself.
+            // Its recovery handler still runs, but automatic rollback does not.
+            let recover = top && success && client.controls.get().handle != None;
+            if recover || self.backend.status() != ConnectionStatus.Idle {
+                let rollback = if top {
+                    let op = if success { TransactionControl.CommitFailure } else { TransactionControl.Rollback };
+                    self.transaction_control(client,op,"ROLLBACK")
+                } else { self.savepoint(client,TransactionControl.RollbackTo(depth)) };
+                if let Err(e) = rollback { return Err(self.recovery_error(outcome, e)); }
+                if top && self.backend.status() != ConnectionStatus.Idle {
+                    return Err(self.recovery_error(outcome,SqlError.Aborted));
+                }
+                if !top && self.backend.status() != ConnectionStatus.Idle {
+                    if let Err(e) = self.savepoint(client,TransactionControl.Release(depth)) { return Err(self.recovery_error(outcome, e)); }
+                }
+            }
+            // An automatic rollback also removes every savepoint. Remaining
+            // levels reject work until they unwind. The now-idle handle is
+            // safe to reuse unless an actual cleanup operation failed.
+            return outcome;
+        }
+        return Ok(());
+    }
+}
+
+impl Rows {
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        match move self {
+            Rows.Lite(st,_) => { let _ = (move st).finalize(); }
+            Rows.Pg(r) => (move r).dispose(),
+            Rows.Data(r) => (move r).dispose(),
+        }
+    }
+}
+
+pub fn exec(query: Slice[u8], params: Slice[PgParam]) -> Result[i64, SqlError] can(Database, Alloc, Ffi, Block) {
+    return Database.run(query, params, Preparation.Cached, |rows, i| Ok(()));
+}
+
+/// A failed rollback must not erase the original application error.
+pub enum TransactionError[X] { Control(SqlError), Body(X), Rollback(X,SqlError) }
+
+/// Keep successful values private until COMMIT or RELEASE succeeds.
+pub fn transaction_result[linear A,X,cap E](body: inout scoped fn() -> Result[A,X] can(E))
+    -> Result[A,TransactionError[X]] can(Database,Alloc,Ffi,Block,E,A.dispose) {
+    try Database.begin() else |e| return Err(TransactionError::[X].Control(e));
+    return controlled::[A,X](body,|commit| Database.finish(commit));
+}
+
+fn controlled[linear A,X,cap E,cap C](body: inout scoped fn() -> Result[A,X] can(E),
+    finish: inout scoped fn(bool) -> Result[(),SqlError] can(C))
+    -> Result[A,TransactionError[X]] can(C,E,A.dispose) {
+    let value = try body() else |error| {
+        try finish(false) else |e| return Err(TransactionError::[X].Rollback(error,e));
+        return Err(TransactionError::[X].Body(error));
+    };
+    errdefer (move value).dispose();
+    try finish(true) else |e| return Err(TransactionError::[X].Control(e));
+    return Ok(move value);
+}
+
+impl Client {
+    fn transaction_into[linear A,X,cap E](self, inout pending: CommitHooks,
+        body: inout scoped fn() -> Result[A,X] can(Database,E))
+        -> Result[A,TransactionError[X]] can(ControlSpan,Alloc,Ffi,Block,E,A.dispose) {
+        with Database = self;
+        try self.use_connection::[()](|inout c| c.begin(self,self.start.get()))
+            else |e| return Err(TransactionError::[X].Control(e));
+        return controlled::[A,X](body,|commit| self.finish_into(commit,inout pending));
+    }
+
+    fn enqueue[S: Send](self, services: S,
+        action: fn(S) -> Result[(),SqlError] can(Database,Alloc,Ffi,Block),
+        report: fn(SqlError) can(Alloc,Ffi,Block)) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+        return self.use_connection::[()](|inout c| {
+            try c.readiness().check();
+            try c.execution.check();
+            ensure(c.checkpoints.len() > 0,SqlError.WrongTransaction);
+            let task = try box_dyn::[CommitCallback](Captured::[S] { services,action,report })
+                else |e| return Err(SqlError.OutOfMemory);
+            try c.hooks.push_or_dispose(Hook.Captured(move task,self.start.get(),self.transformer.get()))
+                else |e| return Err(SqlError.OutOfMemory);
+            return Ok(());
+        });
+    }
+}
+
+pub fn sql_failure(error: TransactionError[SqlError]) -> SqlError {
+    return match error {
+        TransactionError.Control(e) => e,
+        TransactionError.Body(e) => e,
+        TransactionError.Rollback(primary,cleanup) => SqlError.RecoveryFailed(cause(primary),cause(cleanup)),
+    };
+}
+
+pub fn transaction[cap E](body: inout scoped fn() -> Result[(), SqlError] can(E))
+    -> Result[(), SqlError] can(Database, Alloc, Ffi, Block, E) {
+    try transaction_result::[(),SqlError](body) else |e| return Err(sql_failure(e));
+    return Ok(());
+}
+
+/// Driver sends a single libpq pipeline on PostgreSQL. SQLite uses its
+/// statement loop. Bound explicitly retains sequential autocommit behavior.
+pub enum BatchMode { Driver, Bound, Atomic }
+
+/// Bound uses the current connection and any transaction supplied by the
+/// caller. Atomic additionally wraps the whole batch in a transaction or
+/// savepoint. A visitor sees a borrowed row and zero-based command/row indexes.
+pub fn batch(commands: Slice[PgCommand], mode: BatchMode,
+    visit: inout scoped fn(usize, Rows, i32) -> Result[(), SqlError] can(Alloc, Ffi, Block))
+    -> Result[i64, SqlError] can(Database, Alloc, Ffi, Block) {
+    return Database.execute_batch(commands,mode,visit);
+}
+
+fn run_batch(commands: Slice[PgCommand],
+    visit: inout scoped fn(usize, Rows, i32) -> Result[(), SqlError] can(Alloc, Ffi, Block))
+    -> Result[i64, SqlError] can(Database, Alloc, Ffi, Block) {
+    var changed = 0i64;
+    for i in 0usize..commands.len() {
+        let count = try Database.run(commands[i].sql, commands[i].params, Preparation.Cached, |rows, n| visit(i, rows, n));
+        changed = checked_add(changed, count) ?? return Err(SqlError.Invalid);
+    }
+    return Ok(changed);
+}
+
+/// Exact keys mirror an array of invalidations. A row is the pair of keys
+/// "table" and "table:id", as in Effect's record form.
+@view
+pub enum ChangeKey { Key(Slice[u8]), Row(Slice[u8],Slice[u8]), Group(Slice[SmallStr[128]]) }
+
+pub enum ReactiveError { Query(SqlError), Wait(WaitError) }
+
+pub fn change_keys(keys: Slice[ChangeKey]) -> Result[Vec[SmallStr[128]],SqlError] can(Alloc) {
+    var values = Vec::[SmallStr[128]].new();
+    errdefer (move values).dispose();
+    for key in keys {
+        let name = match key {
+            ChangeKey.Key(text) => text,
+            ChangeKey.Row(text,_) => text,
+            ChangeKey.Group(names) => {
+                for text in names { ensure(is_valid_utf8(text.as_slice()),SqlError.Invalid); }
+                try values.extend_from_slice(names) else |e| return Err(SqlError.OutOfMemory);
+                continue;
+            }
+        };
+        ensure(is_valid_utf8(name),SqlError.Invalid);
+        var text = SmallStr::[128].from_slice(name) ?? return Err(SqlError.Invalid);
+        try values.push(text) else |e| return Err(SqlError.OutOfMemory);
+        if let ChangeKey.Row(_,id) = key {
+            ensure(is_valid_utf8(id) && text.push_byte(':') && text.push_slice(id),SqlError.Invalid);
+            try values.push(text) else |e| return Err(SqlError.OutOfMemory);
+        }
+    }
+    return Ok(move values);
+}
+
+pub linear struct QueryWatch {
+    keys: Vec[SmallStr[128]],
+    ready: Event,
+}
+
+impl QueryWatch {
+    /// Level-triggered like a reactive query. One acknowledgement consumes
+    /// the notifications accumulated before the event counter is drained.
+    pub fn pending(self) -> Result[bool,SqlError] can(Ffi,Block) {
+        let flags = try poll_fd(self.ready.borrow(),POLLIN,0) else |e| return Err(SqlError.System(e));
+        return Ok(flags != 0);
+    }
+
+    pub fn take(self, deadline: Option[Instant], stop: Cancellation) -> Result[(),SqlError] can(Ffi,Block) {
+        try wait_for(Interest.read(self.ready.borrow()),stop,deadline) else |e| return Err(SqlError.Interrupted(e,None));
+        try self.ready.clear() else |e| return Err(SqlError.System(e));
+        return Ok(());
+    }
+
+
+    fn notify(self, changes: Slice[SmallStr[128]]) can(Ffi) {
+        for key in self.keys.as_slice() {
+            for change in changes {
+                if slice_eq(key.as_slice(),change.as_slice()) {
+                    // Eventfd coalesces overlapping notifications. The read
+                    // worker drains it only when starting the pending rerun.
+                    let _ = self.ready.signal();
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let QueryWatch { keys, ready } = move self;
+        (move keys).dispose();
+        let _ = (move ready).close();
+    }
+}
+
+pub linear struct PendingChange {
+    bus: Reactivity,
+    keys: Vec[SmallStr[128]],
+}
+
+impl PendingChange {
+    fn capture(changes: Reactivity, own keys: Vec[SmallStr[128]]) -> Result[PendingChange,SqlError] can(Alloc) {
+        errdefer (move keys).dispose();
+        let handlers = changes.handlers.share() ?? return Err(SqlError.OutOfMemory);
+        errdefer (move handlers).dispose();
+        let active = changes.active.clone() ?? return Err(SqlError.OutOfMemory);
+        let bus = Reactivity { active:move active, handlers:move handlers };
+        return Ok(PendingChange { bus: move bus, keys: move keys });
+    }
+
+    pub fn from_keys(changes: Reactivity, keys: Slice[ChangeKey]) -> Result[PendingChange,SqlError] can(Alloc) {
+        let saved = try change_keys(keys);
+        return PendingChange.capture(changes,move saved);
+    }
+
+    // Commit is already durable. Like other hooks, a notification failure
+    // cannot turn it back into a failed transaction.
+    pub fn publish(self) can(Alloc,Block,Ffi) { let _ = self.bus.publish(self.keys.as_slice()); }
+
+
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let PendingChange { bus, keys } = move self;
+        (move keys).dispose();
+        (move bus).dispose();
+    }
+}
+
+fn share_changes[linear T: Send + Sync](own value: T) -> Result[Arc[T],SqlError] can(Alloc,T.dispose) {
+    return match Arc::[T].new(move value) {
+        Ok(handle) => Ok(move handle),
+        Err(error) => {
+            let Unstored { item, reason: _ } = move error;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        }
+    };
+}
+
+pub linear struct Reactivity {
+    active: Arc[Mutex[LinearVec[Arc[QueryWatch]]]],
+    handlers: Handlers,
+}
+
+impl Reactivity {
+    pub fn new() -> Result[Reactivity,SqlError] can(Alloc,Block,Ffi) {
+        let handlers = try Handlers.new();
+        errdefer (move handlers).dispose();
+        let gate = try Mutex::[LinearVec[Arc[QueryWatch]]].new(LinearVec::[Arc[QueryWatch]].new()) else |err| {
+            let Rejected { item,code } = move err;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        let active = try share_changes::[Mutex[LinearVec[Arc[QueryWatch]]]](move gate);
+        return Ok(Reactivity { active: move active,handlers:move handlers });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Reactivity { active,handlers } = move self;
+        (move handlers).dispose();
+        (move active).dispose();
+    }
+
+    pub fn subscribers(self) -> usize can(Block) {
+        return self.active.with::[usize](|gate| gate.with::[usize](|inout entries| entries.len()));
+    }
+
+    fn register(self, input: Slice[ChangeKey]) -> Result[Arc[QueryWatch],SqlError] can(Alloc,Block,Ffi) {
+        let keys = try change_keys(input);
+        let ready = try Event.new() else |e| { (move keys).dispose(); return Err(SqlError.System(e)); };
+        let watcher = try share_changes::[QueryWatch](QueryWatch { keys: move keys, ready: move ready });
+        errdefer (move watcher).dispose();
+        try self.active.with::[Result[(),SqlError]](|gate| {
+            return gate.with::[Result[(),SqlError]](|inout entries| {
+                let handle = watcher.clone() ?? return Err(SqlError.OutOfMemory);
+                try entries.push_or_dispose(move handle) else |e| return Err(SqlError.OutOfMemory);
+                return Ok(());
+            });
+        });
+        return Ok(move watcher);
+    }
+
+    pub fn with_watch[linear A,cap E](self, keys: Slice[ChangeKey],
+        body: inout scoped fn(QueryWatch) -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        let watch = try self.register(keys);
+        defer (move watch).dispose();
+        defer self.unregister(watch);
+        return watch.with::[Result[A,SqlError]](body);
+    }
+
+    fn unregister(self, watcher: Arc[QueryWatch]) can(Alloc,Block,Ffi) {
+        self.active.with::[()](|gate| {
+            gate.with::[()](|inout entries| {
+                for i in 0usize..entries.len() {
+                    if entries.with::[bool](i,|entry| entry.ptr_eq(watcher)) ?? false {
+                        if let Some(old) = entries.remove(i) { (move old).dispose(); }
+                        return;
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn register_unsafe(self, keys: Slice[ChangeKey], handler: ReactiveHandler)
+        -> Result[Registration,SqlError] can(Alloc,Block) {
+        let saved = try change_keys(keys);
+        return self.handlers.register(move saved,handler);
+    }
+
+    pub fn publish(self, changes: Slice[SmallStr[128]]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        self.active.with::[()](|gate| {
+            gate.with::[()](|inout entries| {
+                for i in 0usize..entries.len() {
+                    let _ = entries.with::[()](i,|entry| entry.with::[()](|watch| watch.notify(changes)));
+                }
+            });
+        });
+        return self.handlers.run(changes);
+    }
+
+    /// Notify local observers immediately, bypassing transaction buffering.
+    pub fn invalidate_now(self, keys: Slice[ChangeKey]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let changes = try change_keys(keys);
+        defer (move changes).dispose();
+        return self.publish(changes.as_slice());
+    }
+
+    /// The bound Database owns the transaction and the after-commit order.
+    pub fn invalidate(self, keys: Slice[ChangeKey]) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        let changes = try change_keys(keys);
+        defer (move changes).dispose();
+        return Database.invalidate(self,changes.as_slice());
+    }
+
+    pub fn mutation[linear T,cap E](self, keys: Slice[ChangeKey],
+        body: inout scoped fn() -> Result[T,SqlError] can(E))
+        -> Result[T,SqlError] can(Database,Alloc,Ffi,Block,E,T.dispose) {
+        let changes = try change_keys(keys);
+        defer (move changes).dispose();
+        let result = try body();
+        errdefer (move result).dispose();
+        try Database.invalidate(self,changes.as_slice());
+        return Ok(move result);
+    }
+}
+
+// Shared callbacks are borrowed only until their worker joins. The
+// caller retains its bound session. Worker queries use separate readers.
+@trusted_sync
+struct BorrowedSqlWork { ptr: *u8 }
+
+fn query_loop[linear T: Send](watch: QueryWatch, read: BorrowedSqlWork, results: AsyncQueue[T,SqlError,WaitError,1], stop: Cancellation)
+    -> Result[(),ReactiveError] can(Alloc,Ffi,Block,T.dispose) {
+    let query = read.ptr as *sync scoped fn(Cancellation) -> Result[T,SqlError] can(Alloc,Ffi,Block);
+    loop {
+        try stop.check() else |e| return Err(ReactiveError.Wait(e));
+        let item = try trust(RawPtr) { (*query)(stop) } else |e| return Err(ReactiveError.Query(e));
+        try results.offer(move item,None,stop) else |e| {
+            let Unsent { item: unused,reason } = move e;
+            (move unused).dispose();
+            return Err(ReactiveError.Wait(reason));
+        };
+        try wait_for(Interest.read(watch.ready.borrow()),stop,None) else |e| return Err(ReactiveError.Wait(e));
+        try watch.ready.clear() else |e| return Err(ReactiveError.Wait(WaitError.System(e)));
+    }
+    return Ok(());
+}
+
+impl Reactivity {
+    /// Subscribe before the first read. A scope exit cancels an active
+    /// query or a blocked offer and joins the worker before disposal.
+    pub fn reactive_mailbox[linear T: Send,cap E](self, keys: Slice[ChangeKey], capacity: usize,
+        query: sync scoped fn(Cancellation) -> Result[T,SqlError] can(Alloc,Ffi,Block),
+        body: inout scoped fn(Dequeue[T,SqlError,WaitError,1]) -> Result[(),ReactiveError] can(E))
+        -> Result[(),ReactiveError] can(Alloc,Block,Ffi,Panic,E,T.dispose) {
+        let watch = try self.register(keys) else |e| return Err(ReactiveError.Query(e));
+        defer (move watch).dispose();
+        defer self.unregister(watch);
+        let stop = try CancelToken.new() else |e| return Err(ReactiveError.Wait(WaitError.System(e)));
+        defer { let _ = (move stop).close(); }
+        let queue = try AsyncQueue::[T,SqlError,WaitError,1].new(capacity,Overflow.Backpressure)
+            else |e| return Err(ReactiveError.Wait(WaitError.System(e)));
+        defer (move queue).dispose();
+        let read = BorrowedSqlWork { ptr: trust(RawPtr) { raw_ptr(query) as *u8 } };
+        var result: Result[(),ReactiveError] = Ok(());
+        try scoped(|| {
+            let status = watch.with::[Result[(),ReactiveError]](|entry| query_loop::[T](entry,read,queue,stop.watch()));
+            self.unregister(watch);
+            let ending = match status {
+                Ok(_) => QueryExit::[(),SqlError,WaitError,1].Success(()),
+                Err(ReactiveError.Query(e)) => QueryExit::[(),SqlError,WaitError,1].fail(e),
+                Err(ReactiveError.Wait(e)) => QueryExit::[(),SqlError,WaitError,1].die(e),
+            };
+            let _ = queue.complete(ending);
+        },|| {
+            result = body(queue.as_dequeue());
+            let _ = stop.cancel();
+            return Ok(());
+        }) else |e| return Err(ReactiveError.Wait(WaitError.System(e)));
+        return result;
+    }
+
+    /// A sequential stream over the same subscription protocol. The
+    /// consumer owns each item. Returning false ends the scope early.
+    pub fn reactive[linear T: Send,cap E](self, keys: Slice[ChangeKey], deadline: Option[Instant], stop: Cancellation,
+        query: sync scoped fn(Cancellation) -> Result[T,SqlError] can(Alloc,Ffi,Block),
+        visit: inout scoped fn(own T) -> Result[bool,SqlError] can(E))
+        -> Result[usize,ReactiveError] can(Alloc,Ffi,Block,Panic,E,T.dispose) {
+        var count = 0usize;
+        try self.reactive_mailbox::[T](keys,0,query,|results| {
+            return consume_results::[T](results,deadline,stop,inout count,visit);
+        });
+        return Ok(count);
+    }
+}
+
+pub fn consume_results[linear T: Send,cap E](results: Dequeue[T,SqlError,WaitError,1], deadline: Option[Instant],
+    stop: Cancellation, inout count: usize, visit: inout scoped fn(own T) -> Result[bool,SqlError] can(E))
+    -> Result[(),ReactiveError] can(Alloc,Ffi,Block,E,T.dispose) {
+    loop {
+        let item = try results.take(deadline,stop) else |e| {
+            return match e {
+                ReadError.Done => Ok(()),
+                ReadError.Wait(reason) => Err(ReactiveError.Wait(reason)),
+                ReadError.Failed(cause) => {
+                    if let Some(error) = cause.find_error() { return Err(ReactiveError.Query(error)); }
+                    Err(ReactiveError.Wait(cause.find_defect() ?? WaitError.Closed))
+                }
+            };
+        };
+        count += 1usize;
+        if !(try visit(move item) else |e| return Err(ReactiveError.Query(e))) { return Ok(()); }
+    }
+    return Ok(());
+}
+
+/// Sessions participating in one lexical execution. Slot indices stay
+/// stable for the lifetime of the owner. Only dispatch loans cross threads.
+@not_sync
+pub linear struct SqlSessions { clients: LinearVec[Client] }
+
+fn transaction_window[P](left: SqlSubmission[P],right: SqlSubmission[P]) -> bool {
+    return left.same_transactions(right);
+}
+
+impl SqlSessions {
+    pub fn new() -> SqlSessions {
+        return SqlSessions { clients: LinearVec::[Client].new() };
+    }
+
+    pub fn add(inout self, own client: Client) -> Result[usize,SqlError] can(Alloc,Block,Ffi) {
+        let index = self.clients.len();
+        try self.clients.push(move client) else |failure| {
+            let Unstored { item,reason: _ } = move failure;
+            try (move item).close();
+            return Err(SqlError.OutOfMemory);
+        };
+        return Ok(index);
+    }
+
+    pub fn with_client[linear A,cap E](self,index: usize,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(E) {
+        ensure(index < self.clients.len(),SqlError.Invalid);
+        return body(self.clients.at[index]);
+    }
+
+    pub fn request[P](self,index: usize,payload: P) -> Result[SqlSubmission[P],SqlError] {
+        ensure(index < self.clients.len(),SqlError.Invalid);
+        var current: Option[SqlContext] = None;
+        var selected: Option[SqlContext] = None;
+        for i in 0usize..self.clients.len() {
+            with Database = self.clients.at[i];
+            let context = try Database.context();
+            if i == index { selected = Some(context); }
+            current = context.nested(current);
+        }
+        let target = selected ?? return Err(SqlError.Invalid);
+        return Ok(target.request::[P](payload).under(current ?? target));
+    }
+
+    /// Keep a fixed set of loans for the whole resolver scope.
+    pub fn batched[P: Send + Sync,linear T: Send + Sync,const N: usize,cap C](self,
+        fill: SqlSubmission[P],delay_ns: u64,batch_size: usize,
+        execute: sync scoped fn(Client,Slice[SqlSubmission[P]]) -> Result[Resolved[T],SqlError]
+            can(Alloc,Block,Ffi),
+        body: inout scoped fn(RequestResolver[SqlSubmission[P],SqlReply[T],SqlError,N]) -> Result[(),i32] can(C))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic,C) {
+        let routes = try SqlBindings.new();
+        var count = 0usize;
+        var result: Result[(),SqlError] = Ok(());
+        while count < self.clients.len() {
+            if let Err(e) = routes.add(self.clients.at[count]) { result = Err(e); break; }
+            count += 1usize;
+        }
+        if result == Ok(()) {
+            result = routes.run::[P,T,N](fill,delay_ns,batch_size,max(1usize,min(count,N)),transaction_window::[P],execute,body);
+        }
+        // No callers remain. Restore in reverse order even on partial acquisition.
+        let SqlBindings { loans } = move routes;
+        var restored: Result[(),SqlError] = Ok(());
+        let BindingTable { active: workers,known } = (move loans).into_inner();
+        (move known).dispose();
+        (move workers).into_each(|own owner| {
+            count -= 1usize;
+            let returned = self.clients.at[count].reclaim(move owner);
+            if restored == Ok(()) { restored = returned; }
+        });
+        try restored;
+        return result;
+    }
+
+    pub fn close(own self) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let SqlSessions { clients } = move self;
+        var result: Result[(),SqlError] = Ok(());
+        (move clients).into_each(|own client| {
+            let closed = (move client).close();
+            if result == Ok(()) { result = closed; }
+        });
+        return result;
+    }
+}
+
+/// Live loans for a resolver whose callers can enter and leave independent
+/// transactions. Only registration and lookup hold the table lock.
+pub linear struct SqlBindings { loans: Mutex[BindingTable] }
+
+linear struct BindingTable {
+    active: LinearVec[Arc[SqlDispatch]],
+    // Only the identity and dialect outlive a loan. An unknown identity
+    // must never invoke callbacks, even when another route has the same depth.
+    known: Vec[(OwnerKey,Dialect)],
+}
+
+enum BindingRoute { Live(Arc[SqlDispatch]), Retired(Dialect) }
+
+impl BindingTable {
+    fn lookup(inout self,context: SqlContext,remove: bool) -> Result[Arc[SqlDispatch],SqlError] {
+        for i in 0usize..self.active.len() {
+            if self.active.at[i].with::[bool](|worker| worker.context.same(context)) {
+                if remove { return Ok(self.active.swap_remove(i) ?? return Err(SqlError.Invalid)); }
+                return Ok(self.active.at[i].clone() ?? return Err(SqlError.OutOfMemory));
+            }
+        }
+        return Err(SqlError.WrongTransaction);
+    }
+
+    fn route(inout self,context: SqlContext) -> Result[BindingRoute,SqlError] {
+        let owner = try self.lookup(context,false) else |e| {
+            if e == SqlError.WrongTransaction {
+                for entry in self.known.as_slice() {
+                    if entry.0.same(context.key) { return Ok(BindingRoute.Retired(entry.1)); }
+                }
+            }
+            return Err(e);
+        };
+        return Ok(BindingRoute.Live(move owner));
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let BindingTable { active,known } = move self;
+        (move active).dispose();
+        (move known).dispose();
+    }
+}
+
+impl Client {
+    // A worker can already have found the route when the last caller
+    // detaches. Wait for its SQL, then empty the slot before returning it.
+    // A late checkout sees WrongTransaction even if it retained the Arc.
+    fn reclaim(self, own owner: Arc[SqlDispatch]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        defer (move owner).dispose();
+        return owner.with::[Result[(),SqlError]](|worker| {
+            let state = worker.slot.with::[Option[Transfer]](|inout slot| replace::[Option[Transfer]](inout slot,None));
+            let _ = worker.available.signal();
+            try self.restore_dispatch(move state);
+            with Database = self;
+            return worker.context.check();
+        });
+    }
+}
+
+impl SqlBindings {
+    fn new() -> Result[SqlBindings,SqlError] can(Alloc,Block,Ffi) {
+        let table = BindingTable { active: LinearVec::[Arc[SqlDispatch]].new(),
+            known: Vec::[(OwnerKey,Dialect)].new() };
+        let loans = try Mutex::[BindingTable].new(move table) else |failure| {
+            let Rejected { code,item } = move failure;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        return Ok(SqlBindings { loans: move loans });
+    }
+
+    fn add(self,client: Client) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let worker = try client.take_dispatch();
+        let owner = try Arc::[SqlDispatch].new(move worker) else |failure| {
+            let Unstored { item,reason: _ } = move failure;
+            try client.return_dispatch(move item);
+            return Err(SqlError.OutOfMemory);
+        };
+        try self.loans.apply::[Arc[SqlDispatch],Result[(),Unstored[Arc[SqlDispatch]]]](move owner,
+            |inout table,own item| table.active.push(move item)) else |failure| {
+            let Unstored { item,reason: _ } = move failure;
+            try client.reclaim(move item);
+            return Err(SqlError.OutOfMemory);
+        };
+        return Ok(());
+    }
+
+    /// An idle loan can host a transaction with its own nested binding.
+    /// Idle requests wait for the loan while that transaction is running.
+    pub fn with_client[cap C](self,client: Client,
+        body: inout scoped fn(SqlDispatch) -> Result[(),SqlError] can(C))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,C) {
+        let context = { with Database = client; try Database.context() };
+        try self.add(client);
+        let registered = self.loans.with::[Result[Arc[SqlDispatch],SqlError]](|inout table| {
+            if context.depth() > 0 {
+                try table.known.push((context.key,client.kind)) else |e| return Err(SqlError.OutOfMemory);
+            }
+            return table.lookup(context,false);
+        });
+        let result = match move registered {
+            Ok(owner) => {
+                defer (move owner).dispose();
+                owner.with::[Result[(),SqlError]](body)
+            }
+            Err(e) => Err(e),
+        };
+        let removed = self.loans.with::[Result[Arc[SqlDispatch],SqlError]](|inout table| table.lookup(context,true));
+        try client.reclaim(try move removed);
+        return result;
+    }
+
+    fn run[P: Send + Sync,linear T: Send + Sync,const N: usize,cap C](self,
+        fill: SqlSubmission[P],delay_ns: u64,batch_size: usize,workers: usize,
+        group: fn(SqlSubmission[P],SqlSubmission[P]) -> bool,
+        execute: sync scoped fn(Client,Slice[SqlSubmission[P]]) -> Result[Resolved[T],SqlError] can(Alloc,Block,Ffi),
+        body: inout scoped fn(RequestResolver[SqlSubmission[P],SqlReply[T],SqlError,N]) -> Result[(),i32] can(C))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic,C) {
+        let policy = Batching::[SqlSubmission[P]] { delay_ns,batch_size,concurrency: workers,
+            group: Some(group), ..default };
+        // The resolver joins all workers before this checked callback expires.
+        let work = BorrowedSqlWork { ptr: trust(RawPtr) { raw_ptr(execute) as *u8 } };
+        try RequestResolver::[SqlSubmission[P],SqlReply[T],SqlError,N].scoped(fill,policy,
+            |inout batch,stop| {
+                let live = batch.claim_live();
+                if live.len() == 0 { return Ok(()); }
+                let first = batch.keys()[live.as_slice()[0]];
+                let context = first.context();
+                let run = work.ptr as *sync scoped fn(Client,Slice[SqlSubmission[P]]) -> Result[Resolved[T],SqlError] can(Alloc,Block,Ffi);
+                let route = try self.loans.with::[Result[BindingRoute,SqlError]](|inout table| table.route(context))
+                    else |e| return Err(dispatch_failure(e));
+                let owner: Arc[SqlDispatch] = match move route {
+                    BindingRoute.Live(value) => move value,
+                    BindingRoute.Retired(kind) => {
+                        // Replay the normal codecs without any handle to a physical
+                        // session. Only an actual SQL effect observes the ended level.
+                        try stop.check() else |reason| return Err(CacheError::[SqlError].Wait(reason));
+                        var items = FixedVec::[SqlSubmission[P],N].new(first);
+                        for i in live.as_slice() {
+                            let item = batch.keys()[i];
+                            ensure(first.same_batch(item),dispatch_failure(SqlError.WrongTransaction));
+                            let _ = items.push(item);
+                        }
+                        let ended = Client.slot(kind,None,Level { depth: context.level,key: Some(context.key),state: LevelState.Ended });
+                        defer { let _ = (move ended).close(); }
+                        let result = try trust(RawPtr) { (*run)(ended,items.as_slice()) } else |error| return Err(dispatch_failure(error));
+                        return SqlDispatch.publish::[P,T,N](inout batch,live,move result);
+                    }
+                };
+                defer (move owner).dispose();
+                return owner.with::[Result[(),CacheError[SqlError]]](|worker|
+                    worker.deliver::[P,T,N](inout batch,stop,Some(live),|client,items| trust(RawPtr) { (*run)(client,items) }));
+            },body) else |e| return Err(SqlError.System(e));
+        return Ok(());
+    }
+
+    /// A shared resolver can outlive any one transaction. Fill initializes
+    /// fixed storage only. Every admitted request supplies its own identity.
+    pub fn batched[P: Send + Sync,linear T: Send + Sync,const N: usize,cap C](
+        fill: P,delay_ns: u64,batch_size: usize,workers: usize,
+        execute: sync scoped fn(Client,Slice[SqlSubmission[P]]) -> Result[Resolved[T],SqlError] can(Alloc,Block,Ffi),
+        body: inout scoped fn(SqlBindings,RequestResolver[SqlSubmission[P],SqlReply[T],SqlError,N]) -> Result[(),i32] can(C))
+        -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic,C) {
+        let seed = SqlContext { key: OwnerKey.fresh() ?? return Err(SqlError.Invalid),level: 0 };
+        let routes = try SqlBindings.new();
+        let result = routes.run::[P,T,N](seed.request::[P](fill),delay_ns,batch_size,workers,same_context::[P],execute,
+            |resolver| body(routes,resolver));
+        let SqlBindings { loans } = move routes;
+        (move loans).dispose();
+        return result;
+    }
+}

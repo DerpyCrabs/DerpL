@@ -1,0 +1,298 @@
+// One exclusively owned nonblocking duplex socket. PostgreSQL upgrades an
+// existing byte stream, including Unix and injected sockets, in place.
+import postgres.{PgConfig,PgConnectError,PgTls};
+import protocol.{encode_ssl_request,decode_ssl_response,frame_size,DEFAULT_MAX_MESSAGE_SIZE};
+import std.core.text.{SmallStr,slice_trim,is_valid_utf8};
+import std.alloc.str.{StrBuf};
+import std.core.text.{slice_starts_with,slice_find_byte,slice_eq};
+import std.core.time.{Instant};
+import std.linux.net.{TcpStream,UnixStream,TcpConnectErr};
+import std.linux.fd.{BorrowedFd,OwnedFd};
+import std.linux.reactor.{Cancellation,Interest,WaitError,wait_for,timeout_ms};
+import std.linux.posix.{EAGAIN,EINTR,errno_value};
+import std.core.net.{IpAddr};
+
+@extern("C") fn SSL_get0_param(ssl: *mut u8) -> *mut u8;
+@extern("C") fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut u8,address: *u8) -> i32;
+@extern("C") fn SSL_set_hostflags(ssl: *mut u8,flags: u32);
+@extern("C") fn SSL_set1_host(ssl: *mut u8,name: *u8) -> i32;
+@extern("C") fn SSL_ctrl(ssl: *mut u8,cmd: i32,arg: i64,ptr: *mut u8) -> i64;
+
+@extern("C") fn setsockopt(fd: i32,level: i32,option: i32,value: *u8,len: u32) -> i32;
+@extern("C") fn TLS_client_method() -> *u8;
+@extern("C") fn SSL_CTX_new(method: *u8) -> *mut u8;
+@extern("C") fn SSL_CTX_free(ctx: *mut u8);
+@extern("C") fn SSL_CTX_set_default_verify_paths(ctx: *mut u8) -> i32;
+@extern("C") fn SSL_CTX_load_verify_locations(ctx: *mut u8,file: *u8,path: *u8) -> i32;
+@extern("C") fn SSL_CTX_set_verify(ctx: *mut u8,mode: i32,cb: *u8);
+@extern("C") fn SSL_new(ctx: *mut u8) -> *mut u8;
+@extern("C") fn SSL_free(ssl: *mut u8);
+@extern("C") fn SSL_set_fd(ssl: *mut u8,fd: i32) -> i32;
+@extern("C") fn SSL_connect(ssl: *mut u8) -> i32;
+@extern("C") fn SSL_read(ssl: *mut u8,dst: *mut u8,len: i32) -> i32;
+@extern("C") fn SSL_write(ssl: *mut u8,data: *u8,len: i32) -> i32;
+@extern("C") fn SSL_get_error(ssl: *mut u8,result: i32) -> i32;
+@extern("C") fn ERR_clear_error();
+
+fn tcp_setting(fd: i32,key: i32,value: i32) -> Result[(),PgConnectError] can(Ffi) {
+    let rc = trust(RawPtr) { setsockopt(fd,6,key,raw_ptr(value) as *u8,4) };
+    ensure(rc == 0,PgConnectError.Connection);
+    return Ok(());
+}
+
+fn dial(config: PgConfig,end: Option[Instant],stop: Cancellation)
+    -> Result[OwnedFd,PgConnectError] can(Alloc,Block,Ffi) {
+    if let Some(factory) = config.stream { return factory(end,stop); }
+    if config.path != None || slice_starts_with((config.host ?? "localhost"),"/") {
+        var path = StrBuf.new();
+        defer (move path).dispose();
+        if let Some(name) = config.path { path.append(name); }
+        else {
+            path.append((config.host ?? "localhost"));
+            path.append("/.s.PGSQL.");
+            path.write_u64((config.port ?? 5432u16) as u64);
+        }
+        ensure(!path.failed(),PgConnectError.OutOfMemory);
+        ensure(!path.is_empty() && slice_find_byte(path.as_slice(),0) == None,PgConnectError.InvalidConfig);
+        let stream = try UnixStream.connect_nonblocking(path.as_slice()) else |e| return Err(PgConnectError.Connection);
+        return Ok((move stream).into_fd());
+    }
+    let stream = try TcpStream.connect_host((config.host ?? "localhost"),config.port ?? 5432u16,end,stop) else |e| {
+        if let TcpConnectErr.Wait(reason) = e { return Err(PgConnectError.Wait(reason)); }
+        return Err(PgConnectError.Connection);
+    };
+    errdefer { let _ = (move stream).close(); }
+    try stream.set_nodelay(true) else |e| return Err(PgConnectError.Connection);
+    if let Some(ms) = config.keep_alive_ms {
+        try stream.set_keepalive(true) else |e| return Err(PgConnectError.Connection);
+        try tcp_setting(stream.raw_fd(),4,(ms/1000u64) as i32);
+        try tcp_setting(stream.raw_fd(),5,1);
+        try tcp_setting(stream.raw_fd(),6,10);
+    }
+    return Ok((move stream).into_fd());
+}
+
+// SSL access moves with the descriptor and is confined to one thread.
+@trusted_send
+@not_sync
+pub linear struct Wire { socket: OwnedFd, ssl: *mut u8 }
+
+pub enum Transfer { Bytes(usize), Retry(bool), Closed }
+
+impl Wire {
+    pub fn fd(self) -> BorrowedFd { return self.socket.borrow(); }
+    pub fn encrypted(self) -> bool { return !ptr_is_null(self.ssl); }
+
+    pub fn dispose(own self) can(Ffi,Block) {
+        let Wire { socket,ssl } = move self;
+        if !ptr_is_null(ssl) { SSL_free(ssl); }
+        let _ = (move socket).close();
+    }
+
+    pub fn open(config: PgConfig,tls: PgTls,root: Option[Slice[u8]],
+        end: Option[Instant],stop: Cancellation,inout code: SmallStr[5]) -> Result[Wire,PgConnectError] can(Alloc,Ffi,Block) {
+        let socket = try dial(config,end,stop);
+        errdefer { let _ = (move socket).close(); }
+        let fd = socket.borrow();
+        try fd.set_nonblocking(true) else |e| return Err(PgConnectError.Connection);
+        var ssl = null_mut::[u8]();
+        if tls != PgTls.Disabled {
+            let request = try encode_ssl_request() else |e| return Err(PgConnectError.OutOfMemory);
+            defer (move request).dispose();
+            var sent = 0usize;
+            while sent < request.len() {
+                try wait_for(Interest.write(fd),stop,end) else |e| return Err(PgConnectError.Wait(e));
+                let n = try fd.try_send(request.as_slice()[sent..]) else |e| return Err(PgConnectError.Connection);
+                if let Some(count) = n { ensure(count > 0,PgConnectError.Connection); sent += count; }
+            }
+            // Reject extra bytes in the negotiation response. Never replay a
+            // failed TLS conversation or downgrade after a handshake error.
+            var response = [0u8;2];
+            try wait_for(Interest.read(fd),stop,end) else |e| return Err(PgConnectError.Wait(e));
+            let n = try fd.try_recv(response.as_mut_slice()) else |e| return Err(PgConnectError.Connection);
+            if n > 0 && response[0] == 'E' {
+                try tls_error(fd,response[..n],config.max_message_size ?? DEFAULT_MAX_MESSAGE_SIZE,end,stop,inout code);
+                return Err(PgConnectError.Connection);
+            }
+            ensure(n == 1,PgConnectError.Connection);
+            let mode = try decode_ssl_response(response[0]) else |e| return Err(PgConnectError.Connection);
+            if mode == 'S' {
+                let host = config.host ?? "localhost";
+                let name = config.server_name ?? host;
+                let send_sni = name.len() != 0;
+                ssl = try handshake(fd,if send_sni { name } else { host },send_sni,tls,root,end,stop);
+            } else { ensure(tls == PgTls.Prefer,PgConnectError.TlsRefused); }
+        }
+        return Ok(Wire { socket: move socket,ssl });
+    }
+
+    pub fn read(self,dst: MutSlice[u8]) -> Transfer can(Ffi,Block) {
+        if dst.len() == 0 { return Transfer.Bytes(0); }
+        if !self.encrypted() {
+            let n = try self.fd().try_recv(dst) else |e| {
+                if e.code == EAGAIN { return Transfer.Retry(false); }
+                return Transfer.Closed;
+            };
+            return if n == 0 { Transfer.Closed } else { Transfer.Bytes(n) };
+        }
+        ERR_clear_error();
+        let rc = trust(RawPtr) { SSL_read(self.ssl,raw_mut(inout dst[0]),dst.len() as i32) };
+        return self.transfer(rc,false);
+    }
+
+    pub fn write(self,data: Slice[u8]) -> Transfer can(Ffi) {
+        if data.len() == 0 { return Transfer.Bytes(0); }
+        if !self.encrypted() {
+            let bytes = try self.fd().try_send(data) else |e| return Transfer.Closed;
+            let n = bytes ?? return Transfer.Retry(true);
+            return if n == 0 { Transfer.Closed } else { Transfer.Bytes(n) };
+        }
+        ERR_clear_error();
+        let rc = trust(RawPtr) { SSL_write(self.ssl,raw_ptr(data[0]),data.len() as i32) };
+        return self.transfer(rc,true);
+    }
+
+    fn transfer(self,rc: i32,writing: bool) -> Transfer can(Ffi) {
+        if rc > 0 { return Transfer.Bytes(rc as usize); }
+        let code = errno_value();
+        let why = SSL_get_error(self.ssl,rc);
+        if why == 2 || why == 3 { return Transfer.Retry(why == 3); }
+        if why == 5 && code == EINTR { return Transfer.Retry(writing); }
+        return Transfer.Closed;
+    }
+}
+
+fn handshake(fd: BorrowedFd,name: Slice[u8],send_sni: bool,tls: PgTls,root: Option[Slice[u8]],end: Option[Instant],stop: Cancellation)
+    -> Result[*mut u8,PgConnectError] can(Alloc,Ffi,Block) {
+    let ctx = SSL_CTX_new(TLS_client_method());
+    ensure(!ptr_is_null(ctx),PgConnectError.Connection);
+    defer SSL_CTX_free(ctx);
+    let verify = tls != PgTls.RequireUnverified;
+    if verify {
+        SSL_CTX_set_verify(ctx,1,null_ptr::[u8]());
+        let path = root ?? "system";
+        if slice_eq(path,"system") {
+            ensure(SSL_CTX_set_default_verify_paths(ctx) == 1,PgConnectError.Connection);
+        } else {
+            ensure(slice_find_byte(path,0) == None,PgConnectError.InvalidConfig);
+            let file = try StrBuf.from_slice(path) else |e| return Err(PgConnectError.OutOfMemory);
+            defer (move file).dispose();
+            ensure(SSL_CTX_load_verify_locations(ctx,file.as_ptr(),null_ptr::[u8]()) == 1,PgConnectError.Connection);
+        }
+    }
+    let ssl = SSL_new(ctx);
+    ensure(!ptr_is_null(ssl),PgConnectError.Connection);
+    errdefer SSL_free(ssl);
+    ensure(name.len() > 0 && name.len() <= 253 && slice_find_byte(name,0) == None,PgConnectError.InvalidConfig);
+    let host = try StrBuf.from_slice(name) else |e| return Err(PgConnectError.OutOfMemory);
+    defer (move host).dispose();
+    if let Some(_) = IpAddr.parse(name) {
+        if verify {
+            let param = SSL_get0_param(ssl);
+            ensure(!ptr_is_null(param) && X509_VERIFY_PARAM_set1_ip_asc(param,host.as_ptr()) == 1,PgConnectError.InvalidConfig);
+        }
+    } else {
+        // OpenSSL treats a leading dot as a suffix match. Require a concrete
+        // DNS name and SAN matching, without partial certificate wildcards.
+        ensure(name[0] != '.',PgConnectError.InvalidConfig);
+        for b in name {
+            ensure((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+                b == '-' || b == '.',PgConnectError.InvalidConfig);
+        }
+        if verify {
+            SSL_set_hostflags(ssl,0x24u32);
+            ensure(SSL_set1_host(ssl,host.as_ptr()) == 1,PgConnectError.InvalidConfig);
+        }
+        if send_sni { ensure(SSL_ctrl(ssl,55,0,host.as_ptr() as *mut u8) == 1,PgConnectError.InvalidConfig); }
+    }
+    ensure(SSL_set_fd(ssl,fd.raw_fd()) == 1,PgConnectError.Connection);
+    loop {
+        try stop.check() else |e| return Err(PgConnectError.Wait(e));
+        let left = try timeout_ms(end) else |e| return Err(PgConnectError.Wait(WaitError.System(e)));
+        ensure(left != 0,PgConnectError.Wait(WaitError.Timeout));
+        ERR_clear_error();
+        let rc = SSL_connect(ssl);
+        if rc == 1 { return Ok(ssl); }
+        let why = SSL_get_error(ssl,rc);
+        ensure(why == 2 || why == 3,PgConnectError.Connection);
+        let source = if why == 2 { Interest.read(fd) } else { Interest.write(fd) };
+        try wait_for(source,stop,end) else |e| return Err(PgConnectError.Wait(e));
+    }
+    return Err(PgConnectError.Connection);
+}
+
+// Fields can straddle reads in any order. Only the pre-libpq SSLRequest
+// reader collects a bounded primary diagnostic. Never use it as span text.
+pub struct ErrorCode {
+    field: u8,
+    size: usize,
+    bytes: [u8;5],
+    code: Option[SmallStr[5]] = None,
+    value: SmallStr[128],
+    tls: bool = false,
+    message: Option[SmallStr[128]] = None,
+    pub constraint: Option[SmallStr[63]] = None,
+}
+impl ErrorCode {
+    pub fn new() -> ErrorCode { return ErrorCode { field: 0,size: 0,bytes: [0u8;5],value: SmallStr::[128].new(),..default }; }
+    pub fn feed(inout self,chunk: Slice[u8]) -> Option[SmallStr[5]] {
+        for b in chunk {
+            if self.field == 0 {
+                if b == 0 { return self.code; }
+                if b == 'n' || (self.tls && b == 'M') { self.value = SmallStr::[128].new(); }
+                self.field = b;
+                self.size = 0;
+            } else if b == 0 {
+                if self.field == 'C' && self.size == 5 {
+                    self.code = SmallStr::[5].from_slice(self.bytes.as_slice());
+                } else if self.field == 'n' && self.size == 0 {
+                    let name = slice_trim(self.value.as_slice());
+                    if name.len() != 0 && is_valid_utf8(name) { self.constraint = SmallStr::[63].from_slice(name); }
+                } else if self.tls && self.field == 'M' && self.size == 0 && is_valid_utf8(self.value.as_slice()) {
+                    self.message = Some(self.value);
+                }
+                self.field = 0;
+            } else if self.field == 'C' {
+                if self.size < 5 && ((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
+                    self.bytes[self.size] = b;
+                    self.size += 1;
+                } else { self.size = 6; }
+            } else if (self.field == 'n' || (self.tls && self.field == 'M')) && !self.value.push_byte(b) {
+                self.size = 1;
+            }
+        }
+        return None;
+    }
+}
+
+// A proxy can answer SSLRequest with an ErrorResponse before libpq
+// owns the stream. Retain the same bounded SQLSTATE as during startup.
+fn tls_error(fd: BorrowedFd,prefix: Slice[u8],limit: usize,end: Option[Instant],stop: Cancellation,inout code: SmallStr[5])
+    -> Result[(),PgConnectError] can(Ffi,Block) {
+    var chunk = [0u8;512];
+    for i in 0usize..prefix.len() { chunk[i] = prefix[i]; }
+    var at = prefix.len();
+    var left = 5usize;
+    var scanner = ErrorCode.new();
+    scanner.tls = true;
+    loop {
+        try wait_for(Interest.read(fd),stop,end) else |e| return Err(PgConnectError.Wait(e));
+        let n = try fd.try_recv(chunk.as_mut_slice()[at..min(left,chunk.len())]) else |e| return Err(PgConnectError.Connection);
+        ensure(n > 0,PgConnectError.Connection);
+        if at != 0 {
+            at += n;
+            if at < 5 { continue; }
+            left = (try frame_size(chunk[..5],limit) else |e| return Err(PgConnectError.Connection))-5;
+            at = 0;
+        } else {
+            if let Some(value) = scanner.feed(chunk[..n]) {
+                code = value;
+                let state = value.as_slice();
+                return Err(PgConnectError.TlsNegotiation([state[0],state[1],state[2],state[3],state[4]],scanner.message));
+            }
+            left -= n;
+        }
+        if left == 0 { return Ok(()); }
+    }
+    return Ok(());
+}

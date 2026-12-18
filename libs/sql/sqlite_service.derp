@@ -1,0 +1,241 @@
+// A lexical SQLite connection. Statements cannot leave their preparing thread.
+import std.core.effect.{Clock};
+import std.core.sync.{Cell};
+import std.core.telemetry.{Tracer,ActiveSpan};
+import std.linux.log_layer.{CurrentLog,CurrentLoggers};
+import migrations.{Migrator,MigrationBatch,MigrationFault,MigrationLoader,MigrationError,MigrationKind};
+import std.alloc.str.{StrBuf};
+import std.core.telemetry.{Attributes};
+import std.core.time.{Instant,Duration};
+import std.linux.time.{monotonic,sleep};
+import std.linux.reactor.{Cancellation};
+import sqlite.{SqliteDb,SqliteErr,SQLITE_OPEN_READONLY,SQLITE_OPEN_READWRITE,SQLITE_OPEN_CREATE,SQLITE_OPEN_EXRESCODE};
+pub import sqlite.{BackupMetadata};
+import acquisition.{SqlClientOwner,SqlClient,ClientOptions,Acquisition};
+import results.{SqlResult};
+import postgres.{PgCommand};
+import client.{Preparation,Client,Database,CheckoutError,Dialect,Reactivity,PreparePolicy,BeginTransaction};
+import diagnostics.{SqlError,SqlReason};
+import driver.{TransactionControls};
+import tracing.{StatementTrace};
+
+pub const SQLITE_CLIENT_TYPE_ID: Slice[u8] = "~@effect/sql-sqlite-node/SqliteClient";
+
+pub struct SqliteClientConfig {
+    pub readonly: bool = false,
+    pub disable_wal: bool = false,
+    pub busy_timeout_ns: u64 = 5000000000,
+    pub prepare_cache_size: usize = 200,
+    pub prepare_cache_ttl_ns: u64 = 600000000000,
+    pub transform_query_names: Option[fn(Slice[u8],inout StrBuf) -> Result[(),SqlError] can(Alloc)] = None,
+    pub transform_result_names: Option[fn(Slice[u8],inout StrBuf) -> Result[(),SqlError] can(Alloc)] = None,
+    pub span_attributes: Option[Attributes] = None,
+}
+
+fn left_ms(start: Instant, timeout: i32) -> Result[i32,SqlError] can(Ffi) {
+    let now = try monotonic() else |e| return Err(SqlError.System(e));
+    let age = now.since(start) ?? return Err(SqlError.Invalid);
+    let elapsed = age.as_ns();
+    let budget = timeout as u64 * 1000000u64;
+    if elapsed >= budget { return Ok(0); }
+    return Ok(((budget - elapsed) / 1000000u64) as i32);
+}
+
+impl SqliteClientConfig {
+    fn configure(self, db: SqliteDb) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let timeout = if self.busy_timeout_ns >= 2147483647000000u64 { 2147483647i32 }
+            else { ((self.busy_timeout_ns + 500000u64) / 1000000u64) as i32 };
+        if !self.readonly && !self.disable_wal {
+            let start = try monotonic() else |e| return Err(SqlError.System(e));
+            loop {
+                let left = try left_ms(start,timeout);
+                try db.busy_timeout_ms(left) else |e| return Err(SqlError.Sqlite(e));
+                if let Err(failure) = db.exec("PRAGMA journal_mode=WAL") {
+                    if let SqliteErr.Code(code) = failure {
+                        if SqlReason.sqlite(code) == SqlReason.LockTimeout && (try left_ms(start,timeout)) > 0 {
+                            try sleep(Duration.from_ns(10000000)) else |e| return Err(SqlError.System(e));
+                            continue;
+                        }
+                    }
+                    return Err(SqlError.Sqlite(failure));
+                }
+                break;
+            }
+        }
+        try db.busy_timeout_ms(timeout) else |e| return Err(SqlError.Sqlite(e));
+        return Ok(());
+    }
+}
+
+pub linear struct SqliteSource {
+    connection: Client,
+    leased: Cell[bool],
+}
+
+impl SqliteSource {
+    pub fn dialect(self) -> Dialect { return Dialect.Sqlite; }
+    pub fn driver(self) -> Slice[u8] { return "sqlite-node"; }
+
+    pub fn acquire[linear A,cap E](self, purpose: Acquisition, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn(Client) -> Result[A,SqlError] can(E))
+        -> Result[A,CheckoutError] can(Alloc,Ffi,Block,E,A.dispose) {
+        // A shared transaction tag can take a separate reservation without
+        // swapping this handle into a slot. Protect the physical owner too.
+        ensure(!self.leased.replace(true),CheckoutError.Sql(SqlError.Invalid));
+        defer self.leased.set(false);
+        try self.connection.sqlite_handoff(true) else |e| return Err(CheckoutError.Sql(e));
+        let result = self.connection.with_execution::[A](deadline,stop,|| body(self.connection));
+        let cleanup = self.connection.sqlite_handoff(false);
+        let value = try move result else |e| return Err(CheckoutError.Sql(e));
+        errdefer (move value).dispose();
+        try cleanup else |e| return Err(CheckoutError.Sql(e));
+        return Ok(move value);
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let SqliteSource { connection,leased: _ } = move self;
+        let _ = (move connection).close();
+    }
+}
+
+pub linear struct SqliteRawResult {
+    pub rows: SqlResult,
+    pub last_insert_rowid: i64,
+}
+
+impl SqliteRawResult {
+    pub fn dispose(own self) can(Alloc) {
+        let SqliteRawResult { rows,last_insert_rowid: _ } = move self;
+        (move rows).dispose();
+    }
+}
+
+pub linear struct SqliteClient {
+    owner: SqlClientOwner[SqliteSource],
+    path: StrBuf,
+    options: SqliteClientConfig,
+}
+
+impl SqliteClient {
+    pub fn type_id(self) -> Slice[u8] { return SQLITE_CLIENT_TYPE_ID; }
+    pub fn sql(self) -> SqlClient[SqliteSource] { return self.owner.client(); }
+    pub fn filename(self) -> Slice[u8] { return self.path.as_slice(); }
+    pub fn config(self) -> SqliteClientConfig { return self.options; }
+    pub fn trace(self) -> StatementTrace {
+        var attrs = self.options.span_attributes ?? Attributes.new();
+        if attrs.get("db.system.name") == None { let _ = attrs.text("db.system.name","sqlite"); }
+        return StatementTrace { attributes: attrs,query_text: true,..default };
+    }
+
+    fn open(filename: Slice[u8], options: SqliteClientConfig) -> Result[SqliteSource,SqlError] can(Alloc,Block,Ffi) {
+        let flags = if options.readonly { SQLITE_OPEN_READONLY } else { SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE };
+        let db = try SqliteDb.open_flags(filename,flags | SQLITE_OPEN_EXRESCODE) else |e| return Err(SqlError.Sqlite(e));
+        try options.configure(db) else |e| { let _ = (move db).close(); return Err(e); };
+        let connection = Client.from_sqlite(move db);
+        let policy = PreparePolicy { capacity: options.prepare_cache_size,ttl_ns: options.prepare_cache_ttl_ns };
+        try connection.prepare_policy(policy) else |e| { let _ = (move connection).close(); return Err(e); };
+        if options.readonly {
+            let _ = connection.configure(TransactionControls { ..default },BeginTransaction.Deferred);
+        }
+        return Ok(SqliteSource { connection: move connection,leased: Cell::[bool].new(false) });
+    }
+
+    pub fn make(filename: Slice[u8], options: SqliteClientConfig) -> Result[SqliteClient,SqlError] can(Alloc,Ffi,Block) {
+        let path = try StrBuf.from_slice(filename) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move path).dispose();
+        let source = try SqliteClient.open(filename,options);
+        var compiler = Dialect.Sqlite.compiler();
+        compiler.identifier = options.transform_query_names;
+        compiler.result = options.transform_result_names;
+        let settings = ClientOptions { compiler,controls: TransactionControls { ..default } };
+        let owner = try SqlClientOwner::[SqliteSource].make(move source,settings) else |failed| {
+            (move failed).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        return Ok(SqliteClient { owner: move owner,path: move path,options });
+    }
+
+    /// Read the connection-local rowid before returning the statement loan.
+    pub fn raw(self, command: PgCommand) -> Result[SqliteRawResult,SqlError] can(Alloc,Block,Ffi) {
+        return self.sql().lend::[SqliteRawResult](false,Acquisition.Borrow,None,Cancellation.none(),|client| {
+            with Database = client;
+            let rows = try SqlResult.execute(command,Preparation.Raw);
+            errdefer (move rows).dispose();
+            let id = try client.sqlite_last_insert_rowid();
+            return Ok(SqliteRawResult { rows: move rows,last_insert_rowid: id });
+        });
+    }
+
+    pub fn backup(self, destination: Slice[u8]) -> Result[BackupMetadata,SqlError] can(Alloc,Block,Ffi) {
+        return self.sql().reserve::[BackupMetadata](None,Cancellation.none(),|client| client.sqlite_backup(destination));
+    }
+
+    pub fn load_extension(self, file: Slice[u8]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        return self.sql().reserve::[()](None,Cancellation.none(),|client| client.sqlite_load_extension(file));
+    }
+
+    pub fn layer_from[linear A,cap D](acquire: inout scoped fn() -> Result[SqliteClient,SqlError] can(D),
+        body: fn(SqliteClient,Reactivity) -> Result[A,SqlError] can(Database,Alloc,Block,Ffi))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,D) {
+        let client = try acquire();
+        defer (move client).dispose();
+        let changes = try Reactivity.new();
+        defer (move changes).dispose();
+        with Database = client.sql();
+        return body(client,changes);
+    }
+
+    pub fn layer[linear A](filename: Slice[u8], options: SqliteClientConfig,
+        body: fn(SqliteClient,Reactivity) -> Result[A,SqlError] can(Database,Alloc,Block,Ffi))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi) {
+        return SqliteClient.layer_from::[A](|| SqliteClient.make(filename,options),body);
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let SqliteClient { owner,path,options: _ } = move self;
+        (move path).dispose();
+        (move owner).into_source().dispose();
+    }
+}
+
+/// History access and BEGIN can fail before the loader is ever invoked.
+pub enum SqliteMigrationError { Sql(SqlError), Migration(MigrationFault[SqlError]) }
+
+impl SqliteMigrationError {
+    pub fn dispose(own self) can(Alloc) {
+        if let SqliteMigrationError.Migration(fault) = move self { (move fault).dispose(); }
+    }
+}
+
+impl SqliteClient {
+    /// SQLite uses the shared loader and has no schema dump command.
+    pub fn migrate[cap E](self, options: Migrator,
+        load: inout scoped fn() -> Result[MigrationLoader,MigrationError] can(Database,Alloc,Block,Ffi))
+        -> Result[MigrationBatch,SqliteMigrationError] can(Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers,E) {
+        with Database = self.sql();
+        let runner = Migrator { table: options.table,transform_writes: options.transform_writes,schema_directory: None };
+        var started = false;
+        let batch = runner.run_with::[SqliteSource](self.sql(),None,Cancellation.none(),|| {
+            started = true;
+            return load();
+        },|path,table| Ok(()));
+        return Ok(try move batch else |fault| {
+            if !started && fault.error.kind == MigrationKind.Failed && fault.error.cleanup == None {
+                if let Some(error) = fault.error.cause {
+                    (move fault).dispose();
+                    return Err(SqliteMigrationError.Sql(error));
+                }
+            }
+            return Err(SqliteMigrationError.Migration(move fault));
+        });
+    }
+
+    pub fn migrate_layer[cap E](self, options: Migrator,
+        load: inout scoped fn() -> Result[MigrationLoader,MigrationError] can(Database,Alloc,Block,Ffi))
+        -> Result[(),SqliteMigrationError] can(Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers,E) {
+        with Database = self.sql();
+        let batch = try self.migrate(options,load);
+        (move batch).dispose();
+        return Ok(());
+    }
+}

@@ -1,0 +1,218 @@
+import sql.{TransactionProgram,TransactionScope,TransactionWorker,TransactionFailure,TransactionFault,
+    TransactionControl,BeginTransaction,ControlSpan,PlainControl,SqlError};
+import std.alloc.arc.{Arc};
+import std.alloc.str.{StrBuf};
+import std.core.cause.{Reason};
+import std.core.storage.{Unstored};
+import std.core.sync.{SpinMutex};
+import std.core.text.{SmallStr,slice_eq};
+import std.core.time.{Instant,Duration};
+import std.linux.fd.{Event};
+import std.linux.posix.{Rejected};
+import std.linux.thread.{ThreadPool};
+import std.linux.reactor.{Cancellation,Interest,timeout_ms,wait_for};
+import std.linux.time.{deadline_after_ms,sleep};
+
+enum Scenario { Success, Failure, RollingBack, LateOuter, LateChild }
+linear struct Driver {
+    done: AtomicU64,
+    log: SpinMutex[SmallStr[192]],
+    ready: Event,
+    resume: Event,
+    deadline: Instant,
+    scenario: Scenario,
+}
+
+impl Driver {
+    fn new(scenario: Scenario) -> Result[Arc[Driver],i32] can(Alloc,Ffi) {
+        let deadline = try deadline_after_ms(5000);
+        let ready = try Event.new();
+        let resume = try Event.new() else |e| { let _ = (move ready).close(); return Err(e); };
+        let driver = Driver { done:AtomicU64.new(0),log:SpinMutex::[SmallStr[192]].new(SmallStr::[192].new()),
+            ready:move ready,resume:move resume,deadline,scenario };
+        return Ok(try Arc::[Driver].new(move driver) else |lost| {
+            let Unstored { item,reason:_ } = move lost;
+            (move item).dispose();
+            return Err(12);
+        });
+    }
+
+    pub fn dispose(own self) can(Ffi) {
+        let Driver { done:_,ready,resume,log:_,deadline:_,scenario:_ } = move self;
+        let _ = (move ready).close();
+        let _ = (move resume).close();
+    }
+
+    fn record(self,name: Slice[u8]) -> Result[(),SqlError] {
+        ensure(self.log.with::[bool](|inout calls| calls.push_slice(name)),SqlError.Invalid);
+        return Ok(());
+    }
+
+    fn pause(self) -> Result[(),SqlError] can(Ffi,Block) {
+        try self.ready.signal() else |e| return Err(SqlError.System(e));
+        try wait_for(Interest.read(self.resume.borrow()),Cancellation.none(),Some(self.deadline))
+            else |e| return Err(SqlError.Interrupted(e,None));
+        return Ok(());
+    }
+}
+
+fn control(owner: Arc[Driver],op: TransactionControl,start: BeginTransaction) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+    return owner.with::[Result[(),SqlError]](|db| {
+        match op {
+            TransactionControl.Begin => try db.record(" begin"),
+            TransactionControl.Savepoint(1) => try db.record(" save"),
+            TransactionControl.RollbackTo(1) => {
+                try db.record(" undo");
+                if db.scenario == Scenario.RollingBack { try db.pause(); }
+            }
+            TransactionControl.Release(1) => try db.record(" release"),
+            TransactionControl.Commit => try db.record(" commit"),
+            TransactionControl.Rollback => try db.record(" rollback"),
+            _ => try db.record(" unexpected"),
+        }
+        return Ok(());
+    });
+}
+
+static CALLED: AtomicU64 = AtomicU64.new(0);
+fn hook(value: u64) -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+    let _ = CALLED.fetch_add(value,Ordering.AcqRel);
+    return Ok(());
+}
+fn report(e: SqlError) can(Alloc,Ffi,Block) { let _ = CALLED.fetch_add(100,Ordering.AcqRel); }
+
+linear struct Job { owner: Arc[Driver],worker: TransactionWorker[Driver], waiter: bool }
+
+fn submit(inout pool: ThreadPool[Job,2],owner: Arc[Driver],scope: TransactionScope[Arc[Driver]],waiter: bool)
+    -> Result[(),TransactionFailure[i32,1]] can(Alloc,Ffi,Block) {
+    let driver = owner.clone() ?? return Err(TransactionFailure::[i32,1].control(SqlError.OutOfMemory));
+    let worker = try TransactionWorker::[Driver].capture(scope) else |e| {
+        (move driver).dispose();
+        return Err(TransactionFailure::[i32,1].control(e));
+    };
+    try pool.submit(Job { owner:move driver,worker:move worker,waiter }) else |lost| {
+        let Rejected { item,code } = move lost;
+        let Job { owner:db,worker:unused,waiter:_ } = move item;
+        (move db).dispose();
+        (move unused).dispose();
+        return Err(TransactionFailure::[i32,1].control(SqlError.System(code)));
+    };
+    return Ok(());
+}
+
+fn late(scope: TransactionScope[Arc[Driver]]) -> Result[(),TransactionFailure[i32,1]] can(Alloc,Ffi,Block) {
+    return scope.after_commit::[i32,u64](1u64,hook,report);
+}
+
+fn check_worker(scope: TransactionScope[Arc[Driver]],db: Driver,waiter: bool) -> bool can(Alloc,Block,Ffi) {
+    let ended = TransactionFault::[i32].Control(SqlError.TransactionEnded);
+    let died = Reason::[TransactionFault[i32],TransactionFault[i32]].Die(ended);
+    if db.scenario == Scenario.LateOuter {
+        try db.pause() else |e| return false;
+        let failure = if let Err(f) = late(scope) { f } else { return false; };
+        return failure.cause.len() == 1 && failure.cause.reasons()[0] == died;
+    }
+    with ControlSpan = PlainControl {};
+    let result = scope.savepoint::[StrBuf,i32,1](Some(db.deadline),Cancellation.none(),|child| {
+        if waiter {
+            let _ = db.record(" waiter");
+            return Err(TransactionFailure::[i32,1].body(99));
+        }
+        try child.after_commit::[i32,u64](2u64,hook,report);
+        if db.scenario != Scenario.RollingBack {
+            try db.pause() else |e| return Err(TransactionFailure::[i32,1].control(e));
+            ensure(child.with_connection::[()](|owner| { let _ = db.record(" stale"); }) == Err(SqlError.TransactionEnded),
+                TransactionFailure::[i32,1].body(98));
+        }
+        if db.scenario == Scenario.LateChild {
+            try late(child);
+            return Err(TransactionFailure::[i32,1].body(97));
+        }
+        if db.scenario != Scenario.Success { return Err(TransactionFailure::[i32,1].body(42)); }
+        return Ok(try StrBuf.from_slice("discard this owned success") else |e| return Err(TransactionFailure::[i32,1].control(SqlError.OutOfMemory)));
+    });
+    let failure = try move result else |f| {
+        if f.cause.len() != 1 { return false; }
+        let reason = f.cause.reasons()[0];
+        if waiter || db.scenario == Scenario.Success {
+            return reason == Reason::[TransactionFault[i32],TransactionFault[i32]].Fail(ended);
+        }
+        if db.scenario == Scenario.LateChild { return reason == died; }
+        return reason == Reason::[TransactionFault[i32],TransactionFault[i32]].Fail(TransactionFault::[i32].Body(42));
+    };
+    (move failure).dispose();
+    return false;
+}
+
+fn run_job(own job: Job) can(Alloc,Block,Ffi) {
+    let Job { owner,worker,waiter } = move job;
+    defer (move worker).dispose();
+    defer (move owner).dispose();
+    owner.with::[()](|db| {
+        if worker.with_scope::[bool](|root| check_worker(root,db,waiter)) {
+            let _ = db.done.fetch_add(if waiter { 2u64 } else { 1u64 },Ordering.AcqRel);
+        }
+    });
+}
+
+fn overlap(scenario: Scenario) can(Alloc,Block,Ffi,Panic) {
+    let owner = try Driver.new(scenario) else |e| panic("driver");
+    defer (move owner).dispose();
+    let queued = scenario == Scenario.Success || scenario == Scenario.Failure;
+    let program = TransactionProgram::[Arc[Driver]] { control,..default };
+    var pool = try ThreadPool::[Job,2].new(2,2,run_job) else |e| panic("pool");
+    {
+        with ControlSpan = PlainControl {};
+        let result = program.run::[(),i32,1](BeginTransaction.Default,None,Cancellation.none(),
+            |end,stop| {
+                try owner.with::[Result[(),SqlError]](|db| db.record("acquire"));
+                return Ok(owner.clone() ?? return Err(SqlError.OutOfMemory));
+            },|own lease,committed| {
+                defer (move lease).dispose();
+                ensure(committed,SqlError.Aborted);
+                return lease.with::[Result[(),SqlError]](|db| db.record(" close"));
+            },|root| {
+                try submit(inout pool,owner,root,false);
+                return owner.with::[Result[(),TransactionFailure[i32,1]]](|db| {
+                    let end = Some(db.deadline);
+                    try wait_for(Interest.read(db.ready.borrow()),Cancellation.none(),end)
+                        else |e| return Err(TransactionFailure::[i32,1].control(SqlError.Interrupted(e,None)));
+                    if queued {
+                        try submit(inout pool,owner,root,true);
+                        let pause = Duration.from_ms(1) ?? panic("pause");
+                        while root.waiting() == 0 {
+                            ensure((try timeout_ms(end) else |e| panic("time")) > 0,TransactionFailure::[i32,1].body(96));
+                            try sleep(pause) else |e| panic("sleep");
+                        }
+                    }
+                    return Ok(());
+                });
+            });
+        let early = owner.with::[u64](|db| db.done.load(Ordering.Acquire));
+        assert(owner.with::[Result[(),i32]](|db| db.resume.signal()) == Ok(()));
+        assert(result == Ok(()) && early == 0);
+    }
+    assert((move pool).shutdown() == Ok(()));
+    assert(owner.with::[u64](|db| db.done.load(Ordering.Acquire)) == (if queued { 3u64 } else { 1u64 }));
+    let events = owner.with::[SmallStr[192]](|db| db.log.with::[SmallStr[192]](|inout calls| calls));
+    let expected = if scenario == Scenario.RollingBack { "acquire begin save undo commit close" }
+        else if scenario == Scenario.LateOuter { "acquire begin commit close" }
+        else { "acquire begin save commit close" };
+    assert(slice_eq(events.as_slice(),expected));
+    assert(CALLED.load(Ordering.Acquire) == 0 && owner.strong_count() == 1);
+}
+
+@test
+fn sql_transaction_survivors() can(Alloc,Block,Ffi,Panic) {
+    overlap(Scenario.Success);
+    overlap(Scenario.Failure);
+}
+
+@test
+fn sql_transaction_rollback_overlap() can(Alloc,Block,Ffi,Panic) { overlap(Scenario.RollingBack); }
+
+@test
+fn sql_transaction_late_hooks() can(Alloc,Block,Ffi,Panic) {
+    overlap(Scenario.LateOuter);
+    overlap(Scenario.LateChild);
+}

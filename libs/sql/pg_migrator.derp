@@ -1,0 +1,195 @@
+import std.alloc.str.{StrBuf};
+import std.core.effect.{Clock};
+import std.core.telemetry.{Tracer,ActiveSpan};
+import std.core.text.{slice_find_byte,slice_starts_with,slice_rfind_byte,slice_ends_with};
+import std.linux.fs.{create_dir_all,atomic_write_bytes,create_temp_file,remove_file,temp_dir_in,remove_dir,read_to_strbuf};
+import std.linux.log_layer.{CurrentLog,CurrentLoggers};
+import std.linux.reactor.{Cancellation};
+import std.linux.proc.{Command,getenv_str};
+import std.linux.posix.{explicit_bzero_slice};
+import postgres.{PgResolved};
+import diagnostics.{SqlError};
+import client.{Database};
+import migrations.{Migrator,MigrationLoader,MigrationBatch,MigrationFault,MigrationError,MigrationExport};
+import pg_client.{PgClient,PgSource,ca_path};
+import pg_pool.{connection_error};
+
+fn filtered(text: Slice[u8],inout out: StrBuf) can(Alloc) {
+    var start = 0usize;
+    var gap = false;
+    var wrote = false;
+    while start < text.len() {
+        let size = slice_find_byte(text[start..],10u8) ?? (text.len()-start);
+        let line = text[start..start+size];
+        start += size + 1;
+        if line.is_empty() || slice_starts_with(line,"--") || slice_starts_with(line,"SET ") ||
+            slice_starts_with(line,"SELECT pg_catalog.") {
+            gap = true;
+            continue;
+        }
+        if wrote { out.write_byte(10u8); if gap { out.write_byte(10u8); } }
+        out.append(line);
+        gap = false;
+        wrote = true;
+    }
+}
+
+fn argument(inout command: Command,key: Slice[u8],value: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+    var arg = StrBuf.new();
+    defer (move arg).dispose();
+    arg.append(key);
+    arg.append(value);
+    ensure(!arg.failed(),SqlError.OutOfMemory);
+    try command.arg(arg.as_slice()) else |e| return Err(SqlError.Invalid);
+    return Ok(());
+}
+
+fn dump_part(info: Slice[u8],passfile: Slice[u8],history: Option[Slice[u8]],inout result: StrBuf)
+    -> Result[(),SqlError] can(Alloc,Ffi,Block) {
+    var command = try Command.new("/usr/bin/env") else |e| return Err(SqlError.Invalid);
+    defer (move command).dispose();
+    try command.arg("-i") else |e| return Err(SqlError.Invalid);
+    if let Some(path) = try getenv_str(c_literal("PATH")) else |e| return Err(SqlError.OutOfMemory) {
+        defer (move path).dispose();
+        try argument(inout command,"PATH=",path.as_slice());
+    }
+    try argument(inout command,"PGPASSFILE=",passfile);
+    try command.arg("pg_dump") else |e| return Err(SqlError.Invalid);
+    if let Some(table) = history {
+        try command.arg("--column-inserts") else |e| return Err(SqlError.Invalid);
+        try command.arg("--data-only") else |e| return Err(SqlError.Invalid);
+        try argument(inout command,"--table=",table);
+    } else { try command.arg("--schema-only") else |e| return Err(SqlError.Invalid); }
+    for option in ["--no-owner","--no-privileges","--no-password"] {
+        try command.arg(option) else |e| return Err(SqlError.Invalid);
+    }
+    try argument(inout command,"--dbname=",info);
+    let output = try command.output(usize.MAX) else |e| return Err(SqlError.Aborted);
+    defer (move output).dispose();
+    ensure(output.exit_code == 0,SqlError.Aborted);
+    filtered(output.stdout.as_slice(),inout result);
+    ensure(!result.failed(),SqlError.OutOfMemory);
+    return Ok(());
+}
+
+// Command inherits the parent environment. Run env -i and pass libpq a
+// scoped 0600 password file so neither argv nor diagnostics carry a secret.
+fn credentials(password: Slice[u8],inout path: StrBuf) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+    var line = StrBuf.new();
+    defer { explicit_bzero_slice(line.as_mut_slice()); (move line).dispose(); }
+    try line.reserve(9usize + password.len()*2usize) else |e| return Err(SqlError.OutOfMemory);
+    line.append("*:*:*:*:");
+    for byte in password {
+        ensure(byte != 10u8 && byte != 13u8,SqlError.Invalid);
+        if byte == ':' || byte == '\\' { line.write_byte('\\'); }
+        line.write_byte(byte);
+    }
+    line.write_byte(10u8);
+    ensure(!line.failed(),SqlError.OutOfMemory);
+    return temporary_file("/tmp",line.as_slice(),inout path);
+}
+
+fn temporary_file(directory: Slice[u8],data: Slice[u8],inout path: StrBuf) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+    let file = try create_temp_file(directory,"derp-pg-",inout path) else |e| return Err(SqlError.System(e));
+    errdefer { let _ = remove_file(path.as_slice()); }
+    let written = file.write_all(data);
+    let closed = (move file).close();
+    try written else |e| return Err(SqlError.Aborted);
+    try closed else |e| return Err(SqlError.Aborted);
+    return Ok(());
+}
+
+impl PgClient {
+    fn export_schema(self,connection: PgResolved,path: Slice[u8],table: Slice[u8]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        ensure(connection.is_dumpable(),SqlError.Invalid);
+        let info = connection.dump_info();
+        if let Some(file) = self.inline_ca {
+            // The sealed descriptor is CLOEXEC. Replace only the exact
+            // final root argument emitted by PgConfig.resolve_wire.
+            let source = try ca_path(file);
+            defer (move source).dispose();
+            var suffix = StrBuf.new();
+            defer (move suffix).dispose();
+            suffix.append(" sslrootcert='");
+            suffix.append(source.as_slice());
+            suffix.append("'");
+            ensure(!suffix.failed(),SqlError.OutOfMemory);
+            ensure(slice_ends_with(info,suffix.as_slice()),SqlError.Invalid);
+            let pem = try read_to_strbuf(source.as_slice()) else |e| return Err(SqlError.System(e));
+            defer (move pem).dispose();
+            let dir = try temp_dir_in("/tmp","derp-pg-dump-") else |e| return Err(SqlError.System(e));
+            defer { let _ = remove_dir(dir.as_slice()); (move dir).dispose(); }
+            var root = StrBuf.new();
+            defer (move root).dispose();
+            try temporary_file(dir.as_slice(),pem.as_slice(),inout root);
+            defer { let _ = remove_file(root.as_slice()); }
+            var target = StrBuf.new();
+            defer (move target).dispose();
+            target.append(info[..info.len()-suffix.len()]);
+            target.append(" sslrootcert='");
+            target.append(root.as_slice());
+            // Do not pick up a client certificate from ~/.postgresql.
+            target.append("' sslcert='");
+            target.append(dir.as_slice());
+            target.append("/none' sslkey='");
+            target.append(dir.as_slice());
+            target.append("/none'");
+            ensure(!target.failed(),SqlError.OutOfMemory);
+            return dump_schema(connection,target.as_slice(),path,table);
+        }
+        return dump_schema(connection,info,path,table);
+    }
+}
+
+fn dump_schema(connection: PgResolved,info: Slice[u8],path: Slice[u8],table: Slice[u8]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+    var passfile = StrBuf.new();
+    defer (move passfile).dispose();
+    let stored = try connection.with_current_password::[Result[(),SqlError]](|password| {
+        if let Some(bytes) = password { return credentials(bytes,inout passfile); }
+        return Ok(());
+    }) else |e| return Err(connection_error(e));
+    try stored;
+    defer { if passfile.len() > 0 { let _ = remove_file(passfile.as_slice()); } }
+    let name = if passfile.len() == 0 { "/dev/null" } else { passfile.as_slice() };
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    try dump_part(info,name,None,inout out);
+    out.write_byte(10u8);
+    out.write_byte(10u8);
+    try dump_part(info,name,Some(table),inout out);
+    if let Some(slash) = slice_rfind_byte(path,'/') {
+        try create_dir_all(path[..slash],493u32) else |e| return Err(SqlError.System(e));
+    }
+    try atomic_write_bytes(path,out.as_slice()) else |e| return Err(SqlError.System(e));
+    return Ok(());
+}
+
+pub struct PgMigrator {}
+
+impl PgMigrator {
+    pub fn from_file_system(directory: Slice[u8],resolve: Option[fn(Slice[u8]) -> Result[MigrationExport,SqlError]
+        can(Database,Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers)])
+        -> Result[MigrationLoader,MigrationError] can(Alloc,Block,Ffi) {
+        return MigrationLoader.directory(directory,resolve);
+    }
+
+    pub fn run[cap E](client: PgClient,options: Migrator,
+        load: inout scoped fn() -> Result[MigrationLoader,MigrationError] can(Database,E))
+        -> Result[MigrationBatch,MigrationFault[SqlError]] can(Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers,E) {
+        with Database = client.sql();
+        return options.run_with::[PgSource](client.sql(),None,Cancellation.none(),load,|path,table| {
+            return client.with_config::[Result[(),SqlError]](|connection| {
+                return client.export_schema(connection,path,table);
+            });
+        });
+    }
+
+    pub fn layer[cap E](client: PgClient,options: Migrator,
+        load: inout scoped fn() -> Result[MigrationLoader,MigrationError] can(Database,E))
+        -> Result[(),MigrationFault[SqlError]] can(Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,CurrentLog,CurrentLoggers,E) {
+        with Database = client.sql();
+        let batch = try PgMigrator.run(client,options,load);
+        (move batch).dispose();
+        return Ok(());
+    }
+}

@@ -1,0 +1,595 @@
+import std.core.effect.{Clock,Computation};
+import std.core.cause.{Exit};
+import std.alloc.deque.{Deque};
+import std.alloc.vec.{Vec};
+import std.linux.ipc.{UnixSeqpacket,UnixSeqpacketListener};
+import std.core.bytes.{ByteReader};
+import std.core.telemetry.{Tracer,ActiveSpan};
+// Backend scripts and frontend assertions live in tests/effect/pg_session_peer.mjs.
+import postgres.{PgConfig,PgSetting,PgWire,PgConnection,PgConn,PgSecret,PgTls,PgConnectError,
+    PgRegistry,PgIoError,PgErr,PgOperation,PgCommand,PgParam,PgResult,PgBatchSession};
+import pg_wire.{Wire};
+import std.alloc.str.{StrBuf};
+import std.core.text.{SmallStr,parse_u64,slice_eq};
+import std.core.time.{Instant,Duration};
+import std.linux.reactor.{Interest,wait_for,Cancellation,CancelToken,WaitError,wait_until};
+import std.linux.time.{deadline_after_ms,sleep};
+import std.linux.fd.{OwnedFd};
+import std.linux.net.{UnixStream};
+import std.linux.proc.{getenv_str};
+import std.linux.thread.{scoped};
+import std.linux.fs.{println};
+
+fn env(name: *u8) -> StrBuf can(Alloc,Ffi,Panic) {
+    return (try getenv_str(name) else |e| panic("environment")) ?? panic("run tests/effect/pg_sessions.mjs");
+}
+fn path(dir: Slice[u8],suffix: Slice[u8]) -> StrBuf can(Alloc,Panic) {
+    var p = StrBuf.new();
+    p.append(dir);
+    p.append(suffix);
+    assert(!p.failed());
+    return move p;
+}
+fn open(config: PgConfig) -> PgWire can(Alloc,Ffi,Block,Panic) {
+    let db = try PgWire.open(config,None,Cancellation.none()) else |e| panic("wire open");
+    assert(db.process_id() == 1234);
+    return move db;
+}
+fn succeeds(config: PgConfig) can(Alloc,Ffi,Block,Panic) { let db = open(config); (move db).dispose(); }
+fn failure(config: PgConfig,stop: Cancellation) -> PgConnectError can(Alloc,Ffi,Block,Panic) {
+    match PgWire.open(config,None,stop) {
+        Ok(db) => { (move db).dispose(); println(config.username ?? "unknown user"); panic("expected rejection"); }
+        Err(e) => return e,
+    }
+}
+static DIALS: AtomicU32 = AtomicU32.new(0);
+fn rejected(end: Option[Instant],stop: Cancellation) -> Result[OwnedFd,PgConnectError] can(Alloc,Ffi,Block) {
+    let _ = DIALS.fetch_add(1,Ordering.Relaxed);
+    return Err(PgConnectError.Connection);
+}
+fn invalid(config: PgConfig) can(Alloc,Ffi,Block,Panic) {
+    assert(failure(config,Cancellation.none()) == PgConnectError.InvalidConfig);
+    assert(DIALS.load(Ordering.Relaxed) == 0);
+}
+fn before_connect() can(Alloc,Ffi,Block,Panic) {
+    invalid(PgConfig { stream: Some(rejected),keep_alive_ms: Some(999),..default });
+    for setting in [PgSetting { name: "REPLICATION",value: "database" },PgSetting { name: "client_encoding",value: "LATIN1" },
+        PgSetting { name: "",value: "value" },PgSetting { name: "search_path",value: "public\0private" }] {
+        invalid(PgConfig { stream: Some(rejected),startup_parameters: [setting],..default });
+    }
+    invalid(PgConfig { stream: Some(rejected),startup_options: Some("-c lock_timeout=2345\0"),..default });
+    for uri in ["postgres://test@localhost/db?options=%00","postgresql://user@localhost/db?sslmode=invalid","mysql://user@localhost/db"] {
+        invalid(PgConfig { stream: Some(rejected),url: Some(PgSecret.new(uri)),..default });
+    }
+    for uri in ["postgres://user@localhost/db?sslmode=prefer","postgres://user@localhost/db?sslmode=allow"] {
+        assert(failure(PgConfig { stream: Some(rejected),url: Some(PgSecret.new(uri)),..default },Cancellation.none()) == PgConnectError.Connection);
+    }
+    assert(DIALS.load(Ordering.Relaxed) == 2);
+}
+static CALLS: AtomicU32 = AtomicU32.new(0);
+fn rotate(end: Option[Instant],stop: Cancellation) -> Result[StrBuf,PgConnectError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+    let count = CALLS.fetch_add(1,Ordering.Relaxed);
+    return Ok(try StrBuf.from_slice(if count == 0 { "secret-1" } else { "secret-2" }) else |e| return Err(PgConnectError.OutOfMemory));
+}
+fn authentication(config: PgConfig) can(Alloc,Ffi,Block,Panic) {
+    var options = config;
+    options.password = Some(PgSecret.new("secret"));
+    options.username = Some("clear");
+    succeeds(options);
+    options.username = Some("test");
+    succeeds(options);
+    for user in ["scram_ok","scram_skip"] {
+        options.username = Some(user);
+        if let PgConnectError.Authentication(_) = failure(options,Cancellation.none()) {} else { panic("SCRAM incomplete"); }
+    }
+    options.username = Some("rotate");
+    options.password = None;
+    options.password_provider = Some(rotate);
+    succeeds(options);
+    succeeds(options);
+    assert(CALLS.load(Ordering.Relaxed) == 2);
+}
+
+fn injected(end: Option[Instant],stop: Cancellation) -> Result[OwnedFd,PgConnectError] can(Alloc,Ffi,Block) {
+    let _ = DIALS.fetch_add(1,Ordering.Relaxed);
+    var dir = (try getenv_str(c_literal("DERP_PEER_DIR")) else |e| return Err(PgConnectError.OutOfMemory))
+        ?? return Err(PgConnectError.InvalidConfig);
+    defer (move dir).dispose();
+    dir.append("/injected");
+    let stream = try UnixStream.connect(dir.as_slice()) else |e| return Err(PgConnectError.Connection);
+    return Ok((move stream).into_fd());
+}
+fn startup(dir: Slice[u8],port: u16,config: PgConfig) can(Alloc,Ffi,Block,Panic) {
+    var url = StrBuf.new();
+    defer (move url).dispose();
+    url.append("postgres://url@invalid.invalid:1/db?host=127.0.0.1&port=");
+    url.write_u64(port as u64);
+    succeeds(PgConfig { url: Some(PgSecret.new(url.as_slice())),..default });
+    succeeds(PgConfig { host: Some(dir),username: Some("unix"),keep_alive_ms: Some(30000),..default });
+    succeeds(PgConfig { host: Some("invalid.invalid"),port: Some(1),username: Some("injected"),keep_alive_ms: Some(30000),stream: Some(injected),..default });
+    assert(DIALS.load(Ordering.Relaxed) == 3);
+    try config.with_connection::[()](None,Cancellation.none(),|db| { assert(db.process_id() == 1234); }) else |e| panic("scope");
+    var options = config;
+    options.username = Some("withhold");
+    succeeds(options);
+    options.username = Some("explicit-user");
+    options.database = Some("explicit-db");
+    options.application_name = Some("explicit-app");
+    options.url = Some(PgSecret.new("postgres://url-user@invalid.invalid:1/url-db?application_name=url-app"));
+    succeeds(options);
+    let params = [PgSetting { name: "SEARCH_PATH",value: "public" },PgSetting { name: "CLIENT_ENCODING",value: "uTf-8" },
+        PgSetting { name: "application_name",value: "named-app" }];
+    var named = PgConfig { host: config.host,port: config.port,startup_parameters: params[..],
+        url: Some(PgSecret.new("postgres://defaults@localhost/db?application_name=url-app&options=-c%20statement_timeout%3D1234")),..default };
+    succeeds(named);
+    named.application_name = Some("explicit-app");
+    named.startup_options = Some("-c lock_timeout=2345");
+    succeeds(named);
+    // A scripted peer can accept more than the real server startup limit.
+    let large = ['x';17000];
+    succeeds(PgConfig { host: config.host,port: config.port,username: Some("large"),
+        startup_parameters: [PgSetting { name: "app.large",value: large[..] }],..default });
+}
+fn sqlstate(config: PgConfig,expected: Slice[u8]) can(Alloc,Ffi,Block,Panic) {
+    let options = try config.resolve_wire() else |e| panic("resolve");
+    defer (move options).dispose();
+    var code = SmallStr::[5].from_slice("XXXXX") ?? panic("code");
+    match options.open_wire_status(None,Cancellation.none(),inout code) {
+        Ok(db) => { (move db).dispose(); panic("expected startup error"); }
+        Err(error) => {
+            assert(slice_eq(code.as_slice(),expected));
+            if slice_eq(expected,"23505") {
+                if let PgConnectError.Server(state,Some(name)) = error {
+                    assert(slice_eq(state[..],expected) && slice_eq(name.as_slice(),"users_email_key"));
+                } else { panic("missing startup constraint"); }
+            }
+        }
+    }
+}
+fn diagnostics(dir: Slice[u8],config: PgConfig) can(Alloc,Ffi,Block,Panic) {
+    var options = config;
+    options.username = Some("fail_23505");
+    sqlstate(options,"23505");
+    options.username = Some("fail_xx");
+    sqlstate(options,"");
+    options.username = Some("fatal");
+    let wire = open(options);
+    defer (move wire).dispose();
+    try wire.pin::[()](|inout db| {
+        match db.query_until(PgOperation.Query(PgCommand { sql: "SELECT pg_sleep(1)",params: [] }),None,Cancellation.none()) {
+            Ok(r) => { (move r).dispose(); panic("fatal success"); }
+            Err(PgIoError.Client(PgErr.QueryFailed(info))) => assert(info.sqlstate == Some(['2','5','P','0','4'])),
+            Err(_) => panic("lost fatal error"),
+        }
+        let info = db.take_diagnostic() ?? panic("missing diagnostic");
+        assert(slice_eq((info.message ?? panic("fatal message")).as_slice(),"terminating connection due to transaction timeout"));
+        assert(db.disconnected());
+    }) else |e| panic("fatal pin");
+    let proxy = path(dir,"/error");
+    defer (move proxy).dispose();
+    sqlstate(PgConfig { path: Some(proxy.as_slice()),ssl: Some(PgTls.VerifyFull),..default },"08004");
+}
+// Owned statements can change between runs. Borrow the SQL, parameters
+// and session only for the duration of evaluate.
+enum Statement { Organization, Number }
+linear struct Statements { list: Vec[Statement],org: SmallStr[16] }
+impl Statements {
+    pub fn dispose(own self) can(Alloc) {
+        let Statements { list,org: _ } = move self;
+        (move list).dispose();
+    }
+    pub fn evaluate(self) -> Exit[Deque[PgResult],PgIoError,(),1] can(PgBatchSession,Alloc,Block,Ffi) {
+        let list = self.list.as_slice();
+        var commands = [PgCommand { sql: "SELECT 7::int4 AS n",params: [] };2];
+        let params = [PgParam.Text(self.org.as_slice())];
+        for i in 0usize..list.len() {
+            if list[i] == Statement.Organization {
+                commands[i] = PgCommand { sql: "SELECT set_config('app.org',$1,true) AS org",params: params[..] };
+            }
+        }
+        return Exit::[Deque[PgResult],PgIoError,(),1].from_result(
+            PgBatchSession.execute_batch(commands[..list.len()],Cancellation.none()));
+    }
+}
+
+fn batch(config: PgConfig) can(Alloc,Ffi,Block,Panic) {
+    var options = config;
+    options.username = Some("batch");
+    let wire = open(options);
+    defer (move wire).dispose();
+    try wire.pin::[()](|inout db| {
+        var list = Vec::[Statement].new();
+        assert(list.push(Statement.Number) == Ok(()));
+        var batch = Computation::[Statements,Deque[PgResult],PgIoError,(),1].suspend(Statements { list: move list,org: SmallStr::[16].new() });
+        defer (move batch).dispose();
+        with PgBatchSession = db;
+        batch.state.list.clear();
+        let none = try batch.run().filter_value() else |e| panic("cleared batch");
+        assert(none.len() == 0);
+        (move none).dispose();
+        let empty = try db.batch([]) else |e| panic("empty batch");
+        assert(empty.len() == 0);
+        (move empty).dispose();
+        assert(batch.state.list.push(Statement.Organization) == Ok(()));
+        batch.state.org = SmallStr::[16].from_slice("acme") ?? panic("org");
+        assert(batch.state.list.push(Statement.Number) == Ok(()));
+        var rows = try batch.run().filter_value() else |e| panic("scripted batch");
+        defer (move rows).dispose();
+        let a = rows.pop() ?? panic("first");
+        let b = rows.pop() ?? panic("second");
+        assert(slice_eq((try a.text(0,0) else |e| panic("org")) ?? "","acme"));
+        assert(b.get_i64(0,0) == Ok(Some(7i64)) && rows.len() == 0);
+        (move a).dispose();
+        (move b).dispose();
+        match batch.run().filter_value() {
+            Ok(r) => { (move r).dispose(); panic("unexpected retry"); }
+            Err(cause) => {
+                if let Some(PgIoError.Client(PgErr.QueryFailed(info))) = cause.find_error() {
+                    assert(info.sqlstate == Some(['0','A','0','0','0']));
+                } else { panic("batch state"); }
+            }
+        }
+    }) else |e| panic("batch pin");
+}
+fn cancel(config: PgConfig,secure: bool,denied: bool) can(Alloc,Ffi,Block,Panic) {
+    let db = open(config);
+    defer (move db).dispose();
+    assert(db.encrypted() == secure);
+    try db.pin::[()](|inout session| {
+        let deadline = Some(try deadline_after_ms(60) else |e| panic("deadline"));
+        match session.query_until(PgOperation.Query(PgCommand { sql: "SELECT pg_sleep(1)",params: [] }),deadline,Cancellation.none()) {
+            Ok(r) => { (move r).dispose(); panic("unexpected query"); }
+            Err(PgIoError.Interrupted(WaitError.Timeout,info)) => assert(!denied && info.sqlstate == Some(['5','7','0','1','4'])),
+            Err(_) => assert(denied && session.disconnected()),
+        }
+    }) else |e| panic("cancel pin");
+}
+fn negotiation(dir: Slice[u8]) can(Alloc,Ffi,Block,Panic) {
+    let no = path(dir,"/refuse");
+    defer (move no).dispose();
+    let tls = path(dir,"/tls");
+    defer (move tls).dispose();
+    let downgrade = path(dir,"/downgrade");
+    defer (move downgrade).dispose();
+    let root = path(dir,"/data/server.crt");
+    defer (move root).dispose();
+    let prefer = "postgres://cancel@localhost/db?sslmode=prefer";
+    let allow = "postgres://cancel@localhost/db?sslmode=allow";
+    let required = "postgres://cancel@127.0.0.1/db?sslmode=require";
+    for uri in [prefer,allow] {
+        let plain = PgConfig { url: Some(PgSecret.new(uri)),path: Some(no.as_slice()),..default };
+        var options = plain;
+        options.username = Some("plaintext");
+        options.ssl = Some(PgTls.Disabled);
+        succeeds(options);
+        options.ssl = Some(PgTls.VerifyFull);
+        assert(failure(options,Cancellation.none()) == PgConnectError.TlsRefused);
+        options.server_name = Some("localhost");
+        options.root_cert = Some(root.as_slice());
+        let refusal = failure(options,Cancellation.none());
+        assert(refusal == PgConnectError.TlsRefused && slice_eq(refusal.message(),"PgConnection: Server refused TLS"));
+        cancel(plain,false,false);
+    }
+    for uri in [required,"postgres://cancel@localhost/db?sslmode=verify-ca","postgres://cancel@localhost/db?sslmode=verify-full"] {
+        let options = PgConfig { url: Some(PgSecret.new(uri)),path: Some(no.as_slice()),..default };
+        assert(failure(options,Cancellation.none()) == PgConnectError.TlsRefused);
+    }
+    for uri in [prefer,required,allow] {
+        var options = PgConfig { url: Some(PgSecret.new(uri)),path: Some(tls.as_slice()),root_cert: Some(root.as_slice()),..default };
+        if slice_eq(uri,allow) { options.host = Some("::1"); options.server_name = Some("localhost"); }
+        cancel(options,true,false);
+    }
+    for host in ["localhost","127.0.0.1","::1"] {
+        var options = PgConfig { host: Some(host),path: Some(tls.as_slice()),root_cert: Some(root.as_slice()),
+            url: Some(PgSecret.new("postgres://cancel@localhost/db?sslmode=disable")),ssl: Some(PgTls.VerifyFull),..default };
+        cancel(options,true,false);
+        options.server_name = Some("routing.example.com");
+        cancel(options,true,false);
+    }
+    var silent = PgConfig { url: Some(PgSecret.new("postgres://cancel@localhost/db?sslmode=require")),
+        path: Some(tls.as_slice()),root_cert: Some(root.as_slice()),server_name: Some(""),..default };
+    cancel(silent,true,false);
+    silent.host = Some("wrong.example.com");
+    assert(failure(silent,Cancellation.none()) == PgConnectError.Connection);
+    for uri in [prefer,allow,required] {
+        cancel(PgConfig { url: Some(PgSecret.new(uri)),host: Some("127.0.0.1"),path: Some(downgrade.as_slice()),
+            root_cert: Some(root.as_slice()),..default },true,true);
+    }
+}
+fn roll(db: PgWire,seen: AtomicUsize) can(Alloc,Block,Ffi) {
+    var first = -1i64;
+    for i in 0usize..150usize {
+        let row = try db.query(PgCommand { sql: "SELECT 1",params: [] }) else |e| { return; };
+        defer (move row).dispose();
+        let id = (try row.get_i64(0,0) else |e| { return; }) ?? -1i64;
+        if id < 0 || id >= 300 { return; }
+        // The peer holds one reply back. Each worker must receive its own
+        // sequence of alternating tickets, including the final drain.
+        if i == 0 { first = id; }
+        if first > 1 || id != first + 2*(i as i64) || db.pipeline_depth() > 2 { return; }
+        let _ = seen.fetch_add(1,Ordering.Relaxed);
+    }
+}
+fn rolling(config: PgConfig) can(Alloc,Ffi,Block,Panic) {
+    var options = config;
+    options.username = Some("rolling");
+    options.multiplex = true;
+    let db = open(options);
+    defer (move db).dispose();
+    let seen = AtomicUsize.new(0);
+    assert(scoped(|| roll(db,seen),|| { roll(db,seen); return Ok(()); }) == Ok(()));
+    assert(seen.load(Ordering.Relaxed) == 300 && db.pipeline_depth() == 0);
+    try db.pin::[()](|inout session| { assert(!session.disconnected()); }) else |e| panic("undrained");
+}
+@test
+fn pg_session_peer() can(Alloc,Ffi,Block,Panic) {
+    let dir = env(c_literal("DERP_PEER_DIR"));
+    defer (move dir).dispose();
+    let number = env(c_literal("DERP_PEER_PORT"));
+    defer (move number).dispose();
+    let port = (parse_u64(number.as_slice()) ?? panic("port")) as u16;
+    let config = PgConfig { username: Some("scoped"),host: Some("127.0.0.1"),port: Some(port),..default };
+    before_connect();
+    startup(dir.as_slice(),port,config);
+    sockets(config,dir.as_slice());
+    authentication(config);
+    batch(config);
+    grouped_writes(dir.as_slice());
+    drain_batch(config,dir.as_slice());
+    malformed(config);
+    negotiation(dir.as_slice());
+    rolling(config);
+    diagnostics(dir.as_slice(),config);
+    succeeds(PgConfig { host: config.host,port: config.port,url: Some(PgSecret.new("postgres://timeout@localhost/db?connect_timeout=0")),..default });
+}
+
+@extern("C") fn getsockopt(fd: i32,level: i32,name: i32,value: *mut i32,len: *mut u32) -> i32;
+fn option(fd: i32,level: i32,key: i32) -> i32 can(Ffi,Panic) {
+    var value = -1i32;
+    var len = 4u32;
+    let rc = trust(RawPtr) { getsockopt(fd,level,key,raw_mut(inout value),raw_mut(inout len)) };
+    assert(rc == 0 && len == 4);
+    return value;
+}
+fn inspect(config: PgConfig) can(Alloc,Ffi,Block,Panic) {
+    var code = SmallStr::[5].new();
+    let stream = try Wire.open(config,PgTls.Disabled,None,None,Cancellation.none(),inout code) else |e| panic("socket");
+    defer (move stream).dispose();
+    let fd = stream.fd().raw_fd();
+    // SOL_SOCKET / SO_KEEPALIVE, IPPROTO_TCP / TCP_KEEPIDLE.
+    assert(option(fd,1,9) == 0);
+}
+fn before_tls(port: u16,dir: Slice[u8],root: StrBuf) can(Alloc,Ffi,Block,Panic) {
+    let path = path(dir,"/before-tls");
+    defer (move path).dispose();
+    let gate = try UnixStream.connect(path.as_slice()) else |e| panic("TLS gate");
+    defer { let _ = (move gate).close(); }
+    let secured = AtomicBool.new(false);
+    assert(scoped(|| {
+        var code = SmallStr::[5].new();
+        let tcp = PgConfig { host: Some("127.0.0.1"),port: Some(port),keep_alive_ms: Some(15000),..default };
+        let stream = try Wire.open(tcp,PgTls.VerifyFull,Some(root.as_slice()),None,Cancellation.none(),inout code) else |e| { return; };
+        secured.store(stream.encrypted(),Ordering.Release);
+        (move stream).dispose();
+    },|| {
+        // The peer has read SSLRequest but cannot send S until this check.
+        var signal = [0u8;1];
+        assert(gate.read(signal.as_mut_slice()) == Ok(1usize));
+        let fd = connected_to(port,-1) ?? panic("TLS descriptor");
+        assert(option(fd,1,9) == 1 && option(fd,6,4) == 15);
+        assert(gate.write_all("S") == Ok(()));
+        return Ok(());
+    }) == Ok(()));
+    assert(secured.load(Ordering.Acquire));
+}
+fn sockets(config: PgConfig,dir: Slice[u8]) can(Alloc,Ffi,Block,Panic) {
+    let root = path(dir,"/data/server.crt");
+    defer (move root).dispose();
+    cancel_sockets(config,false);
+    cancel_sockets(config,true);
+    before_tls(config.port ?? panic("tcp port"),dir,root);
+    inspect(PgConfig { host: Some(dir),keep_alive_ms: Some(30000),..default });
+    inspect(PgConfig { stream: Some(injected),keep_alive_ms: Some(30000),..default });
+}
+fn malformed(config: PgConfig) can(Alloc,Ffi,Block,Panic) {
+    var options = config;
+    options.username = Some("malformed");
+    options.multiplex = true;
+    let db = open(options);
+    defer (move db).dispose();
+    let failed = AtomicBool.new(false);
+    assert(scoped(|| {
+        let reg = PgRegistry.new();
+        defer (move reg).dispose();
+        var rows = try db.batch_format([PgCommand { sql: "SELECT 1::int4 AS n",params: [] },
+            PgCommand { sql: "SELECT 'x'::text AS t",params: [] }],1,Cancellation.none()) else |e| { return; };
+        defer (move rows).dispose();
+        if rows.len() != 2 { return; }
+        let row = rows.pop() ?? return;
+        defer (move row).dispose();
+        match row.decode(0,0,reg) {
+            Err(_) => failed.store(true,Ordering.Release),
+            Ok(Some(v)) => (move v).dispose(),
+            Ok(None) => {},
+        }
+    },|| {
+        let reg = PgRegistry.new();
+        defer (move reg).dispose();
+        let row = try db.query_format(PgCommand { sql: "SELECT 7::int4 AS m",params: [] },1) else |e| panic("neighbor");
+        defer (move row).dispose();
+        let n = (try row.decode(0,0,reg) else |e| panic("decode")) ?? panic("missing");
+        assert(n.scalar(0) == Some(PgParam.Int64(7)));
+        (move n).dispose();
+        return Ok(());
+    }) == Ok(()));
+    assert(failed.load(Ordering.Acquire));
+}
+
+// Inspect the actual client descriptors while the peer holds CancelRequest
+// open. The only two TCP sockets with this peer are startup and cancellation.
+@extern("C") fn getpeername(fd: i32,address: *mut u8,len: *mut u32) -> i32;
+fn connected_to(port: u16,except: i32) -> Option[i32] can(Ffi) {
+    for fd in 3i32..256i32 {
+        if fd == except { continue; }
+        var address = [0u8;16];
+        var len = 16u32;
+        let rc = trust(RawPtr) { getpeername(fd,raw_mut(inout address[0]),raw_mut(inout len)) };
+        if rc == 0 && len == 16 && address[0] == 2 && address[1] == 0 &&
+            address[2] == (port >> 8) as u8 && address[3] == (port & 255) as u8 { return Some(fd); }
+    }
+    return None;
+}
+fn cancel_sockets(config: PgConfig,enabled: bool) can(Alloc,Ffi,Block,Panic) {
+    var options = config;
+    if enabled { options.keep_alive_ms = Some(30000); }
+    let wire = open(options);
+    defer (move wire).dispose();
+    let port = options.port ?? panic("tcp port");
+    let main = connected_to(port,-1) ?? panic("client socket");
+    assert(option(main,1,9) == (if enabled { 1i32 } else { 0i32 }));
+    if enabled { assert(option(main,6,4) == 30); }
+    let sent = AtomicBool.new(false);
+    assert(scoped(|| { sent.store(wire.interrupt() == Ok(()),Ordering.Release); },|| {
+        for i in 0usize..500usize {
+            if let Some(side) = connected_to(port,main) {
+                assert(option(side,1,9) == 0);
+                return Ok(());
+            }
+            let _ = sleep(Duration.from_ns(1000000));
+        }
+        panic("cancel socket");
+    }) == Ok(()));
+    assert(sent.load(Ordering.Acquire));
+}
+
+fn drain_batch(config: PgConfig,dir: Slice[u8]) can(Alloc,Ffi,Block,Panic) {
+    var options = config;
+    options.username = Some("drain");
+    let endpoint = path(dir,"/injected");
+    defer (move endpoint).dispose();
+    options.path = Some(endpoint.as_slice());
+    let wire = open(options);
+    defer (move wire).dispose();
+    let control = path(dir,"/drain");
+    defer (move control).dispose();
+    let gate = try UnixStream.connect(control.as_slice()) else |e| panic("drain gate");
+    defer { let _ = (move gate).close(); }
+    let stop = try CancelToken.new() else |e| panic("stop");
+    defer { let _ = (move stop).close(); }
+    try wire.pin::[()](|inout db| {
+        assert(scoped(|| {
+            var signal = [0u8;1];
+            if gate.read(signal.as_mut_slice()) != Ok(1usize) { return; }
+            let _ = sleep(Duration.from_ns(5000000));
+            let _ = stop.cancel();
+            let _ = gate.write_all("x");
+        },|| {
+            let commands = [PgCommand { sql: "SELECT 7::int4 AS n",params: [] },PgCommand { sql: "SELECT 'x'::text AS t",params: [] }];
+            let end = Some(try deadline_after_ms(1500) else |e| panic("timeout"));
+            match db.collect_batch(commands[..],end,stop.watch(),1) {
+                Err(PgIoError.Wait(WaitError.Cancelled)) => {},
+                Err(_) => panic("interrupted drain"),
+                Ok(rows) => { (move rows).dispose(); panic("expected interruption"); }
+            }
+            return Ok(());
+        }) == Ok(()));
+    }) else |e| panic("batch pin");
+    let after = try wire.query(PgCommand { sql: "SELECT 1",params: [] }) else |e| panic("after drain");
+    defer (move after).dispose();
+    assert(after.ntuples() == 0 && !wire.closed());
+}
+
+// A Unix sequenced-packet socket preserves each send as one record. Send
+// backend headers and bodies separately to match the pump's bounded reads.
+fn packets(end: Option[Instant],stop: Cancellation) -> Result[OwnedFd,PgConnectError] can(Alloc,Ffi,Block) {
+    var dir = (try getenv_str(c_literal("DERP_PEER_DIR")) else |e| return Err(PgConnectError.OutOfMemory))
+        ?? return Err(PgConnectError.InvalidConfig);
+    defer (move dir).dispose();
+    dir.append("/writes");
+    let socket = try UnixSeqpacket.connect(dir.as_slice()) else |e| return Err(PgConnectError.Connection);
+    return Ok((move socket).into_fd());
+}
+
+fn record(socket: UnixSeqpacket,expected: Slice[u8]) -> bool can(Ffi,Block) {
+    let end = try deadline_after_ms(3000) else |e| return false;
+    try wait_for(Interest.read(socket.borrow()),Cancellation.none(),Some(end)) else |e| return false;
+    var packet = [0u8;1024];
+    let size = try socket.recv(packet.as_mut_slice()) else |e| return false;
+    var input = ByteReader.new(packet[..size]);
+    if expected.len() == 0 { return input.read_u32_be() == Ok(size as u32) && input.read_u32_be() == Ok(196608u32); }
+    for tag in expected {
+        if input.read_u8() != Ok(tag) { return false; }
+        let length = try input.read_u32_be() else |e| return false;
+        if length < 4 { return false; }
+        let payload = try input.read_bytes((length-4) as usize) else |e| return false;
+        if tag == 'P' && (payload.len() == 0 || payload[0] != 0) { return false; }
+    }
+    return input.remaining().len() == 0;
+}
+fn reply(socket: UnixSeqpacket,pieces: Slice[Slice[u8]]) -> bool can(Ffi,Block) {
+    for piece in pieces { if socket.send(piece) != Ok(piece.len()) { return false; } }
+    return true;
+}
+fn packet_peer(listener: UnixSeqpacketListener) -> bool can(Ffi,Block) {
+    let socket = try listener.accept() else |e| return false;
+    defer { let _ = (move socket).close(); }
+    let ready = ["Z\0\0\0\x05","I"];
+    let result = ["1\0\0\0\x04","2\0\0\0\x04","n\0\0\0\x04","C\0\0\0\x0d","SELECT 0\0"];
+    if !record(socket,"") || !reply(socket,["R\0\0\0\x08","\0\0\0\0"]) || !reply(socket,ready[..]) { return false; }
+    for i in 0usize..2usize {
+        if !record(socket,"PBDEPBDES") || !reply(socket,result[..]) || !reply(socket,result[..]) || !reply(socket,ready[..]) { return false; }
+    }
+    if !record(socket,"PBDESPBDES") { return false; }
+    for i in 0usize..2usize { if !reply(socket,result[..]) || !reply(socket,ready[..]) { return false; } }
+    return record(socket,"X");
+}
+fn grouped_query(db: PgWire,sql: Slice[u8],done: AtomicUsize) can(Alloc,Ffi,Block) {
+    let row = try db.query(PgCommand { sql,params: [] }) else |e| { return; };
+    (move row).dispose();
+    let _ = done.fetch_add(1,Ordering.Release);
+}
+fn grouped_writes(dir: Slice[u8]) can(Alloc,Block,Ffi,Panic) {
+    let endpoint = path(dir,"/writes");
+    defer (move endpoint).dispose();
+    let listener = try UnixSeqpacketListener.bind(endpoint.as_slice()) else |e| panic("packet listener");
+    defer { let _ = (move listener).close(); }
+    let passed = AtomicBool.new(false);
+    assert(scoped(|| passed.store(packet_peer(listener),Ordering.Release),|| {
+        let options = PgConfig { username: Some("writes"),stream: Some(packets),multiplex: true,..default };
+        let db = try PgWire.open(options,None,Cancellation.none()) else |e| panic("packet open");
+        defer (move db).dispose();
+        let commands = [PgCommand { sql: "SELECT $1",params: [PgParam.Text("acme")] },PgCommand { sql: "SELECT 7",params: [] }];
+        try db.pin::[()](|inout session| {
+            let pair = try session.batch(commands[..]) else |e| panic("pinned batch write");
+            assert(pair.len() == 2);
+            (move pair).dispose();
+        }) else |e| panic("packet pin");
+        with PgBatchSession = db;
+        let batch = try PgBatchSession.execute_batch(commands[..],Cancellation.none()) else |e| panic("single batch write");
+        assert(batch.len() == 2);
+        (move batch).dispose();
+        let held = AtomicBool.new(false);
+        let done = AtomicUsize.new(0);
+        // Both workers queue behind the same pin. Whichever wins admission
+        // must preserve the other's Sync while sharing the flush.
+        assert(scoped(|| {
+            let _ = db.pin::[()](|inout session| {
+                held.store(true,Ordering.Release);
+                for i in 0usize..2000usize {
+                    if db.pipeline_pending() == 2 { break; }
+                    let _ = sleep(Duration.from_ns(1000000));
+                }
+            });
+        },|| {
+            for i in 0usize..2000usize {
+                if held.load(Ordering.Acquire) { break; }
+                let _ = sleep(Duration.from_ns(1000000));
+            }
+            assert(held.load(Ordering.Acquire));
+            return scoped(|| grouped_query(db,"SELECT 1",done),|| { grouped_query(db,"SELECT 2",done); return Ok(()); });
+        }) == Ok(()));
+        assert(done.load(Ordering.Acquire) == 2);
+        return Ok(());
+    }) == Ok(()));
+    assert(passed.load(Ordering.Acquire));
+}

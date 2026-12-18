@@ -1,0 +1,1296 @@
+import std.core.identity.{OwnerKey};
+// The scoped client keeps libpq's authentication and query/result machinery.
+// Its only local peer is an abstract Unix socket, verified by process ID.
+// A joined pump bounds backend frames before libpq sees their length.
+import postgres.{PgConfig,PgResolved,PgTls,PgConnectError,PgConn,PgCommand,PgOperation,PgIoError,PgValueError,PgNotification,PgEvent,PgResult,PgErr,PgFailure};
+import protocol.{frame_size};
+import types.{PgCodecError};
+import pg_wire.{Wire,Transfer,ErrorCode};
+import auth.{PgAuthError};
+import std.alloc.str.{StrBuf};
+import std.core.time.{Instant};
+import std.core.text.{slice_eq,SmallStr};
+import std.core.sync.{SpinMutex,Cell};
+import std.core.cause.{Cause,Exit,Reason};
+import std.core.effect.{Clock};
+import std.core.telemetry.{SpanContext,NullTracer,ActiveSpan,Tracer,SpanOptions,SpanKind,SpanId,Attributes,Value,event_time_ns,with_parent_span};
+import std.core.text.{slice_starts_with};
+import std.linux.effect.{SystemClock};
+import std.alloc.arc.{Arc};
+import std.linux.rand.{hex_token};
+import std.linux.proc.{get_pid};
+import std.linux.posix.{EAGAIN,Rejected,explicit_bzero_slice};
+import std.linux.fd.{BorrowedFd,OwnedFd};
+import std.linux.time.{deadline_after_ms};
+import std.core.bytes.{ByteReader,ByteWriter};
+import std.linux.net.{UnixListener,UnixStream};
+import std.linux.reactor.{Cancellation,OwnedCancellation,CancelToken,WaitError,Interest,Selector,Selection,wait_for};
+import std.linux.thread.{spawn,JoinHandle};
+import std.linux.mutex.{Mutex,Condvar,RawMutex};
+import std.alloc.deque.{Deque};
+import std.core.storage.{Unstored};
+
+@extern("C") fn PQfinish(db: *mut u8);
+@extern("C") fn PQstatus(db: *mut u8) -> i32;
+
+// libpq correctly refuses PLUS on its local plaintext socket. For a
+// verified outer TLS session expose PostgreSQL's jointly offered non-PLUS
+// mechanism, as used by PgConnection. A PLUS-only offer still fails closed.
+const DUAL_SASL: Slice[u8] = "\x00\x00\x00\x0aSCRAM-SHA-256-PLUS\x00SCRAM-SHA-256\x00\x00";
+
+fn local_mechanisms(inout packet: [u8;16384],size: usize) -> usize {
+    if !slice_eq(packet[5..size],DUAL_SASL) { return size; }
+    let plain = "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00";
+    packet[4] = (plain.len()+4) as u8;
+    for i in 0usize..plain.len() { packet[i+5] = plain[i]; }
+    return plain.len()+5;
+}
+
+// The pump needs only endpoint metadata for side-channel cancellation.
+// In particular, it never retains a password, provider or URL.
+linear struct CancelRoute {
+    host: StrBuf,
+    port: u16,
+    path: StrBuf,
+    root: StrBuf,
+    name: StrBuf,
+    tls: PgTls,
+    factory: Option[fn(Option[Instant],Cancellation) -> Result[OwnedFd,PgConnectError] can(Alloc,Ffi,Block)],
+}
+
+impl CancelRoute {
+    fn dispose(own self) can(Alloc) {
+        let CancelRoute { host,path,root,name,port: _,tls: _,factory: _ } = move self;
+        (move host).dispose();
+        (move path).dispose();
+        (move root).dispose();
+        (move name).dispose();
+    }
+
+    fn forward(self,peer: UnixStream,stop: Cancellation) -> Result[(),PgConnectError] can(Alloc,Ffi,Block) {
+        let end = Some(try deadline_after_ms(1500) else |e| return Err(PgConnectError.Connection));
+        // libpq supplies the backend PID and opaque secret. Accept only a
+        // CancelRequest, including the variable-length key of protocol 3.2.
+        var packet = [0u8;268];
+        defer explicit_bzero_slice(packet.as_mut_slice());
+        var count = 0usize;
+        var size = 8usize;
+        while count < size {
+            try wait_for(Interest.read(peer.borrow()),stop,end) else |e| return Err(PgConnectError.Wait(e));
+            let n = try peer.borrow().try_recv(packet.as_mut_slice()[count..size]) else |e| return Err(PgConnectError.Connection);
+            ensure(n > 0,PgConnectError.Connection);
+            count += n;
+            if count == 8 {
+                var cursor = ByteReader.new(packet[..8]);
+                let length = try cursor.read_u32_be() else |e| return Err(PgConnectError.Connection);
+                let code = try cursor.read_u32_be() else |e| return Err(PgConnectError.Connection);
+                ensure(length > 12 && length <= 268 && code == 80877102,PgConnectError.Connection);
+                size = length as usize;
+            }
+        }
+        let path = if self.path.is_empty() { None } else { Some(self.path.as_slice()) };
+        let config = PgConfig { host: Some(self.host.as_slice()),port: Some(self.port),path,
+            server_name: Some(self.name.as_slice()),stream: self.factory,..default };
+        var ignored = SmallStr::[5].new();
+        let side = try Wire.open(config,self.tls,Some(self.root.as_slice()),end,stop,inout ignored);
+        defer (move side).dispose();
+        var sent = 0usize;
+        loop {
+            let sending = sent < size;
+            let transfer = if sending { side.write(packet[sent..size]) } else { side.read(packet.as_mut_slice()[..1]) };
+            match transfer {
+                Transfer.Closed => { ensure(!sending,PgConnectError.Connection); return Ok(()); }
+                Transfer.Bytes(n) => { ensure(sending,PgConnectError.Connection); sent += n; }
+                Transfer.Retry(write) => {
+                    let source = if write { Interest.write(side.fd()) } else { Interest.read(side.fd()) };
+                    try wait_for(source,stop,end) else |e| return Err(PgConnectError.Wait(e));
+                }
+            }
+        }
+        return Err(PgConnectError.Connection);
+    }
+}
+
+impl PgResolved {
+    fn cancel_route(self,secure: bool) -> Result[CancelRoute,PgConnectError] can(Alloc) {
+        let host = try self.hostname.clone() else |e| return Err(PgConnectError.OutOfMemory);
+        errdefer (move host).dispose();
+        let path = try self.socket_path.clone() else |e| return Err(PgConnectError.OutOfMemory);
+        errdefer (move path).dispose();
+        let root = try self.ca.clone() else |e| return Err(PgConnectError.OutOfMemory);
+        errdefer (move root).dispose();
+        let name = try self.peer_name.clone() else |e| return Err(PgConnectError.OutOfMemory);
+        // Never allow plaintext cancellation of an encrypted session.
+        return Ok(CancelRoute { host: move host,port: self.port(),path: move path,root: move root,name: move name,
+            tls: if secure && self.tls == PgTls.Prefer { PgTls.VerifyFull } else { self.tls },factory: self.factory });
+    }
+}
+
+struct TransportReport {
+    code: SmallStr[5],
+    incomplete: bool,
+    constraint: Option[SmallStr[63]] = None,
+    desync: bool = false,
+    invalid_frame: bool = false,
+    closed: bool,
+    closing: bool = false,
+    cancel_pending: bool = false,
+    cancel_observed: bool = false,
+    exclusive: bool = false,
+    pin: Option[OwnerKey] = None,
+}
+
+linear struct Pump {
+    listener: UnixListener,
+    route: CancelRoute,
+    named: StrBuf,
+    peer: UnixStream,
+    wire: Wire,
+    limit: usize,
+    shutdown: OwnedCancellation,
+    status: Arc[SpinMutex[TransportReport]],
+}
+
+impl Pump {
+    fn incomplete(self) {
+        self.status.with::[()](|cell| cell.with::[()](|inout out| { out.incomplete = true; }));
+    }
+
+    fn dispose(own self) can(Alloc,Ffi,Block) {
+        let Pump { listener,route,named,peer,wire,shutdown,status,limit: _ } = move self;
+        status.with::[()](|cell| cell.with::[()](|inout out| { out.closed = true; }));
+        (move status).dispose();
+        let _ = (move listener).close();
+        (move route).dispose();
+        (move named).dispose();
+        (move wire).dispose();
+        let _ = (move peer).close();
+        let _ = (move shutdown).close();
+    }
+
+    // Insert the named GUCs after the protocol version. Only libpq's
+    // eight-byte startup header needs buffering. Its user, database, app
+    // name and encoding follow unchanged, including the final terminator.
+    fn startup_prefix(self,peer: BorrowedFd,stop: Cancellation,inout up: [u8;16384]) -> Option[usize] can(Ffi,Block) {
+        if self.named.is_empty() { return Some(0usize); }
+        let offset = min(self.named.len(),up.len()-8usize);
+        var count = 0usize;
+        while count < 8 {
+            try wait_for(Interest.read(peer),stop,None) else |e| return None;
+            let n = try peer.try_recv(up.as_mut_slice()[offset+count..]) else |e| {
+                if e.code == EAGAIN { continue; }
+                return None;
+            };
+            if n == 0 { return None; }
+            count += n;
+        }
+        let (size,version) = {
+            var input = ByteReader.new(up[offset..offset+8]);
+            (try input.read_u32_be() else |e| return None,try input.read_u32_be() else |e| return None)
+        };
+        if size < 9 || version >> 16u32 != 3 || size > 2147483647u32-self.named.len() as u32 { return None; }
+        var output = ByteWriter.new(up.as_mut_slice());
+        try output.write_u32_be(size+self.named.len() as u32) else |e| return None;
+        try output.write_u32_be(version) else |e| return None;
+        try output.write_bytes(self.named.as_slice()[..offset]) else |e| return None;
+        return Some(count+offset);
+    }
+
+    // Both halves have independent fixed buffers. A blocked frontend write
+    // must not prevent a server read (and vice versa) during long pipelines.
+    fn forward(self) can(Alloc,Ffi,Block) {
+        var up = [0u8;16384];
+        var down = [0u8;16384];
+        defer explicit_bzero_slice(up.as_mut_slice());
+        defer explicit_bzero_slice(down.as_mut_slice());
+        var sent = 0usize;
+        var start = 0usize;
+        var ready = 0usize;
+        var startup = true;
+        // libpq may accept AuthenticationOk before the SASL exchange is
+        // complete. Require Continue, Final and Ok in order once SASL starts.
+        var sasl = 0u8;
+        var reading_code = false;
+        var code = ErrorCode.new();
+        var header = 0usize;
+        var target = 5usize;
+        var body = 0usize;
+        var selector = Selector::[4].new();
+        let stop = self.shutdown.watch();
+        let peer = self.peer.borrow();
+        let server = self.wire.fd();
+        var queued = self.startup_prefix(peer,stop,inout up) ?? return;
+        var prefix = min(self.named.len(),up.len()-8usize);
+        loop {
+            if let Err(_) = stop.check() {
+                if startup || self.status.with::[bool](|cell| cell.with::[bool](|inout out| out.closing)) { return; }
+                // PQfinish queues Terminate before signalling shutdown. Relay
+                // the remaining local bytes without waiting for the peer FIN.
+                loop {
+                    if sent == queued {
+                        let n = try peer.try_recv(up.as_mut_slice()) else |e| { return; };
+                        if n == 0 { return; }
+                        sent = 0;
+                        queued = n;
+                    }
+                    match self.wire.write(up[sent..queued]) {
+                        Transfer.Bytes(n) => { sent += n; }
+                        _ => return,
+                    }
+                }
+            }
+            var progress = false;
+            var outgoing = Interest.read(peer);
+            var incoming = Interest.read(server);
+            if sent == queued && prefix < self.named.len() {
+                // A long prefix filled up after the eight-byte header.
+                // Forward the remaining settings before reading libpq's keys.
+                match self.wire.write(self.named.as_slice()[prefix..]) {
+                    Transfer.Closed => return,
+                    Transfer.Bytes(n) => { prefix += n; progress = true; }
+                    Transfer.Retry(write) => { outgoing = if write { Interest.write(server) } else { Interest.read(server) }; }
+                }
+            } else if sent == queued {
+                match peer.try_recv(up.as_mut_slice()) {
+                    Ok(0) => return,
+                    Ok(n) => { sent = 0; queued = n; progress = true; }
+                    Err(e) => { if e.code != EAGAIN { return; } }
+                }
+            } else {
+                match self.wire.write(up[sent..queued]) {
+                    Transfer.Closed => return,
+                    Transfer.Bytes(n) => { sent += n; progress = true; }
+                    Transfer.Retry(write) => { outgoing = if write { Interest.write(server) } else { Interest.read(server) }; }
+                }
+            }
+            if start < ready {
+                incoming = Interest.write(peer);
+                match peer.try_send(down[start..ready]) {
+                    Err(_) | Ok(Some(0)) => return,
+                    Ok(None) => {},
+                    Ok(Some(n)) => { start += n; progress = true; }
+                }
+            } else {
+                // Hold the entire five-byte header until validated. The
+                // following body needs no contiguous, frame-sized allocation.
+                let offset = if body == 0 { header } else { 0usize };
+                let limit = if body == 0 { target } else { min(body,down.len()) };
+                match self.wire.read(down.as_mut_slice()[offset..limit]) {
+                    Transfer.Closed => return,
+                    Transfer.Retry(write) => { incoming = if write { Interest.write(server) } else { Interest.read(server) }; }
+                    Transfer.Bytes(n) => {
+                        progress = true;
+                        if body == 0 {
+                            header += n;
+                            if header < target { continue; }
+                            if target == 5 {
+                                let size = try frame_size(down[..5],self.limit) else |e| {
+                                    self.status.with::[()](|cell| cell.with::[()](|inout out| {
+                                        out.invalid_frame = true;
+                                        out.closed = true;
+                                    }));
+                                    return;
+                                };
+                                if startup && down[0] == 'R' && size >= 9 {
+                                    body = 0;
+                                    target = if self.wire.encrypted() && size == 5+DUAL_SASL.len() { size } else { 9usize };
+                                    continue;
+                                }
+                                if startup {
+                                    // A command response before ReadyForQuery is a
+                                    // protocol failure, even if the peer then hangs up.
+                                    if down[0] == 'C' || down[0] == 'D' || down[0] == 'T' {
+                                        self.status.with::[()](|cell| cell.with::[()](|inout out| { out.desync = true; }));
+                                        return;
+                                    }
+                                    if down[0] == 'Z' || down[0] == 'K' {
+                                        if sasl != 0 { self.incomplete(); return; }
+                                        if down[0] == 'Z' { startup = false; }
+                                    }
+                                }
+                                // Ordinary errors are followed by ReadyForQuery.
+                                // A FATAL while listening may only be exposed as
+                                // EOF by PQconsumeInput. Retain its SQLSTATE.
+                                reading_code = down[0] == 'E';
+                                if reading_code { code = ErrorCode.new(); }
+                                if down[0] == 'Z' {
+                                    self.status.with::[()](|cell| cell.with::[()](|inout out| {
+                                        out.code = SmallStr::[5].new();
+                                        out.constraint = None;
+                                    }));
+                                }
+                                body = size-5;
+                                ready = 5;
+                            } else {
+                                let size = try frame_size(down[..5],self.limit) else |e| return;
+                                let method = down[8];
+                                if sasl != 0 || method == 10 {
+                                    if down[5] != 0 || down[6] != 0 || down[7] != 0 ||
+                                        method != [10u8,11u8,12u8,0u8][sasl as usize] {
+                                        self.incomplete();
+                                        return;
+                                    }
+                                    sasl = if method == 0 { 0u8 } else { sasl+1u8 };
+                                }
+                                body = size-target;
+                                ready = local_mechanisms(inout down,target);
+                                target = 5;
+                            }
+                            header = 0;
+                        } else {
+                            if reading_code {
+                                if let Some(value) = code.feed(down[..n]) {
+                                    self.status.with::[()](|cell| cell.with::[()](|inout out| {
+                                        out.code = value;
+                                        out.constraint = code.constraint;
+                                        if out.cancel_pending && slice_eq(value.as_slice(),"57014") { out.cancel_observed = true; }
+                                    }));
+                                    startup = false;
+                                    reading_code = false;
+                                }
+                            }
+                            body -= n;
+                            ready = n;
+                        }
+                        start = 0;
+                    }
+                }
+            }
+            if progress { continue; }
+            let sources = [outgoing,incoming,Interest.read(self.listener.borrow())];
+            match selector.wait(sources[..],None,stop) {
+                Ok(Selection.Source(2)) => {
+                    let client = try self.listener.accept() else |e| return;
+                    defer { let _ = (move client).close(); }
+                    let identity = try client.peer_cred() else |e| return;
+                    if identity.pid != get_pid() { continue; }
+                    if let Err(_) = self.route.forward(client,stop) { return; }
+                }
+                Ok(Selection.Source(_)) => {},
+                Ok(Selection.Cancelled) => continue,
+                _ => return,
+            }
+        }
+    }
+}
+
+impl PgConfig {
+    pub fn with_connection[linear A,cap E](self,deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgConnection) -> A can(E)) -> Result[A,PgConnectError] can(Alloc,Ffi,Block,E) {
+        let wire = try PgWire.open(self,deadline,stop);
+        defer (move wire).dispose();
+        // The view cannot escape body, which finishes before wire is disposed.
+        let owner = trust(RawPtr) { slice_from_raw(raw_ptr(wire),1usize) };
+        return Ok(body(PgConnection { config: self,owner }));
+    }
+}
+
+@view
+pub struct PgConnection {
+    pub config: PgConfig,
+    owner: Slice[PgWire],
+}
+
+/// Bind the borrowed session when running a deferred batch. A shared
+/// wire uses its normal admission queue. A pin already owns admission.
+pub interface PgBatchSession {
+    fn execute_batch(self,commands: Slice[PgCommand],stop: Cancellation)
+        -> Result[Deque[PgResult],PgIoError] can(Alloc,Block,Ffi);
+}
+
+impl PgBatchSession for PgWire {
+    fn execute_batch(self,commands: Slice[PgCommand],stop: Cancellation)
+        -> Result[Deque[PgResult],PgIoError] can(Alloc,Block,Ffi) {
+        return self.batch_format(commands,0,stop);
+    }
+}
+
+impl PgBatchSession for PgConn {
+    fn execute_batch(self,commands: Slice[PgCommand],stop: Cancellation)
+        -> Result[Deque[PgResult],PgIoError] can(Alloc,Block,Ffi) {
+        return self.batch_until(commands,None,stop);
+    }
+}
+
+impl PgConnection {
+    pub fn with_wire[linear A,cap E](self,body: inout scoped fn(PgWire) -> A can(E)) -> A can(E) {
+        return body(self.owner[0]);
+    }
+    pub fn process_id(self) -> i32 { return self.owner[0].process_id(); }
+    pub fn encrypted(self) -> bool { return self.owner[0].encrypted(); }
+    pub fn query(self,command: PgCommand) -> Result[PgResult,PgIoError] can(Alloc,Block,Ffi) {
+        return self.owner[0].query(command);
+    }
+    pub fn pin[linear A,cap E](self,body: inout scoped fn(inout PgConn) -> A can(E))
+        -> Result[A,PgIoError] can(Block,Ffi,E) {
+        return self.owner[0].pin::[A](body);
+    }
+}
+
+// Retain the successful physical attempt for the first borrower. Each retry
+// has its own root regardless of how many checkouts are waiting for it.
+pub struct PgOpening {
+    pub id: SpanId,
+    pub start: u64,
+    pub end: u64,
+}
+
+fn attempt_error(reason: PgConnectError,status: SmallStr[5]) -> Slice[u8] {
+    if reason == PgConnectError.Wait(WaitError.Timeout) { return "timeout"; }
+    if slice_starts_with(status.as_slice(),"28") { return "auth"; }
+    if !status.is_empty() { return "refused"; }
+    if let PgConnectError.Authentication(_) = reason { return "auth"; }
+    if reason == PgConnectError.Connection || reason == PgConnectError.TlsRefused { return "refused"; }
+    return "other";
+}
+
+fn attempt_time() -> u64 can(Clock) { return try event_time_ns() else |e| return 0u64; }
+
+impl PgResolved {
+    pub fn attributes(self,server: bool) -> Attributes {
+        var attrs = Attributes.new();
+        let _ = attrs.text("db.system.name","postgresql");
+        if let Some(name) = self.database() { let _ = attrs.text("db.namespace",name); }
+        if server {
+            let _ = attrs.text("server.address",self.host());
+            let _ = attrs.put("server.port",Value.Int(self.port() as i64));
+        }
+        return attrs;
+    }
+
+    pub fn open_wire_traced(self,deadline: Option[Instant],stop: Cancellation,
+        opening: Cell[Option[PgOpening]],inout status: SmallStr[5]) -> Result[PgWire,PgConnectError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        let fields = self.attributes(self.has_server_address());
+        let start = attempt_time();
+        let span = SpanOptions { kind: Some(SpanKind.Client),attributes: Some(fields),start_ns: Some(start),..default }.start("sql.connect");
+        let wire = try with_parent_span::[Result[PgWire,PgConnectError]](Some(span.id),||
+            self.open_in_context(deadline,stop,inout status)) else |error| {
+            if error == PgConnectError.Wait(WaitError.Cancelled) {
+                let cause = Cause::[(),(),1].one(Reason::[(),()].Interrupt(None));
+                (move span).end_at::[(),(),(),1](attempt_time(),Exit::[(),(),(),1].Failure(cause));
+            } else {
+                let label = SmallStr::[128].from_slice(attempt_error(error,status)) ?? SmallStr::[128].new();
+                let _ = span.id.attribute("error.type",Value.Text(label));
+                if !status.is_empty() {
+                    let code = SmallStr::[128].from_slice(status.as_slice()) ?? SmallStr::[128].new();
+                    let _ = span.id.attribute("db.response.status_code",Value.Text(code));
+                }
+                (move span).end_at::[(),SmallStr[128],(),1](attempt_time(),Exit::[(),SmallStr[128],(),1].fail(label));
+            }
+            return Err(error);
+        };
+        let end = attempt_time();
+        opening.set(Some(PgOpening { id: span.id,start,end }));
+        (move span).end_at::[(),(),(),1](end,Exit::[(),(),(),1].Success(()));
+        return Ok(move wire);
+    }
+
+    pub fn open_wire(self,deadline: Option[Instant],stop: Cancellation) -> Result[PgWire,PgConnectError] can(Alloc,Ffi,Block) {
+        var code = SmallStr::[5].new();
+        return self.open_wire_status(deadline,stop,inout code);
+    }
+
+    pub fn has_server_address(self) -> bool { return self.factory == None && self.socket_path.is_empty(); }
+
+    /// The status belongs to this startup attempt only. The pump publishes
+    /// the code before forwarding the corresponding bytes to libpq.
+    pub fn open_wire_status(self,deadline: Option[Instant],stop: Cancellation,inout status: SmallStr[5])
+        -> Result[PgWire,PgConnectError] can(Alloc,Ffi,Block) {
+        let clock = SystemClock {};
+        let local = SpanContext.new();
+        let tracer = NullTracer.new();
+        with Clock = clock, ActiveSpan = local, Tracer = tracer;
+        return self.open_in_context(deadline,stop,inout status);
+    }
+
+    fn open_in_context(self,deadline: Option[Instant],stop: Cancellation,inout status: SmallStr[5])
+        -> Result[PgWire,PgConnectError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        status = SmallStr::[5].new();
+        let report = TransportReport { code: status,incomplete: false,closed: false,..default };
+        let slot = try Arc::[SpinMutex[TransportReport]].new(SpinMutex::[TransportReport].new(report))
+            else |e| return Err(PgConnectError.OutOfMemory);
+        defer (move slot).dispose();
+        return Ok(try self.dial(deadline,stop,slot,inout status) else |e| {
+            let result = slot.with::[TransportReport](|cell| cell.with::[TransportReport](|inout value| value));
+            if !result.code.is_empty() { status = result.code; }
+            let sqlstate = result.code.as_slice();
+            if e == PgConnectError.Connection && sqlstate.len() == 5 && !slice_starts_with(sqlstate,"28") {
+                return Err(PgConnectError.Server([sqlstate[0],sqlstate[1],sqlstate[2],sqlstate[3],sqlstate[4]],result.constraint));
+            }
+            if (result.desync || result.invalid_frame) && e == PgConnectError.Connection { return Err(PgConnectError.Protocol); }
+            if result.incomplete && e == PgConnectError.Connection {
+                return Err(PgConnectError.Authentication(PgAuthError.Rejected));
+            }
+            return Err(e);
+        });
+    }
+
+    fn dial(self,deadline: Option[Instant],stop: Cancellation,status: Arc[SpinMutex[TransportReport]],inout code: SmallStr[5])
+        -> Result[PgWire,PgConnectError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        ensure(self.wire && self.named.len() <= i32.MAX as usize,PgConnectError.InvalidConfig);
+        let end = try self.connect_deadline(deadline,stop);
+        let report = status.clone() ?? return Err(PgConnectError.OutOfMemory);
+        errdefer (move report).dispose();
+        var secret = try self.provide_in_context(end,stop);
+        defer { explicit_bzero_slice(secret.as_mut_slice()); (move secret).dispose(); }
+        var name = StrBuf.new();
+        defer (move name).dispose();
+        name.append("derpl-");
+        try hex_token(16,inout name) else |e| return Err(PgConnectError.Connection);
+        var info = try StrBuf.from_slice(self.info.as_slice()[..self.common]) else |e| return Err(PgConnectError.OutOfMemory);
+        defer (move info).dispose();
+        if !self.named.is_empty() { info.append(" options=''"); }
+        info.append(" sslmode=disable port=5432 host=@");
+        info.append(name.as_slice());
+        name.append("/.s.PGSQL.5432");
+        ensure(!name.failed() && !info.failed(),PgConnectError.OutOfMemory);
+        let shutdown = try CancelToken.new() else |e| return Err(PgConnectError.Connection);
+        errdefer { let _ = (move shutdown).close(); }
+        let listener = try UnixListener.bind_abstract(name.as_slice()) else |e| return Err(PgConnectError.Connection);
+        // Keep the address reserved until PQfinish, even if a fatal frame
+        // terminates the worker before a caller discards the connection.
+        let reservation = try listener.borrow().duplicate() else |e| {
+            let _ = (move listener).close();
+            return Err(PgConnectError.Connection);
+        };
+        errdefer { let _ = (move reservation).close(); }
+        let path = if self.socket_path.is_empty() { None } else { Some(self.socket_path.as_slice()) };
+        let config = PgConfig { path,host: Some(self.host()),port: Some(self.port()),stream: self.factory,server_name: Some(self.peer_name.as_slice()),
+            keep_alive_ms: self.keep_alive,max_message_size: Some(self.limit),..default };
+        let wire = try Wire.open(config,self.tls,Some(self.ca.as_slice()),end,stop,inout code) else |e| {
+            let _ = (move listener).close();
+            return Err(e);
+        };
+        let secure = wire.encrypted();
+        let db = try self.begin(end,stop,secret,info) else |e| { let _ = (move listener).close(); (move wire).dispose(); return Err(e); };
+        explicit_bzero_slice(secret.as_mut_slice());
+        let pump = try self.make_pump(db,move listener,move wire,shutdown,end,stop,status)
+            else |e| { PQfinish(db); return Err(e); };
+        let worker = try spawn_pump(move pump) else |e| { PQfinish(db); return Err(e); };
+        errdefer { let _ = shutdown.cancel(); let _ = (move worker).join(); }
+        var session = try self.finish(db,end,stop);
+        session.record_transport(secure);
+        let pid = session.process_id();
+        let descriptor = session.descriptor();
+        let state = try Shared.new(move session);
+        return Ok(PgWire { report: move report,reservation: move reservation,state: move state,pending: AtomicUsize.new(0),worker: move worker,shutdown: move shutdown,secure,pid,descriptor,parallel: self.parallel });
+    }
+
+    fn make_pump(self,db: *mut u8,own listener: UnixListener,own wire: Wire,shutdown: CancelToken,
+        end: Option[Instant],stop: Cancellation,status: Arc[SpinMutex[TransportReport]]) -> Result[Pump,PgConnectError] can(Alloc,Ffi,Block) {
+        errdefer { let _ = (move listener).close(); }
+        errdefer (move wire).dispose();
+        let route = try self.cancel_route(wire.encrypted());
+        errdefer (move route).dispose();
+        ensure(PQstatus(db) != 1,PgConnectError.Connection);
+        try wait_for(Interest.read(listener.borrow()),stop,end) else |e| return Err(PgConnectError.Wait(e));
+        let peer = try listener.accept() else |e| return Err(PgConnectError.Connection);
+        errdefer { let _ = (move peer).close(); }
+        let identity = try peer.peer_cred() else |e| return Err(PgConnectError.Connection);
+        ensure(identity.pid == get_pid(),PgConnectError.Connection);
+        let report = status.clone() ?? return Err(PgConnectError.OutOfMemory);
+        errdefer (move report).dispose();
+        let named = try self.named.clone() else |e| return Err(PgConnectError.OutOfMemory);
+        errdefer (move named).dispose();
+        let watch = try shutdown.watch().duplicate() else |e| return Err(PgConnectError.Connection);
+        let pump = Pump { named: move named,status: move report,listener: move listener,route: move route,peer: move peer,wire: move wire,limit: self.limit,shutdown: move watch };
+        return Ok(move pump);
+    }
+}
+
+fn run_pump(own pump: Pump) can(Alloc,Ffi,Block) {
+    defer (move pump).dispose();
+    pump.forward();
+}
+
+fn spawn_pump(own pump: Pump) -> Result[JoinHandle,PgConnectError] can(Alloc,Ffi,Block) {
+    return match spawn::[Pump](move pump,run_pump) {
+        Ok(worker) => Ok(move worker),
+        Err(rejected) => { let Rejected { item,code: _ } = move rejected; (move item).dispose(); Err(PgConnectError.Connection) }
+    };
+}
+
+@extern("C") fn PQsetnonblocking(db: *mut u8,value: i32) -> i32;
+@extern("C") fn PQsocket(db: *mut u8) -> i32;
+@extern("C") fn PQenterPipelineMode(db: *mut u8) -> i32;
+@extern("C") fn PQsendPipelineSync(db: *mut u8) -> i32;
+@extern("C") fn PQflush(db: *mut u8) -> i32;
+
+@view
+enum Cycle { One(PgOperation), Batch(Slice[PgCommand]) }
+
+linear struct Pipeline {
+    db: PgConn,
+    submitted: u64,
+    consumed: u64,
+    failed: bool,
+    buffered: bool,
+}
+
+impl Pipeline {
+    pub fn dispose(own self) can(Ffi) {
+        let Pipeline { db,submitted: _,consumed: _,failed: _,buffered: _ } = move self;
+        (move db).dispose();
+    }
+
+    fn submit(inout self,cycle: Cycle,format: i32,stop: Cancellation) -> Result[u64,PgIoError] can(Alloc,Ffi) {
+        ensure(!self.failed,PgIoError.Protocol);
+        try stop.check() else |e| return Err(PgIoError.Wait(e));
+        match cycle {
+            Cycle.One(operation) => try self.db.validate(operation),
+            Cycle.Batch(commands) => {
+                for cmd in commands { try self.db.validate(PgOperation.Query(cmd)); }
+            }
+        }
+        errdefer { self.failed = true; }
+        let ticket = self.submitted;
+        if ticket == self.consumed { try self.db.enter_pipeline(); }
+        try self.db.submit_cycle(cycle,format);
+        self.buffered = true;
+        self.submitted += 1;
+        return Ok(ticket);
+    }
+
+    // Queue Sync separately from flushing. The head waiter drives any
+    // remaining nonblocking output once the group is ready.
+    fn flush(inout self,changed: Condvar) can(Ffi) {
+        if !self.buffered { return; }
+        self.buffered = false;
+        if !self.failed && !self.db.flush_pipeline() { self.failed = true; }
+        changed.notify_all();
+    }
+
+    fn poll(inout self,received: usize,expected: usize) -> Result[PgEvent,PgIoError] can(Ffi) {
+        ensure(!self.failed,PgIoError.Protocol);
+        errdefer { self.failed = true; }
+        let last = self.submitted == self.consumed+1u64;
+        let event = try self.db.poll_cycle(received,expected,last);
+        match move event {
+            PgEvent.Done => {
+                self.consumed += 1;
+                if last { try self.db.blocking(); }
+                return Ok(PgEvent.Done);
+            }
+            other => return Ok(move other),
+        }
+    }
+}
+
+impl PgConn {
+    fn record_transport(inout self,secure: bool) { self.wire_tls = Some(secure); }
+
+    fn flush_pipeline(self) -> bool can(Ffi) { return PQflush(self.handle) >= 0; }
+
+    fn enter_pipeline(self) -> Result[(),PgIoError] can(Ffi) {
+        ensure(!self.disconnected() && PQsetnonblocking(self.handle,1) == 0 &&
+            PQenterPipelineMode(self.handle) == 1,PgIoError.Protocol);
+        return Ok(());
+    }
+
+    fn submit_cycle(self,cycle: Cycle,format: i32) -> Result[(),PgIoError] can(Alloc,Ffi) {
+        match cycle {
+            Cycle.One(operation) => try self.send(operation,format) else |e| return Err(PgIoError.Client(e)),
+            Cycle.Batch(commands) => {
+                for cmd in commands {
+                    try self.send(PgOperation.Query(cmd),format) else |e| return Err(PgIoError.Client(e));
+                }
+            }
+        }
+        ensure(PQsendPipelineSync(self.handle) == 1,PgIoError.Protocol);
+        return Ok(());
+    }
+
+    fn blocking(self) -> Result[(),PgIoError] can(Ffi) {
+        ensure(PQsetnonblocking(self.handle,0) == 0,PgIoError.Protocol);
+        return Ok(());
+    }
+
+    fn descriptor(self) -> i32 can(Ffi) { return PQsocket(self.handle); }
+}
+
+@extern("C") fn PQcancelCreate(db: *mut u8) -> *mut u8;
+@extern("C") fn PQcancelFinish(cancel: *mut u8);
+@extern("C") fn PQcancelReset(cancel: *mut u8);
+
+// Snapshot libpq's independent cancel connection before sharing PGconn.
+// Only the interrupting caller touches it, under its own mutex. Waiting
+// for the query mutex here would wait for the query we need to cancel.
+@trusted_send
+@not_sync
+linear struct Interrupt { handle: *mut u8 }
+impl Interrupt {
+    pub fn dispose(own self) can(Ffi) {
+        let Interrupt { handle } = move self;
+        if !ptr_is_null(handle) { PQcancelFinish(handle); }
+    }
+}
+
+impl PgConn {
+    fn interrupt_handle(self) -> Interrupt can(Ffi) { return Interrupt { handle: PQcancelCreate(self.handle) }; }
+    fn cancelled(self) -> bool {
+        let diagnostic = self.diagnostic.get() ?? return false;
+        return diagnostic.failure.sqlstate == Some(['5','7','0','1','4']) && !diagnostic.failure.statement_timeout;
+    }
+}
+
+linear struct Shared { admission: RawMutex, pipeline: Mutex[Pipeline], changed: Condvar, interrupt: Mutex[Interrupt] }
+
+impl Shared {
+    fn dispose(own self) can(Alloc,Ffi) {
+        let Shared { admission,pipeline,changed,interrupt } = move self;
+        (move interrupt).dispose();
+        (move admission).dispose();
+        (move pipeline).dispose();
+        (move changed).dispose();
+    }
+
+    fn new(own session: PgConn) -> Result[Shared,PgConnectError] can(Alloc,Ffi) {
+        let signal = try Mutex::[Interrupt].new(session.interrupt_handle()) else |e| {
+            let Rejected { item,code: _ } = move e;
+            (move item).dispose();
+            (move session).dispose();
+            return Err(PgConnectError.OutOfMemory);
+        };
+        errdefer (move signal).dispose();
+        let queue = Pipeline { db: move session,submitted: 0,consumed: 0,failed: false,buffered: false };
+        let pipeline = try Mutex::[Pipeline].new(move queue) else |e| {
+            let Rejected { item,code: _ } = move e;
+            (move item).dispose();
+            return Err(PgConnectError.OutOfMemory);
+        };
+        let changed = try Condvar.new() else |e| { (move pipeline).dispose(); return Err(PgConnectError.OutOfMemory); };
+        let admission = try RawMutex.new() else |e| {
+            (move pipeline).dispose();
+            (move changed).dispose();
+            return Err(PgConnectError.OutOfMemory);
+        };
+        return Ok(Shared { admission: move admission,pipeline: move pipeline,changed: move changed,interrupt: move signal });
+    }
+}
+
+pub linear struct PgWire {
+    report: Arc[SpinMutex[TransportReport]],
+    reservation: OwnedFd,
+    state: Shared,
+    pending: AtomicUsize,
+    worker: JoinHandle,
+    shutdown: CancelToken,
+    secure: bool,
+    pid: i32,
+    descriptor: i32,
+    parallel: bool,
+}
+
+/// A key can be copied into delayed work without keeping the pin or the
+/// physical connection alive. Validation is against the borrowed wire.
+pub struct PgPinKey { id: OwnerKey }
+
+impl PgWire {
+    pub fn open_traced(config: PgConfig,deadline: Option[Instant],stop: Cancellation)
+        -> Result[PgWire,PgConnectError] can(Alloc,Ffi,Block,Clock,Tracer,ActiveSpan) {
+        let options = try config.resolve_wire();
+        defer (move options).dispose();
+        var status = SmallStr::[5].new();
+        let opening = Cell::[Option[PgOpening]].new(None);
+        return options.open_wire_traced(deadline,stop,opening,inout status);
+    }
+
+    pub fn open(config: PgConfig,deadline: Option[Instant],stop: Cancellation) -> Result[PgWire,PgConnectError] can(Alloc,Ffi,Block) {
+        let options = try config.resolve_wire();
+        defer (move options).dispose();
+        return options.open_wire(deadline,stop);
+    }
+
+    pub fn process_id(self) -> i32 { return self.pid; }
+    pub fn encrypted(self) -> bool { return self.secure; }
+
+    /// The pump has stopped forwarding or a late cancel could still arrive.
+    /// An idle libpq handle can report CONNECTION_OK until its next read.
+    /// A pool probe must not wait on the pipeline or consume a queued FATAL.
+    pub fn closed(self) -> bool {
+        return self.report.with::[bool](|cell| cell.with::[bool](|inout report| report.closed || report.cancel_pending));
+    }
+
+    /// End the connection scope even while joined workers still borrow the
+    /// owner. Closing admission and waking the pump never takes libpq's lock.
+    /// The owner must still dispose the handle after the borrowers return.
+    pub fn close(self) can(Ffi) {
+        self.report.with::[()](|cell| cell.with::[()](|inout report| {
+            report.closing = true;
+            report.closed = true;
+        }));
+        let _ = self.shutdown.cancel();
+    }
+
+    fn closing(self) -> bool {
+        return self.report.with::[bool](|cell| cell.with::[bool](|inout report| report.closing));
+    }
+
+    pub fn terminal_error(self) -> PgErr {
+        return self.report.with::[PgErr](|cell| cell.with::[PgErr](|inout report| {
+            if report.invalid_frame { return PgErr.InvalidFrame; }
+            let code = report.code.as_slice();
+            if !report.closed || code.len() != 5 { return PgErr.ConnectFailed; }
+            return PgErr.QueryFailed(PgFailure { status: 7,constraint: report.constraint,sqlstate: Some([code[0],code[1],code[2],code[3],code[4]]),..default });
+        }));
+    }
+
+    /// The caller must own the backend exclusively. A CancelRequest sent
+    /// between cycles poisons the session until a 57014 confirms delivery.
+    pub fn interrupt(self) -> Result[(),PgIoError] can(Block,Ffi) {
+        return self.cancel_for(None);
+    }
+
+    pub fn interrupt_pin(self,key: PgPinKey) -> Result[(),PgIoError] can(Block,Ffi) {
+        return self.cancel_for(Some(key.id));
+    }
+
+    fn cancel_for(self,expected: Option[OwnerKey]) -> Result[(),PgIoError] can(Block,Ffi) {
+        return self.state.interrupt.with::[Result[(),PgIoError]](|inout signal| {
+            let send = self.report.with::[bool](|cell| cell.with::[bool](|inout report| {
+                if expected != None && report.pin != expected { return false; }
+                if report.closed || report.cancel_pending || (self.parallel && !report.exclusive) { return false; }
+                report.cancel_pending = true;
+                report.cancel_observed = false;
+                return true;
+            }));
+            if !send { return Ok(()); }
+            ensure(!ptr_is_null(signal.handle),PgIoError.CancelDispatch);
+            let end = try deadline_after_ms(2000) else |e| return Err(PgIoError.CancelDispatch);
+            defer PQcancelReset(signal.handle);
+            return PgConn.poll_cancel(signal.handle,Some(end));
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let PgWire { report,reservation,state,pending: _,worker,shutdown,secure: _,pid: _,descriptor: _,parallel: _ } = move self;
+        (move report).dispose();
+        (move state).dispose();
+        let _ = (move reservation).close();
+        let _ = shutdown.cancel();
+        let _ = (move worker).join();
+        let _ = (move shutdown).close();
+    }
+
+    pub fn with_session[linear A,cap E](self,body: inout scoped fn(inout PgConn) -> A can(E))
+        -> Result[A,PgIoError] can(Block,Ffi,E) {
+        // Block new submissions while this pin waits for earlier Syncs.
+        // Existing consumers only take the pipeline mutex.
+        self.state.admission.lock();
+        defer self.state.admission.unlock();
+        return self.exclusive::[A](body);
+    }
+
+    fn exclusive[linear A,cap E](self,body: inout scoped fn(inout PgConn) -> A can(E))
+        -> Result[A,PgIoError] can(Block,Ffi,E) {
+        return self.state.pipeline.wait_while::[Result[A,PgIoError]](self.state.changed,
+            |inout p| {
+                // A pin can acquire admission ahead of the next submitter.
+                // Drain the pending group before waiting for its responses.
+                p.flush(self.state.changed);
+                return !p.failed && p.consumed != p.submitted;
+            },|inout p| {
+                if p.failed || p.db.disconnected() || self.closed() { return Err(PgIoError.Client(self.terminal_error())); }
+                if self.parallel {
+                    self.report.with::[()](|cell| cell.with::[()](|inout report| { report.exclusive = true; }));
+                }
+                let result = body(inout p.db);
+                // A failed exclusive exchange can leave the pump alive.
+                // Publish retirement before queued pipeline tickets wake.
+                let retired = p.db.disconnected();
+                self.report.with::[()](|cell| cell.with::[()](|inout report| {
+                    report.closed = report.closed || retired;
+                    report.exclusive = false;
+                    // statement_timeout also reports 57014. Only trust a fresh
+                    // response and a matching libpq diagnostic at this boundary.
+                    if report.cancel_observed && p.db.cancelled() { report.cancel_pending = false; }
+                }));
+                return Ok(move result);
+            });
+    }
+
+    /// Reserve admission across a series of independently scheduled calls.
+    /// No raw connection borrow is stored in the key.
+    pub fn reserve_pin[linear A,cap E](self,body: inout scoped fn(PgPinKey) -> A can(E))
+        -> Result[A,PgIoError] can(Block,Ffi,E) {
+        let id = OwnerKey.fresh() ?? return Err(PgIoError.Protocol);
+        self.state.admission.lock();
+        defer self.state.admission.unlock();
+        let idle = try self.exclusive::[bool](|inout db| db.start_pin());
+        self.report.with::[()](|cell| cell.with::[()](|inout r| { r.pin = Some(id); }));
+        let value = body(PgPinKey { id });
+        // Revoke first, then drain an already admitted operation and any
+        // CancelRequest dispatch before letting the next owner in.
+        self.report.with::[()](|cell| cell.with::[()](|inout r| { r.pin = None; }));
+        self.state.interrupt.with::[()](|inout signal| {});
+        self.state.pipeline.with::[()](|inout p| {
+            p.db.end_pin(idle);
+            if p.db.disconnected() { self.close(); }
+        });
+        return Ok(move value);
+    }
+
+    fn accepts_pin(self,key: PgPinKey) -> bool {
+        return self.report.with::[bool](|cell| cell.with::[bool](|inout r| r.pin == Some(key.id)));
+    }
+
+    pub fn use_pin[linear A,cap E](self,key: PgPinKey,body: inout scoped fn(inout PgConn) -> A can(E))
+        -> Result[A,PgIoError] can(Block,Ffi,E) {
+        // An expired key must fail even when the new owner holds the wire.
+        ensure(self.accepts_pin(key),PgIoError.Protocol);
+        return try self.exclusive::[Result[A,PgIoError]](|inout db| {
+            ensure(self.accepts_pin(key),PgIoError.Protocol);
+            return Ok(body(inout db));
+        });
+    }
+
+    pub fn pin[linear A,cap E](self,body: inout scoped fn(inout PgConn) -> A can(E))
+        -> Result[A,PgIoError] can(Block,Ffi,E) {
+        return self.with_session::[A](|inout db| db.pin::[A](body));
+    }
+
+    pub fn query(self,command: PgCommand) -> Result[PgResult,PgIoError] can(Alloc,Block,Ffi) {
+        return self.query_format(command,0);
+    }
+
+    pub fn query_format(self,command: PgCommand,format: i32) -> Result[PgResult,PgIoError] can(Alloc,Block,Ffi) {
+        return self.operation_format(PgOperation.Query(command),format);
+    }
+
+    pub fn operation_format(self,operation: PgOperation,format: i32) -> Result[PgResult,PgIoError] can(Alloc,Block,Ffi) {
+        return self.operation_cancellable(operation,format,Cancellation.none());
+    }
+
+    /// An admitted multiplexed operation drains to its own Sync even after
+    /// interruption. A backend CancelRequest could hit a neighboring query.
+    pub fn operation_cancellable(self,operation: PgOperation,format: i32,stop: Cancellation) -> Result[PgResult,PgIoError] can(Alloc,Block,Ffi) {
+        ensure(format == 0 || format == 1,PgIoError.Protocol);
+        try stop.check() else |e| return Err(PgIoError.Wait(e));
+        if !self.parallel {
+            return try self.with_session::[Result[PgResult,PgIoError]](|inout db|
+                db.query_format(operation,None,stop,format));
+        }
+        defer self.state.changed.notify_all();
+        try self.admit(Cycle.One(operation),format,stop);
+        let event = try self.next(0,1);
+        match move event {
+            PgEvent.Complete(_,row) => {
+                errdefer (move row).dispose();
+                try self.sync(1);
+                try stop.check() else |e| return Err(PgIoError.Wait(e));
+                return Ok(move row);
+            }
+            PgEvent.Failed(_,reason) => {
+                try self.sync(1) else |e| {
+                    if reason.sqlstate == None { return Err(e); }
+                };
+                return Err(PgIoError.Client(PgErr.QueryFailed(reason)));
+            }
+            PgEvent.Row(_,row) => { (move row).dispose(); }
+            PgEvent.Pending(_) | PgEvent.Done => {},
+        }
+        self.fail();
+        return Err(PgIoError.Protocol);
+    }
+
+    /// Multiplexed callers waiting for admission, including behind a pin.
+    pub fn pipeline_pending(self) -> usize { return self.pending.load(Ordering.Acquire); }
+
+    /// Submitted Sync cycles whose final responses have not been consumed.
+    /// Like other pipeline operations, call this outside exclusive callbacks.
+    pub fn pipeline_depth(self) -> u64 can(Block) {
+        return self.state.pipeline.with::[u64](|inout p| p.submitted-p.consumed);
+    }
+
+    pub fn batch_format(self,commands: Slice[PgCommand],format: i32,stop: Cancellation) -> Result[Deque[PgResult],PgIoError] can(Alloc,Block,Ffi) {
+        ensure(format == 0 || format == 1,PgIoError.Protocol);
+        try stop.check() else |e| return Err(PgIoError.Wait(e));
+        if commands.len() == 0 { return Ok(Deque::[PgResult].new()); }
+        if !self.parallel {
+            return try self.with_session::[Result[Deque[PgResult],PgIoError]](|inout db|
+                db.collect_batch(commands,None,stop,format));
+        }
+        var results = Deque::[PgResult].new();
+        errdefer (move results).dispose();
+        let count = commands.len();
+        try results.reserve(count) else |e| return Err(PgIoError.Client(PgErr.OutOfMemory));
+        defer self.state.changed.notify_all();
+        try self.admit(Cycle.Batch(commands),format,stop);
+        var failure: Option[PgIoError] = None;
+        for i in 0usize..count {
+            match try self.next(i,count) else |e| return Err(failure ?? e) {
+                PgEvent.Complete(_,row) => {
+                    if let Err(lost) = results.push(move row) {
+                        let Unstored { item,reason: _ } = move lost;
+                        (move item).dispose();
+                        failure = Some(PgIoError.Client(PgErr.OutOfMemory));
+                    }
+                }
+                PgEvent.Failed(_,reason) => {
+                    if failure == None { failure = Some(PgIoError.Client(PgErr.QueryFailed(reason))); }
+                }
+                PgEvent.Row(_,row) => { (move row).dispose(); self.fail(); return Err(PgIoError.Protocol); }
+                PgEvent.Pending(_) | PgEvent.Done => { self.fail(); return Err(PgIoError.Protocol); }
+            }
+        }
+        try self.sync(count) else |e| return Err(failure ?? e);
+        if let Some(e) = failure { return Err(e); }
+        try stop.check() else |e| return Err(PgIoError.Wait(e));
+        return Ok(move results);
+    }
+
+    fn admit(self,cycle: Cycle,format: i32,stop: Cancellation) -> Result[(),PgIoError] can(Alloc,Block,Ffi) {
+        let _ = self.pending.fetch_add(1,Ordering.AcqRel);
+        self.state.admission.lock();
+        let result = self.state.pipeline.wait_while::[Result[u64,PgIoError]](self.state.changed,
+            |inout p| !p.failed && p.submitted-p.consumed >= 128u64,|inout p| {
+                let result = if self.closed() { Err(PgIoError.Client(self.terminal_error())) }
+                    else { p.submit(cycle,format,stop) };
+                // Flush on the last queued caller, even if it was cancelled
+                // or rejected locally. Never wait for a caller beyond capacity.
+                let last = self.pending.fetch_sub(1,Ordering.AcqRel) == 1;
+                if last || p.failed || p.submitted-p.consumed == 128u64 { p.flush(self.state.changed); }
+                return result;
+            });
+        self.state.admission.unlock();
+        let ticket = try result;
+        // Only the oldest caller drives input. Do not hold the libpq lock
+        // during socket waits so later callers can send while it waits.
+        self.state.pipeline.wait_while::[()](self.state.changed,
+            |inout p| !p.failed && (p.consumed != ticket || p.buffered),|inout p| {});
+        return Ok(());
+    }
+
+    fn fail(self) can(Block) {
+        self.state.pipeline.with::[()](|inout p| { p.failed = true; });
+    }
+
+    fn sync(self,count: usize) -> Result[(),PgIoError] can(Ffi,Block) {
+        match try self.next(count,count) {
+            PgEvent.Done => return Ok(()),
+            PgEvent.Row(_,row) | PgEvent.Complete(_,row) => (move row).dispose(),
+            PgEvent.Pending(_) | PgEvent.Failed(_,_) => {},
+        }
+        self.fail();
+        return Err(PgIoError.Protocol);
+    }
+
+    fn next(self,received: usize,expected: usize) -> Result[PgEvent,PgIoError] can(Ffi,Block) {
+        errdefer self.fail();
+        var selector = Selector::[3].new();
+        loop {
+            let event = try self.state.pipeline.with::[Result[PgEvent,PgIoError]](|inout p| p.poll(received,expected));
+            let write = match move event {
+                PgEvent.Pending(w) => w,
+                other => return Ok(move other),
+            };
+            let socket = BorrowedFd.from_raw(self.descriptor) ?? return Err(PgIoError.Protocol);
+            let sources = [Interest.read(socket),Interest.write(socket)];
+            let count = if write { 2usize } else { 1usize };
+            let _ = try selector.wait(sources[..count],None,Cancellation.none()) else |e| return Err(PgIoError.Protocol);
+        }
+        return Err(PgIoError.Protocol);
+    }
+}
+
+// The admission lock belongs to the lexical owner. Joined workers borrow
+// this pin and serialize individual operations through its own short lock.
+// Release must observe the current operation without blocking on libpq.
+enum Activity { Idle, Query, Receive, Unlisten }
+struct ListenerState {
+    active: Activity = Activity.Idle,
+    closing: bool = false,
+    finished: bool = false,
+    released: bool = false,
+    error: Option[PgIoError] = None,
+}
+
+// A pin only borrows its Sync wire inside listen. The caller cannot
+// move the linear pin, and all worker borrows end before admission opens.
+@trusted_sync
+struct BorrowedWire { pointer: *PgWire }
+
+@not_send
+pub linear struct PgListenerPin {
+    owner: BorrowedWire,
+    state: Mutex[ListenerState],
+    changed: Condvar,
+    wake: CancelToken,
+    pub channel: SmallStr[63],
+}
+
+impl PgListenerPin {
+    fn wire(self) -> Slice[PgWire] {
+        return trust(RawPtr) { slice_from_raw(self.owner.pointer,1usize) };
+    }
+
+    fn dispose(own self) can(Alloc,Ffi,Block) {
+        let PgListenerPin { owner: _,state,changed,wake,channel: _ } = move self;
+        let _ = (move wake).close();
+        (move changed).dispose();
+        (move state).dispose();
+    }
+
+    fn enter(self,work: Activity) -> Result[(),PgIoError] can(Block) {
+        return self.state.wait_while::[Result[(),PgIoError]](self.changed,
+            |inout s| {
+                if s.released || (s.closing && work == Activity.Receive) { return false; }
+                return s.active != Activity.Idle || (s.closing && !s.finished);
+            },
+            |inout s| {
+                if work == Activity.Receive && s.closing { return Err(PgIoError.Wait(WaitError.Cancelled)); }
+                ensure(!s.released,PgIoError.Protocol);
+                if let Some(error) = s.error { return Err(error); }
+                s.active = work;
+                return Ok(());
+            });
+    }
+
+    fn leave(self) can(Block) {
+        self.state.with::[()](|inout s| { s.active = Activity.Idle; });
+        self.changed.notify_all();
+    }
+
+    pub fn query(self,command: PgCommand,deadline: Option[Instant],stop: Cancellation)
+        -> Result[PgResult,PgIoError] can(Alloc,Block,Ffi) {
+        try stop.check() else |e| return Err(PgIoError.Wait(e));
+        try self.enter(Activity.Query);
+        defer self.leave();
+        return try self.wire()[0].exclusive::[Result[PgResult,PgIoError]](|inout db|
+            db.query_until(PgOperation.Query(command),deadline,stop));
+    }
+
+    pub fn stream_values(self,command: PgCommand,deadline: Option[Instant],stop: Cancellation,
+        visit: inout scoped fn(PgResult) -> Result[(),PgCodecError] can(Alloc,Ffi,Block))
+        -> Result[(),PgValueError] can(Alloc,Block,Ffi) {
+        try stop.check() else |e| return Err(PgValueError.Io(PgIoError.Wait(e)));
+        try self.enter(Activity.Query) else |e| return Err(PgValueError.Io(e));
+        defer self.leave();
+        return try self.wire()[0].exclusive::[Result[(),PgValueError]](|inout db|
+            db.stream_values(command,deadline,stop,visit)) else |e| return Err(PgValueError.Io(e));
+    }
+
+    pub fn take(self,deadline: Option[Instant],stop: Cancellation) -> Result[PgNotification,PgIoError] can(Alloc,Block,Ffi) {
+        try stop.check() else |e| return Err(PgIoError.Wait(e));
+        try self.enter(Activity.Receive);
+        defer self.leave();
+        let read = self.wire()[0].exclusive::[Result[PgNotification,PgIoError]](|inout db| {
+            loop {
+                try self.wake.watch().check() else |e| return Err(PgIoError.Wait(e));
+                let message = try db.receive(deadline,stop,self.wake.watch().source);
+                if message.channel.eq_slice(self.channel.as_slice()) { return Ok(move message); }
+                (move message).dispose();
+            }
+            return Err(PgIoError.Protocol);
+        });
+        let result = match move read { Ok(value) => move value, Err(error) => Err(error) };
+        return Ok(try move result else |e| {
+            // Release wakes a pending take and then retires the socket. Poll
+            // may observe EOF first, or admission may already see a closed
+            // wire. Both exits belong to the same listener interruption.
+            try self.wake.watch().check() else |w| return Err(PgIoError.Wait(w));
+            if self.wire()[0].closing() { return Err(PgIoError.Wait(WaitError.Cancelled)); }
+            if e == PgIoError.Wait(WaitError.Cancelled) { return Err(e); }
+            if self.wire()[0].closed() { return Err(PgIoError.Client(self.wire()[0].terminal_error())); }
+            return Err(e);
+        });
+    }
+
+    fn unlisten(self) -> Result[(),PgIoError] can(Alloc,Block,Ffi) {
+        return try self.wire()[0].exclusive::[Result[(),PgIoError]](|inout db| {
+            // Time spent waiting for ordinary work is outside this budget.
+            let end = try deadline_after_ms(5000) else |e| return Err(PgIoError.Wait(WaitError.System(e)));
+            try db.unlisten(self.channel.as_slice(),Some(end),Cancellation.none());
+            ensure(db.clean_pin(true),PgIoError.Protocol);
+            return Ok(());
+        });
+    }
+
+    pub fn close(self) -> Result[(),PgIoError] can(Alloc,Block,Ffi) {
+        self.state.with::[()](|inout s| { s.closing = true; });
+        self.changed.notify_all();
+        let _ = self.wake.cancel();
+        return self.cleanup(false);
+    }
+
+    // Claim cleanup and its wire permit atomically. If release wins before
+    // a queued close, it assumes cleanup itself while admission is still
+    // held. No delayed UNLISTEN can reach a subsequent owner.
+    fn cleanup(self,releasing: bool) -> Result[(),PgIoError] can(Alloc,Block,Ffi) {
+        let start = self.state.wait_while::[Result[bool,PgIoError]](self.changed,
+            |inout s| !s.finished && (s.active != Activity.Idle || (s.released && !releasing)),
+            |inout s| {
+                if let Some(e) = s.error { return Err(e); }
+                if s.finished { return Ok(false); }
+                s.active = Activity.Unlisten;
+                return Ok(true);
+            });
+        if !(try start) { return Ok(()); }
+        // Connection shutdown removes the registration by closing the
+        // physical socket. Do not send a command on this retired session.
+        let result = if self.wire()[0].closing() { Ok(()) } else { self.unlisten() };
+        if let Err(_) = result { self.wire()[0].close(); }
+        self.state.with::[()](|inout s| {
+            if let Err(e) = result { s.error = Some(e); }
+            s.finished = true;
+            s.active = Activity.Idle;
+        });
+        self.changed.notify_all();
+        return result;
+    }
+
+    pub fn release(self) -> Result[(),PgIoError] can(Alloc,Block,Ffi) {
+        let abort = self.state.with::[bool](|inout s| {
+            if s.released { return false; }
+            s.released = true;
+            if !s.closing || s.active == Activity.Query {
+                s.closing = true;
+                s.error = Some(PgIoError.Protocol);
+                s.finished = true;
+                return true;
+            }
+            return false;
+        });
+        if abort {
+            let _ = self.wake.cancel();
+            self.wire()[0].close();
+        }
+        self.changed.notify_all();
+        return self.cleanup(true);
+    }
+}
+
+impl PgWire {
+    pub fn listen[linear A,cap E](self,channel: Slice[u8],deadline: Option[Instant],stop: Cancellation,
+        body: inout scoped fn(PgListenerPin) -> A can(E))
+        -> Result[A,PgIoError] can(Alloc,Block,Ffi,E,A.dispose) {
+        let name = SmallStr::[63].from_slice(channel) ?? return Err(PgIoError.Client(PgErr.InvalidText));
+        let state = try Mutex::[ListenerState].new(ListenerState { ..default })
+            else |e| return Err(PgIoError.Client(PgErr.SyncError(e.code)));
+        errdefer (move state).dispose();
+        let changed = try Condvar.new() else |e| return Err(PgIoError.Client(PgErr.SyncError(e)));
+        errdefer (move changed).dispose();
+        let wake = try CancelToken.new() else |e| return Err(PgIoError.Wait(WaitError.System(e)));
+        let pin = PgListenerPin { owner: BorrowedWire { pointer: trust(RawPtr) { raw_ptr(self) } },state: move state,
+            changed: move changed,wake: move wake,channel: name };
+        defer (move pin).dispose();
+        self.state.admission.lock();
+        defer self.state.admission.unlock();
+        let opened = try self.exclusive::[Result[(),PgIoError]](|inout db| {
+            ensure(db.transaction_status() == 0,PgIoError.Client(PgErr.AlreadyInTransaction));
+            let _ = db.start_pin();
+            errdefer db.end_pin(true);
+            return db.listen(channel,deadline,stop);
+        });
+        try opened;
+        defer self.state.pipeline.with::[()](|inout p| {
+            p.db.end_pin(true);
+            if p.db.disconnected() { self.close(); }
+        });
+        let value = body(pin);
+        errdefer (move value).dispose();
+        try pin.close();
+        try pin.release();
+        return Ok(move value);
+    }
+}

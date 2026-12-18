@@ -1,0 +1,183 @@
+import std.alloc.arc.{Weak};
+import std.alloc.deque.{Deque};
+import std.alloc.str.{StrBuf};
+import queries.{Binding,retain_param,fixed};
+import std.core.sync.{Cell};
+import std.core.text.{slice_eq};
+import std.core.time.{Instant};
+import std.linux.reactor.{Cancellation};
+import postgres.{PgConn,PgCommand,PgParam,PgRegistry,PgResult,PgErr,PgIoError};
+import pg_session.{Physical,wire_error};
+import client.{Rows,Dialect,Preparation,pg_cursor};
+import diagnostics.{SqlError};
+import driver.{SqlConnection,ConnectionStatus};
+import execution.{Execution};
+
+// The pool owns the strong reference. A boxed SQL adapter may only upgrade
+// its weak handle for an operation while the scoped lease is alive.
+pub linear struct PgDriver {
+    pub link: Weak[Physical],
+    pub state: Cell[ConnectionStatus],
+    pub pinned: bool,
+}
+
+fn session_status(db: PgConn) -> ConnectionStatus can(Ffi) {
+    if db.disconnected() { return ConnectionStatus.Disconnected; }
+    return match db.transaction_status() {
+        0 => ConnectionStatus.Idle, 2 => ConnectionStatus.Active, _ => ConnectionStatus.Failed,
+    };
+}
+
+pub fn pg_text(handle: Weak[Physical],command: PgCommand,deadline: Option[Instant],stop: Cancellation,pinned: bool)
+    -> Result[PgResult,SqlError] can(Alloc,Block,Ffi) {
+    let session = handle.upgrade() ?? return Err(SqlError.LostLease);
+    defer (move session).dispose();
+    return session.with::[Result[PgResult,SqlError]](|p| p.query(command,true,deadline,stop,0,pinned,|db| {}));
+}
+
+impl PgDriver {
+    pub fn dispose(own self) can(Alloc) {
+        let PgDriver { link,state: _,pinned: _ } = move self;
+        (move link).dispose();
+    }
+}
+
+// Keep offsets while the binary registry produces per-cell owners.
+// Build views only after the last write, so reallocation cannot move them.
+fn decoded_row(types: PgRegistry,result: PgResult,row: i32) -> Result[Rows,SqlError] can(Alloc,Ffi) {
+    let width = result.nfields() as usize;
+    ensure(width <= 1664,SqlError.InvalidPayload);
+    var cells = [Binding.Null;1664];
+    var data = StrBuf.new();
+    defer (move data).dispose();
+    for i in 0usize..width {
+        let raw = try result.text(row,i as i32) else |e| return Err(SqlError.Postgres(e));
+        let oid = result.column_oid(i) ?? return Err(SqlError.MissingColumn);
+        if let Some(bytes) = raw {
+            let value = try types.decode(bytes,oid,1) else |e| return Err(SqlError.InvalidPayload);
+            defer (move value).dispose();
+            cells[i] = try retain_param(inout data,value.scalar(0) ?? return Err(SqlError.TypeMismatch));
+        }
+    }
+    return record(cells[..width],data.as_slice(),result);
+}
+
+fn record(cells: Slice[Binding],data: Slice[u8],result: PgResult) -> Result[Rows,SqlError] can(Alloc,Ffi) {
+    var labels = ["";1664];
+    var params = [PgParam.Null;1664];
+    for i in 0usize..cells.len() {
+        labels[i] = result.column_name(i) ?? return Err(SqlError.MissingColumn);
+        params[i] = try fixed(cells[i],data);
+    }
+    return Rows.record(labels[..cells.len()],params[..cells.len()]);
+}
+
+fn dispatch(physical: Physical,rows: Rows,row: i32,
+    visit: inout scoped fn(Rows,i32) -> Result[bool,SqlError] can(Alloc,Ffi,Block))
+    -> Result[bool,SqlError] can(Alloc,Ffi,Block) {
+    if let Some(types) = physical.registry {
+        if let Rows.Pg(result) = rows {
+            let custom = try decoded_row(types,result,row);
+            defer (move custom).dispose();
+            return visit(custom,0);
+        }
+    }
+    return visit(rows,row);
+}
+
+fn control(db: PgConn,sql: Slice[u8]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+    let result = try db.exec(sql) else |e| return Err(SqlError.Postgres(e));
+    (move result).dispose();
+    return Ok(());
+}
+
+impl SqlConnection for PgDriver {
+    fn dialect(self) -> Dialect { return Dialect.Postgres; }
+    fn status(self) -> ConnectionStatus can(Ffi) { return self.state.get(); }
+    fn close(self) -> Result[(),SqlError] can(Alloc,Ffi,Block) { return Ok(()); }
+
+    fn execute(self, command: PgCommand, preparation: Preparation, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Alloc,Ffi,Block) {
+        let session = self.link.upgrade() ?? return Err(SqlError.LostLease);
+        defer (move session).dispose();
+        let prepared = preparation != Preparation.Unprepared && preparation != Preparation.ValuesUnprepared;
+        return session.with::[Result[i64,SqlError]](|physical| {
+            let format = if let Some(_) = physical.registry { 1i32 } else { 0i32 };
+            let result = try physical.query(command,prepared,deadline,stop,format,self.pinned,|db| self.state.set(session_status(db)));
+            let rows = Rows.Pg(move result);
+            defer (move rows).dispose();
+            if let Rows.Pg(raw) = rows {
+                if slice_eq(command.sql,"COMMIT") && slice_eq(raw.command(),"ROLLBACK") {
+                    return Err(SqlError.Postgres(PgErr.RolledBack));
+                }
+                for row in 0i32..raw.ntuples() {
+                    let _ = try dispatch(physical,rows,row,|current,i| { try visit(current,i); return Ok(true); });
+                }
+                return Ok(try raw.affected_rows() else |e| return Err(SqlError.Postgres(e)));
+            }
+            return Err(SqlError.Invalid);
+        });
+    }
+
+    fn execute_batch(self, commands: Slice[PgCommand], deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(usize,Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[Option[i64],SqlError] can(Alloc,Ffi,Block) {
+        let session = self.link.upgrade() ?? return Err(SqlError.LostLease);
+        defer (move session).dispose();
+        return session.with::[Result[Option[i64],SqlError]](|physical| {
+            let format = if let Some(_) = physical.registry { 1i32 } else { 0i32 };
+            // One Sync gives the commands a single implicit transaction.
+            // Release the socket before invoking any application callback.
+            var results = if physical.multiplex && !self.pinned && deadline == None {
+                try physical.wire.batch_format(commands,format,stop) else |e| {
+                    if let PgIoError.Protocol = e { physical.retired.store(true,Ordering.Release); }
+                    return Err(wire_error(physical.wire,e));
+                }
+            } else {
+                try physical.with_command::[Deque[PgResult]](self.pinned,|db| {
+                    defer self.state.set(session_status(db));
+                    return Ok(try db.collect_batch(commands,deadline,stop,format) else |e| return Err(wire_error(physical.wire,e)));
+                })
+            };
+            defer (move results).dispose();
+            var changed = 0i64;
+            for k in 0usize..commands.len() {
+                let result = results.pop() ?? return Err(SqlError.Invalid);
+                let rows = Rows.Pg(move result);
+                defer (move rows).dispose();
+                if let Rows.Pg(raw) = rows {
+                    let count = try raw.affected_rows() else |e| return Err(SqlError.Postgres(e));
+                    changed = checked_add(changed,count) ?? return Err(SqlError.Invalid);
+                    for row in 0i32..raw.ntuples() {
+                        let _ = try dispatch(physical,rows,row,|current,i| { try visit(k,current,i); return Ok(true); });
+                    }
+                }
+            }
+            return Ok(Some(changed));
+        });
+    }
+
+    fn stream(self, command: PgCommand, window: usize, deadline: Option[Instant], stop: Cancellation,
+        visit: inout scoped fn(Rows,i32) -> Result[bool,SqlError] can(Alloc,Ffi,Block))
+        -> Result[usize,SqlError] can(Alloc,Ffi,Block) {
+        let execution = try Execution.new(deadline,stop);
+        defer (move execution).dispose();
+        let session = self.link.upgrade() ?? return Err(SqlError.LostLease);
+        defer (move session).dispose();
+        return session.with::[Result[usize,SqlError]](|physical|
+            physical.with_command::[usize](self.pinned,|db| {
+                defer self.state.set(session_status(db));
+                let outer = db.transaction_status() == 0;
+                try control(db,if outer { "BEGIN" } else { "SAVEPOINT derp_pg_stream" });
+                errdefer { let _ = control(db,if outer { "ROLLBACK" } else { "ROLLBACK TO SAVEPOINT derp_pg_stream" }); }
+                let binary = if let Some(_) = physical.registry { Some(stop) } else { None };
+                let count = try pg_cursor(db,execution,command.sql,command.params,window,|rows,i| {
+                    return dispatch(physical,rows,i,visit);
+                },binary);
+                try control(db,"CLOSE derp_sql_stream");
+                try control(db,if outer { "COMMIT" } else { "RELEASE SAVEPOINT derp_pg_stream" });
+                return Ok(count);
+            }));
+    }
+}

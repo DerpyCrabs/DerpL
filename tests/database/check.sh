@@ -13,6 +13,15 @@ export PGHOST="$temp" PGUSER=derp_test PGPORT=5432
 unset PGSERVICE PGHOSTADDR PGOPTIONS
 initdb -D "$temp/data" --no-sync --locale=C --encoding=UTF8 --username="$PGUSER" --auth-local=trust --auth-host=reject >/dev/null
 pg_ctl -D "$temp/data" -l "$temp/log" -o "-h '' -k $temp -p $PGPORT" -w start || { cat "$temp/log"; exit 1; }
+# Exercise the installed SQL entry and its transitive native linkage.
+(
+    export DERP_PKG_HOME="$temp/packages"
+    for package in sqlite postgres sql; do
+        "${DERP:-$root/bin/derp}" pkg install "libs/$package"
+    done
+    "${DERP:-$root/bin/derp}" build tests/database/package/derp.toml -o "$temp/sql-consumer"
+    "$temp/sql-consumer"
+)
 "${DERP:-$root/bin/derp}" test tests/database/transactions.derp -I libs/postgres -lpq --sanitize
 "${DERP:-$root/bin/derp}" miri --test tests/database/transactions.derp -I libs/postgres -lpq
 # Exercise the pool and parameter branches that require a live server.

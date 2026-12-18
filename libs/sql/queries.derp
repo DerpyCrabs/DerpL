@@ -1,0 +1,2558 @@
+import acquisition.{SqlClientId};
+import plan.{StatementSource, PlanMode, run_plan};
+// Row decoding and parameter binding stay with the execution paths that borrow driver data.
+import std.alloc.str.{StrBuf};
+import results.{SqlResult};
+import streams.{SqlStream};
+import tracing.{SqlServices};
+import std.core.effect.{Clock};
+import std.core.request.{Request as PayloadRequest};
+import std.core.hash.{Hash};
+import std.core.telemetry.{SpanId, ActiveSpan, Tracer};
+import fragments.{QueryView, Segments, Segment, PendingRecord, RecordLayout};
+import std.alloc.vec.{LinearVec, Vec};
+import std.linux.reactor.{Cancellation};
+import std.alloc.map.{HashMap};
+import std.core.storage.{replace};
+import std.core.text.{slice_eq, is_valid_utf8};
+import std.core.float.{is_finite};
+import std.codec.json.{json_dispose_value, json_read_value, json_emit_value};
+import postgres.{PgResult, PgParam, PgErr, PgCommand};
+import std.codec.json_dom.{JsonDoc, JsonErr, json_quote, JsonWriteError};
+import std.linux.cache.{RequestBatch, CacheError};
+import std.core.fixed.{FixedVec};
+import diagnostics.{DecodeIssue, SqlError};
+import client.{Dialect, Preparation, Rows, SqlContext, Database, exec, BatchMode, batch};
+import dialects.{StatementDialect};
+import statements.{
+    Custom, ParameterSlot, RecordKind, Compiler, JsonProjection, quote_identifier, Fragment, Records, SqlChunk,
+};
+import resolver.{
+    Cardinality, RowSet, Batch, BatchProjection, Projection, Fetch, Matches, Group, Resolved, Writes,
+    SqlResolver, SqlKeys, Repository,
+};
+
+fn column(rows: Rows, name: Slice[u8]) -> Result[i32, SqlError] can(Ffi) {
+    var found = -1i32;
+    let count = rows.width() as i32;
+    for i in 0i32..count {
+        let matches = match rows {
+            Rows.Lite(st,_) => try st.column_named(i, name) else |e| return Err(SqlError.Sqlite(e)),
+            Rows.Data(r) => slice_eq(try r.label(i as usize),name),
+            Rows.Pg(r) => slice_eq(r.column_name(i as usize) ?? "", name),
+        };
+        if matches {
+            ensure(found < 0i32, SqlError.AmbiguousColumn);
+            found = i;
+        }
+    }
+    ensure(found >= 0i32, SqlError.MissingColumn);
+    return Ok(found);
+}
+
+fn integer(rows: Rows, row: i32, col: i32) -> Result[i64, SqlError] can(Ffi) {
+    match rows {
+        Rows.Data(r) => {
+            if let PgParam.Int64(n) = try r.cell(row as usize,col as usize) { return Ok(n); }
+            return Err(SqlError.TypeMismatch);
+        }
+        Rows.Lite(st,_) => {
+            ensure(st.storage_class(col) == Ok(1i32), SqlError.TypeMismatch);
+            return Ok(st.col_i64(col));
+        }
+        Rows.Pg(r) => {
+            let v = try r.get_i64(row, col) else |e| return Err(SqlError.Postgres(e));
+            return Ok(v ?? return Err(SqlError.Null));
+        }
+    }
+}
+
+fn read_cell[linear T](rows: Rows, row: i32, col: i32) -> Result[T, SqlError] can(Ffi, Alloc) {
+    let absent = match rows {
+        Rows.Data(r) => if let PgParam.Null = try r.cell(row as usize,col as usize) { true } else { false },
+        Rows.Lite(st,_) => st.col_is_null(col),
+        Rows.Pg(r) => r.is_null(row, col),
+    };
+    comptime if is_option::[T]() {
+        comptime if is_option::[option_elem[T]]() { comptime compile_error("SQL NULL has a single level"); }
+        if absent { return Ok(None); }
+        let v = try read_cell::[option_elem[T]](rows, row, col);
+        return Ok(Some(move v));
+    } else {
+        ensure(!absent, SqlError.Null);
+        comptime if is_same_type::[T, StrBuf]() {
+            var out = StrBuf.new();
+            errdefer (move out).dispose();
+            match rows {
+                Rows.Lite(st,_) => {
+                    ensure(st.storage_class(col) == Ok(3i32), SqlError.TypeMismatch);
+                    try st.col_text_append(col, inout out) else |e| return Err(SqlError.Sqlite(e));
+                }
+                Rows.Data(r) => {
+                    if let PgParam.Text(t) = try r.cell(row as usize,col as usize) {
+                        try out.push_slice(t) else |e| return Err(SqlError.OutOfMemory);
+                    } else { return Err(SqlError.TypeMismatch); }
+                }
+                Rows.Pg(r) => {
+                    let _ = try r.get_str_append(row, col, inout out) else |e| return Err(SqlError.Postgres(e));
+                }
+            }
+            return Ok(move out);
+        } else if is_bool::[T]() {
+            match rows {
+                Rows.Lite(_,_) => {
+                    let n = try integer(rows, row, col);
+                    ensure(n == 0i64 || n == 1i64, SqlError.TypeMismatch);
+                    return Ok(n != 0i64);
+                }
+                Rows.Data(r) => {
+                    if let PgParam.Bool(b) = try r.cell(row as usize,col as usize) { return Ok(b); }
+                    return Err(SqlError.TypeMismatch);
+                }
+                Rows.Pg(r) => {
+                    let v = try r.get_bool(row, col) else |e| return Err(SqlError.Postgres(e));
+                    return Ok(v ?? return Err(SqlError.Null));
+                }
+            }
+        } else if is_int::[T]() {
+            let n = try integer(rows, row, col);
+            comptime if is_unsigned::[T]() { ensure(n >= 0i64, SqlError.TypeMismatch); }
+            let v = n as T;
+            ensure((v as i64) == n, SqlError.TypeMismatch);
+            return Ok(v);
+        } else if is_float::[T]() {
+            let x = match rows {
+                Rows.Lite(st,_) => {
+                    let kind = try st.storage_class(col) else |e| return Err(SqlError.Sqlite(e));
+                    ensure(kind == 1i32 || kind == 2i32, SqlError.TypeMismatch);
+                    st.col_f64(col)
+                }
+                Rows.Data(r) => match try r.cell(row as usize,col as usize) {
+                    PgParam.Float64(x) => x, PgParam.Int64(n) => n as f64, _ => return Err(SqlError.TypeMismatch),
+                },
+                Rows.Pg(r) => {
+                    let v = try r.get_f64(row, col) else |e| return Err(SqlError.Postgres(e));
+                    v ?? return Err(SqlError.Null)
+                }
+            };
+            let narrow = x as T;
+            ensure(is_finite(narrow as f64), SqlError.TypeMismatch);
+            return Ok(narrow);
+        } else { comptime compile_error("unsupported SQL column type"); }
+    }
+}
+
+impl Rows {
+    /// Width and typed, zero-based reads for projections known only at runtime.
+    pub fn width(self) -> usize can(Ffi) {
+        return match self { Rows.Lite(st,_) => st.column_count() as usize, Rows.Pg(r) => r.nfields() as usize, Rows.Data(r) => r.width() };
+    }
+
+    pub fn value[linear T](self, row: i32, index: usize) -> Result[T,SqlError] can(Alloc,Ffi) {
+        ensure(index < self.width(),SqlError.MissingColumn);
+        match self {
+            Rows.Lite(_,_) => { ensure(row == 0,SqlError.NoRows); }
+            Rows.Data(r) => { ensure(row >= 0 && (row as usize) < r.len(),SqlError.NoRows); }
+            Rows.Pg(result) => { ensure(row >= 0 && row < result.ntuples(),SqlError.NoRows); }
+        }
+        return read_cell::[T](self,row,index as i32);
+    }
+}
+
+fn decode_error(error: SqlError, ordinal: Option[usize], index: Option[usize]) -> SqlError {
+    let n = ordinal ?? return error;
+    let issue = match error {
+        SqlError.Null => DecodeIssue.Null,
+        SqlError.MissingColumn => DecodeIssue.MissingColumn,
+        SqlError.AmbiguousColumn => DecodeIssue.AmbiguousColumn,
+        SqlError.TypeMismatch => DecodeIssue.TypeMismatch,
+        SqlError.Postgres(PgErr.TypeMismatch) => DecodeIssue.TypeMismatch,
+        SqlError.InvalidPayload => DecodeIssue.InvalidPayload,
+        _ => return error.schema_failure(ordinal),
+    };
+    return SqlError.Decode(n, index, issue);
+}
+
+fn json_error(e: JsonErr) -> SqlError {
+    return if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload };
+}
+
+fn read_json_column[linear T](rows: Rows, row: i32, col: i32, mapping: Option[Compiler]) -> Result[T,SqlError] can(Alloc,Ffi) {
+    let source = try read_cell::[Option[StrBuf]](rows,row,col);
+    let text = match move source {
+        None => {
+            comptime if is_option::[T]() { return Ok(None); }
+            else { return Err(SqlError.Null); }
+        }
+        Some(value) => move value,
+    };
+    defer (move text).dispose();
+    let raw = try JsonDoc.parse(text.as_slice()) else |e| return Err(json_error(e));
+    let doc = if let Some(compiler) = mapping {
+        try compiler.transform_json(move raw,JsonProjection.Value)
+    } else { move raw };
+    defer (move doc).dispose();
+    comptime if is_option::[T]() {
+        // The outer Option is SQL NULL. A present JSON null belongs to the
+        // payload codec, including the inner Option of a nullable document.
+        let value = try json_read_value::[option_elem[T]](doc,doc.root()) else |e| return Err(json_error(e));
+        return Ok(Some(move value));
+    } else {
+        let value = try json_read_value::[T](doc,doc.root()) else |e| return Err(json_error(e));
+        return Ok(move value);
+    }
+}
+
+fn decode_at[linear T](rows: Rows, row: i32, ordinal: Option[usize]) -> Result[T, SqlError] can(Ffi, Alloc) {
+    return Ok(T {
+        comptime for f in fields_of::[T]() {
+            f: {
+                let col = try column(rows,f.name) else |e| return Err(decode_error(e,ordinal,Some(f.index)));
+                comptime if f.has_attr("sql","json") {
+                    try read_json_column::[f.type](rows,row,col,None) else |e| return Err(decode_error(e,ordinal,Some(f.index)))
+                } else {
+                    try read_cell::[f.type](rows,row,col) else |e| return Err(decode_error(e,ordinal,Some(f.index)))
+                }
+            },
+            errdefer json_dispose_value::[f.type](move f.value);
+        }
+    });
+}
+
+// A result has one schema even when the driver delivers multiple pages.
+// Resolve labels once, before transferring the first row to the caller.
+fn indexes[linear T](rows: Rows, projection: Projection, compiler: Compiler, ordinal: Option[usize])
+    -> Result[[i32; field_count::[T]()], SqlError] can(Alloc, Ffi) {
+    var positions = [-1i32; field_count::[T]()];
+    let count = rows.width() as i32;
+    if projection == Projection.Values {
+        ensure(count as usize == positions.len(), SqlError.ResultLength(positions.len(), count as usize));
+        for i in 0usize..positions.len() { positions[i] = i as i32; }
+    } else if let Some(transform) = compiler.result {
+        let fields = field_names::[T]();
+        var label = StrBuf.new();
+        defer (move label).dispose();
+        for i in 0i32..count {
+            label.clear();
+            match rows {
+                Rows.Lite(st,_) => {
+                    let input = try st.column_name(i) else |e| return Err(SqlError.Sqlite(e));
+                    defer (move input).dispose();
+                    try transform(input.as_slice(), inout label);
+                }
+                Rows.Data(r) => try transform(try r.label(i as usize),inout label),
+                Rows.Pg(r) => try transform(r.column_name(i as usize) ?? return Err(SqlError.Invalid), inout label),
+            }
+            ensure(!label.failed(), SqlError.OutOfMemory);
+            let _ = try text_param(label.as_slice());
+            for k in 0usize..fields.len() {
+                if label.eq_slice(fields[k]) {
+                    ensure(positions[k] == -1, decode_error(SqlError.AmbiguousColumn, ordinal, Some(k)));
+                    positions[k] = i;
+                    break;
+                }
+            }
+        }
+        for k in 0usize..positions.len() {
+            ensure(positions[k] >= 0, decode_error(SqlError.MissingColumn, ordinal, Some(k)));
+        }
+    } else {
+        comptime for f in fields_of::[T]() {
+            positions[f.index] = try column(rows, f.name) else |e| return Err(decode_error(e, ordinal, Some(f.index)));
+        }
+    }
+    return Ok(positions);
+}
+
+fn project[linear T](rows: Rows, row: i32, ordinal: Option[usize], positions: Slice[i32], mapping: Option[Compiler]) -> Result[T, SqlError] can(Ffi, Alloc) {
+    return Ok(T {
+        comptime for f in fields_of::[T]() {
+            f: comptime if f.has_attr("sql","json") {
+                try read_json_column::[f.type](rows,row,positions[f.index],mapping) else |e| return Err(decode_error(e,ordinal,Some(f.index)))
+            } else {
+                try read_cell::[f.type](rows, row, positions[f.index]) else |e| return Err(decode_error(e, ordinal, Some(f.index)))
+            },
+            errdefer json_dispose_value::[f.type](move f.value);
+        }
+    });
+}
+
+pub fn decode_row[linear T](rows: Rows, row: i32) -> Result[T, SqlError] can(Ffi, Alloc) {
+    return decode_at::[T](rows, row, None);
+}
+
+/// Consume the single-row libpq result from PgEvent.Row.
+pub fn decode_pg_row[linear T](own result: PgResult) -> Result[T, SqlError] can(Ffi, Alloc, Block) {
+    errdefer (move result).dispose();
+    ensure(result.ntuples() == 1, SqlError.Invalid);
+    let rows = Rows.Pg(move result);
+    defer (move rows).dispose();
+    return decode_row::[T](rows, 0);
+}
+
+pub fn find_one[linear T](query: Slice[u8], params: Slice[PgParam]) -> Result[Option[T], SqlError] can(Database, Alloc, Ffi, Block) {
+    return one_row::[T](None,query, params, Database.dialect().compiler());
+}
+
+// Keep the direct driver visitor for ordinary reads. A row-set transform
+// observes the complete snapshot, even for an empty result or first().
+fn named_rows(source: Option[QueryView], command: PgCommand, method: Preparation, compiler: Compiler,
+    visit: inout scoped fn(Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+    -> Result[i64,SqlError] can(Database,Alloc,Ffi,Block) {
+    if !compiler.transforms_disabled && (method == Preparation.Cached || method == Preparation.Unprepared) {
+        if let Some(transform) = compiler.transform_rows {
+            let input = try SqlResult.collect(source,command,method,None);
+            defer (move input).dispose();
+            let mapped = try input.mapped(transform);
+            let _ = try (move mapped).deliver(|rows,i| {
+                try visit(rows,i);
+                return Ok(true);
+            });
+            return Ok(input.changed);
+        }
+    }
+    return run_plan(source,command,method,visit);
+}
+
+fn one_row[linear T](source: Option[QueryView], query: Slice[u8], params: Slice[PgParam], compiler: Compiler) -> Result[Option[T], SqlError] can(Database, Alloc, Ffi, Block) {
+    var found: Option[T] = None;
+    errdefer json_dispose_value::[Option[T]](move found);
+    let _ = try named_rows(source,PgCommand { sql: query,params }, Preparation.Cached,compiler, |rows, i| {
+        if let Some(_) = found { return Err(SqlError.TooManyRows); }
+        let positions = try indexes::[T](rows, Projection.Named, compiler, None);
+        let item = try project::[T](rows, i, None, positions[..],compiler.mapping(Projection.Named));
+        let old = replace::[Option[T]](inout found, Some(move item));
+        json_dispose_value::[Option[T]](move old);
+        return Ok(());
+    });
+    return Ok(move found);
+}
+
+pub fn query_each[linear T](query: Slice[u8], params: Slice[PgParam],
+    visit: inout scoped fn(own T) -> Result[(), SqlError] can(Alloc, Ffi, Block))
+    -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+    return each_row::[T](None, query, params, Database.dialect().compiler(), visit);
+}
+
+fn each_row[linear T](plan: Option[QueryView], query: Slice[u8], params: Slice[PgParam], compiler: Compiler,
+    visit: inout scoped fn(own T) -> Result[(), SqlError] can(Alloc, Ffi, Block))
+    -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+    var first = true;
+    var positions = [-1i32; field_count::[T]()];
+    let _ = try named_rows(plan,PgCommand { sql: query,params }, Preparation.Cached,compiler, |rows, i| {
+        if first {
+            positions = try indexes::[T](rows, Projection.Named, compiler, None);
+            first = false;
+        }
+        let item = try project::[T](rows, i, None, positions[..],compiler.mapping(Projection.Named));
+        return visit(move item);
+    });
+    return Ok(());
+}
+
+impl[linear T] RowSet[T] {
+    fn transform[linear V, cap E](self, decode: inout scoped fn(T) -> Result[V, SqlError] can(E))
+        -> Result[RowSet[V], SqlError] can(Alloc, E) {
+        return map_rows::[T,V](self,self.items.len(),decode);
+    }
+
+}
+
+pub fn map_rows[linear T,linear V,cap E](rows: RowSet[T], count: usize, decode: inout scoped fn(T) -> Result[V,SqlError] can(E))
+    -> Result[RowSet[V],SqlError] can(Alloc,E) {
+    var out = RowSet::[V].empty();
+    errdefer (move out).dispose();
+    try out.items.reserve(count) else |e| return Err(SqlError.OutOfMemory);
+    for i in 0usize..count {
+        let item = try decode(rows.items.at[i]) else |e| return Err(decode_error(e, Some(i), None));
+        try out.push(move item);
+    }
+    return Ok(move out);
+}
+
+fn decode_batch_row[linear T](inout slot: RowSet[T], options: BatchProjection, rows: Rows, row: i32,
+    inout columns: Vec[i32]) -> Result[(),SqlError] can(Alloc,Ffi) {
+    comptime if is_same_type::[T,()]() { return Err(SqlError.TypeMismatch); }
+    else {
+        if slot.items.is_empty() {
+            let names = try indexes::[T](rows,options.projection,options.compiler,Some(0usize));
+            columns.clear();
+            try columns.extend_from_slice(names[..]) else |e| return Err(SqlError.OutOfMemory);
+        }
+        let item = try project::[T](rows,row,Some(slot.items.len()),columns.as_slice(),options.compiler.mapping(options.projection));
+        return slot.push(move item);
+    }
+}
+
+fn batch_slot[linear T]() -> T { return T.empty(); }
+
+pub fn batch_as[linear Fields](commands: Slice[PgCommand], mode: BatchMode, projections: Slice[BatchProjection])
+    -> Result[Batch[Fields],SqlError] can(Database,Alloc,Block,Ffi) {
+    return batch_plans::[Fields]([],commands,mode,projections);
+}
+
+fn batch_plans[linear Fields](sources: Slice[Option[QueryView]], commands: Slice[PgCommand], mode: BatchMode, projections: Slice[BatchProjection])
+    -> Result[Batch[Fields],SqlError] can(Database,Alloc,Block,Ffi) {
+    let count = field_count::[Fields]();
+    ensure(commands.len() == count,SqlError.ResultLength(count,commands.len()));
+    ensure(projections.len() == 0 || projections.len() == count,SqlError.ResultLength(count,projections.len()));
+    let dialect = Database.dialect();
+    for spec in projections { ensure(spec.compiler.dialect == dialect.compiler().dialect,SqlError.Invalid); }
+    var out = Batch::[Fields] { changed: 0, results: Fields {
+        comptime for f in fields_of::[Fields]() { f: batch_slot::[f.type](), }
+    }};
+    errdefer (move out).dispose();
+    var columns = Vec::[i32].new();
+    defer (move columns).dispose();
+    var buffers = LinearVec::[SqlResult].new();
+    defer (move buffers).dispose();
+    for spec in projections {
+        if spec.projection == Projection.Named && !spec.compiler.transforms_disabled && spec.compiler.transform_rows != None {
+            for j in 0usize..count {
+                try buffers.push_or_dispose(SqlResult.empty()) else |e| return Err(SqlError.OutOfMemory);
+            }
+            break;
+        }
+    }
+    let changed = try Database.execute_plans(sources,commands,PlanMode.Batch(mode),|index,rows,i| {
+        ensure(index < count,SqlError.Invalid);
+        var spec = if projections.len() == 0 {
+            BatchProjection { compiler: dialect.compiler(), projection: Projection.Named }
+        } else { projections[index] };
+        if spec.compiler.transforms_disabled { spec.compiler = spec.compiler.without_transform(); }
+        if spec.projection == Projection.Named && spec.compiler.transform_rows != None {
+            try buffers.at[index].append(rows,i,None);
+            return Ok(true);
+        }
+        comptime for f in fields_of::[Fields]() {
+            if index == f.index {
+                try decode_batch_row(inout field(out.results,f),spec,rows,i,inout columns);
+                return Ok(true);
+            }
+        }
+        return Err(SqlError.Invalid);
+    });
+    if !buffers.is_empty() {
+        comptime for f in fields_of::[Fields]() {
+            let spec = projections[f.index];
+            if spec.projection == Projection.Named && !spec.compiler.transforms_disabled {
+                if let Some(transform) = spec.compiler.transform_rows {
+                    let mapped = try buffers.at[f.index].mapped(transform);
+                    let _ = try (move mapped).deliver(|rows,i| {
+                        try decode_batch_row(inout field(out.results,f),spec,rows,i,inout columns);
+                        return Ok(true);
+                    });
+                }
+            }
+        }
+    }
+    out.changed = changed;
+    return Ok(move out);
+}
+
+impl[linear Request,linear Row,const N: usize] Statement[Request,Row,N] {
+    fn stage[linear Output](self, request: Request, available: usize, inout writers: LinearVec[StatementWriter])
+        -> Result[BatchProjection,SqlError] can(Database,Alloc,Block,Ffi) {
+        static_assert(is_same_type::[Output,RowSet[Row]](),"batch output must be a RowSet of the statement row type");
+        try writers.push_or_dispose(StatementWriter.new(self.plan.compiler,available)) else |e| return Err(SqlError.OutOfMemory);
+        let index = writers.len()-1;
+        try self.with_command::[()](request,|command| writers.at[index].command(command));
+        return Ok(BatchProjection { compiler: self.plan.compiler,projection: Projection.Named });
+    }
+}
+
+/// Each field of plans is a reusable typed statement. Match requests and
+/// results by name and position so a swapped row type cannot reach the driver.
+/// The scratch writers own request bytes until the last command completes.
+pub struct StatementBatch[linear Fields,const N: usize] {}
+
+impl[linear Fields,const N: usize] StatementBatch[Fields,N] {
+    pub fn execute[linear P,linear I](
+        plans: P, inputs: I, mode: BatchMode) -> Result[Batch[Fields],SqlError] can(Database,Alloc,Block,Ffi) {
+        static_assert(field_count::[P]() == field_count::[I](),"batch requires one request per statement");
+        static_assert(field_count::[P]() == field_count::[Fields](),"batch requires one result per statement");
+        var writers = LinearVec::[StatementWriter].new();
+        defer (move writers).dispose();
+        let defaults = BatchProjection { compiler: Database.dialect().compiler(),projection: Projection.Named };
+        var specs = [defaults; field_count::[Fields]()];
+        var sources: [Option[QueryView]; field_count::[Fields]()] = [None; field_count::[Fields]()];
+        var used = 0usize;
+        comptime for plan in fields_of::[P]() {
+            comptime for arg in fields_of::[I]() {
+                comptime if plan.index == arg.index {
+                    comptime if !slice_eq(plan.name,arg.name) {
+                        static_assert(false,"batch request name does not match statement");
+                    }
+                    comptime for out in fields_of::[Fields]() {
+                        comptime if plan.index == out.index {
+                            comptime if !slice_eq(plan.name,out.name) {
+                                static_assert(false,"batch result name does not match statement");
+                            }
+                            specs[plan.index] = try field(plans,plan).stage::[out.type](field(inputs,arg),N-used,inout writers);
+                            sources[plan.index] = field(plans,plan).plan.source();
+                            used += writers.at[plan.index].binds.len();
+                        }
+                    }
+                }
+            }
+        }
+        return dispatch_rendered::[Batch[Fields],Fields,0,N](writers,|ready| batch_plans::[Fields](sources[..],ready,mode,specs[..]));
+    }
+}
+
+pub fn find_all[linear T](query: Slice[u8], params: Slice[PgParam], expected: Cardinality)
+    -> Result[RowSet[T], SqlError] can(Database, Alloc, Ffi, Block) {
+    return collect::[T](None,query, params, Database.dialect().compiler(), Fetch { cardinality: expected, preparation: Preparation.Cached, projection: Projection.Named });
+}
+
+fn collect[linear T](plan: Option[QueryView], query: Slice[u8], params: Slice[PgParam], compiler: Compiler, options: Fetch)
+    -> Result[RowSet[T], SqlError] can(Database, Alloc, Ffi, Block) {
+    ensure(options.preparation == options.preparation.driver(),SqlError.Invalid);
+    let expected = options.cardinality;
+    var positions = [-1i32; field_count::[T]()];
+    var rows = RowSet::[T] { items: LinearVec::[T].new() };
+    errdefer (move rows).dispose();
+    let first = expected == Cardinality.First || expected == Cardinality.FirstOption;
+    let method = if options.projection == Projection.Values {
+        if options.preparation.driver() == Preparation.Unprepared { Preparation.ValuesUnprepared } else { Preparation.Values }
+    } else if options.preparation.driver() == Preparation.Unprepared { Preparation.Unprepared }
+    else if compiler.transforms_disabled { Preparation.WithoutTransform }
+    else { Preparation.Cached };
+    let _ = try named_rows(plan,PgCommand { sql: query,params }, method,compiler, |source, i| {
+        if first && !rows.items.is_empty() { return Ok(()); }
+        if rows.items.is_empty() { positions = try indexes::[T](source, options.projection, compiler, Some(0usize)); }
+        let value = try project::[T](source, i, Some(rows.items.len()), positions[..],compiler.mapping(options.projection));
+        return rows.push(move value);
+    });
+    let n = rows.items.len();
+    match expected {
+        Cardinality.Any => {},
+        Cardinality.FirstOption => {},
+        Cardinality.First => { ensure(n != 0, SqlError.NoRows); }
+        Cardinality.NonEmpty => { ensure(n != 0, SqlError.NoRows); }
+        Cardinality.Exact(size) => { ensure(n == size, SqlError.ResultLength(size, n)); }
+    }
+    return Ok(move rows);
+}
+
+comptime fn arity[linear T]() -> usize {
+    var count = 0usize;
+    comptime for f in fields_of::[T]() { count = count + 1usize; }
+    return count;
+}
+
+fn text_param(value: Slice[u8]) -> Result[PgParam, SqlError] {
+    ensure(is_valid_utf8(value), SqlError.Parameters);
+    for b in value { ensure(b != 0u8, SqlError.Parameters); }
+    return Ok(PgParam.Text(value));
+}
+
+fn parameter[linear V](value: V) -> Result[PgParam, SqlError] {
+    comptime if is_option::[V]() {
+        comptime compile_error("SQL NULL has a single level");
+    } else if is_struct::[V]() {
+        // Includes both StrBuf and copyable inline text such as SmallStr.
+        return text_param(value.as_slice());
+    } else if is_same_type::[V, Slice[u8]]() {
+        return text_param(value);
+    } else if is_bool::[V]() {
+        return Ok(PgParam.Bool(value));
+    } else if is_int::[V]() {
+        comptime if is_unsigned::[V]() { ensure((value as u64) <= i64.MAX as u64, SqlError.Parameters); }
+        return Ok(PgParam.Int64(value as i64));
+    } else if is_float::[V]() {
+        ensure(is_finite(value as f64), SqlError.Parameters);
+        return Ok(PgParam.Float64(value as f64));
+    } else { comptime compile_error("unsupported SQL request field"); }
+}
+
+/// Keep borrowed arguments and their tag together through compilation.
+@view
+pub struct CustomArgs[A,B,C] { pub kind: Slice[u8], pub a: A, pub b: B, pub c: C }
+
+fn custom_arg[linear T](value: T) -> Result[PgParam,SqlError] {
+    comptime if is_same_type::[T,()]() { return Ok(PgParam.Null); }
+    else if is_same_type::[T,PgParam]() { return Ok(value); }
+    else { return parameter::[T](value); }
+}
+
+comptime fn structured_arg[T]() -> bool {
+    return !is_same_type::[T,PgParam]() && !is_same_type::[T,Slice[u8]]() &&
+        !is_same_type::[T,()]() && !is_bool::[T]() && !is_int::[T]() && !is_float::[T]();
+}
+
+fn stage_arg[T](value: T,inout bytes: StrBuf) -> Result[(),SqlError] can(Alloc) {
+    comptime if structured_arg::[T]() {
+        try json_emit_value::[T](value,inout bytes) else |e| return Err(match e {
+            JsonWriteError.Storage(_) => SqlError.OutOfMemory, _ => SqlError.InvalidPayload,
+        });
+    }
+    return Ok(());
+}
+
+@view
+struct CustomSlot[T] { value: T, bytes: Slice[u8] }
+
+impl[T] CustomSlot[T] {
+    fn parameter(self) -> Result[PgParam,SqlError] {
+        comptime if structured_arg::[T]() { return Ok(PgParam.Bytes(self.bytes)); }
+        else { return custom_arg::[T](self.value); }
+    }
+}
+
+fn custom_value[T](value: PgParam,structured: bool) -> Result[T,SqlError] can(Alloc) {
+    ensure(structured == structured_arg::[T](),SqlError.TypeMismatch);
+    comptime if is_same_type::[T,PgParam]() { return Ok(value); }
+    else if is_same_type::[T,()]() {
+        if let PgParam.Null = value { return Ok(()); }
+    } else if is_same_type::[T,Slice[u8]]() {
+        if let PgParam.Text(text) = value { return Ok(text); }
+    } else if is_bool::[T]() {
+        if let PgParam.Bool(b) = value { return Ok(b); }
+    } else if is_int::[T]() {
+        if let PgParam.Int64(n) = value {
+            comptime if is_unsigned::[T]() { ensure(n >= 0,SqlError.TypeMismatch); }
+            let v = n as T;
+            ensure(v as i64 == n,SqlError.TypeMismatch);
+            return Ok(v);
+        }
+    } else if is_float::[T]() {
+        if let PgParam.Float64(x) = value {
+            let v = x as T;
+            ensure(is_finite(v as f64),SqlError.TypeMismatch);
+            return Ok(v);
+        }
+    } else {
+        if let PgParam.Bytes(bytes) = value {
+            let doc = try JsonDoc.parse(bytes) else |e| return Err(json_error(e));
+            defer (move doc).dispose();
+            let decoded = try json_read_value::[T](doc,doc.root()) else |e|
+                return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.TypeMismatch });
+            return Ok(decoded);
+        }
+    }
+    return Err(SqlError.TypeMismatch);
+}
+
+impl Custom {
+    /// A different kind declines dispatch. A matching kind must satisfy
+    /// its entire signature before the renderer receives any arguments.
+    pub fn dispatch[A,B,C,cap E](self, kind: Slice[u8],
+        handler: inout scoped fn(CustomArgs[A,B,C]) -> Result[(),SqlError] can(E)) -> Result[bool,SqlError] can(Alloc,E) {
+        if !slice_eq(kind,self.kind) { return Ok(false); }
+        try handler(CustomArgs::[A,B,C] { kind: self.kind,a: try custom_value::[A](self.a, (self.structured & 1u8) != 0),
+            b: try custom_value::[B](self.b, (self.structured & 2u8) != 0),c: try custom_value::[C](self.c, (self.structured & 4u8) != 0) });
+        return Ok(true);
+    }
+}
+
+impl[A,B,C] CustomArgs[A,B,C] {
+    /// Structured values need temporary storage until compilation copies
+    /// the segment. Never let a borrowed document outlive these buffers.
+    pub fn with_fragment[linear R,cap E](self,
+        visit: inout scoped fn(Fragment) -> Result[R,SqlError] can(E)) -> Result[R,SqlError] can(Alloc,E) {
+        ensure(!self.kind.is_empty(),SqlError.Invalid);
+        var first = StrBuf.new();
+        defer (move first).dispose();
+        var second = StrBuf.new();
+        defer (move second).dispose();
+        var third = StrBuf.new();
+        defer (move third).dispose();
+        let mask = (if structured_arg::[A]() { 1u8 } else { 0u8 }) |
+            (if structured_arg::[B]() { 2u8 } else { 0u8 }) |
+            (if structured_arg::[C]() { 4u8 } else { 0u8 });
+        try stage_arg::[A](self.a,inout first);
+        let a = try CustomSlot::[A] { value: self.a,bytes: first.as_slice() }.parameter();
+        try stage_arg::[B](self.b,inout second);
+        let b = try CustomSlot::[B] { value: self.b,bytes: second.as_slice() }.parameter();
+        try stage_arg::[C](self.c,inout third);
+        let c = try CustomSlot::[C] { value: self.c,bytes: third.as_slice() }.parameter();
+        return visit(Fragment.Custom(Custom { kind: self.kind,a,b,c,structured: mask }));
+    }
+
+    /// Only primitive slots can be borrowed without allocating backing storage.
+    pub fn fragment(self) -> Result[Fragment,SqlError] {
+        comptime if structured_arg::[A]() || structured_arg::[B]() || structured_arg::[C]() {
+            return Err(SqlError.TypeMismatch);
+        } else {
+            ensure(!self.kind.is_empty(),SqlError.Invalid);
+            return Ok(Fragment.Custom(Custom { kind: self.kind,
+                a: try custom_arg::[A](self.a), b: try custom_arg::[B](self.b), c: try custom_arg::[C](self.c), ..default }));
+        }
+    }
+}
+
+// Copyable optional payloads bind by value. Reserve scratch space only
+// for inline text fields so their slices remain live through the driver call.
+comptime fn inline_capacity[linear Request]() -> usize {
+    var count = 0usize;
+    comptime for f in fields_of::[Request]() {
+        comptime if !f.has_attr("sql","json") && is_option::[f.type]() {
+            comptime if is_struct::[option_elem[f.type]]() && !is_same_type::[option_elem[f.type],StrBuf]() {
+                count = count + size_of::[option_elem[f.type]]();
+            }
+        }
+    }
+    return count;
+}
+
+comptime fn has_json_columns[linear Request]() -> bool {
+    comptime for f in fields_of::[Request]() { if f.has_attr("sql","json") { return true; } }
+    return false;
+}
+
+/// Encode every field before the driver sees the query. The collected
+/// parameter views remain valid for the duration of the scoped call.
+fn encoded[linear Request, linear A, cap E](request: Request,
+    run: inout scoped fn(Slice[PgParam]) -> Result[A, SqlError] can(E))
+    -> Result[A, SqlError] can(Alloc,E) {
+    comptime if !is_same_type::[Request, ()]() {
+        comptime for f in fields_of::[Request]() {
+            comptime if is_same_type::[f.type,Fragment]() {
+                comptime compile_error("SQL fragment fields require compile_records");
+            }
+        }
+    }
+    return encode_columns::[Request,A](request,run);
+}
+
+// Fragment fields borrow their original segments until compile_records
+// visits the column. All other fields use the ordinary request codecs.
+fn encode_columns[linear Request, linear A, cap E](request: Request,
+    run: inout scoped fn(Slice[PgParam]) -> Result[A, SqlError] can(E))
+    -> Result[A, SqlError] can(Alloc,E) {
+    comptime if is_same_type::[Request, ()]() { return run([]); }
+    else if has_json_columns::[Request]() {
+        var json = StrBuf.new();
+        defer (move json).dispose();
+        var offsets = [0usize; arity::[Request]()];
+        comptime for f in fields_of::[Request]() {
+            comptime if f.has_attr("sql","json") {
+                comptime if is_option::[f.type]() {
+                    if let Some(inner) = field(request,f) {
+                        try json_emit_value::[option_elem[f.type]](inner,inout json) else |e| return Err(SqlError.Encode(f.index));
+                    }
+                } else {
+                    try json_emit_value::[f.type](field(request,f),inout json) else |e| return Err(SqlError.Encode(f.index));
+                }
+                offsets[f.index] = json.len();
+            }
+        }
+        return bind_fields::[Request,A](request,json.as_slice(),offsets[..],run);
+    } else { return bind_fields::[Request,A](request,"",[],run); }
+}
+
+fn bind_fields[linear Request, linear A, cap E](request: Request, json: Slice[u8], offsets: Slice[usize],
+    run: inout scoped fn(Slice[PgParam]) -> Result[A, SqlError] can(E)) -> Result[A,SqlError] can(E) {
+    var pos = 0usize;
+    var params = [PgParam.Null; arity::[Request]()];
+    var scratch = [0u8; inline_capacity::[Request]()];
+    var ends = [0usize; arity::[Request]()];
+    var offset = 0usize;
+    comptime if inline_capacity::[Request]() > 0usize {
+        comptime for f in fields_of::[Request]() {
+            comptime if !f.has_attr("sql","json") && is_option::[f.type]() {
+                comptime if is_struct::[option_elem[f.type]]() && !is_same_type::[option_elem[f.type],StrBuf]() {
+                    if let Some(inner) = field(request,f) {
+                        let text = inner.as_slice();
+                        ensure(text.len() <= size_of::[option_elem[f.type]](),SqlError.Encode(f.index));
+                        for b in text { scratch[offset] = b; offset += 1usize; }
+                        ends[f.index] = offset;
+                    }
+                }
+            }
+        }
+        offset = 0usize;
+    }
+    comptime for f in fields_of::[Request]() {
+        comptime if f.has_attr("sql","json") {
+            let end = offsets[f.index];
+            if end > pos { params[f.index] = PgParam.Text(json[pos..end]); }
+            pos = end;
+        } else if is_option::[f.type]() {
+            if let Some(inner) = field(request, f) {
+                comptime if is_same_type::[option_elem[f.type], StrBuf]() {
+                    // The pattern binding ends here. Its buffer belongs to
+                    // the caller's borrowed request until run() returns.
+                    let bytes = trust(RawPtr) { slice_from_raw(inner.as_ptr(), inner.len()) };
+                    params[f.index] = try text_param(bytes) else |e| return Err(SqlError.Encode(f.index));
+                } else if is_struct::[option_elem[f.type]]() {
+                    let after = ends[f.index];
+                    params[f.index] = try text_param(scratch[offset..after]) else |e| return Err(SqlError.Encode(f.index));
+                    offset = after;
+                } else { params[f.index] = try parameter::[option_elem[f.type]](inner) else |e| return Err(SqlError.Encode(f.index)); }
+            }
+        } else if !is_same_type::[f.type,Fragment]() {
+            params[f.index] = try parameter::[f.type](field(request, f)) else |e| return Err(SqlError.Encode(f.index));
+        }
+    }
+    return run(params[..]);
+}
+
+@view
+pub struct SqlSchema[linear Request] { pub statement: Slice[u8] }
+
+impl[linear Request] SqlSchema[Request] {
+    /// Scoped applications can supply effectful transforms. An encoder returns
+    /// an owned wire record. A decoder borrows a fully materialized wire row.
+    pub fn mapped[linear Payload, linear Raw, linear T, cap E](self, payload: Payload, cardinality: Cardinality,
+        encode: inout scoped fn(Payload) -> Result[Request, SqlError] can(E),
+        decode: inout scoped fn(Raw) -> Result[T, SqlError] can(E))
+        -> Result[RowSet[T], SqlError] can(Database, Alloc, Ffi, Block, E) {
+        let wire = try encode(payload) else |e| return Err(e.schema_failure(None));
+        defer json_dispose_value::[Request](move wire);
+        let source = try self.all::[Raw](wire, cardinality);
+        defer (move source).dispose();
+        return source.transform::[T](decode);
+    }
+
+    pub fn execute_mapped[linear Payload, cap E](self, payload: Payload,
+        encode: inout scoped fn(Payload) -> Result[Request, SqlError] can(E))
+        -> Result[i64, SqlError] can(Database, Alloc, Ffi, Block, E) {
+        let wire = try encode(payload) else |e| return Err(e.schema_failure(None));
+        defer json_dispose_value::[Request](move wire);
+        return self.execute(wire);
+    }
+
+    fn with_command[linear A](self, request: Request,
+        run: inout scoped fn(PgCommand) -> Result[A,SqlError] can(Database,Alloc,Block,Ffi))
+        -> Result[A,SqlError] can(Database,Alloc,Block,Ffi) {
+        let compiler = Database.dialect().compiler();
+        return encoded::[Request,A](request, |params| {
+            let command = PgCommand { sql: self.statement, params };
+            return with_policy::[A,Request,0](compiler,command,run);
+        });
+    }
+
+    pub fn execute(self, request: Request) -> Result[i64, SqlError] can(Database, Alloc, Ffi, Block) {
+        return self.with_command::[i64](request, |c| exec(c.sql,c.params));
+    }
+
+    pub fn all[linear Row](self, request: Request, cardinality: Cardinality) -> Result[RowSet[Row], SqlError] can(Database, Alloc, Ffi, Block) {
+        return self.with_command::[RowSet[Row]](request, |c| find_all::[Row](c.sql,c.params,cardinality));
+    }
+
+    pub fn first_option[linear Row](self, request: Request) -> Result[Option[Row], SqlError] can(Database, Alloc, Ffi, Block) {
+        var found: Option[Row] = None;
+        errdefer json_dispose_value::[Option[Row]](move found);
+        let _ = try self.with_command::[i64](request, |c| Database.run(c.sql,c.params,Preparation.Cached, |rows, i| {
+            if let Some(_) = found { return Ok(()); }
+            let item = try decode_at::[Row](rows, i, Some(0usize));
+            let old = replace::[Option[Row]](inout found, Some(move item));
+            json_dispose_value::[Option[Row]](move old);
+            return Ok(());
+        }));
+        return Ok(move found);
+    }
+
+    pub fn first[linear Row](self, request: Request) -> Result[Row, SqlError] can(Database, Alloc, Ffi, Block) {
+        let row = (try self.first_option::[Row](request)) ?? return Err(SqlError.NoRows);
+        return Ok(move row);
+    }
+}
+
+pub enum Binding {
+    Field(usize), Null, Int(i64), Float(f64), Bool(bool),
+    Text(usize, usize), Bytes(usize, usize),
+}
+
+pub fn retain_param(inout data: StrBuf, value: PgParam) -> Result[Binding,SqlError] can(Alloc) {
+    let start = data.len();
+    let slot = match value {
+        PgParam.Null => Binding.Null,
+        PgParam.Int64(n) => Binding.Int(n),
+        PgParam.Bool(b) => Binding.Bool(b),
+        PgParam.Float64(x) => Binding.Float(x),
+        PgParam.Text(t) => {
+            try data.push_slice(t) else |e| return Err(SqlError.OutOfMemory);
+            Binding.Text(start, data.len())
+        }
+        PgParam.Bytes(bytes) => {
+            try data.push_slice(bytes) else |e| return Err(SqlError.OutOfMemory);
+            Binding.Bytes(start, data.len())
+        }
+    };
+    return Ok(slot);
+}
+
+pub fn fixed(value: Binding, data: Slice[u8]) -> Result[PgParam,SqlError] {
+    return Ok(match value {
+        Binding.Field(_) => return Err(SqlError.Parameters),
+        Binding.Int(n) => PgParam.Int64(n),
+        Binding.Float(x) => PgParam.Float64(x),
+        Binding.Bool(b) => PgParam.Bool(b),
+        Binding.Null => PgParam.Null,
+        Binding.Text(start,end) => PgParam.Text(data[start..end]),
+        Binding.Bytes(start,end) => PgParam.Bytes(data[start..end]),
+    });
+}
+
+enum RecordSlot { Source(usize), Fixed(Binding) }
+
+/// A renderer that does not select a replacement retains all inputs.
+/// Replacement indexes include the trailing RETURNING slots.
+pub linear struct RecordBinds {
+    changed: bool,
+    count: usize,
+    capacity: usize,
+    slots: Vec[RecordSlot],
+    bytes: StrBuf,
+}
+
+impl RecordBinds {
+    fn dispose(own self) can(Alloc) {
+        let RecordBinds { changed: _, count: _, capacity: _, slots, bytes } = move self;
+        (move slots).dispose();
+        (move bytes).dispose();
+    }
+
+    pub fn clear(inout self) {
+        self.changed = true;
+        self.slots.truncate(0);
+        self.bytes.truncate(0);
+    }
+
+    pub fn select(inout self, index: usize) -> Result[(),SqlError] can(Alloc) {
+        ensure(index < self.count && self.slots.len() < self.capacity,SqlError.Parameters);
+        try self.slots.push(RecordSlot.Source(index)) else |e| return Err(SqlError.OutOfMemory);
+        self.changed = true;
+        return Ok(());
+    }
+
+    pub fn parameter(inout self, value: PgParam) -> Result[(),SqlError] can(Alloc) {
+        ensure(self.slots.len() < self.capacity,SqlError.Parameters);
+        if let PgParam.Float64(x) = value { ensure(is_finite(x),SqlError.Parameters); }
+        if let PgParam.Text(t) = value { let _ = try text_param(t); }
+        let stored = try retain_param(inout self.bytes,value);
+        try self.slots.push(RecordSlot.Fixed(stored)) else |e| return Err(SqlError.OutOfMemory);
+        self.changed = true;
+        return Ok(());
+    }
+}
+
+@view
+pub struct RecordShape {
+    pub kind: RecordKind,
+    pub rows: usize,
+    pub columns: usize,
+    pub generated: Slice[u8],
+    pub dialect: StatementDialect,
+    pub layout: RecordLayout,
+    output_clause: Slice[u8],
+    pub first_parameter: usize,
+    pub parameter_count: usize,
+    pub returning: Slice[u8],
+    pub returning_parameters: usize,
+    binds: Slice[Binding],
+    data: Slice[u8],
+}
+
+impl RecordShape {
+    /// Escaped name of a projected column after omissions and renaming.
+    pub fn column(self, index: usize) -> Result[Slice[u8],SqlError] {
+        ensure(index < self.columns,SqlError.Parameters);
+        return self.layout.column(index);
+    }
+
+    /// Zero-based row-major cells followed by the RETURNING parameters.
+    pub fn parameter(self, index: usize) -> Result[ParameterSlot,SqlError] {
+        ensure(index < self.binds.len(),SqlError.Parameters);
+        let value = self.binds[index];
+        if let Binding.Field(i) = value { return Ok(ParameterSlot.Field(i)); }
+        return Ok(ParameterSlot.Fixed(try fixed(value,self.data)));
+    }
+
+    pub fn append_returning(self, inout out: StrBuf) can(Alloc) {
+        if !self.returning.is_empty() {
+            out.append(self.output_clause);
+            out.append(self.returning);
+        }
+    }
+}
+
+pub linear struct StatementWriter {
+    compiler: Compiler,
+    segments: Segments,
+    rendering: usize,
+    host_slots: usize,
+    // Explicit parameters attached to a literal consume bind slots but
+    // never call the compiler's placeholder generator.
+    generated: usize,
+    // Preserve cell spans for recompilation even when the update hook
+    // consumes the original operands without generating assignment SQL.
+    collecting: bool,
+    extract: Option[usize],
+    limit: usize,
+    text: StrBuf,
+    data: StrBuf,
+    binds: Vec[Binding],
+}
+
+fn contains_name(names: Slice[Slice[u8]], name: Slice[u8]) -> bool {
+    for s in names { if slice_eq(s, name) { return true; } }
+    return false;
+}
+
+impl Compiler {
+    /// Application callbacks can inspect functions, private records and
+    /// borrowed fragments without serializing them. Freeze the rendered
+    /// command as one literal with fixed binds before ending their scope.
+    pub fn compile_host[linear Row,const N: usize,cap E](self,
+        render: inout scoped fn(inout StatementWriter) -> Result[(),SqlError] can(Alloc,E))
+        -> Result[Statement[(),Row,N],SqlError] can(Alloc,E) {
+        let compiler = self;
+        let options = if compiler.transforms_disabled { compiler.without_transform() } else { compiler };
+        var plan = StatementWriter.new(options,N);
+        errdefer (move plan).dispose();
+        plan.rendering = 1;
+        try render(inout plan);
+        ensure(!plan.text.failed(),SqlError.OutOfMemory);
+        ensure(!plan.text.as_slice().is_empty(),SqlError.Invalid);
+        let prior = replace::[Segments](inout plan.segments,Segments.new());
+        (move prior).dispose();
+        try plan.mark(0,Segment.Unsafe(0,plan.binds.len(),None));
+        return Ok(Statement::[(),Row,N].finish(options,move plan,None));
+    }
+
+    fn write_marker(self, index: usize, slot: ParameterSlot, field_type: Slice[u8], inout out: StrBuf)
+        -> Result[(),SqlError] can(Alloc) {
+        let start = out.len();
+        if let Some(render) = self.placeholder { try render(index,slot,inout out); }
+        else { try self.dialect.marker(index,slot,field_type,inout out); }
+        ensure(!out.failed(),SqlError.OutOfMemory);
+        ensure(out.len() > start,SqlError.Parameters);
+        let _ = try text_param(out.as_slice()[start..]);
+        return Ok(());
+    }
+}
+
+impl StatementWriter {
+    fn new(compiler: Compiler, limit: usize) -> StatementWriter {
+        return StatementWriter { compiler,segments: Segments.new(),rendering: 0,host_slots: 0,generated: 0,collecting: false,extract: None,
+            limit,text: StrBuf.new(),data: StrBuf.new(),binds: Vec::[Binding].new() };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let StatementWriter { compiler: _,segments,rendering: _,host_slots: _,generated: _,collecting: _,extract: _,limit: _,text,data,binds } = move self;
+        (move text).dispose();
+        (move data).dispose();
+        (move binds).dispose();
+        (move segments).dispose();
+    }
+
+    pub fn dialect(self) -> StatementDialect { return self.compiler.dialect; }
+    pub fn compiler_options(self) -> Compiler { return self.compiler; }
+    pub fn transforms_disabled(self) -> bool { return self.compiler.transforms_disabled; }
+
+    /// Compose concrete fragments inside a renderer or execution policy.
+    pub fn fragments(inout self, parts: Slice[Fragment]) -> Result[(),SqlError] can(Alloc) {
+        if let Some(base) = self.extract {
+            // A cell selects the first bind of the entire renderer. Keep
+            // punctuation, inner hooks and discarded binds out of the parent.
+            var inner = StatementWriter.new(self.compiler,usize.MAX);
+            defer (move inner).dispose();
+            inner.rendering = self.rendering;
+            // Both writers borrow the same owner. No request fields are
+            // available here, so a Field bind can only name a host slot.
+            inner.host_slots = self.host_slots;
+            try inner.emit(parts,[],[],self.rendering,None,false,"");
+            if self.binds.len() == base && inner.binds.len() > 0 {
+                let first = inner.binds.at[0];
+                if let Binding.Field(slot) = first { return self.host_bind(slot); }
+                try self.parameter(try fixed(first,inner.data.as_slice()));
+            }
+            return Ok(());
+        }
+        return self.emit(parts,[],[],self.rendering,None,false,"");
+    }
+
+    pub fn literal(inout self, text: Slice[u8]) -> Result[(), SqlError] can(Alloc) {
+        if self.extract != None { return Ok(()); }
+        let start = self.text.len();
+        try self.append_literal(text);
+        return self.mark(start,Segment.Literal(None));
+    }
+
+    fn append_literal(inout self, text: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        // Literal text belongs to the application. Do not mix hand-written
+        // placeholders with generated ones, including inside nested clauses.
+        let _ = try text_param(text);
+        let before = self.text.as_slice();
+        var dollar = !before.is_empty() && before[before.len()-1] == '$';
+        for b in text {
+            ensure(!dollar || b < '0' || b > '9', SqlError.Parameters);
+            dollar = b == '$';
+        }
+        try self.text.push_slice(text) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+    pub fn identifier(inout self, name: Slice[u8]) -> Result[(), SqlError] can(Alloc) {
+        if self.extract != None { return Ok(()); }
+        let start = self.text.len();
+        if let Some(transform) = self.compiler.identifier {
+            var renamed = StrBuf.new();
+            defer (move renamed).dispose();
+            try transform(name, inout renamed);
+            ensure(!renamed.failed(), SqlError.OutOfMemory);
+            try self.quote(renamed.as_slice(),false);
+        } else { try self.quote(name,self.compiler.transforms_disabled); }
+        let original = try self.remember(name);
+        return self.mark(start,Segment.Identifier(original));
+    }
+
+    fn alias(inout self, name: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        let start = self.text.len();
+        try self.quote(name,true);
+        let original = try self.remember(name);
+        return self.mark(start,Segment.Alias(original));
+    }
+
+    fn quote(inout self, name: Slice[u8], plain: bool) -> Result[(), SqlError] can(Alloc) {
+        let _ = try text_param(name);
+        let quote = self.compiler.quote ?? self.compiler.dialect.quote();
+        return quote.escape(name,plain,inout self.text);
+    }
+
+    fn placeholder(inout self, value: Binding, slot: ParameterSlot, field_type: Slice[u8]) -> Result[(), SqlError] can(Alloc) {
+        ensure(self.binds.len() < self.limit, SqlError.Parameters);
+        try self.binds.push(value) else |e| return Err(SqlError.OutOfMemory);
+        if self.collecting { return Ok(()); }
+        self.generated += 1;
+        return self.compiler.write_marker(self.generated,slot,field_type,inout self.text);
+    }
+
+    /// Hand original application values to a placeholder implementation.
+    /// A marker need not bind the value it inspects, or any value at all.
+    pub fn host_marker[linear T,cap E](inout self, value: T,
+        render: inout scoped fn(usize,T,inout StrBuf) -> Result[(),SqlError] can(Alloc,E))
+        -> Result[(),SqlError] can(Alloc,E) {
+        ensure(self.rendering > 0,SqlError.Invalid);
+        var text = StrBuf.new();
+        defer (move text).dispose();
+        try render(if self.extract == None { self.generated + 1 } else { self.generated },value,inout text);
+        ensure(!text.failed(),SqlError.OutOfMemory);
+        ensure(text.len() != 0,SqlError.Parameters);
+        let _ = try text_param(text.as_slice());
+        if self.extract != None { return Ok(()); }
+        try self.text.push_slice(text.as_slice()) else |e| return Err(SqlError.OutOfMemory);
+        self.generated += 1;
+        return Ok(());
+    }
+
+    /// The compiler sees every opaque array element in order. Even a
+    /// Fragment is a value here. Only the binding visitor may lower it.
+    pub fn host_array[linear T,cap E,cap F](inout self, values: Slice[T],
+        render: inout scoped fn(usize,T,inout StrBuf) -> Result[(),SqlError] can(Alloc,E),
+        bind: inout scoped fn(T,inout StatementWriter) -> Result[(),SqlError] can(Alloc,F))
+        -> Result[(),SqlError] can(Alloc,E,F) {
+        if values.is_empty() { return self.fragments([Fragment.Array([])]); }
+        // Extraction still visits every marker, but discards the array SQL.
+        let emit = self.extract == None;
+        if emit { self.text.write_byte('('); }
+        for i in 0usize..values.len() {
+            if emit && i != 0 { self.text.write_byte(','); }
+            try self.host_marker::[T](values[i],render);
+        }
+        if emit { self.text.write_byte(')'); }
+        ensure(!self.text.failed(),SqlError.OutOfMemory);
+        for i in 0usize..values.len() { try bind(values[i],inout self); }
+        return Ok(());
+    }
+
+    pub fn host_custom[A,B,C,cap E](inout self, value: CustomArgs[A,B,C],
+        render: inout scoped fn(CustomArgs[A,B,C],inout StatementWriter) -> Result[(),SqlError] can(Alloc,E))
+        -> Result[(),SqlError] can(Alloc,E) {
+        ensure(self.rendering > 0 && !value.kind.is_empty(),SqlError.Invalid);
+        return render(value,inout self);
+    }
+
+    /// Render a marker independently of the values supplied by the
+    /// custom operation. Inside a record only the selected bind survives.
+    pub fn marker(inout self, value: PgParam) -> Result[(),SqlError] can(Alloc) {
+        ensure(self.rendering > 0,SqlError.Invalid);
+        if self.extract != None {
+            var scratch = StrBuf.new();
+            defer (move scratch).dispose();
+            return self.compiler.write_marker(self.generated,ParameterSlot.Fixed(value),"",inout scratch);
+        }
+        self.generated += 1;
+        return self.compiler.write_marker(self.generated,ParameterSlot.Fixed(value),"",inout self.text);
+    }
+
+    /// Supply a custom bind without allocating another marker.
+    pub fn bind(inout self, value: PgParam) -> Result[(),SqlError] can(Alloc) {
+        ensure(self.rendering > 0,SqlError.Invalid);
+        if let Some(base) = self.extract {
+            if self.binds.len() > base { return Ok(()); }
+        }
+        return self.store(value,false);
+    }
+
+    fn custom_marker(inout self, segment: Custom) -> Result[(),SqlError] can(Alloc) {
+        self.generated += 1;
+        return self.compiler.write_marker(self.generated,ParameterSlot.Custom(segment),"",inout self.text);
+    }
+
+    fn finish_cell(inout self, base: usize,segment: Custom,early: bool) -> Result[(),SqlError] can(Alloc) {
+        if self.binds.len() == base { try self.store(PgParam.Null,false); }
+        if self.collecting || early { return Ok(()); }
+        if self.compiler.placeholder != None { return self.custom_marker(segment); }
+        let value = try fixed(self.binds.at[base],self.data.as_slice());
+        self.generated += 1;
+        return self.compiler.write_marker(self.generated,ParameterSlot.Fixed(value),"",inout self.text);
+    }
+
+    /// Splice a bound command as the first source of numbered markers.
+    /// The input already contains its markers. Copy the values and continue
+    /// numbering through parameter() for any dependent expressions.
+    pub fn command(inout self, source: PgCommand) -> Result[(),SqlError] can(Alloc) {
+        ensure(self.extract == None && self.binds.len() == 0,SqlError.Parameters);
+        ensure(source.sql.len() > 0,SqlError.Invalid);
+        let _ = try text_param(source.sql);
+        try self.text.push_slice(source.sql) else |e| return Err(SqlError.OutOfMemory);
+        for value in source.params { try self.store(value,false); }
+        self.generated = source.params.len();
+        return Ok(());
+    }
+
+    pub fn parameter(inout self, value: PgParam) -> Result[(),SqlError] can(Alloc) {
+        // A custom record cell consumes just its first bind, even when
+        // the standalone renderer would emit more than the plan budget.
+        if self.extract != None {
+            if self.compiler.placeholder != None { try self.marker(value); }
+            return self.bind(value);
+        }
+        return self.store(value,true);
+    }
+
+    fn store(inout self, value: PgParam, generate: bool) -> Result[(), SqlError] can(Alloc) {
+        ensure(self.binds.len() < self.limit, SqlError.Parameters);
+        // Validate only values selected for binding. Custom metadata is
+        // copied verbatim and may include unused, non-SQL arguments.
+        if let PgParam.Float64(x) = value { ensure(is_finite(x),SqlError.Parameters); }
+        if let PgParam.Text(t) = value { let _ = try text_param(t); }
+        let slot = try retain_param(inout self.data,value);
+        if generate {
+            let at = self.text.len();
+            let index = self.binds.len();
+            try self.placeholder(slot,ParameterSlot.Fixed(value),"");
+            return self.mark(at,Segment.Parameter(index));
+        }
+        try self.binds.push(slot) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+    fn render_record(inout self, pending: PendingRecord, start: usize, end: usize, wildcard: bool)
+        -> Result[bool,SqlError] can(Alloc) {
+        let replace = self.compiler.replaces(pending.kind);
+        let hook = if replace { self.compiler.update_single } else { self.compiler.records };
+        let render = hook ?? return Ok(false);
+        ensure(!self.text.failed(),SqlError.OutOfMemory);
+        var output = StrBuf.new();
+        defer (move output).dispose();
+        let text = self.text.as_slice();
+        let PendingRecord { header: _,kind,columns,rows,base } = pending;
+        let output_clause = kind.output_clause(self.compiler.dialect);
+        let returning = if replace && wildcard { "*" }
+            else if end < text.len() { text[end+output_clause.len()..] } else { "" };
+        let count = rows * columns;
+        var replacement = RecordBinds { changed: false,count: self.binds.len()-base,capacity: self.limit-base,
+            slots: Vec::[RecordSlot].new(),bytes: StrBuf.new() };
+        defer (move replacement).dispose();
+        try render(RecordShape { kind,rows,columns,generated: if replace { "" } else { text[start..end] },returning,output_clause,
+            dialect: self.compiler.dialect, layout: self.layout(pending.header,columns,kind,end),
+            first_parameter: base + 1usize, parameter_count: count, returning_parameters: self.binds.len()-base-count,
+            binds: self.binds.as_slice()[base..], data: self.data.as_slice() },inout output,inout replacement);
+        ensure(!output.failed(),SqlError.OutOfMemory);
+        if replacement.changed {
+            for i in 0usize..replacement.slots.len() {
+                let value = match replacement.slots.at[i] {
+                    RecordSlot.Source(index) => self.binds.at[base+index],
+                    RecordSlot.Fixed(v) => try retain_param(inout self.data,try fixed(v,replacement.bytes.as_slice())),
+                };
+                replacement.slots.at[i] = RecordSlot.Fixed(value);
+            }
+            try self.save_binds(base);
+            for slot in replacement.slots.as_slice() {
+                if let RecordSlot.Fixed(value) = slot {
+                    try self.binds.push(value) else |e| return Err(SqlError.OutOfMemory);
+                }
+            }
+        }
+        let _ = try text_param(output.as_slice());
+        self.text.truncate(start);
+        try self.text.push_slice(output.as_slice()) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(replacement.changed);
+    }
+
+    fn record(inout self, fields: Slice[Slice[u8]], casts: Slice[Slice[u8]], update: bool, omit: Slice[Fragment])
+        -> Result[PendingRecord, SqlError] can(Alloc) {
+        let header = try self.open_record();
+        let base = self.binds.len();
+        for entry in omit {
+            let name = match entry { Fragment.Identifier(n) => n, _ => return Err(SqlError.Parameters) };
+            ensure(contains_name(fields, name), SqlError.Parameters);
+        }
+        self.collecting = update && self.compiler.replaces(RecordKind.Update);
+        if !update { try self.columns(fields); self.text.append(" VALUES ("); }
+        var written = false;
+        for i in 0usize..fields.len() {
+            var skip = false;
+            for entry in omit {
+                if let Fragment.Identifier(n) = entry { if slice_eq(n, fields[i]) { skip = true; break; } }
+            }
+            if skip { continue; }
+            if written { self.text.append(if update { ", " } else { "," }); }
+            if update { try self.identifier(fields[i]); self.text.append(" = "); }
+            try self.request_field(i,fields[i],casts[i]);
+            written = true;
+        }
+        self.collecting = false;
+        ensure(written, SqlError.Parameters);
+        if !update { self.text.write_byte(')'); }
+        return Ok(PendingRecord { header, kind: if update { RecordKind.Update } else { RecordKind.Insert },
+            columns: self.binds.len()-base,rows: 1,base });
+    }
+
+    fn request_field(inout self, index: usize, name: Slice[u8], field_type: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        let at = self.text.len();
+        try self.placeholder(Binding.Field(index),ParameterSlot.Field(index),field_type);
+        let original = try self.remember(name);
+        return self.mark(at,Segment.Field(original));
+    }
+
+    fn field(inout self, names: Slice[Slice[u8]], casts: Slice[Slice[u8]], name: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        for k in 0usize..names.len() {
+            if slice_eq(names[k],name) { return self.request_field(k,name,casts[k]); }
+        }
+        return Err(SqlError.Parameters);
+    }
+
+    fn cell(inout self, value: Fragment, fields: Slice[Slice[u8]], casts: Slice[Slice[u8]], cast: bool,kind: RecordKind, depth: usize) -> Result[(),SqlError] can(Alloc) {
+        let dialect = self.compiler.dialect;
+        let head = try value.cell_head(dialect,depth);
+        match head {
+            Fragment.Parameter(v) => try self.parameter(v),
+            Fragment.Field(name) => try self.field(fields,casts,name),
+            Fragment.Custom(segment) => try self.extension(segment,Some(kind)),
+            _ => try self.parameter(PgParam.Null),
+        }
+        if cast { try self.cell_cast(casts); }
+        return Ok(());
+    }
+
+    fn cell_cast(inout self, casts: Slice[Slice[u8]]) -> Result[(),SqlError] can(Alloc) {
+        let suffix = match self.binds.at[self.binds.len()-1] {
+            Binding.Field(k) => casts[k],
+            Binding.Int(_) => "::bigint",
+            Binding.Float(_) => "::double precision",
+            Binding.Bool(_) => "::boolean",
+            Binding.Bytes(_,_) => "::bytea",
+            Binding.Text(_,_) => "::text",
+            Binding.Null => "",
+        };
+        return self.values_cast(suffix,false);
+    }
+}
+
+comptime fn field_count[linear T]() -> usize {
+    comptime if is_same_type::[T, ()]() { return 0usize; }
+    else { return arity::[T](); }
+}
+
+fn field_names[linear T]() -> [Slice[u8]; field_count::[T]()] {
+    var names = [""; field_count::[T]()];
+    comptime if !is_same_type::[T, ()]() {
+        comptime for f in fields_of::[T]() { names[f.index] = f.name; }
+    }
+    return names;
+}
+
+fn pg_type[linear T]() -> Slice[u8] {
+    comptime if is_option::[T]() { return pg_type::[option_elem[T]](); }
+    else if is_bool::[T]() { return "::boolean"; }
+    else if is_int::[T]() { return "::bigint"; }
+    else if is_float::[T]() { return "::double precision"; }
+    else { return "::text"; }
+}
+
+fn clickhouse_type[linear T]() -> Slice[u8] {
+    comptime if is_option::[T]() {
+        comptime if is_int::[option_elem[T]]() { return "Nullable(Int64)"; }
+        else if is_float::[option_elem[T]]() { return "Nullable(Float64)"; }
+        else if is_bool::[option_elem[T]]() { return "Nullable(Bool)"; }
+        else { return "Nullable(String)"; }
+    } else if is_int::[T]() { return "Int64"; }
+    else if is_float::[T]() { return "Float64"; }
+    else if is_bool::[T]() { return "Bool"; }
+    else { return "String"; }
+}
+
+fn field_casts[linear T](dialect: StatementDialect) -> [Slice[u8]; field_count::[T]()] {
+    var casts = [""; field_count::[T]()];
+    comptime if !is_same_type::[T, ()]() {
+        comptime for f in fields_of::[T]() {
+            if dialect == StatementDialect.ClickHouse {
+                comptime if f.has_attr("sql","json") {
+                    comptime if is_option::[f.type]() { casts[f.index] = "Nullable(String)"; }
+                    else { casts[f.index] = "String"; }
+                } else { casts[f.index] = clickhouse_type::[f.type](); }
+            } else { casts[f.index] = pg_type::[f.type](); }
+        }
+    }
+    return casts;
+}
+
+// Transform one complete command once, before entering a driver or cursor.
+// Recheck the session because the callback itself can perform database work.
+fn with_policy[linear A,linear Fields,const N: usize](compiler: Compiler, command: PgCommand,
+    run: inout scoped fn(PgCommand) -> Result[A,SqlError] can(Database,Alloc,Block,Ffi))
+    -> Result[A,SqlError] can(Database,Alloc,Block,Ffi) {
+    let transformer = Database.transformer() ?? return run(command);
+    let context = try Database.context();
+    var params = [PgParam.Null; field_count::[Fields]() + N];
+    var writer = StatementWriter.new(compiler,params.len());
+    defer (move writer).dispose();
+    try transformer(command,inout writer);
+    try context.check();
+    ensure(!writer.text.failed(),SqlError.OutOfMemory);
+    ensure(writer.text.len() > 0,SqlError.Invalid);
+    for i in 0usize..writer.binds.len() {
+        params[i] = try fixed(writer.binds.at[i],writer.data.as_slice());
+    }
+    return run(PgCommand { sql: writer.text.as_slice(), params: params[..writer.binds.len()] });
+}
+
+pub linear struct BoundPlan {
+    pub compiler: Compiler, client_id: Option[SqlClientId],
+    segments: Segments, text: StrBuf, pub data: StrBuf, pub binds: Vec[Binding],
+}
+
+impl BoundPlan {
+    fn dispose(own self) can(Alloc) {
+        let BoundPlan { compiler: _,client_id: _,segments,text,data,binds } = move self;
+        (move segments).dispose();
+        (move text).dispose();
+        (move data).dispose();
+        (move binds).dispose();
+    }
+
+    fn bind[linear Request,linear A,const N: usize,cap E](self, request: Request,
+        run: inout scoped fn(PgCommand) -> Result[A, SqlError] can(E))
+        -> Result[A, SqlError] can(Alloc,E) {
+        return encoded::[Request,A](request, |inputs| {
+            var params = [PgParam.Null; N];
+            let data = self.data.as_slice();
+            for i in 0usize..self.binds.len() {
+                params[i] = match self.binds.at[i] {
+                    Binding.Field(k) => inputs[k],
+                    _ => try fixed(self.binds.at[i],data),
+                };
+            }
+            return run(PgCommand { sql: self.text.as_slice(), params: params[..self.binds.len()] });
+        });
+    }
+
+    fn command[linear Request,linear A,const N: usize](self, compiler: Compiler, request: Request,
+        run: inout scoped fn(PgCommand) -> Result[A, SqlError] can(Database, Alloc, Block, Ffi))
+        -> Result[A, SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(!self.text.is_empty(),SqlError.Invalid);
+        ensure(compiler.dialect == Database.dialect().compiler().dialect, SqlError.Invalid);
+        ensure(compiler.dialect != StatementDialect.Sqlite || compiler.placeholder != None,SqlError.Invalid);
+        return self.bind::[Request,A,N](request, |command| with_policy::[A,(),N](compiler,command,run));
+    }
+}
+
+pub linear struct Statement[linear Request, linear Row, const N: usize] {
+    plan: BoundPlan,
+    plain: Option[BoundPlan],
+}
+
+impl[linear Request, linear Row, const N: usize] Statement[Request, Row, N] {
+    fn render(compiler: Compiler, parts: Slice[Fragment]) -> Result[StatementWriter,SqlError] can(Alloc) {
+        let fields = field_names::[Request]();
+        let casts = field_casts::[Request](compiler.dialect);
+        var plan = StatementWriter.new(compiler, N);
+        errdefer (move plan).dispose();
+        try plan.emit(parts, fields[..], casts[..], 0, None, false, "");
+        return Ok(move plan);
+    }
+
+    pub fn compile(compiler: Compiler, parts: Slice[Fragment]) -> Result[Statement[Request, Row, N], SqlError] can(Alloc) {
+        return Statement::[Request,Row,N].compile_for(compiler,parts,None);
+    }
+
+    fn compile_for(compiler: Compiler, parts: Slice[Fragment], client_id: Option[SqlClientId])
+        -> Result[Statement[Request,Row,N],SqlError] can(Alloc) {
+        let options = if compiler.transforms_disabled { compiler.without_transform() } else { compiler };
+        let plan = try Statement::[Request,Row,N].render(options,parts);
+        return Ok(Statement::[Request,Row,N].finish(options,move plan,client_id));
+    }
+
+    /// The raw projection can have different field names from Row.
+    pub fn without_transform[linear Raw](self) -> Result[Statement[Request,Raw,N],SqlError] can(Alloc) {
+        return Statement::[Request,Raw,N].compile_for(self.plan.compiler.without_transform(),[self.fragment()],self.plan.client_id);
+    }
+
+    /// Each declared field fills one gap between trusted SQL chunks.
+    /// Fragment fields splice syntax. The ordinary request codec handles
+    /// scalars, nullable columns, owned strings and annotated JSON values.
+    pub fn template[linear Args](compiler: Compiler, chunks: Slice[Slice[u8]], args: Args)
+        -> Result[Statement[Request,Row,N],SqlError] can(Alloc) {
+        ensure(chunks.len() == field_count::[Args]() + 1,SqlError.Parameters);
+        return encode_columns::[Args,Statement[Request,Row,N]](args,|params| {
+            var slots = [Fragment.Parameter(PgParam.Null); field_count::[Args]()];
+            comptime if !is_same_type::[Args,()]() {
+                comptime for f in fields_of::[Args]() {
+                    comptime if is_same_type::[f.type,Fragment]() { slots[f.index] = field(args,f); }
+                    else { slots[f.index] = Fragment.Parameter(params[f.index]); }
+                }
+            }
+            var strings = [SqlChunk { text: "" }; field_count::[Args]() + 1usize];
+            for i in 0usize..chunks.len() { strings[i] = SqlChunk { text: chunks[i] }; }
+            return Statement::[Request,Row,N].compile(compiler,[Fragment.Chunks(strings[..],slots[..])]);
+        });
+    }
+
+    /// Compile nonempty homogeneous records between ordinary fragments.
+    /// The prefix and suffix can contain fields from the runtime request.
+    pub fn compile_records[linear T](compiler: Compiler, prefix: Slice[Fragment], mode: Records, rows: Slice[T], suffix: Slice[Fragment])
+        -> Result[Statement[Request, Row, N], SqlError] can(Alloc) {
+        ensure(rows.len() > 0, SqlError.Parameters);
+        let count = checked_mul(rows.len(), arity::[T]()) ?? return Err(SqlError.Parameters);
+        ensure(count > 0 && count <= N, SqlError.Parameters);
+        let options = if compiler.transforms_disabled { compiler.without_transform() } else { compiler };
+        var plan = StatementWriter.new(options, N);
+        errdefer (move plan).dispose();
+        let fields = field_names::[Request]();
+        let casts = field_casts::[Request](compiler.dialect);
+        var columns = [Fragment.Identifier(""); arity::[T]()];
+        comptime for f in fields_of::[T]() { columns[f.index] = Fragment.Identifier(f.name); }
+        try plan.emit(prefix, fields[..], casts[..], 0, None, false, "");
+        ensure(count <= N - plan.binds.len(), SqlError.Parameters);
+        try plan.binds.reserve(count) else |e| return Err(SqlError.OutOfMemory);
+        let header = try plan.open_record();
+        let base = plan.binds.len();
+        let kind = try plan.begin_record(mode,columns[..],rows.len());
+        for i in 0usize..rows.len() {
+            try encode_columns::[T,()](rows[i], |params| {
+                comptime for f in fields_of::[T]() {
+                    try plan.start_cell(kind,columns[..],i,f.index);
+                    let cast = kind == RecordKind.Values && compiler.dialect == StatementDialect.Postgres;
+                    comptime if is_same_type::[f.type,Fragment]() {
+                        try plan.cell(field(rows[i],f),fields[..],casts[..],cast,kind,0);
+                    } else {
+                        try plan.parameter(params[f.index]);
+                        if cast { try plan.values_cast(pg_type::[f.type](),true); }
+                    }
+                }
+                return Ok(());
+            });
+            plan.end_row(kind,i + 1 == rows.len());
+        }
+        let pending = PendingRecord { header,kind,columns: columns.len(),rows: rows.len(),base };
+        let consumed = try plan.finish_record(pending,suffix,fields[..],casts[..],1);
+        try plan.emit(suffix[consumed..], fields[..], casts[..], 0, None, false, "");
+        ensure(!plan.text.failed(), SqlError.OutOfMemory);
+        return Ok(Statement::[Request,Row,N].finish(options,move plan,None));
+    }
+
+    fn finish(compiler: Compiler, own plan: StatementWriter,client_id: Option[SqlClientId]) -> Statement[Request,Row,N] {
+        let StatementWriter { compiler: _,segments,rendering: _,host_slots: _,generated: _,collecting: _,extract: _,limit: _,text,data,binds } = move plan;
+        let bound = BoundPlan { compiler,client_id,segments: move segments,text: move text,data: move data,binds: move binds };
+        return Statement::[Request,Row,N] { plan: move bound,plain: None };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Statement { plan,plain } = move self;
+        (move plan).dispose();
+        if let Some(raw) = move plain { (move raw).dispose(); }
+    }
+
+    pub fn sql(self) -> Slice[u8] { return self.plan.text.as_slice(); }
+
+    /// Lend the compiled SQL and ordered binds without acquiring a client or
+    /// invoking an execution policy. The request and fixed values stay borrowed.
+    pub fn with_compiled[linear A,cap E](self, request: Request,
+        run: inout scoped fn(PgCommand) -> Result[A, SqlError] can(E))
+        -> Result[A, SqlError] can(Alloc,E) {
+        return self.plan.bind::[Request,A,N](request,run);
+    }
+
+    /// Check the session and apply its policy before exposing the command.
+    pub fn with_command[linear A](self, request: Request,
+        run: inout scoped fn(PgCommand) -> Result[A, SqlError] can(Database, Alloc, Block, Ffi))
+        -> Result[A, SqlError] can(Database, Alloc, Block, Ffi) {
+        return self.plan.command::[Request,A,N](self.plan.compiler,request,run);
+    }
+
+    // Only the SQL and binding layout are cached. Never retain the current
+    // request, a policy's output, a row or a borrowed database connection.
+    fn plain_plan[linear A,cap E](inout self, use: inout scoped fn(BoundPlan) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,E) {
+        if self.plan.compiler.transforms_disabled { return use(self.plan); }
+        if let Some(cached) = self.plain { return use(cached); }
+        let raw = try Statement::[Request,Row,N].render(self.plan.compiler.without_transform(),[self.fragment()]);
+        let StatementWriter { compiler: _,segments,rendering: _,host_slots: _,generated: _,collecting: _,extract: _,limit: _,text,data,binds } = move raw;
+        let plan = BoundPlan { compiler: self.plan.compiler.without_transform(),client_id: self.plan.client_id,segments: move segments,text: move text,data: move data,binds: move binds };
+        if let Some(old) = replace::[Option[BoundPlan]](inout self.plain,Some(move plan)) { (move old).dispose(); }
+        if let Some(cached) = self.plain { return use(cached); }
+        return Err(SqlError.Invalid);
+    }
+
+    pub fn with_plain_compiled[linear A,cap E](inout self, request: Request,
+        run: inout scoped fn(PgCommand) -> Result[A,SqlError] can(E)) -> Result[A,SqlError] can(Alloc,E) {
+        return self.plain_plan::[A](|plan| plan.bind::[Request,A,N](request,run));
+    }
+
+    /// Own the complete result beyond the statement, lease and connection.
+    /// Only named reads transform labels. Raw and plain reads also bypass
+    /// identifier rewriting and share the lazily compiled plain layout.
+    pub fn materialize(inout self, request: Request, method: Preparation)
+        -> Result[SqlResult,SqlError] can(Database,Alloc,Block,Ffi) {
+        if method == Preparation.Raw || method == Preparation.WithoutTransform {
+            let compiler = self.plan.compiler.without_transform();
+            return self.plain_plan::[SqlResult](|plan| plan.command::[Request,SqlResult,N](compiler,request,|c|
+                SqlResult.collect(plan.source(),c,method,None)));
+        }
+        let rename = if method == Preparation.Cached || method == Preparation.Unprepared { self.plan.compiler.result } else { None };
+        let compiler = self.plan.compiler;
+        let source = self.plan.source();
+        if (method == Preparation.Cached || method == Preparation.Unprepared) && compiler.transform_rows != None {
+            return self.with_command::[SqlResult](request,|c| {
+                var out = SqlResult.empty();
+                errdefer (move out).dispose();
+                let changed = try named_rows(source,c,method,compiler,|rows,i| out.append(rows,i,rename));
+                out.changed = changed;
+                return Ok(move out);
+            });
+        }
+        return self.with_command::[SqlResult](request,|c| SqlResult.collect(source,c,method,rename));
+    }
+
+    /// Positional access retains duplicate labels and arbitrary row widths.
+    /// Use rows.value::[T](row,index) within the visit for each desired cell.
+    pub fn values(self, request: Request, preparation: Preparation,
+        visit: inout scoped fn(Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Database,Alloc,Block,Ffi) {
+        ensure(preparation == preparation.driver(),SqlError.Invalid);
+        let method = if preparation == Preparation.Cached { Preparation.Values } else { Preparation.ValuesUnprepared };
+        return self.with_command::[i64](request,|c| run_plan(self.plan.source(),c,method,visit));
+    }
+
+    /// Borrow the native driver result for each row and return the affected
+    /// row count. The raw path skips both identifier and row transformations.
+    pub fn raw(inout self, request: Request,
+        visit: inout scoped fn(Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Database,Alloc,Block,Ffi) {
+        let compiler = self.plan.compiler.without_transform();
+        return self.plain_plan::[i64](|plan| plan.command::[Request,i64,N](compiler,request,|c|
+            run_plan(plan.source(),c,Preparation.Raw,visit)));
+    }
+
+    pub fn untransformed[linear Raw](inout self, request: Request, cardinality: Cardinality)
+        -> Result[RowSet[Raw],SqlError] can(Database,Alloc,Block,Ffi) {
+        comptime if is_same_type::[Raw,()]() { return Err(SqlError.TypeMismatch); }
+        else {
+            let compiler = self.plan.compiler.without_transform();
+            let options = Fetch { cardinality,projection: Projection.Named,preparation: Preparation.Cached };
+            return self.plain_plan::[RowSet[Raw]](|plan| plan.command::[Request,RowSet[Raw],N](compiler,request,|c|
+                collect::[Raw](plan.source(),c.sql,c.params,compiler,options)));
+        }
+    }
+
+    pub fn execute(self, request: Request) -> Result[i64, SqlError] can(Database, Alloc, Block, Ffi) {
+        return self.with_command::[i64](request, |c| named_rows(self.plan.source(),c,Preparation.Cached,self.plan.compiler,|rows,i| Ok(())));
+    }
+
+    pub fn all(self, request: Request, options: Fetch) -> Result[RowSet[Row], SqlError] can(Database, Alloc, Block, Ffi) {
+        comptime if is_same_type::[Row, ()]() { return Err(SqlError.TypeMismatch); }
+        else { return self.with_command::[RowSet[Row]](request, |c| collect::[Row](self.plan.source(),c.sql, c.params, self.plan.compiler, options)); }
+    }
+
+    /// Select only the first result for decoding. Unlike one(), this
+    /// accepts additional rows, including rows outside the wire schema.
+    pub fn first_option(self, request: Request) -> Result[Option[Row],SqlError] can(Database,Alloc,Block,Ffi) {
+        var rows = try self.all(request,Fetch { cardinality: Cardinality.FirstOption,
+            preparation: Preparation.Cached, projection: Projection.Named });
+        defer (move rows).dispose();
+        return Ok(rows.items.pop());
+    }
+
+    pub fn first(self, request: Request) -> Result[Row,SqlError] can(Database,Alloc,Block,Ffi) {
+        let row = (try self.first_option(request)) ?? return Err(SqlError.NoRows);
+        return Ok(move row);
+    }
+
+    pub fn mapped[linear Payload,linear T,cap E](self, payload: Payload, options: Fetch,
+        encode: inout scoped fn(Payload) -> Result[Request,SqlError] can(E),
+        decode: inout scoped fn(Row) -> Result[T,SqlError] can(E))
+        -> Result[RowSet[T],SqlError] can(Database,Alloc,Ffi,Block,E) {
+        let wire = try encode(payload) else |e| return Err(e.schema_failure(None));
+        defer json_dispose_value::[Request](move wire);
+        let source = try self.all(wire,options);
+        defer (move source).dispose();
+        return source.transform::[T](decode);
+    }
+
+    pub fn execute_mapped[linear Payload,cap E](self, payload: Payload,
+        encode: inout scoped fn(Payload) -> Result[Request,SqlError] can(E))
+        -> Result[i64,SqlError] can(Database,Alloc,Ffi,Block,E) {
+        let wire = try encode(payload) else |e| return Err(e.schema_failure(None));
+        defer json_dispose_value::[Request](move wire);
+        return self.execute(wire);
+    }
+
+    pub fn one(self, request: Request) -> Result[Option[Row], SqlError] can(Database, Alloc, Block, Ffi) {
+        comptime if is_same_type::[Row, ()]() { return Err(SqlError.TypeMismatch); }
+        else { return self.with_command::[Option[Row]](request, |c| one_row::[Row](self.plan.source(),c.sql, c.params, self.plan.compiler)); }
+    }
+
+    /// Freeze the binds, including borrowed text. The execution policy and
+    /// session are selected afresh at each run, after the source plan may die.
+    pub fn stream_query(self, request: Request, projection: Projection, window: usize)
+        -> Result[SqlStream[Row,N],SqlError] can(Alloc) {
+        ensure(window > 0 && window <= i32.MAX as usize,SqlError.Invalid);
+        var plan = StatementWriter.new(self.plan.compiler,N);
+        errdefer (move plan).dispose();
+        try self.with_compiled::[()](request,|command| {
+            var view = self.view();
+            view.bound = Some(command.params);
+            return plan.fragments([Fragment.Query(view)]);
+        });
+        let frozen = Statement::[(),Row,N].finish(self.plan.compiler,move plan,self.plan.client_id);
+        return Ok(SqlStream::[Row,N].new(move frozen,projection,window));
+    }
+
+    /// Deliver owned rows of a read query. Return false to stop before
+    /// fetching another page. The count includes the last delivered row.
+    pub fn stream(self, request: Request, projection: Projection, window: usize,
+        visit: inout scoped fn(own Row) -> Result[bool, SqlError] can(Alloc, Block, Ffi))
+        -> Result[usize, SqlError] can(Database, Alloc, Block, Ffi) {
+        comptime if is_same_type::[Row, ()]() { return Err(SqlError.TypeMismatch); }
+        else {
+            var ordinal = 0usize;
+            var positions = [-1i32; field_count::[Row]()];
+            let compiler = self.plan.compiler;
+            return self.with_command::[usize](request, |c| {
+                let _ = try Database.execute_plans([self.plan.source()],[c],PlanMode.Cursor(window),|index,rows,i| {
+                    if projection == Projection.Named {
+                        if let Some(transform) = compiler.transform_rows {
+                            var input = SqlResult.empty();
+                            defer (move input).dispose();
+                            try input.append(rows,i,None);
+                            let mapped = try input.mapped(transform);
+                            return (move mapped).deliver(|output,j| {
+                                if j == 0 { positions = try indexes::[Row](output,projection,compiler,Some(ordinal)); }
+                                let row = try project::[Row](output,j,Some(ordinal),positions[..],compiler.mapping(projection));
+                                ordinal += 1usize;
+                                return visit(move row);
+                            });
+                        }
+                    }
+                    if ordinal == 0 { positions = try indexes::[Row](rows,projection,compiler,Some(0usize)); }
+                    let row = try project::[Row](rows,i,Some(ordinal),positions[..],compiler.mapping(projection));
+                    ordinal += 1usize;
+                    return visit(move row);
+                });
+                return Ok(ordinal);
+            });
+        }
+    }
+
+    pub fn each(self, request: Request, visit: inout scoped fn(own Row) -> Result[(), SqlError] can(Alloc, Block, Ffi))
+        -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+        comptime if is_same_type::[Row, ()]() { return Err(SqlError.TypeMismatch); }
+        else { return self.with_command::[()](request, |c| each_row::[Row](self.plan.source(), c.sql, c.params, self.plan.compiler, visit)); }
+    }
+}
+
+struct ResolverSlot { pub derp_position: Option[usize] }
+
+linear struct Inputs { sql: StrBuf, json: StrBuf, positions: Vec[usize] }
+impl Inputs {
+    fn new() -> Inputs can(Alloc) {
+        var input = Inputs { sql: StrBuf.new(), json: StrBuf.new(), positions: Vec::[usize].new() };
+        input.json.write_byte('[');
+        return move input;
+    }
+
+    fn add[linear Request](inout self, index: usize, value: Request) -> Result[(), SqlError] can(Alloc) {
+        let _ = try encoded::[Request,bool](value, |params| append_request(inout self.json, index, params));
+        try self.positions.push(index) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+    fn dispose(own self) can(Alloc) {
+        let Inputs { sql, json, positions } = move self;
+        (move sql).dispose();
+        (move json).dispose();
+        (move positions).dispose();
+    }
+}
+
+fn input_column[linear V](inout sql: StrBuf, index: usize, dialect: Dialect) can(Alloc) {
+    comptime if is_option::[V]() {
+        input_column::[option_elem[V]](inout sql, index, dialect);
+    } else {
+        if dialect == Dialect.Sqlite {
+            sql.append("json_extract(value,'$[");
+            sql.write_u64(index as u64);
+            sql.append("]')");
+        } else {
+            sql.append("CAST(value->>");
+            sql.write_u64(index as u64);
+            comptime if is_bool::[V]() { sql.append(" AS BOOLEAN)"); }
+            else if is_float::[V]() { sql.append(" AS DOUBLE PRECISION)"); }
+            else if is_int::[V]() { sql.append(" AS BIGINT)"); }
+            else { sql.append(" AS TEXT)"); }
+        }
+    }
+}
+
+fn append_request(inout json: StrBuf, index: usize, params: Slice[PgParam]) -> Result[bool, SqlError] can(Alloc) {
+    if json.len() > 1 { json.write_byte(','); }
+    json.write_byte('[');
+    json.write_u64(index as u64);
+    for value in params {
+        json.write_byte(',');
+        match value {
+            PgParam.Int64(x) => json.write_i64(x),
+            PgParam.Float64(x) => json.write_f64(x),
+            PgParam.Bool(x) => json.write_bool(x),
+            PgParam.Text(x) => {
+                try json_quote(x, inout json) else |e| return Err(match e {
+                    JsonWriteError.Storage(_) => SqlError.OutOfMemory, _ => SqlError.Invalid,
+                });
+            }
+            PgParam.Null => json.append("null"),
+            PgParam.Bytes(_) => return Err(SqlError.Parameters),
+        }
+    }
+    json.write_byte(']');
+    ensure(!json.failed(), SqlError.OutOfMemory);
+    return Ok(true);
+}
+
+impl[linear Request] SqlResolver[Request] {
+    fn prepare(self, requests: Slice[Request], mode: Matches,
+        invalid: inout scoped fn(usize, SqlError) -> Result[(), SqlError] can(Alloc))
+        -> Result[Inputs, SqlError] can(Database, Alloc, Block, Ffi) {
+        var input = Inputs.new();
+        errdefer (move input).dispose();
+        for i in 0usize..requests.len() {
+            if let Err(e) = input.add::[Request](i, requests[i]) {
+                if let SqlError.Encode(_) = e { try invalid(i, e); }
+                else { return Err(e); }
+            }
+        }
+        try self.compile(inout input, mode);
+        return Ok(move input);
+    }
+
+    fn compile(self, inout input: Inputs, mode: Matches) -> Result[(), SqlError] can(Database, Alloc) {
+        input.json.write_byte(']');
+        ensure(!input.json.failed(), SqlError.OutOfMemory);
+        if input.positions.len() == 0 { return Ok(()); }
+        let dialect = Database.dialect();
+        let grouped = mode != Matches.Ordered;
+        input.sql.append(if mode == Matches.ById { "WITH derp_input AS (SELECT " } else { "WITH derp_requests AS (SELECT " });
+        input_column::[i64](inout input.sql, 0, dialect);
+        input.sql.append(" AS derp_slot");
+        comptime if !is_same_type::[Request, ()]() {
+            comptime for f in fields_of::[Request]() {
+                ensure(!slice_eq(f.name, "derp_slot") && !slice_eq(f.name, "derp_first") && !slice_eq(f.name, "derp_position") && !slice_eq(f.name, "derp_order"), SqlError.Parameters);
+                let name = try quote_identifier(f.name);
+                defer (move name).dispose();
+                input.sql.append(", ");
+                input_column::[f.type](inout input.sql, f.index + 1usize, dialect);
+                input.sql.append(" AS ");
+                input.sql.append(name.as_slice());
+            }
+        }
+        input.sql.append(if dialect == Dialect.Sqlite { " FROM json_each($1)) " } else { " FROM jsonb_array_elements($1::jsonb)) " });
+        if mode == Matches.ById {
+            // Derive one input for each key, then fan results back out to all
+            // original slots. SQL partitioning also groups NULL keys.
+            input.sql.append(", derp_keys AS (SELECT *,min(derp_slot) OVER (");
+            comptime if !is_same_type::[Request, ()]() {
+                comptime for f in fields_of::[Request]() {
+                    input.sql.append(if f.index == 0 { "PARTITION BY " } else { "," });
+                    let name = try quote_identifier(f.name);
+                    defer (move name).dispose();
+                    input.sql.append(name.as_slice());
+                }
+            }
+            input.sql.append(") AS derp_first FROM derp_input), derp_requests AS (SELECT * FROM derp_keys WHERE derp_slot=derp_first) SELECT k.derp_slot AS derp_position, d.* FROM (SELECT derp_source.*,row_number() OVER () AS derp_order FROM (");
+        } else if grouped { input.sql.append("SELECT d.derp_slot AS derp_position,d.* FROM (SELECT derp_source.*,row_number() OVER () AS derp_order FROM ("); }
+        input.sql.append(self.statement);
+        if grouped {
+            input.sql.append(") AS derp_source) AS d");
+            if mode == Matches.ById { input.sql.append(" LEFT JOIN derp_keys k ON k.derp_first=d.derp_slot"); }
+            input.sql.append(" ORDER BY derp_position, d.derp_order");
+        }
+        ensure(!input.sql.failed(), SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+    pub fn execute(self, requests: Slice[Request]) -> Result[Writes, SqlError] can(Database, Alloc, Block, Ffi) {
+        var invalid = Vec::[usize].new();
+        errdefer (move invalid).dispose();
+        let input = try self.prepare(requests, Matches.Ordered, |i,e| {
+            try invalid.push(i) else |err| return Err(SqlError.OutOfMemory);
+            return Ok(());
+        });
+        defer (move input).dispose();
+        let changed = if input.positions.len() == 0 { 0i64 } else { try input.run(|rows,i| Ok(())) };
+        return Ok(Writes { changed: changed, invalid: move invalid });
+    }
+
+    pub fn resolve[linear T](self, requests: Slice[Request], mode: Matches)
+        -> Result[Resolved[T], SqlError] can(Database, Alloc, Ffi, Block) {
+        var result = Resolved::[T].new();
+        errdefer (move result).dispose();
+        for i in 0usize..requests.len() {
+            try result.groups.push(Err(SqlError.NoRows)) else |e| return Err(SqlError.OutOfMemory);
+        }
+        let input = try self.prepare(requests, mode, |i,e| {
+            result.groups.at[i] = Err(e);
+            return Ok(());
+        });
+        defer (move input).dispose();
+        if input.positions.len() == 0 { return Ok(move result); }
+        if mode == Matches.Ordered {
+            let rows = try input.read::[T](true);
+            result.assign_ordered(input.positions.as_slice(), move rows);
+            return Ok(move result);
+        }
+        var actual = 0usize;
+        let _ = try input.run(|rows, i| {
+            let pos = (try decode_row::[ResolverSlot](rows, i)).derp_position ?? usize.MAX;
+            let item = try decode_at::[T](rows, i, Some(actual));
+            actual += 1usize;
+            if pos >= requests.len() {
+                json_dispose_value::[T](move item);
+                return Ok(());
+            }
+            if let Err(SqlError.Encode(_)) = result.groups.at[pos] {
+                json_dispose_value::[T](move item);
+                return Ok(());
+            }
+            var group = Group { start: result.rows.items.len(), count: 0 };
+            if let Ok(existing) = result.groups.at[pos] {
+                if mode == Matches.ById { json_dispose_value::[T](move item); return Ok(()); }
+                group = existing;
+            }
+            try result.rows.push(move item);
+            group.count += 1usize;
+            result.groups.at[pos] = Ok(group);
+            return Ok(());
+        });
+        return Ok(move result);
+    }
+}
+
+/// Request identity is independent of the client, the service environment
+/// and any transaction active when the payload is submitted.
+pub struct SqlRequest[P] { pub payload: P }
+
+impl[P] SqlRequest[P] {
+    pub fn new(payload: P) -> SqlRequest[P] { return SqlRequest::[P] { payload }; }
+
+    pub fn equivalent[Q](self, other: SqlRequest[Q]) -> bool {
+        let left = PayloadRequest::[P,(),(),()].of(self.payload);
+        return left.equivalent::[Q,(),(),()](PayloadRequest::[Q,(),(),()].of(other.payload));
+    }
+
+    pub fn bind(self, context: SqlContext) -> SqlSubmission[P] {
+        return context.request::[P](self.payload);
+    }
+}
+
+impl[P] Hash for SqlRequest[P] {
+    fn hash_u64(self) -> u64 { return PayloadRequest::[P,(),(),()].of(self.payload).hash_u64(); }
+}
+
+/// Capture the lexical SQL context. A request can be dispatched only on the
+/// same client at this exact transaction level, including the idle level.
+pub struct SqlSubmission[P] {
+    pub payload: P,
+    context: SqlContext,
+    current: SqlContext,
+}
+
+impl SqlContext {
+    /// Construct a request from a captured identity without sharing a Client.
+    pub fn request[P](self, payload: P) -> SqlSubmission[P] {
+        return SqlSubmission::[P] { payload, context: self, current: self };
+    }
+}
+
+impl[P] SqlSubmission[P] {
+    pub fn context(self) -> SqlContext { return self.context; }
+
+    /// The innermost active transaction may belong to another client.
+    /// It affects grouping only. SQL still uses the selected client's loan.
+    pub fn under(self, current: SqlContext) -> SqlSubmission[P] {
+        let active = if current.depth() == 0 { self.context } else { current };
+        return SqlSubmission::[P] { payload: self.payload,context: self.context,current: active };
+    }
+
+    fn with_payload(self, payload: P) -> SqlSubmission[P] {
+        return SqlSubmission::[P] { payload, context: self.context,current: self.current };
+    }
+
+    /// The transaction key is empty, one identity, or an ordered pair.
+    /// Two different idle clients can therefore share one resolution.
+    pub fn same_transactions(self, other: SqlSubmission[P]) -> bool {
+        if self.current.depth() == 0 { return other.current.depth() == 0; }
+        if !self.current.same(other.current) { return false; }
+        let pair = self.context.depth() > 0 && !self.context.same(self.current);
+        let other_pair = other.context.depth() > 0 && !other.context.same(other.current);
+        return pair == other_pair && (!pair || self.context.same(other.context));
+    }
+
+    pub fn same_batch(self, other: SqlSubmission[P]) -> bool {
+        return self.context.same(other.context) && self.current.same(other.current);
+    }
+
+    fn accepts(self, client: SqlContext, inout group: Option[SqlContext]) -> bool {
+        if !self.context.same(client) { return false; }
+        if let Some(selected) = group { return selected.same(self.current); }
+        group = Some(self.current);
+        return true;
+    }
+}
+
+pub fn request[P](payload: P) -> Result[SqlSubmission[P], SqlError] can(Database) {
+    return Ok((try Database.context()).request::[P](payload));
+}
+
+impl Inputs {
+    // The entire resolver batch is one typed query with one JSON parameter.
+    fn run(self, visit: inout scoped fn(Rows,i32) -> Result[(),SqlError] can(Alloc,Ffi,Block))
+        -> Result[i64,SqlError] can(Database,Alloc,Block,Ffi) {
+        let compiler = Database.dialect().compiler();
+        let command = PgCommand { sql: self.sql.as_slice(), params: [PgParam.Text(self.json.as_slice())] };
+        return with_policy::[i64,(),1](compiler,command,|c| Database.run(c.sql,c.params,Preparation.Cached,visit));
+    }
+
+    /// Count all ordered results before surfacing a malformed wire row.
+    fn read[linear Raw](self, ordered: bool) -> Result[RowSet[Raw], SqlError] can(Database, Alloc, Block, Ffi) {
+        var rows = RowSet::[Raw] { items: LinearVec::[Raw].new() };
+        errdefer (move rows).dispose();
+        let expected = self.positions.len();
+        if expected == 0 { return Ok(move rows); }
+        var actual = 0usize;
+        var failure: Option[SqlError] = None;
+        let _ = try self.run(|source, i| {
+            actual += 1usize;
+            if ordered && (actual > expected || failure != None) { return Ok(()); }
+            let raw = try decode_at::[Raw](source, i, Some(actual - 1usize)) else |e| {
+                if !ordered || e == SqlError.OutOfMemory { return Err(e); }
+                failure = Some(e);
+                return Ok(());
+            };
+            return rows.push(move raw);
+        });
+        if ordered { ensure(expected == actual, SqlError.ResultLength(expected, actual)); }
+        if let Some(e) = failure { return Err(e); }
+        return Ok(move rows);
+    }
+}
+
+impl[linear Request] SqlResolver[Request] {
+    // Successful slots initially point to the first occurrence of the input.
+    // Failed encodings keep their own error if execution or decoding fails.
+    fn partition[P, linear T, cap E](self, requests: Slice[SqlSubmission[P]], inout out: Resolved[T],
+        encode: inout scoped fn(P) -> Result[Request, SqlError] can(E),
+        leader: inout scoped fn(P,usize) -> Result[usize, SqlError] can(Alloc))
+        -> Result[Inputs, SqlError] can(Database, Alloc, E) {
+        var selected: Option[SqlContext] = None;
+        let context = try Database.context();
+        var input = Inputs.new();
+        errdefer (move input).dispose();
+        for i in 0usize..requests.len() {
+            let item = requests[i];
+            try out.groups.push(Err(SqlError.WrongTransaction)) else |e| return Err(SqlError.OutOfMemory);
+            if !item.accepts(context,inout selected) { continue; }
+            let id = try leader(item.payload, i);
+            if id < i { out.groups.at[i] = out.groups.at[id]; continue; }
+            let wire = try encode(item.payload) else |e| {
+                if e == SqlError.OutOfMemory { return Err(e); }
+                out.groups.at[i] = Err(e.schema_failure(None));
+                continue;
+            };
+            defer json_dispose_value::[Request](move wire);
+            if let Err(e) = input.add::[Request](i, wire) {
+                if let SqlError.Encode(_) = e { out.groups.at[i] = Err(e); }
+                else { return Err(e); }
+                continue;
+            }
+            out.groups.at[i] = Ok(Group { start: i, count: 0 });
+        }
+        try context.check();
+        try self.compile(inout input, Matches.Ordered);
+        return Ok(move input);
+    }
+
+    pub fn execute_requests[P, cap E](self, requests: Slice[SqlSubmission[P]],
+        encode: inout scoped fn(P) -> Result[Request, SqlError] can(E))
+        -> Result[Resolved[()], SqlError] can(Database, Alloc, Block, Ffi, E) {
+        var out = Resolved::[()].new();
+        errdefer (move out).dispose();
+        let input = try self.partition::[P,()](requests, inout out, encode, |p,i| Ok(i));
+        defer (move input).dispose();
+        if input.positions.len() > 0 {
+            if let Err(e) = input.run(|rows,i| Ok(())) { out.fail(e); }
+            else {
+                for pos in input.positions.as_slice() { out.groups.at[pos] = Ok(Group { start: 0, count: 0 }); }
+            }
+        }
+        return Ok(move out);
+    }
+
+    pub fn ordered[P, linear Raw, linear T, cap E](self, requests: Slice[SqlSubmission[P]],
+        encode: inout scoped fn(P) -> Result[Request, SqlError] can(E),
+        decode: inout scoped fn(Raw) -> Result[T, SqlError] can(E))
+        -> Result[Resolved[T], SqlError] can(Database, Alloc, Block, Ffi, E) {
+        var out = Resolved::[T].new();
+        errdefer (move out).dispose();
+        let input = try self.partition::[P,T](requests, inout out, encode, |p,i| Ok(i));
+        defer (move input).dispose();
+        let source = try input.read::[Raw](true) else |e| {
+            out.fail(e);
+            return Ok(move out);
+        };
+        defer (move source).dispose();
+        let rows = try source.transform::[T](decode) else |e| {
+            out.fail(e);
+            return Ok(move out);
+        };
+        out.assign_ordered(input.positions.as_slice(), move rows);
+        return Ok(move out);
+    }
+
+    pub fn keyed[P, linear Raw, linear T, K, cap E](self, requests: Slice[SqlSubmission[P]], mode: Matches,
+        keys: SqlKeys[P,Raw,T,K],
+        encode: inout scoped fn(P) -> Result[Request, SqlError] can(E),
+        decode: inout scoped fn(Raw) -> Result[T, SqlError] can(E))
+        -> Result[Resolved[T], SqlError] can(Database, Alloc, Block, Ffi, E) {
+        ensure(mode != Matches.Ordered, SqlError.Invalid);
+        var out = Resolved::[T].new();
+        errdefer (move out).dispose();
+        var index = HashMap::[K,usize].new(keys.hash, keys.equal);
+        defer (move index).dispose();
+        let key = keys.input;
+        let result_key = keys.output;
+        let input = try self.partition::[P,T](requests, inout out, encode, |p,i| {
+            if mode != Matches.ById { return Ok(i); }
+            let k = key(p);
+            if let Some(first) = index.get(k) { return Ok(first); }
+            let _ = try index.insert(k, i) else |e| return Err(SqlError.OutOfMemory);
+            return Ok(i);
+        });
+        defer (move input).dispose();
+        let source = try input.read::[Raw](false) else |e| {
+            out.fail(e);
+            return Ok(move out);
+        };
+        defer (move source).dispose();
+        try out.group_rows::[Raw,K](mode,inout index,input.positions.as_slice(),source,
+            |i| key(requests[i].payload),result_key,decode);
+        return Ok(move out);
+    }
+}
+
+impl[linear T] Resolved[T] {
+    fn group_rows[linear Raw,K,cap E](inout self, mode: Matches, inout index: HashMap[K,usize],
+        positions: Slice[usize], source: RowSet[Raw], key: inout scoped fn(usize) -> K,
+        result_key: fn(T,Raw) -> K, decode: inout scoped fn(Raw) -> Result[T,SqlError] can(E))
+        -> Result[(),SqlError] can(Alloc,E) {
+        if mode == Matches.Grouped {
+            for pos in positions {
+                let k = key(pos);
+                if index.get(k) == None {
+                    let _ = try index.insert(k, pos) else |e| return Err(SqlError.OutOfMemory);
+                }
+            }
+        }
+        // Build each group once, preserving the database's row order. Equal
+        // request keys share one result range, including linear results.
+        var buckets = LinearVec::[RowSet[T]].new();
+        defer (move buckets).into_each(|own bucket| (move bucket).dispose());
+        for i in 0usize..self.groups.len() {
+            let bucket = RowSet::[T] { items: LinearVec::[T].new() };
+            try buckets.push_or_dispose(move bucket) else |e| return Err(SqlError.OutOfMemory);
+        }
+        for i in 0usize..source.items.len() {
+            let value = try decode(source.items.at[i]) else |e| {
+                self.fail(decode_error(e, Some(i), None));
+                return Ok(());
+            };
+            let pos = index.get(result_key(value, source.items.at[i])) ?? {
+                json_dispose_value::[T](move value);
+                continue;
+            };
+            if mode == Matches.ById && !buckets.at[pos].items.is_empty() {
+                json_dispose_value::[T](move value);
+                continue;
+            }
+            try buckets.at[pos].push(move value);
+        }
+        for i in 0usize..self.groups.len() {
+            if let Err(_) = self.groups.at[i] { continue; }
+            let pos = index.get(key(i)) ?? return Err(SqlError.Invalid);
+            if pos < i { self.groups.at[i] = self.groups.at[pos]; continue; }
+            let count = buckets.at[pos].items.len();
+            if count == 0 { self.groups.at[i] = Err(SqlError.NoRows); continue; }
+            self.groups.at[i] = Ok(Group { start: self.rows.items.len(), count: count });
+            try self.rows.items.append(inout buckets.at[pos].items) else |e| return Err(SqlError.OutOfMemory);
+        }
+        return Ok(());
+    }
+}
+
+fn has_key[linear Record, linear K](name: Slice[u8]) -> bool {
+    comptime for f in fields_of::[Record]() {
+        comptime if is_same_type::[f.type,K]() || (is_same_type::[K,Slice[u8]]() && is_same_type::[f.type,StrBuf]()) {
+            if slice_eq(f.name, name) { return true; }
+        }
+    }
+    return false;
+}
+
+impl[linear Create, linear Patch, linear Row, linear K, const N: usize] Repository[Create,Patch,Row,K,N] {
+    pub fn new(compiler: Compiler, table: Slice[u8], id: Slice[u8], soft_delete: Option[Slice[u8]])
+        -> Result[Repository[Create,Patch,Row,K,N],SqlError] can(Alloc) {
+        ensure(table.len() > 0 && has_key::[Patch,K](id) && has_key::[Row,K](id), SqlError.Parameters);
+        if let Some(column) = soft_delete {
+            let fields = field_names::[Row]();
+            ensure(contains_name(fields[..],column) && !slice_eq(column,id), SqlError.Parameters);
+        }
+        let _ = try text_param(table);
+        let name = try StrBuf.from_slice(table) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move name).dispose();
+        let key = try StrBuf.from_slice(id) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move key).dispose();
+        let deleted = try StrBuf.from_slice(soft_delete ?? "") else |e| return Err(SqlError.OutOfMemory);
+        return Ok(Repository::[Create,Patch,Row,K,N] {
+            compiler: if compiler.transforms_disabled { compiler.without_transform() } else { compiler },
+            table: move name, id: move key, soft_delete: move deleted
+        });
+    }
+
+    fn visibility(self, inout plan: StatementWriter, qualified: bool) -> Result[(),SqlError] can(Alloc) {
+        if !self.soft_delete.is_empty() {
+            let column = self.soft_delete.as_slice();
+            plan.text.append(if qualified { " AND t." } else { " AND " });
+            try plan.identifier(column);
+            plan.text.append(" IS NULL");
+        }
+        return Ok(());
+    }
+
+    fn write[linear Input](self, patch: bool, returning: bool)
+        -> Result[Statement[Input,Row,N],SqlError] can(Alloc) {
+        let options = self.compiler;
+        var plan = StatementWriter.new(options,N);
+        errdefer (move plan).dispose();
+        let fields = field_names::[Input]();
+        let casts = field_casts::[Input](options.dialect);
+        plan.text.append(if patch { "UPDATE " } else { "INSERT INTO " });
+        try plan.identifier(self.table.as_slice());
+        if patch {
+            plan.text.append(" SET ");
+            let patch_record = try plan.record(fields[..],casts[..],true,[Fragment.Identifier(self.id.as_slice())]);
+            try plan.close_record(patch_record,None);
+            plan.text.append(" WHERE ");
+            try plan.identifier(self.id.as_slice());
+            plan.text.write_byte('=');
+            try plan.field(fields[..],casts[..],self.id.as_slice());
+            try self.visibility(inout plan,false);
+        } else {
+            let insert = try plan.record(fields[..],casts[..],false,[]);
+            if returning {
+                let _ = try plan.finish_record(insert,[Fragment.Returning([Fragment.Literal("*")])],fields[..],casts[..],1);
+            } else { try plan.close_record(insert,None); }
+        }
+        if patch && returning { plan.text.append(" RETURNING *"); }
+        ensure(!plan.text.failed(),SqlError.OutOfMemory);
+        return Ok(Statement::[Input,Row,N].finish(options,move plan,None));
+    }
+
+    pub fn find_by_id(self, id: K) -> Result[Row,SqlError] can(Database,Alloc,Block,Ffi) {
+        let options = self.compiler;
+        var plan = StatementWriter.new(options,N);
+        errdefer (move plan).dispose();
+        plan.text.append("SELECT * FROM ");
+        try plan.identifier(self.table.as_slice());
+        plan.text.append(" WHERE ");
+        try plan.identifier(self.id.as_slice());
+        plan.text.write_byte('=');
+        try plan.parameter(try parameter::[K](id));
+        try self.visibility(inout plan,false);
+        ensure(!plan.text.failed(),SqlError.OutOfMemory);
+        let statement = Statement::[(),Row,N].finish(options,move plan,None);
+        defer (move statement).dispose();
+        let row = (try statement.one(())) ?? return Err(SqlError.NoRows);
+        return Ok(move row);
+    }
+
+    fn removal(self, inout plan: StatementWriter) -> Result[(),SqlError] can(Alloc) {
+        if !self.soft_delete.is_empty() {
+            let column = self.soft_delete.as_slice();
+            plan.text.append("UPDATE ");
+            try plan.identifier(self.table.as_slice());
+            plan.text.append(" SET ");
+            try plan.identifier(column);
+            plan.text.append("=CURRENT_TIMESTAMP");
+        } else {
+            plan.text.append("DELETE FROM ");
+            try plan.identifier(self.table.as_slice());
+        }
+        plan.text.append(" WHERE ");
+        try plan.identifier(self.id.as_slice());
+        return Ok(());
+    }
+
+    pub fn delete(self, id: K) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        let options = self.compiler;
+        var plan = StatementWriter.new(options,N);
+        errdefer (move plan).dispose();
+        try self.removal(inout plan);
+        plan.text.write_byte('=');
+        try plan.parameter(try parameter::[K](id));
+        try self.visibility(inout plan,false);
+        ensure(!plan.text.failed(),SqlError.OutOfMemory);
+        let statement = Statement::[(),Row,N].finish(options,move plan,None);
+        defer (move statement).dispose();
+        let _ = try statement.execute(());
+        return Ok(());
+    }
+
+    pub fn delete_many(self, ids: Slice[K]) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        if ids.len() == 0 { return Ok(()); }
+        let options = self.compiler;
+        ensure(ids.len() <= N,SqlError.Parameters);
+        var plan = StatementWriter.new(options,N);
+        errdefer (move plan).dispose();
+        try self.removal(inout plan);
+        plan.text.append(" IN (");
+        for i in 0usize..ids.len() {
+            if i != 0 { plan.text.write_byte(','); }
+            try plan.parameter(try parameter::[K](ids[i]) else |e| return Err(SqlError.Encode(i)));
+        }
+        plan.text.write_byte(')');
+        try self.visibility(inout plan,false);
+        ensure(!plan.text.failed(),SqlError.OutOfMemory);
+        let statement = Statement::[(),Row,N].finish(options,move plan,None);
+        defer (move statement).dispose();
+        let _ = try statement.execute(());
+        return Ok(());
+    }
+
+    fn lookup(self, ids: Slice[K], share: bool) -> Result[Resolved[Row],SqlError] can(Database,Alloc,Block,Ffi) {
+        var out = Resolved::[Row].new();
+        errdefer (move out).dispose();
+        if ids.len() == 0 { return Ok(move out); }
+        ensure(ids.len() <= N,SqlError.Parameters);
+        let options = self.compiler;
+        var plan = StatementWriter.new(options,N);
+        errdefer (move plan).dispose();
+        plan.text.append("WITH __derp_keys(pos,k) AS (VALUES ");
+        var written = false;
+        for i in 0usize..ids.len() {
+            let key = try parameter::[K](ids[i]) else |e| {
+                try out.groups.push(Err(SqlError.Encode(i))) else |mem| return Err(SqlError.OutOfMemory);
+                continue;
+            };
+            try out.groups.push(Err(SqlError.NoRows)) else |e| return Err(SqlError.OutOfMemory);
+            if written { plan.text.write_byte(','); }
+            written = true;
+            plan.text.write_byte('(');
+            plan.text.write_u64(i as u64);
+            plan.text.write_byte(',');
+            try plan.parameter(key);
+            if options.dialect == StatementDialect.Postgres { plan.text.append(pg_type::[K]()); }
+            plan.text.write_byte(')');
+        }
+        if !written { (move plan).dispose(); return Ok(move out); }
+        // An explicit result set can share a row. Independent refresh
+        // flights transfer ownership separately, even for equal keys.
+        plan.text.append(") SELECT r.pos AS __derp_pos,");
+        if share { plan.text.append("min(r.pos) OVER (PARTITION BY r.k)"); }
+        else { plan.text.append("r.pos"); }
+        plan.text.append(" AS __derp_first,t.* FROM __derp_keys r JOIN ");
+        try plan.identifier(self.table.as_slice());
+        plan.text.append(" t ON r.k=t.");
+        try plan.identifier(self.id.as_slice());
+        try self.visibility(inout plan,true);
+        plan.text.append(" ORDER BY r.pos");
+        ensure(!plan.text.failed(),SqlError.OutOfMemory);
+        let statement = Statement::[(),Row,N].finish(options,move plan,None);
+        defer (move statement).dispose();
+        var positions = [-1i32; field_count::[Row]()];
+        try statement.with_command::[()]((), |command| {
+            let _ = try named_rows(statement.plan.source(),command,Preparation.Cached,options,|source,i| {
+                let pos = try read_cell::[usize](source,i,0);
+                let first = try read_cell::[usize](source,i,1);
+                ensure(first <= pos && pos < out.groups.len(),SqlError.Invalid);
+                if let Ok(_) = out.groups.at[pos] { return Err(SqlError.TooManyRows); }
+                if first < pos { out.groups.at[pos] = out.groups.at[first]; return Ok(()); }
+                if out.rows.items.is_empty() { positions = try indexes::[Row](source,Projection.Named,options,Some(pos)); }
+                let row = try project::[Row](source,i,Some(pos),positions[..],options.mapping(Projection.Named));
+                out.groups.at[pos] = Ok(Group { start: out.rows.items.len(), count: 1 });
+                return out.rows.push(move row);
+            });
+            return Ok(());
+        });
+        return Ok(move out);
+    }
+}
+
+struct WriteInputs[T,const C: usize] {
+    items: FixedVec[T,C],
+    slots: FixedVec[usize,C],
+}
+
+fn check_record[T](item: T) -> Result[(),SqlError] can(Alloc) {
+    return encoded::[T,()](item,|params| Ok(()));
+}
+
+fn check_id[T](id: T) -> Result[(),SqlError] {
+    let _ = try parameter::[T](id) else |e| return Err(SqlError.Encode(0));
+    return Ok(());
+}
+
+// Invalid requests fail independently. Retain the original positions so a
+// compact RETURNING result can never be delivered to a rejected request.
+fn write_inputs[T: Send + Sync,linear V: Send + Sync,const C: usize](inout batch: RequestBatch[T,V,SqlError,C],
+    check: fn(T) -> Result[(),SqlError] can(Alloc)) -> WriteInputs[T,C] can(Alloc,Ffi,Block,V.dispose) {
+    var items = FixedVec::[T,C].new(batch.keys()[0]);
+    var slots = FixedVec::[usize,C].new(0);
+    let live = batch.claim_live();
+    for i in live.as_slice() {
+        let key = batch.keys()[i];
+        if let Err(e) = check(key) {
+            let _ = batch.complete(i,Err(CacheError::[SqlError].Failed(e)));
+        } else {
+            let _ = items.push(key);
+            let _ = slots.push(i);
+        }
+    }
+    return WriteInputs::[T,C] { items,slots };
+}
+
+impl[Create: Send + Sync,linear Patch,linear Row: Send + Sync,linear K,const N: usize] Repository[Create,Patch,Row,K,N] {
+    /// Resolve independent inserts with a single statement. Equal rows
+    /// retain distinct request slots and receive separate returned owners.
+    pub fn resolve_insert[const C: usize](self, inout batch: RequestBatch[Create,Row,SqlError,C], stop: Cancellation)
+        -> Result[(),CacheError[SqlError]] can(Database,Alloc,Block,Ffi,Row.dispose) {
+        let input = write_inputs::[Create,Row,C](inout batch,check_record::[Create]);
+        if input.items.len() == 0 { return Ok(()); }
+        try stop.check() else |e| return Err(CacheError::[SqlError].Wait(e));
+        var result = try self.insert_many(input.items.as_slice()) else |e| return Err(CacheError::[SqlError].Failed(e));
+        defer (move result).dispose();
+        var i = input.items.len();
+        while i != 0 {
+            i -= 1usize;
+            let row = result.items.pop() ?? return Err(CacheError::[SqlError].Failed(SqlError.NoRows));
+            let _ = batch.complete(input.slots.as_slice()[i],Ok(move row));
+        }
+        return Ok(());
+    }
+
+    pub fn resolve_insert_void[const C: usize](self, inout batch: RequestBatch[Create,(),SqlError,C], stop: Cancellation)
+        -> Result[(),CacheError[SqlError]] can(Database,Alloc,Block,Ffi) {
+        let input = write_inputs::[Create,(),C](inout batch,check_record::[Create]);
+        if input.items.len() == 0 { return Ok(()); }
+        try stop.check() else |e| return Err(CacheError::[SqlError].Wait(e));
+        try self.insert_many_void(input.items.as_slice()) else |e| return Err(CacheError::[SqlError].Failed(e));
+        let _ = batch.resolve_each(|item| Ok(()));
+        return Ok(());
+    }
+}
+
+impl[linear Create,linear Patch,linear Row,K: Send + Sync,const N: usize] Repository[Create,Patch,Row,K,N] {
+    pub fn resolve_delete[const C: usize](self, inout batch: RequestBatch[K,(),SqlError,C], stop: Cancellation)
+        -> Result[(),CacheError[SqlError]] can(Database,Alloc,Block,Ffi) {
+        let input = write_inputs::[K,(),C](inout batch,check_id::[K]);
+        if input.items.len() == 0 { return Ok(()); }
+        try stop.check() else |e| return Err(CacheError::[SqlError].Wait(e));
+        try self.delete_many(input.items.as_slice()) else |e| return Err(CacheError::[SqlError].Failed(e));
+        let _ = batch.resolve_each(|key| Ok(()));
+        return Ok(());
+    }
+}
+
+// Complete every transformation before dispatch, including non-atomic batches.
+// The writers own SQL and bind bytes until the driver releases all views.
+pub fn transformed[linear A,S,const M: usize,const N: usize,cap E](sources: Slice[Option[QueryView]], commands: Slice[PgCommand], services: SqlServices[S], id: SpanId,
+    run: inout scoped fn(Slice[PgCommand]) -> Result[A,SqlError] can(E))
+    -> Result[A,SqlError] can(Database,ActiveSpan,Tracer,Clock,Alloc,Block,Ffi,E) {
+    let render = services.transformer ?? return run(commands);
+    let context = try Database.context();
+    let compiler = Database.dialect().compiler();
+    var writers = LinearVec::[StatementWriter].new();
+    defer (move writers).dispose();
+    ensure(commands.len() <= M,SqlError.Parameters);
+    var count = 0usize;
+    ensure(sources.is_empty() || sources.len() == commands.len(),SqlError.Parameters);
+    for input in commands {
+        var command = StatementSource { command: input, compiler,view: None };
+        if !sources.is_empty() {
+            if let Some(view) = sources[writers.len()] {
+                var bound = view;
+                bound.bound = Some(input.params);
+                command.view = Some(bound);
+                command.compiler = view.compiler;
+            }
+        }
+        try writers.push_or_dispose(StatementWriter.new(command.compiler,N-count))
+            else |e| return Err(SqlError.OutOfMemory);
+        let i = writers.len()-1;
+        try render(command,inout writers.at[i],services.values,id);
+        try context.check();
+        ensure(!writers.at[i].text.failed(),SqlError.OutOfMemory);
+        ensure(writers.at[i].text.len() > 0,SqlError.Invalid);
+        count += writers.at[i].binds.len();
+    }
+    return dispatch_rendered::[A,(),M,N](writers,run);
+}
+
+fn dispatch_rendered[linear A,linear Fields,const M: usize,const N: usize,cap E](writers: LinearVec[StatementWriter],
+    run: inout scoped fn(Slice[PgCommand]) -> Result[A,SqlError] can(E))
+    -> Result[A,SqlError] can(E) {
+    var params = [PgParam.Null; N];
+    // Typed plans have one slot per field. Dynamic commands use their
+    // declared window instead. Both borrow the same writer storage.
+    var ready = [PgCommand { sql: "",params: [] }; M+field_count::[Fields]()];
+    ensure(writers.len() <= ready.len(),SqlError.Parameters);
+    var offset = 0usize;
+    for i in 0usize..writers.len() {
+        for j in 0usize..writers.at[i].binds.len() {
+            params[offset] = try rendered_parameter(writers,i,j);
+            offset += 1usize;
+        }
+    }
+    offset = 0usize;
+    for i in 0usize..writers.len() {
+        let end = offset + writers.at[i].binds.len();
+        ready[i] = PgCommand { sql: rendered_text(writers,i), params: params[offset..end] };
+        offset = end;
+    }
+    return run(ready[..writers.len()]);
+}
+
+// LinearVec.at yields a temporary projection. The underlying StrBuf bytes
+// belong to the immutably borrowed vector for the entire driver call.
+fn rendered_text(writers: LinearVec[StatementWriter], i: usize) -> Slice[u8] {
+    return trust(RawPtr) { slice_from_raw(writers.at[i].text.as_ptr(),writers.at[i].text.len()) };
+}
+
+fn rendered_parameter(writers: LinearVec[StatementWriter], i: usize, j: usize) -> Result[PgParam,SqlError] {
+    let data = trust(RawPtr) { slice_from_raw(writers.at[i].data.as_ptr(),writers.at[i].data.len()) };
+    return fixed(writers.at[i].binds.at[j],data);
+}

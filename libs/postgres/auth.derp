@@ -1,0 +1,377 @@
+// libpq handles its own startup. These detached operations only produce and
+// consume authentication payloads for a caller driving the wire protocol.
+import std.alloc.map.{StrSet};
+import std.alloc.str.{StrBuf};
+import std.core.crypto.{base64_encode_into,hex_encode_into};
+import std.core.fmt.{FmtError};
+import std.core.text.{is_valid_utf8,slice_eq,slice_find_byte,slice_split_once,slice_starts_with,slice_strip_prefix};
+import std.linux.posix.{explicit_bzero_slice};
+
+pub enum PgAuth { Negotiated, ScramSha256, Md5 }
+
+impl PgAuth {
+    pub fn mechanism(self) -> Option[Slice[u8]] {
+        return match self {
+            PgAuth.Negotiated => None,
+            PgAuth.ScramSha256 => Some("SCRAM-SHA-256"),
+            PgAuth.Md5 => Some("MD5"),
+        };
+    }
+}
+
+// Never interpolate peer-controlled attributes or credentials in diagnostics.
+pub enum PgAuthError {
+    MissingPassword, Rejected, InvalidText, Md5Salt, ClientNonce, ServerNonce,
+    FirstUtf8, FinalUtf8, Malformed, Duplicate, MissingNonce, MissingSalt, EmptySalt,
+    BadSalt, MissingIterations, Iterations, ServerError, MissingSignature,
+    BadSignature, Mismatch, Provider, TooLarge, OutOfMemory,
+}
+
+impl PgAuthError {
+    pub fn tag(self) -> Slice[u8] { return "PgAuthError"; }
+    pub fn message(self) -> Slice[u8] {
+        return match self {
+            PgAuthError.MissingPassword => "PgConnection: No password configured",
+            PgAuthError.Rejected => "PgConnection: Authentication failed",
+            PgAuthError.InvalidText => "Invalid UTF-8 in PostgreSQL credentials",
+            PgAuthError.Md5Salt => "PostgreSQL MD5 salt must be exactly 4 bytes",
+            PgAuthError.ClientNonce => "SCRAM nonce must contain only printable ASCII characters other than comma",
+            PgAuthError.ServerNonce => "SCRAM server nonce does not extend the client nonce",
+            PgAuthError.FirstUtf8 => "Invalid UTF-8 in the SCRAM server-first-message",
+            PgAuthError.FinalUtf8 => "Invalid UTF-8 in the SCRAM server-final-message",
+            PgAuthError.Malformed => "Malformed SCRAM attribute",
+            PgAuthError.Duplicate => "Duplicate SCRAM attribute",
+            PgAuthError.MissingNonce => "Missing SCRAM attribute \"r\"",
+            PgAuthError.MissingSalt => "Missing SCRAM attribute \"s\"",
+            PgAuthError.EmptySalt => "SCRAM salt must not be empty",
+            PgAuthError.BadSalt => "Invalid base64 in SCRAM attribute \"s\"",
+            PgAuthError.MissingIterations => "Missing SCRAM attribute \"i\"",
+            PgAuthError.Iterations => "Invalid SCRAM iteration count",
+            PgAuthError.ServerError => "SCRAM authentication failed",
+            PgAuthError.MissingSignature => "Missing SCRAM attribute \"v\"",
+            PgAuthError.BadSignature => "Invalid base64 in SCRAM attribute \"v\"",
+            PgAuthError.Mismatch => "SCRAM server signature mismatch",
+            PgAuthError.Provider => "PostgreSQL authentication crypto provider failed",
+            PgAuthError.TooLarge => "PostgreSQL authentication input too large",
+            PgAuthError.OutOfMemory => "PostgreSQL authentication allocation failed",
+        };
+    }
+}
+
+@extern("C") fn EVP_md5() -> *u8;
+@extern("C") fn EVP_sha256() -> *u8;
+@extern("C") fn EVP_Digest(data: *u8, n: usize, out: *mut u8, size: *mut u32, md: *u8, engine: *mut u8) -> i32;
+@extern("C") fn HMAC(md: *u8, key: *u8, k: i32, data: *u8, n: usize, out: *mut u8, size: *mut u32) -> *mut u8;
+@extern("C") fn PKCS5_PBKDF2_HMAC(password: *u8, len: i32, salt: *u8, n: i32, iterations: i32,
+    md: *u8, size: i32, out: *mut u8) -> i32;
+@extern("C") fn CRYPTO_memcmp(a: *u8, b: *u8, n: usize) -> i32;
+@extern("C") fn EVP_DecodeBlock(out: *mut u8, text: *u8, n: i32) -> i32;
+
+pub linear struct PgAuthBytes { data: StrBuf }
+
+impl PgAuthBytes {
+    fn copy(bytes: Slice[u8]) -> Result[PgAuthBytes,PgAuthError] can(Alloc) {
+        let data = try StrBuf.from_slice(bytes) else |e| return Err(PgAuthError.OutOfMemory);
+        return Ok(PgAuthBytes { data: move data });
+    }
+
+    pub fn with_bytes[linear T,cap E](self, body: inout scoped fn(Slice[u8]) -> T can(E)) -> T can(E) {
+        return body(self.data.as_slice());
+    }
+
+    pub fn debug[linear W](self, inout writer: W) -> Result[(),FmtError] can(W.write_slice) {
+        return writer.write_slice("<redacted>");
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi) {
+        let PgAuthBytes { data } = move self;
+        var bytes = move data;
+        explicit_bzero_slice(bytes.as_mut_slice());
+        (move bytes).dispose();
+    }
+}
+
+fn digest(md: *u8, data: Slice[u8], out: MutSlice[u8]) -> Result[(),PgAuthError] can(Ffi) {
+    var size = 0u32;
+    trust(RawPtr) {
+        let input = if data.len() == 0 { c_literal("") } else { raw_ptr(data[0]) };
+        ensure(EVP_Digest(input,data.len(),raw_mut(inout out[0]),raw_mut(inout size),md,null_mut::[u8]()) == 1
+            && size as usize == out.len(),PgAuthError.Provider);
+    }
+    return Ok(());
+}
+
+/// Only for a legacy AuthenticationMD5Password request. The salt is binary.
+pub fn md5_password(user: Slice[u8], password: Slice[u8], salt: Slice[u8])
+    -> Result[PgAuthBytes,PgAuthError] can(Alloc,Ffi) {
+    ensure(salt.len() == 4,PgAuthError.Md5Salt);
+    ensure(is_valid_utf8(password) && is_valid_utf8(user),PgAuthError.InvalidText);
+    // Reserve before writing the password so growth cannot leave a stale copy.
+    let n = checked_add(password.len(),user.len()) ?? return Err(PgAuthError.TooLarge);
+    var input = PgAuthBytes { data: try StrBuf.with_capacity(n) else |e| return Err(PgAuthError.OutOfMemory) };
+    defer (move input).dispose();
+    try input.data.push_slice(password) else |e| return Err(PgAuthError.OutOfMemory);
+    try input.data.push_slice(user) else |e| return Err(PgAuthError.OutOfMemory);
+    var hash = [0u8;16];
+    defer explicit_bzero_slice(hash.as_mut_slice());
+    var outer = [0u8;36];
+    defer explicit_bzero_slice(outer.as_mut_slice());
+    try digest(EVP_md5(),input.data.as_slice(),hash.as_mut_slice());
+    let _ = try hex_encode_into(hash[..],outer.as_mut_slice()) else |e| return Err(PgAuthError.Provider);
+    for i in 0usize..4usize { outer[32usize+i] = salt[i]; }
+    try digest(EVP_md5(),outer[..],hash.as_mut_slice());
+    var response = [0u8;35];
+    defer explicit_bzero_slice(response.as_mut_slice());
+    response[0] = 'm';
+    response[1] = 'd';
+    response[2] = '5';
+    let _ = try hex_encode_into(hash[..],response.as_mut_slice()[3..]) else |e| return Err(PgAuthError.Provider);
+    return PgAuthBytes.copy(response[..]);
+}
+
+pub linear struct ScramFirst { password: PgAuthBytes, initial: StrBuf }
+pub linear struct ScramFinal { signature: PgAuthBytes, payload: PgAuthBytes }
+pub enum ScramState { First(ScramFirst), Final(ScramFinal) }
+
+impl ScramState {
+    pub fn dispose(own self) can(Alloc,Ffi) {
+        match move self {
+            ScramState.First(first) => (move first).dispose(),
+            ScramState.Final(last) => (move last).dispose(),
+        }
+    }
+}
+
+impl ScramFirst {
+    pub fn tag(self) -> Slice[u8] { return "ScramFirst"; }
+    pub fn response(self) -> Slice[u8] { return self.initial.as_slice(); }
+    pub fn client_first_message_bare(self) -> Slice[u8] { return self.response()[3..]; }
+    pub fn client_nonce(self) -> Slice[u8] { return self.response()[8..]; }
+    pub fn with_password[linear T,cap E](self, body: inout scoped fn(Slice[u8]) -> T can(E)) -> T can(E) {
+        return body(self.password.data.as_slice());
+    }
+    pub fn dispose(own self) can(Alloc,Ffi) {
+        let ScramFirst { password,initial } = move self;
+        (move password).dispose();
+        (move initial).dispose();
+    }
+}
+
+impl ScramFinal {
+    pub fn tag(self) -> Slice[u8] { return "ScramFinal"; }
+    pub fn with_response[linear T,cap E](self, body: inout scoped fn(Slice[u8]) -> T can(E)) -> T can(E) {
+        return body(self.payload.data.as_slice());
+    }
+    pub fn with_server_signature[linear T,cap E](self, body: inout scoped fn(Slice[u8]) -> T can(E)) -> T can(E) {
+        return body(self.signature.data.as_slice());
+    }
+    pub fn dispose(own self) can(Alloc,Ffi) {
+        let ScramFinal { signature,payload } = move self;
+        (move signature).dispose();
+        (move payload).dispose();
+    }
+}
+
+/// Supply a fresh random nonce for every exchange.
+pub fn scram_init(password: Slice[u8], nonce: Slice[u8]) -> Result[ScramFirst,PgAuthError] can(Alloc) {
+    ensure(nonce.len() != 0,PgAuthError.ClientNonce);
+    for b in nonce { ensure(b >= 33 && b <= 126 && b != ',',PgAuthError.ClientNonce); }
+    ensure(is_valid_utf8(password),PgAuthError.InvalidText);
+    ensure(password.len() <= 2147483647usize,PgAuthError.TooLarge);
+    var initial = StrBuf.new();
+    errdefer (move initial).dispose();
+    try initial.push_slice("n,,n=,r=") else |e| return Err(PgAuthError.OutOfMemory);
+    try initial.push_slice(nonce) else |e| return Err(PgAuthError.OutOfMemory);
+    let secret = try PgAuthBytes.copy(password);
+    return Ok(ScramFirst { password: move secret,initial: move initial });
+}
+
+@view
+struct Attributes {
+    nonce: Option[Slice[u8]] = None,
+    salt: Option[Slice[u8]] = None,
+    iterations: Option[Slice[u8]] = None,
+    signature: Option[Slice[u8]] = None,
+    rejected: bool = false,
+}
+
+fn attributes(message: Slice[u8], invalid: PgAuthError) -> Result[Attributes,PgAuthError] can(Alloc) {
+    ensure(is_valid_utf8(message),invalid);
+    var seen = StrSet.new();
+    defer (move seen).dispose();
+    var fields = Attributes { ..default };
+    var start = 0usize;
+    loop {
+        let tail = message[start..];
+        let n = slice_find_byte(tail,',') ?? tail.len();
+        let (key,value) = slice_split_once(tail[..n],'=') ?? return Err(PgAuthError.Malformed);
+        ensure(key.len() != 0,PgAuthError.Malformed);
+        let fresh = try seen.insert(key) else |e| return Err(PgAuthError.OutOfMemory);
+        ensure(fresh,PgAuthError.Duplicate);
+        if slice_eq(key,"r") { fields.nonce = Some(value); }
+        if slice_eq(key,"s") { fields.salt = Some(value); }
+        if slice_eq(key,"i") { fields.iterations = Some(value); }
+        if slice_eq(key,"v") { fields.signature = Some(value); }
+        if slice_eq(key,"e") { fields.rejected = true; }
+        if n == tail.len() { break; }
+        start += n + 1usize;
+    }
+    return Ok(fields);
+}
+
+fn iteration_count(text: Slice[u8]) -> Result[i32,PgAuthError] {
+    ensure(text.len() > 0 && text.len() <= 7 && text[0] != '0',PgAuthError.Iterations);
+    var count = 0i32;
+    for b in text {
+        ensure(b >= '0' && b <= '9',PgAuthError.Iterations);
+        count = count * 10 + ((b - '0') as i32);
+    }
+    ensure(count <= 1000000,PgAuthError.Iterations);
+    return Ok(count);
+}
+
+// Match Effect's standard alphabet, CR/LF stripping and terminal padding.
+// EVP_DecodeBlock writes three bytes per quartet, including padded octets.
+fn decode(text: Slice[u8], invalid: PgAuthError) -> Result[StrBuf,PgAuthError] can(Alloc,Ffi) {
+    ensure(text.len() <= 2147483647usize,PgAuthError.TooLarge);
+    var clean = try StrBuf.with_capacity(text.len()) else |e| return Err(PgAuthError.OutOfMemory);
+    defer (move clean).dispose();
+    var pad = 0usize;
+    for b in text {
+        if b == '\r' || b == '\n' { continue; }
+        if b == '=' { pad += 1; ensure(pad <= 2,invalid); }
+        else {
+            ensure(pad == 0 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                (b >= '0' && b <= '9') || b == '+' || b == '/'),invalid);
+        }
+        try clean.push_byte(b) else |e| return Err(PgAuthError.OutOfMemory);
+    }
+    if clean.len() == 0 { return Ok(StrBuf.new()); }
+    ensure(clean.len() % 4usize == 0,invalid);
+    var out = try clean.clone() else |e| return Err(PgAuthError.OutOfMemory);
+    errdefer (move out).dispose();
+    let n = trust(RawPtr) { EVP_DecodeBlock(raw_mut(inout out.as_mut_slice()[0]),clean.as_ptr(),clean.len() as i32) };
+    ensure(n >= 0 && n as usize == clean.len() / 4usize * 3usize,invalid);
+    out.truncate((n as usize) - pad);
+    return Ok(move out);
+}
+
+/// Keep this owner private to one password. An empty cache has zero iterations.
+pub linear struct ScramSaltedPassword { encoded: StrBuf, count: i32, key: PgAuthBytes }
+
+impl ScramSaltedPassword {
+    pub fn new() -> ScramSaltedPassword {
+        return ScramSaltedPassword { encoded: StrBuf.new(),count: 0,key: PgAuthBytes { data: StrBuf.new() } };
+    }
+    pub fn salt(self) -> Slice[u8] { return self.encoded.as_slice(); }
+    pub fn iterations(self) -> i32 { return self.count; }
+    pub fn with_bytes[linear T,cap E](self, body: inout scoped fn(Slice[u8]) -> T can(E)) -> T can(E) {
+        return body(self.key.data.as_slice());
+    }
+    pub fn dispose(own self) can(Alloc,Ffi) {
+        let ScramSaltedPassword { encoded,count: _,key } = move self;
+        (move encoded).dispose();
+        (move key).dispose();
+    }
+
+    fn derive(inout self, password: StrBuf, text: Slice[u8], salt: StrBuf, count: i32)
+        -> Result[(),PgAuthError] can(Alloc,Ffi) {
+        if count == self.count && slice_eq(text,self.salt()) { return Ok(()); }
+        let encoded = try StrBuf.from_slice(text) else |e| return Err(PgAuthError.OutOfMemory);
+        errdefer (move encoded).dispose();
+        let zero = [0u8;32];
+        var key = try PgAuthBytes.copy(zero[..]);
+        errdefer (move key).dispose();
+        let out = key.data.as_mut_slice();
+        trust(RawPtr) {
+            ensure(PKCS5_PBKDF2_HMAC(password.as_ptr(),password.len() as i32,salt.as_ptr(),salt.len() as i32,
+                count,EVP_sha256(),32,raw_mut(inout out[0])) == 1,PgAuthError.Provider);
+        }
+        let next = ScramSaltedPassword { encoded: move encoded,count,key: move key };
+        (replace(inout self,move next)).dispose();
+        return Ok(());
+    }
+}
+
+fn mac(key: Slice[u8], data: Slice[u8], out: MutSlice[u8]) -> Result[(),PgAuthError] can(Ffi) {
+    var n = 0u32;
+    trust(RawPtr) {
+        let p = HMAC(EVP_sha256(),raw_ptr(key[0]),32,raw_ptr(data[0]),data.len(),raw_mut(inout out[0]),raw_mut(inout n));
+        ensure(!ptr_is_null(p) && n == 32,PgAuthError.Provider);
+    }
+    return Ok(());
+}
+
+fn proofs(salted: Slice[u8], transcript: Slice[u8], own prefix: StrBuf) -> Result[ScramFinal,PgAuthError] can(Alloc,Ffi) {
+    var payload = PgAuthBytes { data: move prefix };
+    errdefer (move payload).dispose();
+    var client_key = [0u8;32];
+    defer explicit_bzero_slice(client_key.as_mut_slice());
+    var stored = [0u8;32];
+    defer explicit_bzero_slice(stored.as_mut_slice());
+    var proof = [0u8;32];
+    defer explicit_bzero_slice(proof.as_mut_slice());
+    var encoded = [0u8;44];
+    defer explicit_bzero_slice(encoded.as_mut_slice());
+    var server_key = [0u8;32];
+    defer explicit_bzero_slice(server_key.as_mut_slice());
+    var expected = [0u8;32];
+    defer explicit_bzero_slice(expected.as_mut_slice());
+
+    try mac(salted,"Client Key",client_key.as_mut_slice());
+    try digest(EVP_sha256(),client_key[..],stored.as_mut_slice());
+    try mac(stored[..],transcript,proof.as_mut_slice());
+    for i in 0usize..32usize { proof[i] = proof[i] ^ client_key[i]; }
+    let _ = try base64_encode_into(proof[..],encoded.as_mut_slice()) else |e| return Err(PgAuthError.Provider);
+    try payload.data.push_slice(",p=") else |e| return Err(PgAuthError.OutOfMemory);
+    try payload.data.push_slice(encoded[..]) else |e| return Err(PgAuthError.OutOfMemory);
+    try mac(salted,"Server Key",server_key.as_mut_slice());
+    try mac(server_key[..],transcript,expected.as_mut_slice());
+    let signature = try PgAuthBytes.copy(expected[..]);
+    return Ok(ScramFinal { signature: move signature,payload: move payload });
+}
+
+/// Consume the first state on all paths. Retain the caller's cache across exchanges.
+pub fn scram_continue(own first: ScramFirst, challenge: Slice[u8], inout cache: ScramSaltedPassword)
+    -> Result[ScramFinal,PgAuthError] can(Alloc,Ffi) {
+    defer (move first).dispose();
+    let message = slice_strip_prefix(challenge,"\xef\xbb\xbf");
+    let fields = try attributes(message,PgAuthError.FirstUtf8);
+    let nonce = fields.nonce ?? return Err(PgAuthError.MissingNonce);
+    ensure(slice_starts_with(nonce,first.client_nonce()) && nonce.len() > first.client_nonce().len(),PgAuthError.ServerNonce);
+    let text = fields.salt ?? return Err(PgAuthError.MissingSalt);
+    ensure(text.len() != 0,PgAuthError.EmptySalt);
+    let salt = try decode(text,PgAuthError.BadSalt);
+    defer (move salt).dispose();
+    let count = try iteration_count(fields.iterations ?? return Err(PgAuthError.MissingIterations));
+    try cache.derive(first.password.data,text,salt,count);
+
+    var transcript = StrBuf.new();
+    defer (move transcript).dispose();
+    transcript.append(first.client_first_message_bare());
+    transcript.append(",");
+    transcript.append(message);
+    transcript.append(",");
+    var prefix = StrBuf.new();
+    prefix.append("c=biws,r=");
+    prefix.append(nonce);
+    transcript.append(prefix.as_slice());
+    if prefix.failed() || transcript.failed() {
+        (move prefix).dispose();
+        return Err(PgAuthError.OutOfMemory);
+    }
+    return proofs(cache.key.data.as_slice(),transcript.as_slice(),move prefix);
+}
+
+/// Accept the peer only after verifying the complete SHA-256 server signature.
+pub fn scram_finish(own last: ScramFinal, challenge: Slice[u8]) -> Result[(),PgAuthError] can(Alloc,Ffi) {
+    defer (move last).dispose();
+    let fields = try attributes(slice_strip_prefix(challenge,"\xef\xbb\xbf"),PgAuthError.FinalUtf8);
+    ensure(!fields.rejected,PgAuthError.ServerError);
+    let text = fields.signature ?? return Err(PgAuthError.MissingSignature);
+    let signature = try decode(text,PgAuthError.BadSignature);
+    defer (move signature).dispose();
+    ensure(signature.len() == 32 &&
+        CRYPTO_memcmp(signature.as_ptr(),last.signature.data.as_ptr(),32usize) == 0,PgAuthError.Mismatch);
+    return Ok(());
+}
