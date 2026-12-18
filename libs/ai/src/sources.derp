@@ -1,0 +1,294 @@
+import std.alloc.str.{StrBuf};
+import std.alloc.map.{StrMap};
+import std.alloc.vec.{Vec};
+import std.core.text.{slice_eq};
+import std.codec.json_dom.{JsonDoc, JSON_OBJECT, JSON_ARRAY};
+
+import errors.{AiError, parse, copy};
+import response_schema_url.{normalized_url};
+import options.{Protocol};
+import history.{Chat, Generation};
+import content.{document_media, document_options, HostedKind};
+import events.{Event};
+import messages.{Role};
+import values.{string, field, Span};
+
+// A single raw source event can describe multiple web pages. This visitor
+// normalizes them on demand, leaving all provider fields in the snapshot.
+@view
+pub enum SourceType {
+    Url(Slice[u8]),
+    Document(Slice[u8], Slice[u8]), // media type, optional file name
+}
+
+@view
+pub enum Citation {
+    OpenAIUrl(u64, u64), // half-open text indices
+    OpenAIFile(Slice[u8], u64), // file ID and citation index
+    OpenAIPath(Slice[u8], u64),
+    OpenAIContainer(Slice[u8], Slice[u8]), // file ID, container ID
+    AnthropicWeb(Slice[u8], Slice[u8]), // cited text, encrypted index
+    AnthropicSearch(Option[Slice[u8]]), // page age
+    AnthropicChars(Slice[u8], u64, u64),
+    AnthropicPages(Slice[u8], u64, u64),
+    GoogleWeb,
+}
+
+@view
+pub struct Source {
+    pub id: u64, // one-based ordinal within this response
+    pub title: Slice[u8],
+    pub source_type: SourceType,
+    pub metadata: Citation,
+}
+
+@view
+struct CitedDocument { media: Slice[u8], filename: Slice[u8], fetched: bool = false }
+
+struct FetchedTitle { pdf: bool, title: Span }
+linear struct FetchedDocuments { bytes: StrBuf, entries: Vec[FetchedTitle] }
+
+impl FetchedDocuments {
+    fn new() -> FetchedDocuments { return FetchedDocuments { bytes: StrBuf.new(), entries: Vec::[FetchedTitle].new() }; }
+    fn dispose(own self) can(Alloc) {
+        let FetchedDocuments { bytes, entries } = move self;
+        (move bytes).dispose();
+        (move entries).dispose();
+    }
+
+    fn add(inout self, data: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        let doc = try parse(data);
+        defer (move doc).dispose();
+        let content = try field(doc, doc.root(), "content");
+        let page = try field(doc, content, "content");
+        let title = doc.obj_get_str(page, "title") ?? (try string(doc, content, "url"));
+        let media = try string(doc, try field(doc, page, "source"), "media_type");
+        ensure(document_media(media), AiError.InvalidResponse);
+        let start = self.bytes.len();
+        errdefer self.bytes.truncate(start);
+        try self.bytes.push_slice(title) else |e| return Err(AiError.Allocation);
+        try self.entries.push(FetchedTitle { pdf: slice_eq(media, "application/pdf"), title: Span.range(start, self.bytes.len()) })
+            else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    fn lookup(self, index: u64) -> Option[CitedDocument] {
+        if index >= self.entries.len() as u64 { return None; }
+        let item = self.entries.get(index as usize) ?? return None;
+        return Some(CitedDocument { media: if item.pdf { "application/pdf" } else { "text/plain" },
+            filename: item.title.read(self.bytes), fetched: true });
+    }
+}
+
+fn document_index(doc: JsonDoc) -> Result[Option[u64], AiError] {
+    let kind = doc.obj_get_str_slice(doc.root(), "type");
+    if !slice_eq(kind, "page_location") && !slice_eq(kind, "char_location") { return Ok(None); }
+    return Ok(Some(doc.obj_get_u64(doc.root(), "document_index") ?? return Err(AiError.InvalidResponse)));
+}
+
+impl Chat {
+    fn cited(self, stop: usize, index: u64, inout remaining: u64) -> Result[Option[CitedDocument], AiError] can(Alloc) {
+        let bytes = self.bytes.as_slice();
+        var current = 0u64;
+        for m in self.items.as_slice()[..stop] {
+            if (m.role() != Role.InlineFile && m.role() != Role.StringFile && m.role() != Role.FileUrl) || m.signature(bytes).is_empty() { continue; }
+            let media = m.id(bytes);
+            let options = try document_options(media, m.signature(bytes));
+            defer (move options).dispose();
+            if options.obj_get_bool(options.root(), "citations") != Some(true) { continue; }
+            if current == index {
+                return Ok(Some(CitedDocument { media: media, filename: m.name(bytes), ..default }));
+            }
+            current += 1u64;
+        }
+        remaining = index - current;
+        return Ok(None);
+    }
+
+    // Freeze the file identity at commit. A later token-budget truncation
+    // can discard earlier documents and shift every prompt document index.
+    fn append_since(inout self, source: Chat, first: usize) -> Result[(), AiError] can(Alloc) {
+        let count = self.len();
+        let size = self.bytes.len();
+        errdefer { self.items.truncate(count); self.bytes.truncate(size); }
+        let bytes = source.bytes.as_slice();
+        var fetched = FetchedDocuments.new();
+        defer (move fetched).dispose();
+        for m in source.items.as_slice()[first..] {
+            if m.role() == Role.AnthropicHosted && m.link(bytes).is_empty() && slice_eq(m.name(bytes), "AnthropicWebFetch") &&
+                slice_eq(m.signature(bytes), "result") {
+                try fetched.add(m.text(bytes));
+            }
+            if m.role() == Role.AnthropicSource {
+                try self.append_source(m.text(bytes), fetched);
+                continue;
+            }
+            try self.record_link(m.role(), m.id(bytes), m.name(bytes),
+                m.text(bytes), m.signature(bytes), m.origin(), m.link(bytes));
+            self.mark_arguments(m.non_finite());
+            if m.mapped() { self.mark_output(); }
+            self.breakpoint(self.len() - 1usize, m.cache());
+        }
+        return Ok(());
+    }
+
+    fn append_source(inout self, data: Slice[u8], fetched: FetchedDocuments) -> Result[(), AiError] can(Alloc) {
+        let doc = try parse(data);
+        defer (move doc).dispose();
+        if let Some(index) = try document_index(doc) {
+            var remaining = index;
+            let file = try self.cited(self.len(), index, inout remaining);
+            let resolved = if file == None { fetched.lookup(remaining) } else { file };
+            if let Some(info) = resolved {
+                let name = try copy(info.filename);
+                defer (move name).dispose();
+                let media = if slice_eq(info.media, "text/plain") { "text/plain" } else { "application/pdf" };
+                let signature = if info.fetched { "fetch" } else { "" };
+                return self.append(Role.AnthropicSource, media, name.as_slice(), data, signature);
+            }
+        }
+        return self.append(Role.AnthropicSource, "", "", data, "");
+    }
+
+    fn sources[cap E](self, start: usize, end: usize, prompt: Chat, before: usize,
+        visit: inout scoped fn(Source) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        var reader = SourceReader.new();
+        defer (move reader).dispose();
+        let data = self.bytes.as_slice();
+        for m in self.items.as_slice()[start..end] {
+            if before == prompt.len() && m.role() == Role.AnthropicHosted && m.link(data).is_empty() && slice_eq(m.name(data), "AnthropicWebFetch") &&
+                slice_eq(m.signature(data), "result") {
+                try reader.fetched.add(m.text(data));
+            }
+            if !m.role().source() { continue; }
+            let api = if m.role() == Role.OpenAISource { Protocol.OpenAI }
+                else if m.role() == Role.AnthropicSource { Protocol.Anthropic } else { Protocol.Google };
+            let info = CitedDocument { media: m.id(data), filename: m.name(data),
+                fetched: slice_eq(m.signature(data), "fetch") };
+            try reader.read(prompt, before, info, api, m.text(data), visit);
+        }
+        return Ok(());
+    }
+
+    /// The callback borrows all strings for one invocation.
+    pub fn for_sources[cap E](self, index: usize, visit: inout scoped fn(Source) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        let turn = self.turns.get(index) ?? return Err(AiError.InvalidRequest);
+        return self.sources(turn.first(), turn.limit(), self, turn.first(), visit);
+    }
+}
+
+impl Generation {
+    pub fn for_sources[cap E](self, prompt: Chat, visit: inout scoped fn(Source) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        return self.parts.sources(0usize, self.parts.len(), prompt, prompt.len(), visit);
+    }
+}
+
+pub linear struct SourceReader { seen: StrMap[bool], index: u64, fetched: FetchedDocuments }
+
+impl SourceReader {
+    pub fn new() -> SourceReader { return SourceReader { seen: StrMap::[bool].new(), index: 0u64, fetched: FetchedDocuments.new() }; }
+
+    pub fn dispose(own self) can(Alloc) {
+        let SourceReader { seen, index: _, fetched } = move self;
+        (move fetched).dispose();
+        (move seen).dispose();
+    }
+
+    /// Feed one response's events and the original prompt in arrival order.
+    pub fn push[cap E](inout self, prompt: Chat, event: Event,
+        visit: inout scoped fn(Source) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        if let Event.Hosted(part) = event {
+            if part.api == Protocol.Anthropic && part.anthropic_server.is_empty() && part.kind == HostedKind.Result && !part.failed && slice_eq(part.name, "AnthropicWebFetch") {
+                try self.fetched.add(part.json);
+            }
+        }
+        if let Event.Source(api, _, data) = event {
+            let empty = CitedDocument { media: "", filename: "", ..default };
+            try self.read(prompt, prompt.len(), empty, api, data, visit);
+        }
+        return Ok(());
+    }
+
+    fn emit[cap E](inout self, title: Slice[u8], kind: SourceType, metadata: Citation,
+        visit: inout scoped fn(Source) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc,E) {
+        let index = checked_add(self.index, 1u64) ?? return Err(AiError.Limit);
+        if let SourceType.Url(raw) = kind {
+            let url = try normalized_url(raw);
+            defer (move url).dispose();
+            self.index = index;
+            return visit(Source { id: index, title, source_type: SourceType.Url(url.as_slice()), metadata });
+        }
+        self.index = index;
+        return visit(Source { id: index, title, source_type: kind, metadata });
+    }
+
+    fn read[cap E](inout self, prompt: Chat, before: usize, saved: CitedDocument, api: Protocol, data: Slice[u8],
+        visit: inout scoped fn(Source) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        let doc = try parse(data);
+        defer (move doc).dispose();
+        let n = doc.root();
+        ensure(doc.kind(n) == JSON_OBJECT, AiError.InvalidResponse);
+        if api == Protocol.Google {
+            let chunks = doc.obj_get(n, "groundingChunks") ?? return Ok(());
+            ensure(doc.kind(chunks) == JSON_ARRAY, AiError.InvalidResponse);
+            var child = doc.array_first_child(chunks);
+            while let Some(node) = child {
+                child = doc.node_next_sibling(node);
+                let web = doc.obj_get(node, "web") ?? continue;
+                let url = doc.obj_get_str(web, "uri") ?? continue;
+                let title = doc.obj_get_str(web, "title") ?? continue;
+                if self.seen.contains(url) { continue; }
+                let _ = try self.seen.insert(url, true) else |e| return Err(AiError.Allocation);
+                try self.emit(title, SourceType.Url(url), Citation.GoogleWeb, visit);
+            }
+            return Ok(());
+        }
+        let kind = try string(doc, n, "type");
+        if api == Protocol.OpenAI {
+            if slice_eq(kind, "url_citation") {
+                let start = doc.obj_get_u64(n, "start_index") ?? return Err(AiError.InvalidResponse);
+                let end = doc.obj_get_u64(n, "end_index") ?? return Err(AiError.InvalidResponse);
+                ensure(end >= start, AiError.InvalidResponse);
+                return self.emit(try string(doc, n, "title"), SourceType.Url(try string(doc, n, "url")),
+                    Citation.OpenAIUrl(start, end), visit);
+            }
+            let path = slice_eq(kind, "file_path");
+            let container = slice_eq(kind, "container_file_citation");
+            if !container && !path && !slice_eq(kind, "file_citation") { return Ok(()); }
+            let id = try string(doc, n, "file_id");
+            let file = if path { id } else { try string(doc, n, "filename") };
+            let source = SourceType.Document(if path { "application/octet-stream" } else { "text/plain" }, file);
+            if container {
+                return self.emit(file, source, Citation.OpenAIContainer(id, try string(doc, n, "container_id")), visit);
+            }
+            let index = doc.obj_get_u64(n, "index") ?? return Err(AiError.InvalidResponse);
+            return self.emit(file, source, if path { Citation.OpenAIPath(id, index) } else { Citation.OpenAIFile(id, index) }, visit);
+        }
+        ensure(api == Protocol.Anthropic, AiError.Unsupported);
+        if slice_eq(kind, "web_search_result") {
+            return self.emit(try string(doc, n, "title"), SourceType.Url(try string(doc, n, "url")),
+                Citation.AnthropicSearch(doc.obj_get_str(n, "page_age")), visit);
+        }
+        if slice_eq(kind, "web_search_result_location") {
+            let metadata = Citation.AnthropicWeb(try string(doc, n, "cited_text"), try string(doc, n, "encrypted_index"));
+            return self.emit(doc.obj_get_str(n, "title") ?? "Untitled", SourceType.Url(try string(doc, n, "url")), metadata, visit);
+        }
+        let index = (try document_index(doc)) ?? return Ok(());
+        var remaining = index;
+        let file = if saved.media.is_empty() { try prompt.cited(before, index, inout remaining) } else { Some(saved) };
+        if file == None && remaining >= self.fetched.entries.len() as u64 { return Ok(()); }
+        self.index = checked_add(self.index, 1u64) ?? return Err(AiError.Limit);
+        let info = file ?? (self.fetched.lookup(remaining) ?? return Err(AiError.InvalidResponse));
+        let title = doc.obj_get_str(n, "document_title") ?? if info.filename.is_empty() { "Untitled Document" } else { info.filename };
+        let page = slice_eq(kind, "page_location");
+        let text = try string(doc, n, "cited_text");
+        let start = doc.obj_get_u64(n, if page { "start_page_number" } else { "start_char_index" }) ?? return Err(AiError.InvalidResponse);
+        let end = doc.obj_get_u64(n, if page { "end_page_number" } else { "end_char_index" }) ?? return Err(AiError.InvalidResponse);
+        ensure(end >= start, AiError.InvalidResponse);
+        let metadata = if page { Citation.AnthropicPages(text, start, end) } else { Citation.AnthropicChars(text, start, end) };
+        return visit(Source { id: self.index, title: title, metadata: metadata,
+            source_type: SourceType.Document(info.media, if info.fetched { "" } else { info.filename }) });
+    }
+}

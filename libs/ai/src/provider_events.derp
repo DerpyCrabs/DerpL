@@ -1,0 +1,646 @@
+import anthropic_model.{claude_params};
+import std.alloc.str.{StrBuf};
+import std.core.text.{slice_eq, parse_u64};
+import std.codec.json_dom.{JsonDoc, JsonWriter, JSON_OBJECT, JSON_ARRAY, JSON_NULL};
+
+import errors.{AiError, provider_failure, write_error, parse};
+import options.{Protocol};
+import content.{ToolSearch, Reasoning, HostedKind, google_execution, HostedPart};
+import events.{ResponseMetadata, Finish, ProviderStop, ReasoningInfo, Event};
+import toolkit.{Call, parse_tool_json};
+import anthropic_hosted.{server_id, valid_caller};
+import anthropic_metadata.{check_fallback, check_caller};
+import decoder.{response_arguments, Seen, first_item, Decoder};
+import values.{store_text, string, field, object, copy_field};
+import frames.{PartialCall};
+import snapshots.{validate_inline};
+
+pub enum ClaudeHosted { WebSearch, WebFetch, BM25, Regex, Program, Bash, Editor }
+
+impl ClaudeHosted {
+    fn tagged_input(self) -> bool {
+        return self == ClaudeHosted.Editor || self == ClaudeHosted.Program || self == ClaudeHosted.Bash;
+    }
+
+    fn name(self) -> Slice[u8] {
+        return match self {
+            ClaudeHosted.WebSearch => "AnthropicWebSearch",
+            ClaudeHosted.WebFetch => "AnthropicWebFetch",
+            ClaudeHosted.BM25 => "AnthropicToolSearchBM25",
+            ClaudeHosted.Regex => "AnthropicToolSearchRegex",
+            ClaudeHosted.Program | ClaudeHosted.Bash | ClaudeHosted.Editor => "AnthropicCodeExecution",
+        };
+    }
+
+    fn result(self) -> Slice[u8] {
+        return match self {
+            ClaudeHosted.WebSearch => "web_search_tool_result",
+            ClaudeHosted.WebFetch => "web_fetch_tool_result",
+            ClaudeHosted.BM25 | ClaudeHosted.Regex => "tool_search_tool_result",
+            ClaudeHosted.Program => "code_execution_tool_result",
+            ClaudeHosted.Bash => "bash_code_execution_tool_result",
+            ClaudeHosted.Editor => "text_editor_code_execution_tool_result",
+        };
+    }
+
+    fn from_wire(raw: Slice[u8]) -> Result[ClaudeHosted, AiError] {
+        for tool in [ClaudeHosted.WebSearch, ClaudeHosted.WebFetch, ClaudeHosted.BM25, ClaudeHosted.Regex,
+            ClaudeHosted.Program, ClaudeHosted.Bash, ClaudeHosted.Editor] {
+            if slice_eq(raw, tool.wire()) { return Ok(tool); }
+        }
+        return Err(AiError.InvalidResponse);
+    }
+}
+
+impl HostedPart {
+    /// Return the provider SDK value, keeping the complete wire envelope in
+    /// json for replay. Tool-search results expose the references directly.
+    pub fn anthropic_value(self) -> Result[StrBuf, AiError] can(Alloc) {
+        ensure(self.api == Protocol.Anthropic, AiError.Unsupported);
+        var doc = try parse(self.json);
+        defer (move doc).dispose();
+        let root = doc.root();
+
+        var value = try field(doc, root, if self.kind == HostedKind.Call { "input" } else { "content" });
+        if !self.anthropic_server.is_empty() { try self.check_mcp_doc(inout doc); }
+        else {
+            let tool = try ClaudeHosted.checked(doc, self.id, self.name, self.kind == HostedKind.Result, self.failed);
+            if self.kind == HostedKind.Call && tool.tagged_input() {
+                var out = JsonWriter.new();
+                errdefer (move out).dispose();
+                out.begin_object();
+                out.field_str("type", tool.parameter_type());
+                var next = doc.obj_first_child(value);
+                while let Some(item) = next {
+                    next = doc.node_next_sibling(item);
+                    let key = doc.node_key_slice(item);
+                    if !slice_eq(key, "type") { try copy_field(inout out, key, doc, item); }
+                }
+                out.end_object();
+                return match (move out).finish() { Ok(buf) => Ok(move buf), Err(e) => Err(write_error(e)) };
+            }
+        }
+        if !self.failed && slice_eq(try string(doc, root, "type"), "tool_search_tool_result") {
+            value = try field(doc, value, "tool_references");
+        }
+        var result = StrBuf.new();
+        errdefer (move result).dispose();
+        try doc.serialize(value, inout result) else |e| return Err(write_error(e));
+        return Ok(move result);
+    }
+}
+
+pub fn anthropic_result(kind: Slice[u8]) -> bool {
+    if slice_eq(kind, "web_fetch_tool_result") || slice_eq(kind, "tool_search_tool_result") { return true; }
+    return slice_eq(kind, "web_search_tool_result") || slice_eq(kind, "code_execution_tool_result") ||
+        slice_eq(kind, "bash_code_execution_tool_result") || slice_eq(kind, "text_editor_code_execution_tool_result");
+}
+
+impl Decoder {
+    fn begin_thought[cap E](inout self, index: u64, signature: Slice[u8], redacted: Slice[u8],
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        ensure(self.thought_id.is_empty(), AiError.InvalidResponse);
+        self.thought_id.write_u64(index);
+        ensure(!self.thought_id.failed(), AiError.Allocation);
+        return visit(Event.ReasoningStart(ReasoningInfo { id: self.thought_id.as_slice(), signature: signature,
+            redacted_data: redacted, ..default }));
+    }
+
+    fn end_thought[cap E](inout self, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        if self.thought_id.is_empty() { return Ok(()); }
+        try visit(Event.ReasoningEnd(ReasoningInfo { id: self.thought_id.as_slice(), ..default }));
+        self.thought_id.clear();
+        return Ok(());
+    }
+
+    fn anthropic_start[cap E](inout self, doc: JsonDoc, block: u32, index: u64,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        ensure(self.current.is_empty() && self.name.is_empty() && !self.thinking, AiError.InvalidResponse);
+        let block_type = try string(doc, block, "type");
+        if slice_eq(block_type, "fallback") {
+            try object(doc, block, inout self.args);
+            let model = try string(doc, try field(doc, block, "to"), "model");
+            try check_fallback(self.args.as_slice(), model);
+            try visit(Event.ResponseMetadata(ResponseMetadata { id: "", model_id: model, created_at: None,
+                anthropic_fallback: self.args.as_slice() }));
+            self.args.clear();
+        } else if slice_eq(block_type, "mcp_tool_use") || slice_eq(block_type, "mcp_tool_result") {
+            let call = slice_eq(block_type, "mcp_tool_use");
+            let id = try string(doc, block, if call { "id" } else { "tool_use_id" });
+            let failed = !call && (doc.obj_get_bool(block, "is_error") ?? false);
+            let pair = if call {
+                ensure(self.summary.hosted_calls < self.hosted_limit, AiError.Limit);
+                let tool = try store_text(inout self.claude_names, try string(doc, block, "name"));
+                let server = try store_text(inout self.claude_names, try string(doc, block, "server_name"));
+                let _ = try first_item(inout self.seen, id, Seen.ClaudeMcp(tool, server), false);
+                self.summary.hosted_calls += 1usize;
+                self.claude_pending += 1usize;
+                Seen.ClaudeMcp(tool, server)
+            } else {
+                let prior = try self.seen.insert(id, Seen.Complete) else |e| return Err(AiError.Allocation);
+                prior ?? return Err(AiError.InvalidResponse)
+            };
+            if let Seen.ClaudeMcp(tool, server) = pair {
+                if !call { self.claude_pending -= 1usize; }
+                try object(doc, block, inout self.args);
+                let part = HostedPart { api: self.api, kind: if call { HostedKind.Call } else { HostedKind.Result },
+                    id, name: tool.read(self.claude_names), anthropic_server: server.read(self.claude_names),
+                    json: self.args.as_slice(), failed, ..default };
+                try part.check_mcp();
+                try visit(Event.Hosted(part));
+                self.args.clear();
+            } else { return Err(AiError.InvalidResponse); }
+        } else if slice_eq(block_type, "text") {
+            let text = doc.obj_get_str_slice(block, "text");
+            try self.begin_numbered(index, visit);
+            if text.len() != 0usize { try self.text.delta(self.current.as_slice(), 0u64, text, false, visit); }
+            if let Some(citations) = doc.obj_get(block, "citations") {
+                var note = doc.array_first_child(citations);
+                while let Some(n) = note {
+                    note = doc.node_next_sibling(n);
+                    try object(doc, n, inout self.args);
+                    try visit(Event.Source(self.api, "", self.args.as_slice()));
+                    self.args.clear();
+                }
+            }
+        } else if slice_eq(block_type, "thinking") {
+            self.thinking = true;
+            let initial = doc.obj_get_str_slice(block, "thinking");
+            try self.args.push_slice(initial) else |e| return Err(AiError.Allocation);
+            try self.id.push_slice(doc.obj_get_str_slice(block, "signature")) else |e| return Err(AiError.Allocation);
+            try self.begin_thought(index, doc.obj_get_str_slice(block, "signature"), "", visit);
+            if initial.len() != 0usize {
+                try visit(Event.ReasoningDelta(ReasoningInfo { id: self.thought_id.as_slice(), ..default }, initial));
+            }
+        } else if slice_eq(block_type, "redacted_thinking") {
+            let data = try string(doc, block, "data");
+            ensure(!data.is_empty(), AiError.InvalidResponse);
+            self.thinking = true;
+            self.redacted = true;
+            try self.begin_thought(index, "", data, visit);
+            try self.args.push_slice(data) else |e| return Err(AiError.Allocation);
+        } else if anthropic_result(block_type) {
+            let id = try string(doc, block, "tool_use_id");
+            let prev = try self.seen.insert(id, Seen.Complete) else |e| return Err(AiError.Allocation);
+            let tool = match prev { Some(Seen.Claude(t)) => t, _ => return Err(AiError.InvalidResponse) };
+            let failed = try tool.failure(doc, block, self.claude_code);
+            self.claude_pending -= 1usize;
+            try object(doc, block, inout self.args);
+            try visit(Event.Hosted(HostedPart { api: self.api, kind: HostedKind.Result, id: id, name: tool.name(),
+                failed: failed, json: self.args.as_slice(), ..default }));
+            if !failed && tool == ClaudeHosted.WebSearch {
+                var next = doc.array_first_child(try field(doc, block, "content"));
+                while let Some(item) = next {
+                    next = doc.node_next_sibling(item);
+                    var source = JsonWriter.new();
+                    source.begin_object();
+                    source.field_str("type", "web_search_result");
+                    source.field_str("title", doc.obj_get_str_slice(item, "title"));
+                    source.field_str("url", doc.obj_get_str_slice(item, "url"));
+                    if let Some(age) = doc.obj_get_str(item, "page_age") { source.field_str("page_age", age); }
+                    source.end_object();
+                    let metadata = try (move source).finish() else |e| return Err(write_error(e));
+                    defer (move metadata).dispose();
+                    try visit(Event.Source(self.api, "", metadata.as_slice()));
+                }
+            }
+            self.args.clear();
+        } else if slice_eq(block_type, "tool_use") || slice_eq(block_type, "server_tool_use") {
+            self.server = slice_eq(block_type, "server_tool_use");
+            self.claude_index = index;
+            ensure(!self.server || self.summary.hosted_calls < self.hosted_limit, AiError.Limit);
+            let wire = try string(doc, block, "name");
+            let name = if self.server { wire } else { self.mapper.custom_name(wire) };
+            let id = try string(doc, block, "id");
+            ensure(name.len() > 0usize && id.len() > 0usize, AiError.InvalidResponse);
+            try self.name.push_slice(name) else |e| return Err(AiError.Allocation);
+            try self.id.push_slice(id) else |e| return Err(AiError.Allocation);
+            let public_name = if self.server {
+                ensure(server_id(id) && valid_caller(doc, block), AiError.InvalidResponse);
+                let tool = try ClaudeHosted.from_wire(wire);
+                ensure(!(tool == ClaudeHosted.BM25 && self.claude_search == Some(ToolSearch.Regex)) &&
+                    !(tool == ClaudeHosted.Regex && self.claude_search == Some(ToolSearch.BM25)), AiError.InvalidResponse);
+                tool.name()
+            } else { name };
+            if !self.server {
+                if let Some(caller) = doc.obj_get(block, "caller") {
+                    if doc.kind(caller) != JSON_NULL {
+                        try object(doc, caller, inout self.caller);
+                        try check_caller(self.caller.as_slice()) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidResponse });
+                    }
+                }
+            }
+            try visit(Event.ToolCallStart(index, id, public_name, self.server));
+            if let Some(input) = doc.obj_get(block, "input") {
+                ensure(doc.kind(input) == JSON_OBJECT, AiError.InvalidResponse);
+                if doc.obj_len(input) > 0usize { try object(doc, input, inout self.args); }
+            } else { ensure(!self.buffered, AiError.InvalidResponse); }
+        }
+        return Ok(());
+    }
+
+    fn anthropic_stop[cap E](inout self, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        try self.end_numbered(visit);
+        if self.thinking {
+            // Unsigned thinking can be displayed but cannot be replayed.
+            ensure(!self.buffered || self.redacted || !self.id.is_empty(), AiError.Incomplete);
+            try self.end_thought(visit);
+            if self.redacted {
+                try visit(Event.ReasoningBlock(Reasoning.Redacted(self.args.as_slice())));
+                self.redacted = false;
+            } else if !self.id.is_empty() {
+                try visit(Event.ReasoningBlock(Reasoning.Anthropic(self.args.as_slice(), self.id.as_slice())));
+            }
+            self.thinking = false;
+            self.args.clear();
+            self.id.clear();
+        } else if self.server {
+            let id = self.id.as_slice();
+            let tool = try ClaudeHosted.from_wire(self.name.as_slice());
+            let _ = try first_item(inout self.seen, id, Seen.Claude(tool), false);
+            let input = if self.args.is_empty() { "{}" } else { self.args.as_slice() };
+            let args = try parse_tool_json(input);
+            defer (move args).dispose();
+            try tool.validate(args, args.root());
+            var out = JsonWriter.new();
+            out.begin_object();
+            out.field_str("type", "server_tool_use");
+            out.field_str("name", self.name.as_slice());
+            out.field_str("id", id);
+            out.field_raw("input", input);
+            out.end_object();
+            let json = try (move out).finish() else |e| return Err(write_error(e));
+            defer (move json).dispose();
+            let part = HostedPart { api: self.api, kind: HostedKind.Call, id: id, name: tool.name(), json: json.as_slice(), ..default };
+            if !self.buffered && tool.tagged_input() {
+                let value = try part.anthropic_value();
+                defer (move value).dispose();
+                try visit(Event.ToolArgumentsDelta(id, value.as_slice()));
+            }
+            try visit(Event.ToolArgumentsEnd(id));
+            try visit(Event.Hosted(part));
+            self.summary.hosted_calls += 1usize;
+            self.claude_pending += 1usize;
+            self.server = false;
+            self.id.clear();
+            self.name.clear();
+            self.args.clear();
+        } else if !self.name.is_empty() {
+            let _ = try first_item(inout self.seen, self.id.as_slice(), Seen.Local, false);
+            let input = if self.args.is_empty() { "{}" } else { self.args.as_slice() };
+            let synthetic = self.name.eq_slice(self.structured.as_slice());
+            let native = if synthetic { None } else { self.mapper.anthropic_schema(self.name.as_slice()) };
+            let normalized = if let Some(schema) = native {
+                try schema.model_parameters(input)
+            } else {
+                if !self.buffered { try response_arguments(input); }
+                if synthetic { StrBuf.new() } else { try claude_params(self.claude_schemas, self.name.as_slice(), input) }
+            };
+            defer (move normalized).dispose();
+            if !synthetic {
+                ensure(self.summary.calls < self.call_limit, AiError.Limit);
+                self.summary.calls += 1usize;
+            }
+            try visit(Event.ToolArgumentsEnd(self.id.as_slice()));
+            if synthetic {
+                try visit(Event.StructuredObject(input));
+            } else {
+                let params = if normalized.is_empty() { input } else { normalized.as_slice() };
+                try visit(Event.ToolCall(Call { id: self.id.as_slice(), name: self.name.as_slice(), arguments: params,
+                    anthropic_caller: self.caller.as_slice(), ..default }));
+            }
+            self.id.clear();
+            self.name.clear();
+            self.args.clear();
+            self.caller.clear();
+        }
+        return Ok(());
+    }
+
+    fn anthropic_reason(inout self, reason: Slice[u8]) {
+        if reason.is_empty() { return; }
+        self.signals.stop = ProviderStop.from_label(reason);
+        self.summary.finish = match self.signals.stop {
+            Some(ProviderStop.MaxTokens) | Some(ProviderStop.ContextExceeded) => Finish.Length,
+            Some(ProviderStop.Refusal) => Finish.Refusal,
+            Some(ProviderStop.PauseTurn) => Finish.Pause,
+            Some(ProviderStop.ToolUse) | Some(ProviderStop.EndTurn) | Some(ProviderStop.StopSequence) => Finish.Stop,
+            _ => Finish.Unknown,
+        };
+    }
+
+    fn anthropic[cap E](inout self, doc: JsonDoc, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        let root = doc.root();
+        let kind = try string(doc, root, "type");
+        if slice_eq(kind, "error") { return Err(provider_failure(self.api, doc, root)); }
+        if self.thinking && (slice_eq(kind, "content_block_delta") || slice_eq(kind, "content_block_stop")) {
+            if doc.obj_get(root, "index") != None {
+                ensure(doc.obj_get_u64(root, "index") == parse_u64(self.thought_id.as_slice()), AiError.InvalidResponse);
+            }
+            ensure(!self.redacted || slice_eq(kind, "content_block_stop"), AiError.InvalidResponse);
+        }
+        if self.buffered {
+            ensure(slice_eq(kind, "message"), AiError.InvalidResponse);
+            try self.anthropic_details(doc, root, false);
+            try self.metadata(doc, root, visit);
+            let content = try field(doc, root, "content");
+            ensure(doc.kind(content) == JSON_ARRAY, AiError.InvalidResponse);
+            if let Some(u) = doc.obj_get(root, "usage") { self.summary.usage.anthropic(doc, u); }
+            self.anthropic_reason(try string(doc, root, "stop_reason"));
+            var child = doc.array_first_child(content);
+            var index = 0u64;
+            while let Some(block) = child {
+                child = doc.node_next_sibling(block);
+                try self.anthropic_start(doc, block, index, visit);
+                try self.anthropic_stop(visit);
+                index += 1u64;
+            }
+            self.done = true;
+        } else if slice_eq(kind, "message_start") {
+            let message = try field(doc, root, "message");
+            try self.anthropic_details(doc, message, false);
+            self.anthropic_reason(doc.obj_get_str_slice(message, "stop_reason"));
+            try self.metadata(doc, message, visit);
+            if let Some(content) = doc.obj_get(message, "content") {
+                ensure(doc.kind(content) == JSON_ARRAY, AiError.InvalidResponse);
+                var child = doc.array_first_child(content);
+                var i = 0u64;
+                while let Some(block) = child {
+                    child = doc.node_next_sibling(block);
+                    try self.anthropic_start(doc, block, i, visit);
+                    try self.anthropic_stop(visit);
+                    i += 1u64;
+                }
+            }
+            if let Some(u) = doc.obj_get(message, "usage") {
+                self.summary.usage.anthropic(doc, u);
+            }
+        } else if slice_eq(kind, "content_block_start") {
+            try self.anthropic_start(doc, try field(doc, root, "content_block"), doc.obj_get_u64(root, "index") ?? 0u64, visit);
+        } else if slice_eq(kind, "content_block_delta") {
+            let delta = try field(doc, root, "delta");
+            let ty = try string(doc, delta, "type");
+            if slice_eq(ty, "text_delta") {
+                ensure(self.name.is_empty() && !self.thinking, AiError.InvalidResponse);
+                let index = doc.obj_get_u64(root, "index");
+                if self.current.is_empty() { try self.begin_numbered(index ?? self.text.count() as u64, visit); }
+                if index != None { ensure(index == parse_u64(self.current.as_slice()), AiError.InvalidResponse); }
+                try self.text.delta(self.current.as_slice(), 0u64, try string(doc, delta, "text"), false, visit);
+            }
+            else if slice_eq(ty, "citations_delta") {
+                var citation = StrBuf.new();
+                defer (move citation).dispose();
+                try object(doc, try field(doc, delta, "citation"), inout citation);
+                try visit(Event.Source(self.api, "", citation.as_slice()));
+            } else if slice_eq(ty, "thinking_delta") {
+                ensure(self.thinking && self.id.is_empty(), AiError.InvalidResponse);
+                let text = try string(doc, delta, "thinking");
+                ensure(text.len() <= self.event_limit - self.args.len(), AiError.Limit);
+                try self.args.push_slice(text) else |e| return Err(AiError.Allocation);
+                try visit(Event.ReasoningDelta(ReasoningInfo { id: self.thought_id.as_slice(), ..default }, text));
+            } else if slice_eq(ty, "signature_delta") {
+                ensure(self.thinking, AiError.InvalidResponse);
+                let signature = try string(doc, delta, "signature");
+                ensure(signature.len() <= self.event_limit - self.id.len(), AiError.Limit);
+                try self.id.push_slice(signature) else |e| return Err(AiError.Allocation);
+                try visit(Event.ReasoningDelta(ReasoningInfo { id: self.thought_id.as_slice(), signature: signature, ..default }, ""));
+            } else if slice_eq(ty, "input_json_delta") {
+                ensure(!self.name.is_empty() && (doc.obj_get_u64(root, "index") ?? self.claude_index) == self.claude_index, AiError.InvalidResponse);
+                let fragment = try string(doc, delta, "partial_json");
+                ensure(fragment.len() <= self.event_limit - self.args.len(), AiError.Limit);
+                try self.args.push_slice(fragment) else |e| return Err(AiError.Allocation);
+                // Code execution adds a discriminator to the completed argument object.
+                if !fragment.is_empty() && (!self.server || !(try ClaudeHosted.from_wire(self.name.as_slice())).tagged_input()) {
+                    try visit(Event.ToolArgumentsDelta(self.id.as_slice(), fragment));
+                }
+            }
+        } else if slice_eq(kind, "content_block_stop") {
+            if let Some(index) = doc.obj_get_u64(root, "index") {
+                ensure(self.current.is_empty() || Some(index) == parse_u64(self.current.as_slice()), AiError.InvalidResponse);
+                ensure(self.name.is_empty() || index == self.claude_index, AiError.InvalidResponse);
+            }
+            try self.anthropic_stop(visit);
+        } else if slice_eq(kind, "message_delta") {
+            if let Some(u) = doc.obj_get(root, "usage") {
+                self.summary.usage.anthropic(doc, u);
+            }
+            let delta = try field(doc, root, "delta");
+            try self.anthropic_details(doc, delta, true);
+            let reason = doc.obj_get_str_slice(delta, "stop_reason");
+            self.anthropic_reason(reason);
+        } else if slice_eq(kind, "message_stop") {
+            ensure(self.name.is_empty() && !self.thinking, AiError.Incomplete);
+            try self.end_numbered(visit);
+            self.done = true;
+        }
+        return Ok(());
+    }
+
+    fn google[cap E](inout self, doc: JsonDoc, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        let root = doc.root();
+        if let Some(error) = doc.obj_get(root, "error") {
+            if doc.kind(error) != JSON_NULL { return Err(provider_failure(self.api, doc, root)); }
+        }
+        try self.metadata(doc, root, visit);
+        if let Some(u) = doc.obj_get(root, "usageMetadata") {
+            self.summary.usage.read(doc, u, "promptTokenCount", "candidatesTokenCount");
+            self.summary.usage.cache_read = doc.obj_get_u64(u, "cachedContentTokenCount") ?? self.summary.usage.cache_read;
+            self.summary.usage.reasoning = doc.obj_get_u64(u, "thoughtsTokenCount") ?? self.summary.usage.reasoning;
+            self.summary.usage.tool_input = doc.obj_get_u64(u, "toolUsePromptTokenCount") ?? self.summary.usage.tool_input;
+        }
+        if let Some(feedback) = doc.obj_get(root, "promptFeedback") {
+            if doc.obj_get_str(feedback, "blockReason") != None {
+                self.summary.finish = Finish.Refusal;
+                self.done = true;
+                return Ok(());
+            }
+        }
+        let candidates = doc.obj_get(root, "candidates") ?? return Ok(());
+        ensure(doc.array_len(candidates) == 1usize, AiError.InvalidResponse);
+        let candidate = doc.array_get(candidates, 0usize) ?? return Err(AiError.InvalidResponse);
+        if let Some(content) = doc.obj_get(candidate, "content") {
+            let parts = doc.obj_get(content, "parts");
+            var child = match parts {
+                Some(items) => {
+                    ensure(doc.kind(items) == JSON_ARRAY, AiError.InvalidResponse);
+                    doc.array_first_child(items)
+                }
+                None => {
+                    // A blocked response can contain only the model role.
+                    ensure(doc.obj_get_str(candidate, "finishReason") != None, AiError.InvalidResponse);
+                    None
+                }
+            };
+            while let Some(p) = child {
+                child = doc.node_next_sibling(p);
+                if let Some(text) = doc.obj_get_str(p, "text") {
+                    let signature = doc.obj_get_str_slice(p, "thoughtSignature");
+                    if doc.obj_get_bool(p, "thought") ?? false {
+                        try self.end_numbered(visit);
+                        if self.thought_id.is_empty() {
+                            try self.begin_thought(self.google_index, signature, "", visit);
+                            self.google_index += 1u64;
+                        }
+                        try visit(Event.ReasoningDelta(ReasoningInfo { id: self.thought_id.as_slice(), signature: signature, ..default }, text));
+                        try visit(Event.ReasoningBlock(Reasoning.Google(text, signature)));
+                    } else {
+                        try self.end_thought(visit);
+                        if !signature.is_empty() { try visit(Event.GoogleSignature(signature)); }
+                        if self.current.is_empty() {
+                            try self.begin_numbered(self.google_index, visit);
+                            self.google_index += 1u64;
+                        }
+                        try self.text.delta(self.current.as_slice(), 0u64, text, false, visit);
+                        if !signature.is_empty() {
+                            try self.end_numbered(visit);
+                        }
+                    }
+                } else { try self.end_numbered(visit); try self.end_thought(visit); }
+                let code = doc.obj_get(p, "executableCode") != None;
+                if code || doc.obj_get(p, "codeExecutionResult") != None {
+                    // Google supplies no IDs. Only the latest call can receive a result.
+                    ensure(code || self.server, AiError.InvalidResponse);
+                    try google_execution(doc, p, code, |value| Ok(()));
+                    self.server = code;
+                    if code {
+                        ensure(self.summary.hosted_calls < self.hosted_limit, AiError.Limit);
+                        self.summary.hosted_calls += 1usize;
+                    }
+                    self.id.clear();
+                    self.id.append("#code-");
+                    self.id.write_u64(self.summary.hosted_calls as u64);
+                    ensure(!self.id.failed(), AiError.Allocation);
+                    try object(doc, p, inout self.args);
+                    try visit(Event.Hosted(HostedPart { api: self.api, kind: if code { HostedKind.Call } else { HostedKind.Result },
+                        id: self.id.as_slice(), name: "GoogleCodeExecution", json: self.args.as_slice(), ..default }));
+                }
+                if let Some(file) = doc.obj_get(p, "inlineData") {
+                    let mime = try string(doc, file, "mimeType");
+                    let data = try string(doc, file, "data");
+                    try validate_inline(mime, data) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidResponse });
+                    try visit(Event.ResponseFile(mime, data, doc.obj_get_str_slice(p, "thoughtSignature")));
+                }
+                if let Some(f) = doc.obj_get(p, "functionCall") {
+                    let name = try string(doc, f, "name");
+                    self.id.clear();
+                    self.id.write_byte('#');
+                    self.id.write_u64(self.summary.calls as u64);
+                    ensure(!self.id.failed(), AiError.Allocation);
+                    let id = doc.obj_get_str(f, "id") ?? self.id.as_slice();
+                    if let Some(args) = doc.obj_get(f, "args") { try object(doc, args, inout self.args); }
+                    else { self.args.clear(); try self.args.push_slice("{}") else |e| return Err(AiError.Allocation); }
+                    ensure(self.summary.calls < self.call_limit, AiError.Limit);
+                    ensure(id.len() > 0usize && name.len() > 0usize, AiError.InvalidResponse);
+                    let _ = try first_item(inout self.seen, id, Seen.Local, false);
+                    let signature = doc.obj_get_str_slice(p, "thoughtSignature");
+                    if !signature.is_empty() { try visit(Event.GoogleSignature(signature)); }
+                    try visit(Event.ToolCallStart(self.summary.calls as u64, id, name, false));
+                    try visit(Event.ToolArgumentsDelta(id, self.args.as_slice()));
+                    try visit(Event.ToolArgumentsEnd(id));
+                    try visit(Event.ToolCall(Call { id: id, name: name, arguments: self.args.as_slice(),
+                        signature, ..default }));
+                    self.summary.calls += 1usize;
+                }
+            }
+        }
+        if let Some(metadata) = doc.obj_get(candidate, "groundingMetadata") {
+            try object(doc, metadata, inout self.args);
+            try visit(Event.Source(self.api, "", self.args.as_slice()));
+        }
+        if let Some(reason) = doc.obj_get_str(candidate, "finishReason") {
+            try self.google_details(doc, candidate);
+            self.done = true;
+            if slice_eq(reason, "MAX_TOKENS") { self.summary.finish = Finish.Length; }
+            else if !slice_eq(reason, "STOP") { self.summary.finish = Finish.Refusal; }
+        }
+        return Ok(());
+    }
+
+    fn completions[cap E](inout self, doc: JsonDoc, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        let root = doc.root();
+        if let Some(error) = doc.obj_get(root, "error") {
+            if doc.kind(error) != JSON_NULL { return Err(provider_failure(self.api, doc, root)); }
+        }
+        try self.metadata(doc, root, visit);
+        if let Some(u) = doc.obj_get(root, "usage") { self.summary.usage.openai(doc, u, true); }
+        let choices = try field(doc, root, "choices");
+        ensure(doc.kind(choices) == JSON_ARRAY, AiError.InvalidResponse);
+        // include_usage sends an extra empty choices chunk after finish_reason.
+        if doc.array_len(choices) == 0usize { return Ok(()); }
+        ensure(!self.done && doc.array_len(choices) == 1usize, AiError.InvalidResponse);
+        let choice = doc.array_get(choices, 0usize) ?? return Err(AiError.InvalidResponse);
+        if let Some(delta) = doc.obj_get(choice, if self.buffered { "message" } else { "delta" }) {
+            let content = doc.obj_get_str(delta, "reasoning_content");
+            let fragment = if content != None { content } else { doc.obj_get_str(delta, "reasoning") };
+            if let Some(thought) = fragment {
+                if thought.len() > 0usize {
+                    let field = content != None;
+                    ensure(self.args.is_empty() || self.thinking == field, AiError.InvalidResponse);
+                    self.thinking = field;
+                    if self.args.is_empty() { try self.begin_thought(0u64, "", "", visit); }
+                    ensure(thought.len() <= self.event_limit - self.args.len(), AiError.Limit);
+                    try self.args.push_slice(thought) else |e| return Err(AiError.Allocation);
+                    try visit(Event.ReasoningDelta(ReasoningInfo { id: self.thought_id.as_slice(), ..default }, thought));
+                }
+            }
+            if let Some(text) = doc.obj_get_str(delta, "content") {
+                // Some llama-swap backends emit the tool response delimiter and
+                // synthetic text after a call. Only pre-call content is visible.
+                let calls = doc.obj_get(delta, "tool_calls");
+                if text.len() != 0usize && self.pending.is_empty() && (calls == None || doc.array_len(calls ?? 0u32) == 0usize) {
+                    try self.text.delta("0", 0u64, text, false, visit);
+                }
+            }
+            if let Some(text) = doc.obj_get_str(delta, "refusal") {
+                self.summary.finish = Finish.Refusal;
+                try self.text.delta("0", 0u64, text, false, visit);
+            }
+            if let Some(tools) = doc.obj_get(delta, "tool_calls") {
+                var child = doc.array_first_child(tools);
+                var ordinal = 0u64;
+                let limit = self.event_limit;
+                while let Some(node) = child {
+                    child = doc.node_next_sibling(node);
+                    let index = doc.obj_get_u64(node, "index") ?? ordinal;
+                    ordinal += 1u64;
+                    ensure(index < self.call_limit as u64, AiError.Limit);
+                    while self.pending.len() <= index as usize {
+                        try self.pending.push_or_dispose(PartialCall.new()) else |e| return Err(AiError.Allocation);
+                    }
+                    let pushed = self.pending.with_mut::[Result[(), AiError]](index as usize,
+                        |inout call| call.push(index, doc, node, limit, visit)) ?? return Err(AiError.InvalidResponse);
+                    try pushed;
+                }
+            }
+        }
+        let reason = doc.obj_get_str(choice, "finish_reason") ?? return Ok(());
+        if slice_eq(reason, "length") { self.summary.finish = Finish.Length; }
+        else if slice_eq(reason, "content_filter") { self.summary.finish = Finish.Refusal; }
+        else if slice_eq(reason, "tool_calls") || slice_eq(reason, "function_call") { ensure(!self.pending.is_empty(), AiError.Incomplete); }
+        else { ensure(slice_eq(reason, "stop"), AiError.InvalidResponse); }
+        return self.complete_chat(visit);
+    }
+
+    fn complete_chat[cap E](inout self, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        if !self.args.is_empty() {
+            try self.end_thought(visit);
+            try visit(Event.ReasoningBlock(Reasoning.Chat(self.args.as_slice(), self.thinking)));
+        }
+        if self.summary.finish == Finish.Stop {
+            for i in 0usize..self.pending.len() {
+                let sent = self.pending.with_mut::[Result[(), AiError]](i,
+                    |inout call| call.finish(i as u64, visit)) ?? return Err(AiError.InvalidResponse);
+                try sent;
+                self.summary.calls += 1usize;
+            }
+        }
+        self.done = true;
+        return Ok(());
+    }
+}

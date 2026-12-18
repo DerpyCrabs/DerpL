@@ -1,0 +1,260 @@
+import std.core.effect.{Clock};
+import std.core.telemetry.{ActiveSpan, Tracer};
+import model_span.{model_span};
+// A recording and realtime model shares a single authenticated client.
+// The model owns all default text, including speaker references.
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec};
+import std.core.storage.{MemErr};
+import std.core.text.{Utf8, slice_starts_with, is_valid_utf8};
+import std.linux.reactor.{Cancellation};
+import http_client.{MultipartBody};
+import std.protocol.http1.{valid_header_value};
+
+import clients.{Provider, ClientConfig, RequestContext, ClientRequest, ClientHeaders};
+import errors.{AiError, copy};
+import options.{Protocol, Options};
+import models.{ModelContext, ModelConfig};
+import values.{Span, store_text};
+import realtime.{RealtimeConfig, LiveTranscription, NoiseReduction, TurnDetection};
+import transcription.{
+    TranscribeOptions, TranscriptionConfig, TranscriptionModel, Transcript, TranscriptionFormat,
+    TimestampGranularity, AudioChunking, TranscriptionInclude, audio_form_field,
+};
+
+pub struct LiveDefaults {
+    pub noise: Option[NoiseReduction] = None,
+    pub detection: Option[TurnDetection] = None,
+    /// The OpenAI include array has one legal entry. Preserve its multiplicity
+    /// and distinguish an absent array from an explicitly empty one.
+    pub logprobs: Option[usize] = None,
+    pub flush_ms: u64 = 30000u64,
+}
+
+pub enum AudioMode { Recordings, Realtime(LiveDefaults) }
+
+pub linear struct AudioSettings {
+    bytes: StrBuf,
+    language: Option[Span],
+    prompt: Option[Span],
+    format: Option[TranscriptionFormat],
+    temperature: Option[f64],
+    include: Vec[TranscriptionInclude],
+    transform: Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)],
+    times: Vec[TimestampGranularity],
+    chunking: Option[AudioChunking],
+    speakers: Vec[Span],
+    name_count: usize,
+    max_audio_bytes: Option[usize],
+}
+
+impl AudioSettings {
+    fn new(input: TranscriptionConfig) -> Result[AudioSettings, AiError] can(Alloc) {
+        var settings = AudioSettings {
+            bytes: StrBuf.new(), language: None, prompt: None, times: Vec::[TimestampGranularity].new(),
+            format: input.format, temperature: input.temperature, include: Vec::[TranscriptionInclude].new(), transform: input.transform,
+            chunking: input.chunking, speakers: Vec::[Span].new(), name_count: 0usize, max_audio_bytes: input.max_audio_bytes,
+        };
+        errdefer (move settings).dispose();
+        if let Some(value) = input.language { settings.language = Some(try store_text(inout settings.bytes, value)); }
+        if let Some(value) = input.prompt { settings.prompt = Some(try store_text(inout settings.bytes, value)); }
+        if let Some(fields) = input.include {
+            try settings.include.extend_from_slice(fields) else |e| return Err(AiError.Allocation);
+        }
+        if let Some(times) = input.timestamps {
+            try settings.times.extend_from_slice(times) else |e| return Err(AiError.Allocation);
+        }
+        if let Some(names) = input.speaker_names {
+            try settings.store_speakers(names);
+            settings.name_count = names.len();
+        }
+        if let Some(references) = input.speaker_references { try settings.store_speakers(references); }
+        return Ok(move settings);
+    }
+
+    fn view(self) -> TranscriptionConfig {
+        return TranscriptionConfig {
+            language: match self.language { None => None, Some(s) => Some(s.read(self.bytes)) },
+            prompt: match self.prompt { None => None, Some(s) => Some(s.read(self.bytes)) },
+            timestamps: Some(self.times.as_slice()), format: self.format, temperature: self.temperature,
+            include: Some(self.include.as_slice()), transform: self.transform, chunking: self.chunking, max_audio_bytes: self.max_audio_bytes, ..default
+        };
+    }
+
+    fn store_speakers(inout self, fields: Slice[Utf8]) -> Result[(), AiError] can(Alloc) {
+        try self.speakers.reserve(fields.len()) else |e| return Err(AiError.Allocation);
+        for value in fields {
+            let item = try store_text(inout self.bytes, value.bytes());
+            try self.speakers.push(item) else |e| return Err(AiError.Allocation);
+        }
+        return Ok(());
+    }
+
+    fn append_speakers(self, inout body: MultipartBody, names: Option[Slice[Utf8]],
+        references: Option[Slice[Utf8]]) -> Result[(), AiError] can(Alloc) {
+        let saved = self.speakers.as_slice();
+        if let Some(items) = names {
+            for name in items { try audio_form_field(inout body, "known_speaker_names[]", name.bytes()); }
+        } else {
+            for item in saved[..self.name_count] { try audio_form_field(inout body, "known_speaker_names[]", item.read(self.bytes)); }
+        }
+        if let Some(items) = references {
+            for sample in items { try audio_form_field(inout body, "known_speaker_references[]", sample.bytes()); }
+        } else {
+            for item in saved[self.name_count..] { try audio_form_field(inout body, "known_speaker_references[]", item.read(self.bytes)); }
+        }
+        return Ok(());
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let AudioSettings { bytes, language: _, prompt: _, format: _, temperature: _, include, transform: _,
+            times, chunking: _, speakers, name_count: _, max_audio_bytes: _ } = move self;
+        (move bytes).dispose();
+        (move times).dispose();
+        (move include).dispose();
+        (move speakers).dispose();
+    }
+}
+
+pub linear struct OpenAiTranscription {
+    client: Provider, socket_url: StrBuf, mode: AudioMode, settings: AudioSettings,
+}
+
+impl Provider {
+    fn audio_model_name(self) -> Slice[u8] { return self.model.as_slice(); }
+}
+
+impl OpenAiTranscription {
+    pub fn new(name: Slice[u8], config: ClientConfig, defaults: TranscriptionConfig, mode: AudioMode)
+        -> Result[OpenAiTranscription, AiError] can(Alloc, Block, Ffi) {
+        ensure(!name.is_empty() && is_valid_utf8(name) && valid_header_value(config.api_key)
+            && defaults.model == None && config.api_version == None, AiError.InvalidRequest);
+        let base = try config.base(Protocol.OpenAI);
+        var url = try copy(base);
+        defer (move url).dispose();
+        try url.push_slice("/audio/transcriptions") else |e| return Err(AiError.Allocation);
+        var client = try Provider.new(Protocol.OpenAI, url.as_slice(), name, config.api_key);
+        errdefer (move client).dispose();
+        try client.set_openai_scope(config.organization, config.project);
+        if config.transform != None { try client.set_transform(config.transform); }
+        var socket_url = StrBuf.new();
+        errdefer (move socket_url).dispose();
+        if let AudioMode.Realtime(_) = mode {
+            let secure = slice_starts_with(base, "https://");
+            socket_url.append(if secure { "wss://" } else { "ws://" });
+            let start = if secure { 8usize } else { 7usize };
+            socket_url.append(base[start..]);
+            socket_url.append("/realtime?intent=transcription");
+            ensure(!socket_url.failed(), AiError.Allocation);
+        }
+        let settings = try AudioSettings.new(defaults);
+        return Ok(OpenAiTranscription { client: move client, socket_url: move socket_url,
+            settings: move settings, mode });
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let OpenAiTranscription { client, socket_url, mode: _, settings } = move self;
+        (move settings).dispose();
+        (move socket_url).dispose();
+        (move client).dispose();
+    }
+}
+
+impl ModelContext for OpenAiTranscription {
+    fn provider_name(self, inout target: StrBuf) -> Result[(), MemErr] can(Alloc) {
+        return target.push_slice("openai");
+    }
+    fn model_name(self, inout target: StrBuf) -> Result[(), MemErr] can(Alloc) {
+        return target.push_slice(self.client.audio_model_name());
+    }
+    fn config(self) -> ModelConfig { return ModelConfig { temperature: self.settings.temperature, ..default }; }
+}
+
+impl TranscriptionModel for OpenAiTranscription {
+    fn supports_live(self) -> bool {
+        return match self.mode { AudioMode.Recordings => false, AudioMode.Realtime(_) => true };
+    }
+
+    fn open_live(self, config: RealtimeConfig, options: Options, stop: Cancellation)
+        -> Result[LiveTranscription, AiError] can(Alloc, Block, Ffi) {
+        let live = match self.mode {
+            AudioMode.Recordings => return Err(AiError.InvalidRequest),
+            AudioMode.Realtime(s) => s,
+        };
+        let defaults = self.settings.view();
+        var merged = config;
+        if merged.language == None { merged.language = defaults.language; }
+        if merged.prompt == None { merged.prompt = defaults.prompt; }
+        if merged.realtime == None { merged.realtime = Some(live); }
+        return self.client.open_live_at(self.socket_url.as_slice(), merged, options, stop);
+    }
+
+    fn transcribe(self, request: TranscribeOptions, config: TranscriptionConfig, options: Options, stop: Cancellation)
+        -> Result[Transcript, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        return model_span::[Transcript]("TranscriptionModel.transcribe", || {
+            let _ = try options.timeout(stop);
+            let base = self.settings.view();
+            var scoped = config;
+            if request.language != None { scoped.language = request.language; }
+            let body = try base.with_override::[Result[MultipartBody, AiError]](scoped, |merged|
+                merged.request(request.audio, self.client.audio_model_name(), self.settings));
+            defer (move body).dispose();
+            let context = RequestContext { model: scoped.model,
+                transform: if scoped.transform == None { base.transform } else { scoped.transform }, ..default };
+            let bytes = try self.client.post_operation("/audio/transcriptions", body.body(), body.content_type(), options, stop, context);
+            defer (move bytes).dispose();
+            let transcript = try Transcript.decode(bytes.as_slice());
+            errdefer (move transcript).dispose();
+            let _ = try options.timeout(stop);
+            return Ok(move transcript);
+        });
+    }
+}
+
+/// Adapt a recording callback and optionally a live session factory. A
+/// model without live support rejects the call before polling any audio.
+pub linear struct Transcriber[linear S] {
+    service: S,
+    record: fn(S, TranscribeOptions, TranscriptionConfig, Options, Cancellation) -> Result[Transcript, AiError] can(Alloc, Block, Ffi),
+    live: Option[fn(S, RealtimeConfig, Options, Cancellation) -> Result[LiveTranscription, AiError] can(Alloc, Block, Ffi)],
+}
+
+impl[linear S] Transcriber[S] {
+    pub fn make(own service: S,
+        record: fn(S, TranscribeOptions, TranscriptionConfig, Options, Cancellation) -> Result[Transcript, AiError] can(Alloc, Block, Ffi),
+        live: Option[fn(S, RealtimeConfig, Options, Cancellation) -> Result[LiveTranscription, AiError] can(Alloc, Block, Ffi)])
+        -> Transcriber[S] {
+        return Transcriber::[S] { service: move service, record, live };
+    }
+
+    pub fn dispose(own self) can(S.dispose) {
+        let Transcriber { service, record: _, live: _ } = move self;
+        (move service).dispose();
+    }
+}
+
+impl[linear S] TranscriptionModel for Transcriber[S] {
+    fn supports_live(self) -> bool { return self.live != None; }
+
+    fn open_live(self, config: RealtimeConfig, options: Options, stop: Cancellation)
+        -> Result[LiveTranscription, AiError] can(Alloc, Block, Ffi) {
+        let open = self.live ?? return Err(AiError.InvalidRequest);
+        let _ = try options.timeout(stop);
+        let session = try open(self.service, config, options, stop);
+        errdefer (move session).dispose();
+        let _ = try options.timeout(stop);
+        return Ok(move session);
+    }
+
+    fn transcribe(self, request: TranscribeOptions, config: TranscriptionConfig, options: Options, stop: Cancellation)
+        -> Result[Transcript, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        return model_span::[Transcript]("TranscriptionModel.transcribe", || {
+            let _ = try options.timeout(stop);
+            let record = self.record;
+            let answer = try record(self.service, request, config, options, stop);
+            errdefer (move answer).dispose();
+            let _ = try options.timeout(stop);
+            return Ok(move answer);
+        });
+    }
+}

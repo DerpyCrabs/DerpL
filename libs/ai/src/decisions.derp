@@ -1,0 +1,1758 @@
+import std.core.identity.{OwnerKey};
+import std.core.effect.{Clock};
+import std.core.datetime.{DateTime};
+import response_schema.{format_utc};
+import std.core.telemetry.{ActiveSpan, Tracer};
+import model_span.{operation_span};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec};
+import std.core.text.{slice_starts_with, slice_eq, slice_contains};
+import std.core.float.{is_finite};
+import std.codec.json.{json_emit_value, json_dispose_value, json_tuple_size};
+import std.codec.schema.{SchemaErr, ValidationErrors};
+import std.codec.base64.{base64_encode};
+import response_schema_url.{normalized_url};
+import std.codec.json_dom.{json_quote, JsonDoc, JsonWriter, JsonWriteError, JSON_OBJECT, JSON_ARRAY};
+import std.linux.reactor.{Cancellation};
+import std.linux.rand.{uuid_v4, UuidFormat};
+
+import errors.{AiError, AiErrorReason, AiFailure, FailureContext, write_error, parse};
+import options.{Protocol, Options};
+import events.{Usage};
+import toolkit.{Call, Toolkit};
+import values.{field, Span, store_text};
+import openai_schema.{OpenAiSchema};
+import clients.{Provider, RequestContext};
+import service_client.{OpenAiDecisionModel};
+import plans.{ExecutionPlan};
+
+// Decisions are one non-generative operation. A model never sees tool arguments
+// or runs a handler. The caller can route a validated classification explicitly.
+// Keep the description kind for custom models. Only the OpenAI adapter
+// flattens JSON instructions and criteria into strings.
+@view
+pub enum DecisionDescription { Text(Slice[u8]), Json(Slice[u8]) }
+
+impl DecisionDescription {
+    fn document(raw: Slice[u8]) -> Result[JsonDoc, AiError] can(Alloc) {
+        let doc = try parse(raw) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+        errdefer (move doc).dispose();
+        let kind = doc.kind(doc.root());
+        ensure(kind == JSON_OBJECT || kind == JSON_ARRAY, AiError.InvalidRequest);
+        return Ok(move doc);
+    }
+
+    fn validate(self, inout errors: ValidationErrors) -> Result[(), AiError] can(Alloc) {
+        if let DecisionDescription.Json(raw) = self {
+            let doc = try DecisionDescription.document(raw) else |e| {
+                if e == AiError.Allocation { return Err(e); }
+                return Err(invalid_input(inout errors, "Expected an object or array in a JSON decision description"));
+            };
+            (move doc).dispose();
+        }
+        return Ok(());
+    }
+
+    fn append(self, inout out: StrBuf) -> Result[(), AiError] can(Alloc) {
+        match self {
+            DecisionDescription.Text(text) => out.append(text),
+            DecisionDescription.Json(raw) => {
+                let doc = try DecisionDescription.document(raw);
+                defer (move doc).dispose();
+                try doc.serialize(doc.root(), inout out) else |e| return Err(write_error(e));
+            }
+        }
+        ensure(!out.failed(), AiError.Allocation);
+        return Ok(());
+    }
+}
+
+@view
+pub struct Criterion {
+    pub label: Slice[u8],
+    // Omission means null for a class and the label itself for a rating level.
+    pub description: Option[DecisionDescription] = None,
+}
+impl Criterion {
+    /// A shorthand rating level uses its label as the description.
+    pub fn level_description(self) -> DecisionDescription {
+        return self.description ?? DecisionDescription.Text(self.label);
+    }
+
+    /// Variant names are the wire labels. Declaration order is rating order.
+    pub fn labels[Label]() -> [Criterion; variant_count::[Label]()] {
+        static_assert(variant_count::[Label]() >= 2usize, "Decisions need at least two labels");
+        var items = [Criterion { label: "", ..default }; variant_count::[Label]()];
+        comptime for v in variants_of::[Label]() {
+            static_assert(v.arity == 0usize, "Decision labels cannot have payloads");
+            items[v.index] = Criterion { label: v.name, ..default };
+        }
+        return items;
+    }
+}
+
+@view
+pub struct PredicateLabels { pub no: DecisionDescription, pub yes: DecisionDescription }
+@view
+pub struct PredicateCriteria { labels: PredicateLabels, key: OwnerKey }
+
+impl PredicateCriteria {
+    /// Copies passed through a definition retain the identity of this pair.
+    pub fn new(labels: PredicateLabels) -> Option[PredicateCriteria] {
+        return Some(PredicateCriteria { labels,key: try OwnerKey.fresh() });
+    }
+    pub fn same(self,other: PredicateCriteria) -> bool { return self.key.same(other.key); }
+    pub fn description(self,answer: bool) -> DecisionDescription {
+        return if answer { self.labels.yes } else { self.labels.no };
+    }
+}
+@view
+pub enum Decision {
+    Classify(Slice[Criterion]), Rate(Slice[Criterion]),
+    Probability(Option[PredicateCriteria]), Locate(Slice[u8]),
+}
+@view
+pub struct Question { pub name: Slice[u8], pub instructions: DecisionDescription, pub decision: Decision }
+/// A declaration validates the application value. Only its explicit JSON
+/// codec may expose the representation to a provider.
+pub struct DecisionSchema[linear Input] {
+    pub accepts: fn(Input) -> bool,
+    pub encode: Option[fn(Input, inout ValidationErrors) -> Result[JsonDoc, SchemaErr] can(Alloc)] = None,
+}
+
+@view
+pub struct Definition[linear Input] {
+    pub questions: Slice[Question],
+    pub input: Option[DecisionSchema[Input]] = None,
+}
+
+/// JSON string codecs participate in the ordinary recursive record, array
+/// and tuple derivation. No conversion through a machine integer is required.
+@view
+@json(string)
+pub struct DecisionBigInt { pub decimal: Slice[u8] }
+impl DecisionBigInt {
+    pub fn to_json_string(self) -> Result[StrBuf, JsonWriteError] can(Alloc) {
+        let digits = self.decimal;
+        let start = if slice_starts_with(digits, "-") { 1usize } else { 0usize };
+        ensure(start < digits.len() && (digits[start] != '0' || digits.len() == 1usize), JsonWriteError.InvalidNumber);
+        for ch in digits[start..] { ensure(ch >= '0' && ch <= '9', JsonWriteError.InvalidNumber); }
+        return Ok(try StrBuf.from_slice(digits) else |e| return Err(JsonWriteError.Storage(e)));
+    }
+}
+
+@json(string)
+pub struct DecisionDate { pub utc: DateTime }
+impl DecisionDate {
+    pub fn to_json_string(self) -> Result[StrBuf, JsonWriteError] can(Alloc) {
+        let stamp = try format_utc(self.utc) else |e| return Err(JsonWriteError.Structure);
+        return Ok(try StrBuf.from_slice(stamp.as_slice()) else |e| return Err(JsonWriteError.Storage(e)));
+    }
+}
+
+@json(string)
+pub struct DecisionFinite { pub value: f64 }
+impl DecisionFinite {
+    pub fn to_json_string(self) -> Result[StrBuf, JsonWriteError] can(Alloc) {
+        ensure(is_finite(self.value), JsonWriteError.InvalidNumber);
+        var text = StrBuf.new();
+        errdefer (move text).dispose();
+        try text.push_f64(self.value) else |e| return Err(JsonWriteError.Storage(e));
+        return Ok(move text);
+    }
+}
+
+pub const DECISION_IMAGE_KEY: Slice[u8] = "~effect/ai/Decision/Image";
+
+@view
+pub struct InlineImage { @json(rename = "mediaType") pub media_type: Slice[u8], pub base64: Slice[u8] }
+@view
+pub struct ImageUrl { @json(rename = "mediaType") pub media_type: Slice[u8], pub url: Slice[u8] }
+@view
+pub struct DecisionImage[T] { @json(rename = "~effect/ai/Decision/Image") pub image: T }
+
+/// A reusable image schema for a field whose representation is unknown
+/// until decoding. The selected view borrows the document. Extra fields
+/// disappear on encoding, including a URL shadowed by a base64 string.
+@view
+pub enum DecisionPicture { Inline(DecisionImage[InlineImage]), Url(DecisionImage[ImageUrl]) }
+
+impl DecisionPicture {
+    pub fn decode(doc: JsonDoc,node: u32) -> Result[DecisionPicture,AiError] can(Alloc) {
+        if let Ok(value) = DecisionImage::[InlineImage].decode(doc,node) {
+            return Ok(DecisionPicture.Inline(value));
+        }
+        return Ok(DecisionPicture.Url(try DecisionImage::[ImageUrl].decode(doc,node)));
+    }
+
+    pub fn encode(self) -> Result[StrBuf,AiError] can(Alloc) {
+        return match self {
+            DecisionPicture.Inline(value) => value.encode(),
+            DecisionPicture.Url(value) => value.encode(),
+        };
+    }
+}
+
+impl ImageUrl {
+    /// Return the serialized URL independently of the borrowed input spelling.
+    pub fn href(self) -> Result[StrBuf,AiError] can(Alloc) {
+        let url = try normalized_url(self.url) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+        return Ok(move url);
+    }
+}
+
+impl InlineImage {
+    /// The encoded storage lives through the input consumer, including
+    /// inspection of multiple copies of the same view in a decision.
+    pub fn with_bytes[linear R,cap E](media: Slice[u8], bytes: Slice[u8],
+        consume: inout scoped fn(DecisionImage[InlineImage]) -> Result[R,AiError] can(E))
+        -> Result[R,AiError] can(Alloc,E) {
+        var encoded = StrBuf.new();
+        defer (move encoded).dispose();
+        try base64_encode(bytes,inout encoded) else |e| return Err(AiError.Allocation);
+        return consume(DecisionImage::[InlineImage] { image: InlineImage { media_type: media, base64: encoded.as_slice() } });
+    }
+}
+
+impl[T] DecisionImage[T] {
+    /// Encode the image marker with the same spelling used for deduplication.
+    pub fn encode(self) -> Result[StrBuf,AiError] can(Alloc) {
+        comptime if is_same_type::[T,InlineImage]() {
+            var out = StrBuf.new();
+            errdefer (move out).dispose();
+            try json_emit_value::[DecisionImage[T]](self,inout out) else |e| return Err(AiError.Allocation);
+            return Ok(move out);
+        } else {
+            static_assert(is_same_type::[T,ImageUrl](),"An image requires InlineImage or ImageUrl");
+            let url = try self.image.href();
+            defer (move url).dispose();
+            var out = JsonWriter.new();
+            out.begin_object();
+            out.begin_field_object(DECISION_IMAGE_KEY);
+            out.field_str("mediaType",self.image.media_type);
+            out.field_str("url",url.as_slice());
+            out.end_object();
+            out.end_object();
+            return match (move out).finish() { Ok(raw) => Ok(move raw), Err(e) => Err(write_error(e)) };
+        }
+    }
+
+    /// Borrow the checked image from the parsed input document.
+    pub fn decode(doc: JsonDoc,node: u32) -> Result[DecisionImage[T],AiError] can(Alloc) {
+        let inner = doc.obj_get(node, DECISION_IMAGE_KEY) ?? return Err(AiError.InvalidRequest);
+        let media = doc.obj_get_str(inner,"mediaType") ?? return Err(AiError.InvalidRequest);
+        comptime if is_same_type::[T,InlineImage]() {
+            let data = doc.obj_get_str(inner,"base64") ?? return Err(AiError.InvalidRequest);
+            return Ok(DecisionImage::[T] { image: InlineImage { media_type: media, base64: data } });
+        } else {
+            static_assert(is_same_type::[T,ImageUrl](),"An image requires InlineImage or ImageUrl");
+            let url = doc.obj_get_str(inner,"url") ?? return Err(AiError.InvalidRequest);
+            let image = ImageUrl { media_type: media, url };
+            let canonical = try image.href();
+            (move canonical).dispose();
+            return Ok(DecisionImage::[T] { image });
+        }
+    }
+}
+
+// A selector mirrors a single branch of the wire type. Unit selects an
+// image, a one-field record descends by source name and ImageAt indexes
+// an array. JSON renames belong to the wire type, never to the selector.
+pub struct ImageAt[Path] { pub index: usize, pub next: Path }
+
+comptime fn has_member[linear T](name: Slice[u8]) -> bool {
+    comptime for f in fields_of::[T]() {
+        if slice_eq(f.name, name) { return true; }
+    }
+    return false;
+}
+
+comptime fn image_key(name: Slice[u8]) -> bool {
+    for ch in name {
+        if ch == '.' || ch == '[' { return false; }
+    }
+    return true;
+}
+
+fn write_image_index(inout path: StrBuf, index: usize) can(Alloc) {
+    path.write_byte('[');
+    path.write_u64(index as u64);
+    path.write_byte(']');
+}
+
+fn select_image[linear Wire, Path, const Depth: usize](selector: Path, inout path: StrBuf)
+    -> Result[(), AiError] can(Alloc) {
+    // A nullable field is a required JSON key. Selecting its image is valid
+    // when the encoded value is present, checked after image extraction.
+    comptime if is_option::[Wire]() {
+        static_assert(!is_option::[option_elem[Wire]](), "A nested option encodes an additional array step");
+        return select_image::[option_elem[Wire], Path, Depth](selector, inout path);
+    } else if is_same_type::[Path, ()]() {
+        comptime if Depth == 0usize || !(is_same_type::[Wire, DecisionImage[InlineImage]]() ||
+            is_same_type::[Wire, DecisionImage[ImageUrl]]()) {
+            comptime compile_error("The selected field must hold an image");
+        }
+    } else {
+        static_assert(Depth < 4usize, "An image path can contain at most four segments");
+        comptime if is_instance_of::[Path, ImageAt]() {
+            write_image_index(inout path, selector.index);
+            comptime if is_array::[Wire]() {
+                ensure(selector.index < array_len::[Wire](), AiError.InvalidRequest);
+                try select_image::[array_elem[Wire], Path.type_arg[0], Depth + 1](selector.next, inout path);
+            } else {
+                static_assert(Wire.has_attr("vector"), "ImageAt requires an array or vector");
+                try select_image::[Wire.type_arg[0], Path.type_arg[0], Depth + 1](selector.next, inout path);
+            }
+        } else {
+            static_assert(field_count::[Path]() == 1usize, "Select a single field at each step");
+            static_assert(is_struct::[Wire]() && !Wire.has_attr("vector"), "Expected a JSON record or tuple");
+            comptime if Wire.has_attr("json", "tuple") { let _ = json_tuple_size::[Wire](); }
+            comptime for step in fields_of::[Path]() {
+                static_assert(has_member::[Wire](step.name), "Unknown image path field");
+                comptime for f in fields_of::[Wire]() {
+                    comptime if slice_eq(f.name, step.name) {
+                        comptime if Wire.has_attr("json", "tuple") {
+                            write_image_index(inout path, f.index);
+                        } else {
+                            let key = comptime if f.has_attr("json", "rename") { f.attr_str("json", "rename") } else { f.name };
+                            comptime if f.has_attr("json", "rename") {
+                                comptime if !image_key(f.attr_str("json", "rename")) {
+                                    comptime compile_error("Ambiguous image path key");
+                                }
+                            }
+                            if Depth > 0usize { path.write_byte('.'); }
+                            path.append(key);
+                        }
+                        comptime if f.has_attr("json", "optional") {
+                            static_assert(is_option::[f.type](), "An optional property requires Option");
+                            try select_image::[option_elem[f.type], step.type, Depth + 1](field(selector,step), inout path);
+                        } else {
+                            try select_image::[f.type, step.type, Depth + 1](field(selector,step), inout path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ensure(!path.failed(), AiError.Allocation);
+    return Ok(());
+}
+
+@view
+pub enum ImagePathSegment { Key(Slice[u8]), Index(usize) }
+enum Step { Key(Span), Index(usize) }
+
+@view
+pub struct ProviderImage {
+    pub reference: Slice[u8], pub path: Slice[u8], pub path_len: usize, pub media_type: Slice[u8], pub data: Slice[u8], pub url: bool,
+}
+
+struct ImageRef { reference: Span, path: Span, start: usize, end: usize, media: Span, data: Span, url: bool }
+
+// The outer Option on an optional property describes presence. Keep the
+// standard JSON encoder for subtrees with no optional object properties.
+comptime fn optional_fields[linear T]() -> bool {
+    comptime if is_array::[T]() { return optional_fields::[array_elem[T]](); }
+    else if is_option::[T]() { return optional_fields::[option_elem[T]](); }
+    else if is_struct::[T]() && !is_same_type::[T,JsonDoc]() && !is_same_type::[T,StrBuf]() &&
+        !T.has_attr("vector") && !T.has_attr("json", "tuple") && !T.has_attr("json", "string") {
+        comptime for f in fields_of::[T]() {
+            comptime if f.has_attr("json", "optional") || optional_fields::[f.type]() { return true; }
+        }
+    }
+    return false;
+}
+
+fn emit_input[linear T](value: T, inout out: StrBuf) -> Result[(), JsonWriteError] can(Alloc) {
+    comptime if !optional_fields::[T]() {
+        return json_emit_value::[T](value, inout out);
+    } else if is_array::[T]() {
+        try out.push_byte('[') else |e| return Err(JsonWriteError.Storage(e));
+        for i in 0usize..array_len::[T]() {
+            if i != 0usize { try out.push_byte(',') else |e| return Err(JsonWriteError.Storage(e)); }
+            try emit_input::[array_elem[T]](value[i], inout out);
+        }
+        try out.push_byte(']') else |e| return Err(JsonWriteError.Storage(e));
+        return Ok(());
+    } else if is_option::[T]() {
+        if let Some(item) = value {
+            comptime if is_option::[option_elem[T]]() { try out.push_byte('[') else |e| return Err(JsonWriteError.Storage(e)); }
+            try emit_input::[option_elem[T]](item, inout out);
+            comptime if is_option::[option_elem[T]]() {
+                try out.push_byte(']') else |e| return Err(JsonWriteError.Storage(e));
+            }
+        } else { try out.push_slice("null") else |e| return Err(JsonWriteError.Storage(e)); }
+        return Ok(());
+    } else {
+        var record = JsonWriter.new();
+        errdefer (move record).dispose();
+        record.begin_object();
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        comptime for f in fields_of::[T]() {
+            let key = comptime if f.has_attr("json", "rename") { f.attr_str("json", "rename") } else { f.name };
+            comptime if f.has_attr("json", "rename") {
+                comptime for other in fields_of::[T]() {
+                    comptime if other.index != f.index && slice_eq(f.attr_str("json", "rename"),
+                        comptime if other.has_attr("json", "rename") { other.attr_str("json", "rename") } else { other.name }) {
+                        comptime compile_error("duplicate JSON field name");
+                    }
+                }
+            }
+            data.clear();
+            comptime if f.has_attr("json", "optional") {
+                static_assert(is_option::[f.type](), "An optional property requires Option");
+                if let Some(item) = field(value, f) {
+                    try emit_input::[option_elem[f.type]](item, inout data);
+                    record.field_raw(key, data.as_slice());
+                }
+            } else {
+                try emit_input::[f.type](field(value, f), inout data);
+                record.field_raw(key, data.as_slice());
+            }
+        }
+        record.end_object();
+        return (move record).finish_into(inout out);
+    }
+}
+
+pub linear struct DecisionInput {
+    pub state: StrBuf, bytes: StrBuf, images: Vec[ImageRef], paths: Vec[Span], steps: Vec[Step],
+}
+
+impl DecisionInput {
+    pub fn image_count(self) -> usize { return self.images.len(); }
+    pub fn image(self, index: usize) -> Option[ProviderImage] {
+        let v = self.images.get(index) ?? return None;
+        return Some(ProviderImage { reference: v.reference.read(self.bytes), path: v.path.read(self.bytes), path_len: v.end - v.start,
+            media_type: v.media.read(self.bytes), data: v.data.read(self.bytes), url: v.url });
+    }
+
+    /// The original key/index sequence survives punctuation in object keys.
+    pub fn image_segment(self, image: usize, index: usize) -> Option[ImagePathSegment] {
+        let v = self.images.get(image) ?? return None;
+        if index >= v.end - v.start { return None; }
+        return Some(match self.steps.as_slice()[v.start + index] {
+            Step.Key(span) => ImagePathSegment.Key(span.slice(v.path.read(self.bytes))),
+            Step.Index(i) => ImagePathSegment.Index(i),
+        });
+    }
+
+    fn has_path(self, text: Slice[u8]) -> bool {
+        for p in self.paths.as_slice() { if slice_eq(p.read(self.bytes), text) { return true; } }
+        return false;
+    }
+
+    fn add_image(inout self, path: Slice[u8], steps: Slice[Step], media: Slice[u8], data: Slice[u8], url: bool)
+        -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        let name = try store_text(inout self.bytes, path);
+        try self.paths.push(name) else |e| return Err(AiError.Allocation);
+        for image in self.images.as_slice() {
+            if image.url == url && slice_eq(media, image.media.read(self.bytes)) && slice_eq(data, image.data.read(self.bytes)) {
+                try json_quote(image.reference.read(self.bytes), inout self.state) else |e| return Err(write_error(e));
+                return Ok(());
+            }
+        }
+        let start = self.bytes.len();
+        try uuid_v4(UuidFormat.Hyphenated, inout self.bytes) else |e| return Err(AiError.System(e));
+        let id = Span.range(start, self.bytes.len());
+        try json_quote(id.read(self.bytes), inout self.state) else |e| return Err(write_error(e));
+        let mime = try store_text(inout self.bytes, media);
+        let value = try store_text(inout self.bytes, data);
+        let first = self.steps.len();
+        try self.steps.extend_from_slice(steps) else |e| return Err(AiError.Allocation);
+        try self.images.push(ImageRef { reference: id, path: name, start: first, end: self.steps.len(),
+            media: mime, data: value, url: url })
+            else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    fn walk(inout self, doc: JsonDoc, node: u32, inout path: StrBuf, inout steps: Vec[Step]) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        let array = doc.kind(node) == JSON_ARRAY;
+        if doc.obj_len(node) == 1usize {
+            if let Some(inner) = doc.obj_get(node, DECISION_IMAGE_KEY) {
+                // Extraction visits arbitrary JSON. Only the exact marker is
+                // special, so ordinary records can contain the same key.
+                if doc.obj_len(inner) == 2usize && doc.obj_get_str(inner, "mediaType") != None {
+                    if let Ok(picture) = DecisionImage::[InlineImage].decode(doc, node) {
+                        return self.add_image(path.as_slice(), steps.as_slice(), picture.image.media_type, picture.image.base64, false);
+                    }
+                    if let Some(raw) = doc.obj_get_str(inner, "url") {
+                        let picture = ImageUrl { media_type: doc.obj_get_str_slice(inner,"mediaType"), url: raw };
+                        let url = try picture.href();
+                        defer (move url).dispose();
+                        return self.add_image(path.as_slice(), steps.as_slice(), picture.media_type, url.as_slice(), true);
+                    }
+                }
+            }
+        }
+        if !array && doc.kind(node) != JSON_OBJECT {
+            try doc.serialize(node, inout self.state) else |e| return Err(write_error(e));
+            return Ok(());
+        }
+        self.state.write_byte(if array { '[' } else { '{' });
+        var next = if array { doc.array_first_child(node) } else { doc.obj_first_child(node) };
+        let depth = path.len();
+        var i = 0usize;
+        while let Some(child) = next {
+            if i != 0usize { self.state.write_byte(','); }
+            if array {
+                write_image_index(inout path, i);
+                try steps.push(Step.Index(i)) else |e| return Err(AiError.Allocation);
+            } else {
+                let key = doc.node_key_slice(child);
+                try json_quote(key, inout self.state) else |e| return Err(write_error(e));
+                self.state.write_byte(':');
+                if steps.len() > 0usize { path.write_byte('.'); }
+                let start = path.len();
+                path.append(key);
+                try steps.push(Step.Key(Span.range(start, path.len()))) else |e| return Err(AiError.Allocation);
+            }
+            ensure(!path.failed(), AiError.Allocation);
+            try self.walk(doc, child, inout path, inout steps);
+            let _ = steps.pop();
+            path.truncate(depth);
+            next = doc.node_next_sibling(child);
+            i = i + 1usize;
+        }
+        self.state.write_byte(if array { ']' } else { '}' });
+        ensure(!self.state.failed(), AiError.Allocation);
+        return Ok(());
+    }
+
+    fn encode[linear T](input: T) -> Result[DecisionInput, AiError] can(Alloc, Block, Ffi) {
+        var encoded = StrBuf.new();
+        errdefer (move encoded).dispose();
+        try emit_input::[T](input, inout encoded) else |e| return Err(write_error(e));
+        var state = DecisionInput { state: move encoded, bytes: StrBuf.new(), images: Vec::[ImageRef].new(), paths: Vec::[Span].new(), steps: Vec::[Step].new() };
+        errdefer (move state).dispose();
+        if !slice_starts_with(state.state.as_slice(), "\"") && slice_contains(state.state.as_slice(), DECISION_IMAGE_KEY) {
+            let doc = try parse(state.state.as_slice());
+            defer (move doc).dispose();
+            state.state.clear();
+            var path = StrBuf.new();
+            defer (move path).dispose();
+            var steps = Vec::[Step].new();
+            defer (move steps).dispose();
+            try state.walk(doc, doc.root(), inout path, inout steps);
+        }
+        return Ok(move state);
+    }
+
+    fn dispose(own self) can(Alloc) {
+        let DecisionInput { state, bytes, images, paths, steps } = move self;
+        (move state).dispose();
+        (move bytes).dispose();
+        (move images).dispose();
+        (move paths).dispose();
+        (move steps).dispose();
+    }
+}
+
+@view
+pub struct DecisionCapabilities {
+    pub images: bool = false,
+    pub remote_image_error: Option[FailureContext] = None,
+    pub locate: bool = false,
+    pub probability_precision: Option[u8] = None,
+}
+
+// Custom models return JSON with named, tagged answers. OpenAI returns a typed
+// array, validated before any question can be settled.
+pub enum DecisionReply { Named(StrBuf), OpenAI(StrBuf) }
+
+@view
+pub struct DecisionWeight { pub label: Slice[u8], pub value: f64 }
+
+@view
+pub enum ProviderAnswer {
+    Classify(Slice[u8], Option[Slice[DecisionWeight]], Option[f64]),
+    Rate(f64, Option[Slice[DecisionWeight]], Option[f64]),
+    Probability(f64), Locate(BoundingBox, Option[f64]), Refusal,
+}
+
+@view
+pub struct NamedAnswer { pub name: Slice[u8], pub answer: ProviderAnswer }
+
+@view
+pub struct DecisionMetadata {
+    pub id: Option[Slice[u8]] = None, pub model_id: Option[Slice[u8]] = None,
+    pub metadata: Slice[u8] = "{}", pub usage: DecisionUsage,
+}
+
+// A provider may produce a non-finite answer. Preserve its presence as an
+// invalid field for per-answer validation without spoiling the JSON envelope.
+fn answer_number(inout out: JsonWriter, name: Slice[u8], n: f64) can(Alloc) {
+    if is_finite(n) { out.field_f64(name, n); }
+    else { out.field_null(name); }
+}
+
+fn write_box(inout out: JsonWriter, rect: BoundingBox) can(Alloc) {
+    out.begin_field_object("box");
+    answer_number(inout out, "left", rect.left);
+    answer_number(inout out, "top", rect.top);
+    answer_number(inout out, "right", rect.right);
+    answer_number(inout out, "bottom", rect.bottom);
+    out.end_object();
+}
+
+impl ProviderAnswer {
+    fn write(self, inout out: JsonWriter) can(Alloc) {
+        var weights: Option[Slice[DecisionWeight]] = None;
+        var certainty: Option[f64] = None;
+        match self {
+            ProviderAnswer.Classify(label, p, c) => {
+                out.field_str("_tag", "Classify");
+                out.field_str("label", label);
+                weights = p;
+                certainty = c;
+            }
+            ProviderAnswer.Rate(rating, p, c) => {
+                out.field_str("_tag", "Rate");
+                answer_number(inout out, "rating", rating);
+                weights = p;
+                certainty = c;
+            }
+            ProviderAnswer.Probability(p) => {
+                out.field_str("_tag", "Probability");
+                answer_number(inout out, "probability", p);
+            }
+            ProviderAnswer.Locate(rect, c) => {
+                out.field_str("_tag", "Locate");
+                write_box(inout out, rect);
+                certainty = c;
+            }
+            ProviderAnswer.Refusal => out.field_str("_tag", "Refusal"),
+        }
+        if let Some(c) = certainty { answer_number(inout out, "confidence", c); }
+        if let Some(items) = weights {
+            out.begin_field_object("probabilities");
+            for item in items { answer_number(inout out, item.label, item.value); }
+            out.end_object();
+        }
+    }
+}
+
+impl DecisionReply {
+    /// Capture borrowed answers before the provider returns. Typed providers
+    /// and JSON transports share the response limit and settlement path.
+    pub fn named(answers: Slice[NamedAnswer], info: DecisionMetadata) -> Result[DecisionReply, AiError] can(Alloc) {
+        let doc = try parse(info.metadata);
+        defer (move doc).dispose();
+        ensure(doc.kind(doc.root()) == JSON_OBJECT, AiError.InvalidResponse);
+        var out = JsonWriter.new();
+        out.begin_object();
+        if let Some(id) = info.id { out.field_str("id", id); }
+        if let Some(model) = info.model_id { out.field_str("modelId", model); }
+        out.field_raw("metadata", info.metadata);
+        out.begin_field_object("usage");
+        info.usage.write(inout out);
+        out.end_object();
+        out.begin_field_object("answers");
+        for item in answers {
+            out.begin_field_object(item.name);
+            item.answer.write(inout out);
+            out.end_object();
+        }
+        out.end_object();
+        out.end_object();
+        let data = try (move out).finish() else |e| return Err(write_error(e));
+        return Ok(DecisionReply.Named(move data));
+    }
+}
+
+pub interface DecisionModel {
+    fn capabilities(self) -> DecisionCapabilities;
+    fn infer(self, questions: Slice[Question], input: DecisionInput, options: Options, stop: Cancellation)
+        -> Result[DecisionReply, DecisionFailure] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan);
+}
+
+/// The callback receives borrowed provider options and returns an owned
+/// envelope. Direct and ambient calls use the same validation and spans.
+@view
+pub struct DecisionService[C] {
+    pub context: C,
+    pub capabilities: DecisionCapabilities,
+    pub provider: fn(C, Slice[Question], DecisionInput, Options, Cancellation)
+        -> Result[DecisionReply, DecisionFailure] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan),
+}
+
+impl[C] DecisionModel for DecisionService[C] {
+    fn capabilities(self) -> DecisionCapabilities { return self.capabilities; }
+    fn infer(self, questions: Slice[Question], input: DecisionInput, options: Options, stop: Cancellation)
+        -> Result[DecisionReply, DecisionFailure] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        return (self.provider)(self.context, questions, input, options, stop);
+    }
+}
+
+impl[C] DecisionService[C] {
+    pub fn decide[linear Input](self, definition: Definition[Input], value: Input, options: Options,
+        stop: Cancellation, inout errors: ValidationErrors)
+        -> Result[DecisionResponse, DecisionFailure] can(Alloc, Ffi, Block, Clock, Tracer, ActiveSpan) {
+        with DecisionModel = self;
+        return definition.decide(value, options, stop, inout errors);
+    }
+    pub fn decide_settled[linear Input](self, definition: Definition[Input], value: Input, options: Options,
+        stop: Cancellation, inout errors: ValidationErrors)
+        -> Result[DecisionResponse, DecisionFailure] can(Alloc, Ffi, Block, Clock, Tracer, ActiveSpan) {
+        with DecisionModel = self;
+        return definition.decide_settled(value, options, stop, inout errors);
+    }
+}
+
+fn invalid_input(inout errors: ValidationErrors, message: Slice[u8]) -> AiError can(Alloc) {
+    try errors.push("$", AiErrorReason.InvalidUserInput.tag(), message) else |e| return AiError.Allocation;
+    return AiError.InvalidRequest;
+}
+
+fn validate_criteria(criteria: Slice[Criterion], rating: bool, inout errors: ValidationErrors)
+    -> Result[(), AiError] can(Alloc) {
+    if criteria.len() < 2usize {
+        return Err(invalid_input(inout errors, if rating { "Decision.rate: criteria must contain at least two levels" }
+            else { "Decision.classify: criteria must contain at least two labels" }));
+    }
+    for i in 0usize..criteria.len() {
+        if let Some(description) = criteria[i].description { try description.validate(inout errors); }
+        for j in 0usize..i {
+            if slice_eq(criteria[i].label, criteria[j].label) {
+                return Err(invalid_input(inout errors, if rating { "Decision.rate: criteria must contain distinct levels" }
+                    else { "Decision.classify: criteria must contain distinct labels" }));
+            }
+        }
+    }
+    return Ok(());
+}
+
+// DecisionImage and records containing one are borrowed views. They have
+// no owned fields to decompose, including inside arrays and options.
+comptime fn borrowed_input[linear T]() -> bool {
+    comptime if is_array::[T]() { return borrowed_input::[array_elem[T]](); }
+    else if is_option::[T]() { return borrowed_input::[option_elem[T]](); }
+    else { return T.has_attr("view") || is_slice::[T](); }
+}
+
+fn release_input[linear T](own value: T) can(Alloc) {
+    comptime if is_same_type::[T,JsonDoc]() { (move value).dispose(); }
+    else if !borrowed_input::[T]() { json_dispose_value::[T](move value); }
+}
+
+/// A failed call owns the model diagnostic independently of its issue list.
+/// Cancellation, limits and transport failures retain their native cause.
+pub linear struct DecisionFailure {
+    pub cause: AiError,
+    pub diagnostic: Option[AiFailure],
+}
+
+fn interrupted(failure: DecisionFailure) -> bool { return failure.cause == AiError.Cancelled; }
+
+impl DecisionFailure {
+    pub fn from_cause(cause: AiError) -> DecisionFailure {
+        return DecisionFailure { cause, diagnostic: None };
+    }
+
+    fn capture(cause: AiError, strict: bool, errors: ValidationErrors, mark: usize,
+        provider: Option[FailureContext]) -> DecisionFailure can(Alloc) {
+        if cause != AiError.Allocation && errors.len() > mark {
+            let captured = errors.with::[Result[AiFailure, AiError]](mark, |issue| {
+                let context = provider ?? FailureContext {
+                    component: "DecisionModel", operation: if strict { "decide" } else { "decideSettled" },
+                    description: Some(issue.message.as_slice()), ..default
+                };
+                return AiFailure.make(context, cause.reason());
+            });
+            if let Some(result) = move captured {
+                if let Ok(detail) = move result {
+                    return DecisionFailure { cause, diagnostic: Some(move detail) };
+                }
+            }
+        }
+        return DecisionFailure.from_cause(cause);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let DecisionFailure { cause: _, diagnostic } = move self;
+        if let Some(detail) = move diagnostic { (move detail).dispose(); }
+    }
+}
+
+impl[linear Input] Definition[Input] {
+    /// Dynamic definitions can be checked before supplying an input or a service.
+    pub fn validate(self, inout errors: ValidationErrors) -> Result[(), AiError] can(Alloc) {
+        if self.questions.len() == 0usize {
+            return Err(invalid_input(inout errors, "Decision.make: decisions must not be empty"));
+        }
+        for i in 0usize..self.questions.len() {
+            let q = self.questions[i];
+            for j in 0usize..i {
+                if slice_eq(q.name, self.questions[j].name) {
+                    return Err(invalid_input(inout errors, "Decision.make: decisions must have distinct names"));
+                }
+            }
+            try q.instructions.validate(inout errors);
+            match q.decision {
+                Decision.Classify(labels) => try validate_criteria(labels, false, inout errors),
+                Decision.Rate(levels) => try validate_criteria(levels, true, inout errors),
+                Decision.Probability(criteria) => {
+                    if let Some(pair) = criteria {
+                        try pair.labels.no.validate(inout errors);
+                        try pair.labels.yes.validate(inout errors);
+                    }
+                }
+                Decision.Locate(_) => {
+                    if let DecisionDescription.Json(_) = q.instructions {
+                        return Err(invalid_input(inout errors, "Locate instructions must be text"));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    pub fn image_path[Path](selector: Path) -> Result[StrBuf, AiError] can(Alloc) {
+        var path = StrBuf.new();
+        errdefer (move path).dispose();
+        try select_image::[Input, Path, 0](selector, inout path);
+        return Ok(move path);
+    }
+
+    pub fn decide_settled(self, value: Input, options: Options, stop: Cancellation, inout errors: ValidationErrors)
+        -> Result[DecisionResponse, DecisionFailure] can(Alloc, Ffi, Block, DecisionModel, Clock, Tracer, ActiveSpan) {
+        return self.evaluate(value, options, stop, false, inout errors);
+    }
+
+    pub fn decide(self, value: Input, options: Options, stop: Cancellation, inout errors: ValidationErrors)
+        -> Result[DecisionResponse, DecisionFailure] can(Alloc, Ffi, Block, DecisionModel, Clock, Tracer, ActiveSpan) {
+        return self.evaluate(value, options, stop, true, inout errors);
+    }
+
+    fn evaluate(self, value: Input, options: Options, stop: Cancellation, strict: bool, inout errors: ValidationErrors)
+        -> Result[DecisionResponse, DecisionFailure] can(Alloc, Ffi, Block, DecisionModel, Clock, Tracer, ActiveSpan) {
+        if let Some(schema) = self.input {
+            return self.run(options, stop, strict, inout errors, |inout issues| {
+                ensure((schema.accepts)(value), invalid_input(inout issues, "Decision input failed its declaration"));
+                let encode = schema.encode ?? return Err(invalid_input(inout issues, "Missing JSON codec for declared decision input"));
+                let mark = issues.len();
+                let doc = try encode(value, inout issues) else |e| return Err(match e {
+                    SchemaErr.Invalid => AiError.InvalidRequest, SchemaErr.OutOfMemory => AiError.Allocation,
+                });
+                defer (move doc).dispose();
+                ensure(issues.len() == mark, AiError.InvalidRequest);
+                return DecisionInput.encode::[JsonDoc](doc);
+            });
+        }
+        return self.run(options, stop, strict, inout errors, |inout issues| DecisionInput.encode::[Input](value));
+    }
+
+    /// The encoding and strict answer check belong to the same operation.
+    pub fn decide_settled_mapped[linear Wire, cap E](self, value: Input, options: Options, stop: Cancellation,
+        inout errors: ValidationErrors,
+        encode: inout scoped fn(Input, inout ValidationErrors) -> Result[Wire, SchemaErr] can(E))
+        -> Result[DecisionResponse, DecisionFailure] can(Alloc, Ffi, Block, DecisionModel, Clock, Tracer, ActiveSpan, E) {
+        return self.evaluate_mapped::[Wire](value, options, stop, false, inout errors, encode);
+    }
+
+    pub fn decide_mapped[linear Wire, cap E](self, value: Input, options: Options, stop: Cancellation,
+        inout errors: ValidationErrors,
+        encode: inout scoped fn(Input, inout ValidationErrors) -> Result[Wire, SchemaErr] can(E))
+        -> Result[DecisionResponse, DecisionFailure] can(Alloc, Ffi, Block, DecisionModel, Clock, Tracer, ActiveSpan, E) {
+        return self.evaluate_mapped::[Wire](value, options, stop, true, inout errors, encode);
+    }
+
+    fn evaluate_mapped[linear Wire, cap E](self, value: Input, options: Options, stop: Cancellation, strict: bool,
+        inout errors: ValidationErrors,
+        encode: inout scoped fn(Input, inout ValidationErrors) -> Result[Wire, SchemaErr] can(E))
+        -> Result[DecisionResponse, DecisionFailure] can(Alloc, Ffi, Block, DecisionModel, Clock, Tracer, ActiveSpan, E) {
+        return self.run(options, stop, strict, inout errors, |inout issues| {
+            if let Some(_) = self.input {
+                return Err(invalid_input(inout issues, "Cannot override a declared decision input codec"));
+            }
+            let mark = issues.len();
+            let wire = try encode(value, inout issues) else |e| return Err(match e {
+                SchemaErr.Invalid => AiError.InvalidRequest, SchemaErr.OutOfMemory => AiError.Allocation,
+            });
+            defer release_input::[Wire](move wire);
+            ensure(issues.len() == mark, AiError.InvalidRequest);
+            return DecisionInput.encode::[Wire](wire);
+        });
+    }
+
+    fn run[cap E](self, options: Options, stop: Cancellation, strict: bool, inout errors: ValidationErrors,
+        encode: inout scoped fn(inout ValidationErrors) -> Result[DecisionInput, AiError] can(E))
+        -> Result[DecisionResponse, DecisionFailure] can(Alloc, Ffi, Block, DecisionModel, Clock, Tracer, ActiveSpan, E) {
+        let mark = errors.len();
+        let caps = DecisionModel.capabilities();
+        return operation_span::[DecisionResponse,DecisionFailure](decision_operation(strict), interrupted, || {
+            let _ = try options.timeout(stop) else |e| return Err(DecisionFailure.from_cause(e));
+            try self.validate(inout errors) else |e| return Err(DecisionFailure.capture(e, strict, errors, mark, None));
+            let input = try encode(inout errors) else |e| {
+                let cause = if e == AiError.InvalidRequest && mark == errors.len() {
+                    invalid_input(inout errors, "Cannot encode decision input")
+                } else { e };
+                return Err(DecisionFailure.capture(cause, strict, errors, mark, None));
+            };
+            defer (move input).dispose();
+            var remote = false;
+            try self.check_input(input, inout errors, caps, inout remote) else |e|
+                return Err(DecisionFailure.capture(e, strict, errors, mark, if remote { caps.remote_image_error } else { None }));
+            let _ = try options.timeout(stop) else |e| return Err(DecisionFailure.from_cause(e));
+            // The provider owns its diagnostic. Forward it without reconstructing
+            // it from the caller's input or answer validation issues.
+            let raw = try DecisionModel.infer(self.questions, input, options, stop);
+            return Ok(try self.settle(move raw, options, stop, strict, inout errors, caps)
+                else |e| return Err(DecisionFailure.capture(e, strict, errors, mark, None)));
+        });
+    }
+
+    fn check_input(self, input: DecisionInput, inout errors: ValidationErrors, caps: DecisionCapabilities, inout remote: bool)
+        -> Result[(), AiError] can(Alloc) {
+        if !caps.images && input.image_count() != 0usize {
+            return Err(invalid_input(inout errors, "This decision model does not accept images"));
+        }
+        for q in self.questions {
+            if let Decision.Locate(path) = q.decision {
+                if !caps.locate {
+                    return Err(invalid_input(inout errors, "This decision model does not support locate decisions"));
+                }
+                if !input.has_path(path) {
+                    var message = StrBuf.new();
+                    defer (move message).dispose();
+                    message.append("Locate decision \"");
+                    message.append(q.name);
+                    message.append("\" targets \"");
+                    message.append(path);
+                    message.append("\", which holds no image");
+                    ensure(!message.failed(), AiError.Allocation);
+                    return Err(invalid_input(inout errors, message.as_slice()));
+                }
+            }
+        }
+        if let Some(context) = caps.remote_image_error {
+            for i in 0usize..input.image_count() {
+                let image = input.image(i) ?? return Err(AiError.InvalidRequest);
+                if image.url && !slice_starts_with(image.data, "data:") {
+                    remote = true;
+                    return Err(invalid_input(inout errors, context.description ?? AiError.InvalidRequest.message()));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    fn settle(self, own raw: DecisionReply, options: Options, stop: Cancellation, strict: bool,
+        inout errors: ValidationErrors, caps: DecisionCapabilities) -> Result[DecisionResponse, AiError] can(Alloc, Ffi) {
+        var native = false;
+        let text = match move raw {
+            DecisionReply.Named(s) => move s,
+            DecisionReply.OpenAI(s) => { native = true; move s },
+        };
+        defer (move text).dispose();
+        ensure(text.len() <= options.max_response_bytes, AiError.Limit);
+        let result = try settle_decisions(self.questions, text.as_slice(), native, caps.probability_precision);
+        errdefer (move result).dispose();
+        let _ = try options.timeout(stop);
+        if strict { try result.require_answers(inout errors); }
+        return Ok(move result);
+    }
+}
+
+fn decision_operation(strict: bool) -> Slice[u8] {
+    return if strict { "DecisionModel.decide" } else { "DecisionModel.decideSettled" };
+}
+
+pub enum Unanswered { Missing, Refused, NoDistribution, Invalid }
+impl Unanswered {
+    pub fn tag(self) -> Slice[u8] {
+        return match self {
+            Unanswered.Invalid => "Invalid", Unanswered.Missing => "Missing",
+            Unanswered.Refused => "Refused", Unanswered.NoDistribution => "NoDistribution",
+        };
+    }
+}
+
+// DecisionModel uses optional finite numbers. The OpenAI wire codec further
+// requires safe integers. Preserve missing counts independently in both cases.
+pub struct DecisionUsage { pub input: Option[f64] = None, pub output: Option[f64] = None }
+
+fn token_count(doc: JsonDoc, node: u32, key: Slice[u8]) -> Result[Option[f64], AiError] {
+    let child = doc.obj_get(node, key) ?? return Ok(None);
+    let n = doc.as_f64(child) ?? return Err(AiError.InvalidResponse);
+    ensure(is_finite(n), AiError.InvalidResponse);
+    return Ok(Some(n));
+}
+
+fn unsigned_count(value: Option[f64]) -> Option[u64] {
+    let n = value ?? return None;
+    if n < 0.0f64 || n >= 18446744073709551616.0f64 { return None; }
+    let count = n as u64;
+    if count as f64 != n { return None; }
+    return Some(count);
+}
+
+impl DecisionUsage {
+    fn write(self, inout out: JsonWriter) can(Alloc) {
+        if let Some(n) = self.input { out.field_f64("inputTokens", n); }
+        if let Some(n) = self.output { out.field_f64("outputTokens", n); }
+    }
+
+    /// Missing counts are absent properties. Explicit null is not a finite count.
+    pub fn encode(self) -> Result[StrBuf,AiError] can(Alloc) {
+        ensure(is_finite(self.input ?? 0.0f64) && is_finite(self.output ?? 0.0f64), AiError.InvalidRequest);
+        var out = JsonWriter.new();
+        out.begin_object();
+        self.write(inout out);
+        out.end_object();
+        return match (move out).finish() { Ok(v) => Ok(move v), Err(e) => Err(write_error(e)) };
+    }
+
+    pub fn decode(doc: JsonDoc, node: u32) -> Result[DecisionUsage,AiError] {
+        ensure(doc.kind(node) == JSON_OBJECT, AiError.InvalidResponse);
+        return Ok(DecisionUsage { input: try token_count(doc, node, "inputTokens"),
+            output: try token_count(doc, node, "outputTokens") });
+    }
+
+    /// StructuredOutput carries the shared integer Usage. Omit counts it
+    /// cannot represent exactly. The response retains both original values.
+    pub fn integer_counts(self) -> Usage {
+        let a = unsigned_count(self.input);
+        let b = unsigned_count(self.output);
+        return Usage { input: a ?? 0u64, output: b ?? 0u64, has_input: a != None, has_output: b != None, ..default };
+    }
+}
+
+pub struct BoundingBox { pub left: f64, pub top: f64, pub right: f64, pub bottom: f64 }
+@view
+pub enum DecisionAnswer {
+    Classify(Slice[u8], Option[f64]), Rate(Slice[u8], f64, Option[f64]),
+    Probability(f64), Locate(BoundingBox, Option[f64]),
+}
+
+/// Distributions use the label enum's order. Rating labels must be
+/// declared in scale order. Class labels may be permuted.
+pub struct ClassifyAnswer[L] {
+    pub label: L, pub probabilities: [f64; variant_count::[L]()], pub confidence: Option[f64],
+}
+pub struct RateAnswer[L] {
+    pub label: L, pub probabilities: [f64; variant_count::[L]()], pub rating: f64, pub confidence: Option[f64],
+}
+pub struct ProbabilityAnswer { pub probability: f64 }
+pub struct LocateAnswer { pub box: BoundingBox, pub confidence: Option[f64] }
+
+@view
+pub enum DecisionOutcome[A] { Success(A), Unanswered(Unanswered, Slice[u8]) }
+
+enum Validated {
+    Classify(Span, Option[f64]), Rate(Span, f64, Option[f64]),
+    Probability(f64), Locate(BoundingBox, Option[f64]),
+}
+struct Weight { label: Span, value: f64 }
+struct RejectedAnswer { reason: Unanswered, description: Span }
+struct AnswerRecord { name: Span, kind: AnswerKind, outcome: Result[Validated, RejectedAnswer], start: usize, end: usize }
+pub linear struct DecisionResponse {
+    pub usage: DecisionUsage, bytes: StrBuf, results: Vec[AnswerRecord], weights: Vec[Weight],
+    id: Option[Span], model: Option[Span], metadata: Span,
+}
+
+fn selected_label[Label](selected: Slice[u8]) -> Result[Label,AiError] {
+    comptime for v in variants_of::[Label]() {
+        if slice_eq(selected,v.name) { return Ok(variant(v)); }
+    }
+    return Err(AiError.InvalidResponse);
+}
+
+impl DecisionResponse {
+    pub fn id(self) -> Option[Slice[u8]] {
+        let span = self.id ?? return None;
+        return Some(span.read(self.bytes));
+    }
+    pub fn model_id(self) -> Option[Slice[u8]] {
+        let span = self.model ?? return None;
+        return Some(span.read(self.bytes));
+    }
+    pub fn metadata(self) -> Slice[u8] { return self.metadata.read(self.bytes); }
+
+    pub fn len(self) -> usize { return self.results.len(); }
+
+    pub fn name(self, index: usize) -> Option[Slice[u8]] {
+        let record = self.results.get(index) ?? return None;
+        return Some(record.name.read(self.bytes));
+    }
+
+    /// The distribution is complete only for accepted classes and ratings.
+    pub fn weight(self, question: usize, index: usize) -> Option[DecisionWeight] {
+        let record = self.results.get(question) ?? return None;
+        if let Err(_) = record.outcome { return None; }
+        if index >= record.end - record.start { return None; }
+        let w = self.weights.as_slice()[record.start + index];
+        return Some(DecisionWeight { label: w.label.read(self.bytes), value: w.value });
+    }
+
+    fn index(self, name: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.results.len() {
+            if slice_eq(self.results.as_slice()[i].name.read(self.bytes), name) { return Some(i); }
+        }
+        return None;
+    }
+
+    pub fn answer[linear R, cap E](self, name: Slice[u8], visit: inout scoped fn(DecisionAnswer) -> R can(E))
+        -> Result[R, Unanswered] can(E) {
+        let i = self.index(name) ?? return Err(Unanswered.Missing);
+        let value = try self.results.as_slice()[i].outcome else |failure| return Err(failure.reason);
+        return Ok(visit(match value {
+            Validated.Classify(label, c) => DecisionAnswer.Classify(label.read(self.bytes), c),
+            Validated.Rate(label, rating, c) => DecisionAnswer.Rate(label.read(self.bytes), rating, c),
+            Validated.Probability(p) => DecisionAnswer.Probability(p),
+            Validated.Locate(bounds, c) => DecisionAnswer.Locate(bounds, c),
+        }));
+    }
+
+    /// Borrow the first failed validation check for a requested question.
+    pub fn description(self, name: Slice[u8]) -> Option[Slice[u8]] {
+        let i = self.index(name) ?? return None;
+        if let Err(failure) = self.results.as_slice()[i].outcome {
+            return Some(failure.description.read(self.bytes));
+        }
+        return None;
+    }
+
+    pub fn probability(self, name: Slice[u8], label: Slice[u8]) -> Option[f64] {
+        let i = self.index(name) ?? return None;
+        let result = self.results.as_slice()[i];
+        if let Err(_) = result.outcome { return None; }
+        for w in self.weights.as_slice()[result.start..result.end] {
+            if slice_eq(w.label.read(self.bytes), label) { return Some(w.value); }
+        }
+        return None;
+    }
+
+    /// Decode only against the full label set. A matching winner alone is
+    /// insufficient. Rating order also determines the meaning of the score.
+    pub fn label[Label](self, name: Slice[u8]) -> Result[Label, AiError] {
+        let i = self.index(name) ?? return Err(AiError.InvalidRequest);
+        let record = self.results.as_slice()[i];
+        let value = try record.outcome else |failure| {
+            if failure.reason == Unanswered.Refused { return Err(AiError.ContentPolicy(i)); }
+            return Err(AiError.InvalidDecision(i, failure.reason));
+        };
+        let selected = match value {
+            Validated.Classify(span, _) => span.read(self.bytes),
+            Validated.Rate(span, _, _) => span.read(self.bytes),
+            _ => return Err(AiError.InvalidRequest),
+        };
+        let _ = try self.distribution::[Label](record);
+        return selected_label::[Label](selected);
+    }
+
+    fn distribution[L](self, record: AnswerRecord) -> Result[[f64; variant_count::[L]()], AiError] {
+        let labels = self.weights.as_slice()[record.start..record.end];
+        ensure(labels.len() == variant_count::[L](), AiError.InvalidRequest);
+        var values = [0.0f64; variant_count::[L]()];
+        comptime for v in variants_of::[L]() {
+            static_assert(v.arity == 0usize, "Decision labels cannot have payloads");
+            var found = false;
+            for i in 0usize..labels.len() {
+                if slice_eq(labels[i].label.read(self.bytes),v.name) {
+                    ensure(record.kind != AnswerKind.Rate || i == v.index,AiError.InvalidRequest);
+                    values[v.index] = labels[i].value;
+                    found = true;
+                    break;
+                }
+            }
+            ensure(found,AiError.InvalidRequest);
+        }
+        return Ok(values);
+    }
+
+    fn typed_outcome[A](self, index: usize) -> Result[DecisionOutcome[A],AiError] {
+        let record = self.results.as_slice()[index];
+        // Check the requested type even if the provider omitted this answer.
+        let kind = comptime if is_instance_of::[A,ClassifyAnswer]() { AnswerKind.Classify }
+            else comptime if is_instance_of::[A,RateAnswer]() { AnswerKind.Rate }
+            else comptime if is_same_type::[A,ProbabilityAnswer]() { AnswerKind.Probability }
+            else { static_assert(is_same_type::[A,LocateAnswer](),"Expected a decision answer type"); AnswerKind.Locate };
+        ensure(record.kind == kind,AiError.InvalidRequest);
+        let weights = comptime if is_instance_of::[A,ClassifyAnswer]() || is_instance_of::[A,RateAnswer]() {
+            try self.distribution::[A.type_arg[0]](record)
+        } else { () };
+        let value = try record.outcome else |failure| {
+            return Ok(DecisionOutcome::[A].Unanswered(failure.reason,failure.description.read(self.bytes)));
+        };
+        let answer = comptime if is_instance_of::[A,ClassifyAnswer]() {
+            match value {
+                Validated.Classify(label,c) => A { label: try selected_label::[A.type_arg[0]](label.read(self.bytes)),
+                    probabilities: weights, confidence: c },
+                _ => return Err(AiError.InvalidResponse),
+            }
+        } else comptime if is_instance_of::[A,RateAnswer]() {
+            match value {
+                Validated.Rate(label,n,c) => A { label: try selected_label::[A.type_arg[0]](label.read(self.bytes)),
+                    probabilities: weights, rating: n, confidence: c },
+                _ => return Err(AiError.InvalidResponse),
+            }
+        } else comptime if is_same_type::[A,ProbabilityAnswer]() {
+            match value { Validated.Probability(p) => A { probability: p }, _ => return Err(AiError.InvalidResponse) }
+        } else {
+            match value { Validated.Locate(rect,c) => A { box: rect, confidence: c }, _ => return Err(AiError.InvalidResponse) }
+        };
+        return Ok(DecisionOutcome::[A].Success(answer));
+    }
+
+    fn accepted[A](self,index: usize) -> Result[A,AiError] {
+        match try self.typed_outcome::[A](index) {
+            DecisionOutcome.Success(answer) => return Ok(answer),
+            DecisionOutcome.Unanswered(_,_) => return Err(AiError.InvalidResponse),
+        }
+    }
+
+    /// The caller names a native record with one field for each decision.
+    pub fn answers[T](self) -> Result[T,AiError] {
+        try self.check_answers();
+        ensure(field_count::[T]() == self.len(),AiError.InvalidRequest);
+        return Ok(T { comptime for f in fields_of::[T]() {
+            f: try self.accepted::[f.type](self.index(f.name) ?? return Err(AiError.InvalidRequest)),
+        } });
+    }
+
+    fn settled_field[T](self,index: usize) -> Result[T,AiError] {
+        static_assert(is_instance_of::[T,DecisionOutcome](),"Expected DecisionOutcome for each field");
+        return self.typed_outcome::[T.type_arg[0]](index);
+    }
+
+    /// The record borrows only the descriptions of rejected answers.
+    pub fn outcomes[T](self) -> Result[T,AiError] {
+        ensure(field_count::[T]() == self.len(),AiError.InvalidRequest);
+        return Ok(T { comptime for f in fields_of::[T]() {
+            f: try self.settled_field::[f.type](self.index(f.name) ?? return Err(AiError.InvalidRequest)),
+        } });
+    }
+
+    fn check_answers(self) -> Result[(), AiError] {
+        var failure: Option[AiError] = None;
+        for i in 0usize..self.results.len() {
+            if let Err(failure_record) = self.results.as_slice()[i].outcome {
+                let reason = failure_record.reason;
+                if reason == Unanswered.Refused { return Err(AiError.ContentPolicy(i)); }
+                if failure == None { failure = Some(AiError.InvalidDecision(i, reason)); }
+            }
+        }
+        if let Some(e) = failure { return Err(e); }
+        return Ok(());
+    }
+
+    /// Promote a settled response without a second inference. Copy the
+    /// aggregate error first, then every failed outcome in definition order.
+    pub fn require_answers(self, inout errors: ValidationErrors) -> Result[(), AiError] can(Alloc) {
+        let failure = match self.check_answers() { Ok(_) => return Ok(()), Err(e) => e };
+        var message = StrBuf.new();
+        defer (move message).dispose();
+        match failure {
+            AiError.ContentPolicy(_) => {
+                message.append("Provider refused to answer decisions ");
+                var first = true;
+                for record in self.results.as_slice() {
+                    if let Err(issue) = record.outcome {
+                        if issue.reason != Unanswered.Refused { continue; }
+                        if !first { message.append(", "); }
+                        first = false;
+                        message.write_byte('"');
+                        message.append(record.name.read(self.bytes));
+                        message.write_byte('"');
+                    }
+                }
+            }
+            AiError.InvalidDecision(i, _) => {
+                if let Err(issue) = self.results.as_slice()[i].outcome { message.append(issue.description.read(self.bytes)); }
+            }
+            _ => return Err(failure),
+        }
+        ensure(!message.failed(), AiError.Allocation);
+        let mark = errors.len();
+        try errors.push("$", failure.reason().tag(), message.as_slice()) else |e| return Err(AiError.Allocation);
+        for record in self.results.as_slice() {
+            if let Err(issue) = record.outcome {
+                try errors.push(record.name.read(self.bytes), issue.reason.tag(), issue.description.read(self.bytes)) else |e| {
+                    errors.truncate(mark);
+                    return Err(AiError.Allocation);
+                };
+            }
+        }
+        return Err(failure);
+    }
+
+    // Project the same answer record for named providers and OpenAI. Only
+    // validated labels and normalized weights are visible to the schema.
+    pub fn answers_json(self) -> Result[StrBuf, AiError] can(Alloc) {
+        var out = JsonWriter.new();
+        errdefer (move out).dispose();
+        out.begin_object();
+        for record in self.results.as_slice() {
+            let answer = try record.outcome else |failure| return Err(AiError.InvalidResponse);
+            out.begin_field_object(record.name.read(self.bytes));
+            match answer {
+                Validated.Probability(p) => out.field_f64("probability", p),
+                Validated.Classify(label, c) => {
+                    out.field_str("label", label.read(self.bytes));
+                    if let Some(value) = c { out.field_f64("confidence", value); }
+                }
+                Validated.Rate(label, rating, c) => {
+                    out.field_str("label", label.read(self.bytes));
+                    out.field_f64("rating", rating);
+                    if let Some(value) = c { out.field_f64("confidence", value); }
+                }
+                Validated.Locate(rect, c) => {
+                    write_box(inout out, rect);
+                    if let Some(value) = c { out.field_f64("confidence", value); }
+                }
+            }
+            if record.start < record.end {
+                out.begin_field_object("probabilities");
+                for weight in self.weights.as_slice()[record.start..record.end] {
+                    out.field_f64(weight.label.read(self.bytes), weight.value);
+                }
+                out.end_object();
+            }
+            out.end_object();
+        }
+        out.end_object();
+        return match (move out).finish() { Ok(v) => Ok(move v), Err(e) => Err(write_error(e)) };
+    }
+
+    /// Application decoding is independent of provider inference. The callback
+    /// owns its schema value. A rejected projection leaves this response intact.
+    pub fn decode_answers[linear Wire, linear T, cap E](self, inout errors: ValidationErrors,
+        decode: inout scoped fn(own Wire, inout ValidationErrors) -> Result[T, SchemaErr] can(E))
+        -> Result[T, AiError] can(Alloc, E) {
+        try self.require_answers(inout errors);
+        let bytes = try self.answers_json();
+        defer (move bytes).dispose();
+        let mark = errors.len();
+        let wire = try Wire.decode_validated(bytes.as_slice(), inout errors) else |e| return Err(match e {
+            SchemaErr.Invalid => AiError.StructuredOutput(self.usage.integer_counts()), SchemaErr.OutOfMemory => AiError.Allocation,
+        });
+        let value = try decode(move wire, inout errors) else |e| return Err(match e {
+            SchemaErr.Invalid => AiError.StructuredOutput(self.usage.integer_counts()), SchemaErr.OutOfMemory => AiError.Allocation,
+        });
+        if errors.len() > mark {
+            json_dispose_value::[T](move value);
+            return Err(AiError.StructuredOutput(self.usage.integer_counts()));
+        }
+        return Ok(move value);
+    }
+
+    /// Require every answer before allowing a tool. A low probability abstains.
+    pub fn route[linear R, cap E](self, name: Slice[u8], minimum: f64, kit: Toolkit, id: Slice[u8], arguments: Slice[u8],
+        handle: inout scoped fn(Call) -> Result[R, AiError] can(E)) -> Result[Option[R], AiError] can(Alloc, E) {
+        try self.check_answers();
+        ensure(unit(minimum) && id.len() > 0usize, AiError.InvalidRequest);
+        let i = self.index(name) ?? return Err(AiError.InvalidRequest);
+        let label = match self.results.as_slice()[i].outcome {
+            Ok(Validated.Classify(span, _)) => span.read(self.bytes), _ => return Err(AiError.InvalidRequest),
+        };
+        let p = self.probability(name, label) ?? return Err(AiError.InvalidResponse);
+        if p < minimum { return Ok(None); }
+        let call = Call { id: id, name: label, arguments: arguments, ..default };
+        try kit.validate(call);
+        ensure(!kit.guarded(label), AiError.ApprovalRequired);
+        let result = try handle(call);
+        return Ok(Some(move result));
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let DecisionResponse { usage: _, bytes, results, weights, id: _, model: _, metadata: _ } = move self;
+        (move bytes).dispose();
+        (move results).dispose();
+        (move weights).dispose();
+    }
+}
+
+fn unit(value: f64) -> bool { return is_finite(value) && value >= 0.0f64 && value <= 1.0f64; }
+
+enum AnswerIssue {
+    Missing, Refused, WrongType(u32), UnknownLabel, Rating, Confidence, Probability,
+    Bounds, Crossed, NoDistribution, Weight(usize), Total,
+}
+
+enum AnswerKind { Classify, Rate, Probability, Locate }
+impl AnswerKind {
+    fn tag(self) -> Slice[u8] {
+        return match self {
+            AnswerKind.Classify => "Classify", AnswerKind.Rate => "Rate",
+            AnswerKind.Probability => "Probability", AnswerKind.Locate => "Locate",
+        };
+    }
+}
+fn answer_kind(decision: Decision) -> AnswerKind {
+    return match decision {
+        Decision.Probability(_) => AnswerKind.Probability, Decision.Classify(_) => AnswerKind.Classify,
+        Decision.Rate(_) => AnswerKind.Rate, Decision.Locate(_) => AnswerKind.Locate,
+    };
+}
+
+fn provider_kind(doc: JsonDoc, node: u32, native: bool) -> Slice[u8] {
+    if !native { return doc.obj_get_str(node, "_tag") ?? "undefined"; }
+    let kind = doc.obj_get_str_slice(node, "type");
+    if slice_eq(kind, "choice") { return "Classify"; }
+    if slice_eq(kind, "predicate") { return "Probability"; }
+    if slice_eq(kind, "score") { return "Rate"; }
+    return "Refusal";
+}
+
+// Format only rejected answers. The owned response outlives both the
+// provider document and all borrowed question names and labels.
+fn describe_issue(issue: AnswerIssue, q: Question, criteria: Slice[Criterion], doc: JsonDoc, native: bool,
+    inout bytes: StrBuf) -> Result[RejectedAnswer, AiError] can(Alloc) {
+    let start = bytes.len();
+    let reason = match issue {
+        AnswerIssue.Missing => Unanswered.Missing, AnswerIssue.Refused => Unanswered.Refused,
+        AnswerIssue.NoDistribution => Unanswered.NoDistribution, _ => Unanswered.Invalid,
+    };
+    bytes.append("Provider ");
+    match issue {
+        AnswerIssue.Refused => bytes.append("refused to answer decision "),
+        AnswerIssue.WrongType(node) => {
+            bytes.append("returned a \"");
+            bytes.append(provider_kind(doc, node, native));
+            bytes.append("\" answer for decision ");
+        }
+        AnswerIssue.Rating => {
+            bytes.append("returned a rating outside [0, ");
+            bytes.write_u64((criteria.len() - 1usize) as u64);
+            bytes.append("] for decision ");
+        }
+        AnswerIssue.Weight(index) => {
+            bytes.append("returned no probability for label \"");
+            bytes.append(criteria[index].label);
+            bytes.append("\" of decision ");
+        }
+        AnswerIssue.Missing => bytes.append("returned no answer for decision "),
+        AnswerIssue.NoDistribution => bytes.append("returned no probabilities for decision "),
+        AnswerIssue.UnknownLabel => bytes.append("returned an unknown label for decision "),
+        AnswerIssue.Confidence => bytes.append("returned confidence outside [0, 1] for decision "),
+        AnswerIssue.Probability => bytes.append("returned a probability outside [0, 1] for decision "),
+        AnswerIssue.Bounds => bytes.append("returned a box with edges outside [0, 1] for decision "),
+        AnswerIssue.Crossed => bytes.append("returned a box with crossed edges for decision "),
+        AnswerIssue.Total => bytes.append("returned probabilities that do not sum to 1 for decision "),
+    }
+    bytes.append("\"");
+    bytes.append(q.name);
+    if let AnswerIssue.WrongType(_) = issue {
+        bytes.append("\", expected \"");
+        bytes.append(answer_kind(q.decision).tag());
+    }
+    bytes.append("\"");
+    ensure(!bytes.failed(), AiError.Allocation);
+    return Ok(RejectedAnswer { reason: reason, description: Span.range(start, bytes.len()) });
+}
+
+fn unit_field(doc: JsonDoc, node: u32, key: Slice[u8], issue: AnswerIssue) -> Result[f64, AnswerIssue] {
+    let v = doc.obj_get_f64(node, key) ?? return Err(issue);
+    ensure(unit(v), issue);
+    return Ok(v);
+}
+
+fn confidence(doc: JsonDoc, node: u32) -> Result[Option[f64], AnswerIssue] {
+    if doc.obj_get(node, "confidence") == None { return Ok(None); }
+    return Ok(Some(try unit_field(doc, node, "confidence", AnswerIssue.Confidence)));
+}
+
+fn decision_node(doc: JsonDoc, answers: u32, name: Slice[u8], native: bool) -> Option[u32] {
+    if !native { return doc.obj_get_last(answers, name); }
+    var next = doc.array_first_child(answers);
+    var found: Option[u32] = None;
+    while let Some(node) = next {
+        next = doc.node_next_sibling(node);
+        if slice_eq(doc.obj_get_str_slice(node, "name"), name) {
+            found = Some(node);
+            if slice_eq(doc.obj_get_str_slice(node, "type"), "refusal") { break; }
+        }
+    }
+    return found;
+}
+
+fn weight_for(doc: JsonDoc, node: u32, native: bool, rating: bool, key: Slice[u8], index: usize) -> Option[f64] {
+    if !native {
+        let value = doc.obj_get_last(node, key) ?? return None;
+        return doc.as_f64(value);
+    }
+    var item = doc.array_first_child(node);
+    var found: Option[f64] = None;
+    while let Some(w) = item {
+        item = doc.node_next_sibling(w);
+        if (rating && doc.obj_get_f64(w, "value") == Some(index as f64)) ||
+            (!rating && slice_eq(doc.obj_get_str_slice(w, "value"), key)) {
+            found = doc.obj_get_f64(w, "probability");
+        }
+    }
+    return found;
+}
+
+fn validate_decision(doc: JsonDoc, answers: u32, q: Question, native: bool, rounding: f64,
+    bytes: StrBuf, weights: MutSlice[Weight]) -> Result[Validated, AnswerIssue] {
+    let node = decision_node(doc, answers, q.name, native) ?? return Err(AnswerIssue.Missing);
+    ensure(doc.kind(node) == JSON_OBJECT, AnswerIssue.Missing);
+    let tag = provider_kind(doc, node, native);
+    if slice_eq(tag, "Refusal") { return Err(AnswerIssue.Refused); }
+    ensure(slice_eq(tag, answer_kind(q.decision).tag()), AnswerIssue.WrongType(node));
+    var rating = false;
+    var score = 0.0f64;
+    var selected = 0usize;
+    match q.decision {
+        Decision.Probability(_) => {
+            return Ok(Validated.Probability(try unit_field(doc, node, "probability", AnswerIssue.Probability)));
+        }
+        Decision.Locate(_) => {
+            let bounds = doc.obj_get(node, "box") ?? return Err(AnswerIssue.Bounds);
+            let rect = BoundingBox { left: try unit_field(doc, bounds, "left", AnswerIssue.Bounds), top: try unit_field(doc, bounds, "top", AnswerIssue.Bounds),
+                right: try unit_field(doc, bounds, "right", AnswerIssue.Bounds), bottom: try unit_field(doc, bounds, "bottom", AnswerIssue.Bounds) };
+            ensure(rect.left <= rect.right && rect.top <= rect.bottom, AnswerIssue.Crossed);
+            return Ok(Validated.Locate(rect, try confidence(doc, node)));
+        }
+        Decision.Classify(_) => {
+            let label = doc.obj_get_str(node, if native { "choice" } else { "label" }) ?? return Err(AnswerIssue.UnknownLabel);
+            while selected < weights.len() && !slice_eq(weights[selected].label.read(bytes), label) {
+                selected = selected + 1usize;
+            }
+            ensure(selected < weights.len(), AnswerIssue.UnknownLabel);
+        }
+        Decision.Rate(_) => {
+            rating = true;
+            score = doc.obj_get_f64(node, if native { "score" } else { "rating" }) ?? return Err(AnswerIssue.Rating);
+            ensure(is_finite(score) && score >= 0.0f64 && score <= (weights.len() - 1usize) as f64, AnswerIssue.Rating);
+        }
+    }
+    let c = try confidence(doc, node);
+    let distribution = doc.obj_get(node, "probabilities") ?? return Err(AnswerIssue.NoDistribution);
+    ensure(doc.kind(distribution) == (if native { JSON_ARRAY } else { JSON_OBJECT }), AnswerIssue.NoDistribution);
+    var total = 0.0f64;
+    for i in 0usize..weights.len() {
+        let p = weight_for(doc, distribution, native, rating, weights[i].label.read(bytes), i) ?? return Err(AnswerIssue.Weight(i));
+        ensure(unit(p), AnswerIssue.Weight(i));
+        weights[i].value = p;
+        total = total + p;
+        if rating && p > weights[selected].value { selected = i; }
+    }
+    let drift = if total > 1.0f64 { total - 1.0f64 } else { 1.0f64 - total };
+    ensure(total > 0.0f64 && drift <= (weights.len() as f64) * rounding + 0.000001f64, AnswerIssue.Total);
+    if drift > 0.000001f64 {
+        for i in 0usize..weights.len() { weights[i].value = weights[i].value / total; }
+    }
+    let label = weights[selected].label;
+    if rating { return Ok(Validated.Rate(label, score, c)); }
+    return Ok(Validated.Classify(label, c));
+}
+
+fn settle_decisions(questions: Slice[Question], text: Slice[u8], native: bool, precision: Option[u8])
+    -> Result[DecisionResponse, AiError] can(Alloc) {
+    let doc = try parse(text);
+    defer (move doc).dispose();
+    let root = doc.root();
+    let answers = try field(doc, root, "answers");
+    if native { ensure(OpenAiSchema.CreateDecisionsResponse.accepts(doc, root), AiError.InvalidResponse); }
+    else { ensure(doc.kind(answers) == JSON_OBJECT, AiError.InvalidResponse); }
+    var rounding = 0.0f64;
+    if let Some(n) = precision {
+        rounding = 0.5f64;
+        for i in 0usize..(n as usize) { rounding = rounding / 10.0f64; }
+    }
+    var r = DecisionResponse { bytes: StrBuf.new(), results: Vec::[AnswerRecord].new(), weights: Vec::[Weight].new(),
+        id: None, model: None, metadata: Span.range(0usize, 0usize), usage: DecisionUsage { ..default } };
+    errdefer (move r).dispose();
+    if let Some(u) = doc.obj_get(root, "usage") {
+        ensure(doc.kind(u) == JSON_OBJECT, AiError.InvalidResponse);
+        r.usage = if native {
+            DecisionUsage { input: try token_count(doc, u, "input_tokens"), output: try token_count(doc, u, "output_tokens") }
+        } else { try DecisionUsage.decode(doc, u) };
+    }
+    if !native {
+        if doc.obj_get(root, "id") != None {
+            let id = doc.obj_get_str(root, "id") ?? return Err(AiError.InvalidResponse);
+            r.id = Some(try store_text(inout r.bytes, id));
+        }
+        if doc.obj_get(root, "modelId") != None {
+            let id = doc.obj_get_str(root, "modelId") ?? return Err(AiError.InvalidResponse);
+            r.model = Some(try store_text(inout r.bytes, id));
+        }
+    }
+    let mark = r.bytes.len();
+    let meta = if native { None } else { doc.obj_get(root, "metadata") };
+    if let Some(node) = meta {
+        ensure(doc.kind(node) == JSON_OBJECT, AiError.InvalidResponse);
+        try doc.serialize(node, inout r.bytes) else |e| return Err(write_error(e));
+    } else { let _ = try store_text(inout r.bytes, "{}"); }
+    r.metadata = Span.range(mark, r.bytes.len());
+    for q in questions {
+        let name = try store_text(inout r.bytes, q.name);
+        let start = r.weights.len();
+        let criteria: Slice[Criterion] = match q.decision {
+            Decision.Rate(items) => items, Decision.Classify(items) => items, _ => [],
+        };
+        for item in criteria {
+            let label = try store_text(inout r.bytes, item.label);
+            try r.weights.push(Weight { label: label, value: 0.0f64 }) else |e| return Err(AiError.Allocation);
+        }
+        let checked = validate_decision(doc, answers, q, native, rounding, r.bytes, (inout r.weights).as_mut_slice()[start..]);
+        let outcome: Result[Validated, RejectedAnswer] = match checked {
+            Ok(answer) => Ok(answer),
+            Err(issue) => Err(try describe_issue(issue, q, criteria, doc, native, inout r.bytes)),
+        };
+        try r.results.push(AnswerRecord { name: name, kind: answer_kind(q.decision), outcome: outcome, start: start, end: r.weights.len() })
+            else |e| return Err(AiError.Allocation);
+    }
+    return Ok(move r);
+}
+
+fn encode_decision_input(inout out: JsonWriter, state: Slice[u8], input: DecisionInput) -> Result[(), AiError] can(Alloc) {
+    if input.image_count() == 0usize {
+        out.field_str("input", state);
+        return Ok(());
+    }
+    out.begin_field_array("input");
+    out.begin_object();
+    out.field_str("role", "user");
+    out.begin_field_array("content");
+    out.begin_object();
+    out.field_str("type", "input_text");
+    out.field_str("text", state);
+    out.end_object();
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    for i in 0usize..input.image_count() {
+        let image = input.image(i) ?? return Err(AiError.InvalidRequest);
+        text.clear();
+        text.append("Image ");
+        text.append(image.reference);
+        text.write_byte(':');
+        ensure(!text.failed(), AiError.Allocation);
+        out.begin_object();
+        out.field_str("type", "input_text");
+        out.field_str("text", text.as_slice());
+        out.end_object();
+        out.begin_object();
+        out.field_str("type", "input_image");
+        if image.url {
+            ensure(slice_starts_with(image.data, "data:"), AiError.InvalidRequest);
+            out.field_str("image_url", image.data);
+        } else {
+            text.clear();
+            text.append("data:");
+            text.append(image.media_type);
+            text.append(";base64,");
+            text.append(image.data);
+            ensure(!text.failed(), AiError.Allocation);
+            out.field_str("image_url", text.as_slice());
+        }
+        out.end_object();
+    }
+    out.end_array();
+    out.end_object();
+    out.end_array();
+    return Ok(());
+}
+
+fn encode_criteria(inout out: JsonWriter, criteria: Slice[Criterion], rating: bool, inout text: StrBuf)
+    -> Result[(), AiError] can(Alloc) {
+    out.begin_field_array(if rating { "levels" } else { "choices" });
+    for criterion in criteria {
+        out.begin_object();
+        out.field_str(if rating { "label" } else { "value" }, criterion.label);
+        text.clear();
+        let description = if rating { criterion.level_description() } else { criterion.description ?? DecisionDescription.Text("null") };
+        try description.append(inout text);
+        out.field_str("description", text.as_slice());
+        out.end_object();
+    }
+    out.end_array();
+    return Ok(());
+}
+
+fn encode_decisions(model: Slice[u8], questions: Slice[Question], input: DecisionInput) -> Result[StrBuf, AiError] can(Alloc) {
+    var out = JsonWriter.new();
+    errdefer (move out).dispose();
+    out.begin_object();
+    out.field_str("model", model);
+    if slice_starts_with(input.state.as_slice(), "\"") {
+        let text = try parse(input.state.as_slice());
+        defer (move text).dispose();
+        try encode_decision_input(inout out, text.str_slice(text.root()), input);
+    } else { try encode_decision_input(inout out, input.state.as_slice(), input); }
+    var description = StrBuf.new();
+    defer (move description).dispose();
+    out.begin_field_array("questions");
+    for q in questions {
+        out.begin_object();
+        let kind = match q.decision {
+            Decision.Classify(_) => "choice", Decision.Rate(_) => "score",
+            Decision.Probability(_) => "predicate", Decision.Locate(_) => return Err(AiError.InvalidRequest),
+        };
+        out.field_str("type", kind);
+        out.field_str("name", q.name);
+        description.clear();
+        try q.instructions.append(inout description);
+        if let Decision.Probability(criteria) = q.decision {
+            if let Some(pair) = criteria {
+                description.append("\n\nfalse: ");
+                try pair.labels.no.append(inout description);
+                description.append("\ntrue: ");
+                try pair.labels.yes.append(inout description);
+            }
+        }
+        out.field_str("instructions", description.as_slice());
+        match q.decision {
+            Decision.Classify(labels) => try encode_criteria(inout out, labels, false, inout description),
+            Decision.Rate(levels) => try encode_criteria(inout out, levels, true, inout description),
+            _ => {},
+        }
+        out.end_object();
+    }
+    out.end_array();
+    out.end_object();
+    return match (move out).finish() { Ok(body) => Ok(move body), Err(e) => Err(write_error(e)) };
+}
+
+fn openai_decision_caps() -> DecisionCapabilities {
+    return DecisionCapabilities { images: true, probability_precision: Some(2u8),
+        remote_image_error: Some(FailureContext { component: "OpenAiDecisionModel", operation: "decide",
+            description: Some("OpenAI decisions accept base64 or data URL images, not remote URLs"), ..default }), ..default };
+}
+
+impl DecisionModel for OpenAiDecisionModel {
+    fn capabilities(self) -> DecisionCapabilities { return openai_decision_caps(); }
+
+    fn infer(self, questions: Slice[Question], input: DecisionInput, options: Options, stop: Cancellation)
+        -> Result[DecisionReply, DecisionFailure] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        let body = try encode_decisions(self.name(), questions, input) else |e| return Err(DecisionFailure.from_cause(e));
+        defer (move body).dispose();
+        let text = try self.send_questions(body.as_slice(), options, stop) else |e| return Err(DecisionFailure.from_cause(e));
+        return Ok(DecisionReply.OpenAI(move text));
+    }
+}
+
+impl DecisionModel for Provider {
+    fn capabilities(self) -> DecisionCapabilities { return openai_decision_caps(); }
+
+    fn infer(self, questions: Slice[Question], input: DecisionInput, options: Options, stop: Cancellation)
+        -> Result[DecisionReply, DecisionFailure] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        return Ok(try self.infer_openai(questions, input, options, stop) else |e| return Err(DecisionFailure.from_cause(e)));
+    }
+}
+
+impl Provider {
+    fn infer_openai(self, questions: Slice[Question], input: DecisionInput, options: Options, stop: Cancellation)
+        -> Result[DecisionReply, AiError] can(Alloc, Block, Ffi) {
+        ensure(self.api == Protocol.OpenAI, AiError.Unsupported);
+        let body = try encode_decisions(self.model.as_slice(), questions, input);
+        defer (move body).dispose();
+        let text = try self.post_decisions(body.as_slice(), options, stop, RequestContext { ..default });
+        return Ok(DecisionReply.OpenAI(move text));
+    }
+}
+
+impl[const N: usize] DecisionModel for ExecutionPlan[N] {
+    fn capabilities(self) -> DecisionCapabilities { return openai_decision_caps(); }
+
+    fn infer(self, questions: Slice[Question], input: DecisionInput, options: Options, stop: Cancellation)
+        -> Result[DecisionReply, DecisionFailure] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        return Ok(try self.run::[DecisionReply](options, stop, |provider, info| {
+            return provider.infer_openai(questions, input, options, stop);
+        }, |event| {}) else |e| return Err(DecisionFailure.from_cause(e)));
+    }
+}

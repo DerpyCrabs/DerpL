@@ -1,0 +1,352 @@
+import std.alloc.str.{StrBuf};
+import std.core.storage.{replace};
+import std.alloc.map.{StrMap};
+import std.alloc.vec.{Vec, LinearVec};
+import std.core.text.{is_valid_utf8};
+import std.linux.reactor.{Cancellation};
+import std.core.batch.{Resolver, Ticket, Batching, Request as BatchRequest};
+import std.core.cache.{Cache};
+import std.core.hash.{siphash24};
+import std.core.identity.{OwnerKey};
+
+import errors.{AiError, copy};
+import options.{Protocol, Options};
+import events.{Usage};
+import embeddings.{EmbeddingUsage, EmbeddingTask, EmbeddingLimits, EmbeddingFailure, EmbeddingConfig, EmbeddingModel, Embeddings};
+import clients.{Provider};
+
+struct EmbeddingKey { partition: u64, index: usize }
+fn embedding_partition(a: EmbeddingKey, b: EmbeddingKey) -> bool { return a.partition == b.partition; }
+fn embedding_hash(a: EmbeddingKey) -> u64 { return a.index as u64; }
+fn embedding_equal(a: EmbeddingKey, b: EmbeddingKey) -> bool { return a.index == b.index; }
+
+pub struct EmbeddingTicket { ticket: Ticket, index: usize }
+
+/// Independently submitted inputs, grouped by the caller's provider context.
+/// No borrowed text outlives submit. A successful poll transfers one vector.
+pub linear struct EmbeddingResolver[const N: usize] {
+    queue: Resolver[EmbeddingKey, Result[(), AiError], N, 0],
+    inputs: [StrBuf; N], results: [Option[Vec[f64]]; N],
+    next: [usize; N], free: usize,
+}
+
+impl[const N: usize] EmbeddingResolver[N] {
+    pub fn new(delay_ns: u64, batch_size: usize) -> Option[EmbeddingResolver[N]] can(Alloc) {
+        let q = try Resolver::[EmbeddingKey, Result[(), AiError], N, 0].new(
+            EmbeddingKey { partition: 0u64, index: 0usize }, embedding_hash, embedding_equal,
+            Batching::[EmbeddingKey] { batch_size: batch_size, delay_ns: delay_ns,
+                group: Some(embedding_partition), ..default });
+        var next = [N; N];
+        for i in 0usize..N { next[i] = i + 1usize; }
+        var texts = LinearVec::[StrBuf].new();
+        for i in 0usize..N {
+            if let Err(_) = texts.push_or_dispose(StrBuf.new()) {
+                (move texts).dispose();
+                (move q).dispose();
+                return None;
+            }
+        }
+        let inputs = match (move texts).into_array::[[StrBuf; N]]() {
+            Ok(items) => move items,
+            Err(items) => { (move items).dispose(); (move q).dispose(); return None; }
+        };
+        return Some(EmbeddingResolver { queue: move q, inputs: move inputs, results: [None; N],
+            next: next, free: 0usize });
+    }
+
+    pub fn submit(inout self, partition: u64, input: Slice[u8], now_ns: u64)
+        -> Result[EmbeddingTicket, AiError] can(Alloc) {
+        let index = self.free;
+        ensure(index != N, AiError.Limit);
+        try self.inputs[index].push_slice(input) else |e| return Err(AiError.Allocation);
+        let ticket = try self.queue.submit(EmbeddingKey { partition: partition, index: index }, now_ns)
+            else |e| { self.inputs[index].clear(); return Err(AiError.Limit); };
+        self.free = self.next[index];
+        return Ok(EmbeddingTicket { ticket: ticket, index: index });
+    }
+
+    pub fn deadline(self) -> Option[u64] { return self.queue.deadline(); }
+
+    fn release(inout self, i: usize) can(Alloc) {
+        self.inputs[i].clear();
+        if let Some(v) = replace::[Option[Vec[f64]]](inout self.results[i], None) { (move v).dispose(); }
+        self.next[i] = self.free;
+        self.free = i;
+    }
+
+    pub fn cancel(inout self, ticket: EmbeddingTicket) -> Result[(), AiError] can(Alloc) {
+        try self.queue.cancel(ticket.ticket) else |e| return Err(AiError.InvalidRequest);
+        self.release(ticket.index);
+        return Ok(());
+    }
+
+    pub fn poll(inout self, ticket: EmbeddingTicket) -> Result[Option[Vec[f64]], AiError] can(Alloc) {
+        let ready = try self.queue.poll(ticket.ticket) else |e| return Err(AiError.InvalidRequest);
+        let exit = ready ?? return Ok(None);
+        let vector = replace::[Option[Vec[f64]]](inout self.results[ticket.index], None);
+        self.release(ticket.index);
+        if let Err(e) = exit {
+            if let Some(v) = move vector { (move v).dispose(); }
+            return Err(e);
+        }
+        return Ok(move vector);
+    }
+
+    fn store(inout self, index: usize, batch: Embeddings, row: usize) -> Result[(), AiError] can(Alloc) {
+        let vector = batch.row(row) ?? return Err(AiError.InvalidResponse);
+        var values = Vec::[f64].new();
+        try values.extend_from_slice(vector) else |e| { (move values).dispose(); return Err(AiError.Allocation); };
+        if let Some(old) = replace::[Option[Vec[f64]]](inout self.results[index], Some(move values)) { (move old).dispose(); }
+        return Ok(());
+    }
+
+    /// The callback selects the provider and request options for this partition.
+    /// Each exit, including a failed transport, is published to every live ticket.
+    pub fn dispatch[cap E](inout self, now_ns: u64, flush: bool,
+        call: inout scoped fn(u64, Slice[Slice[u8]]) -> Result[Embeddings, AiError] can(E))
+        -> Option[Result[EmbeddingUsage, AiError]] can(Alloc, E) {
+        let batch = self.queue.take(now_ns, flush, N) ?? return None;
+        let entries = batch.as_slice();
+        var inputs: [Slice[u8]; N] = [""; N];
+        for i in 0usize..entries.len() {
+            inputs[i] = self.inputs[entries[i].key.index].as_slice();
+        }
+        let rows = match call(entries[0].key.partition, inputs[..entries.len()]) {
+            Ok(v) => move v,
+            Err(error) => {
+                for entry in entries { let _ = self.queue.interrupt(entry, Err(error)); }
+                return Some(Err(error));
+            }
+        };
+        defer (move rows).dispose();
+        if rows.len() != entries.len() {
+            let mismatch = AiError.Embedding(EmbeddingFailure.Count(entries.len(), rows.len()));
+            for entry in entries { let _ = self.queue.interrupt(entry, Err(mismatch)); }
+            return Some(Err(mismatch));
+        }
+        for i in 0usize..entries.len() {
+            if let Err(e) = self.store(entries[i].key.index, rows, i) {
+                for entry in entries { let _ = self.queue.interrupt(entry, Err(e)); }
+                return Some(Err(e));
+            }
+        }
+        for entry in entries { let _ = self.queue.complete(entry, Ok(())); }
+        return Some(Ok(rows.usage));
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let EmbeddingResolver { queue, inputs, results, next: _, free: _ } = move self;
+        (move queue).dispose();
+        for text in move inputs { (move text).dispose(); }
+        for slot in move results { if let Some(v) = move slot { (move v).dispose(); } }
+    }
+}
+
+/// Each registration binds one model, credential set and embedding config.
+/// Even identical registrations are separate cache and batching domains.
+pub struct EmbeddingSource { owner: OwnerKey, index: usize }
+
+linear struct BoundEmbedding {
+    provider: Provider, dimensions: Option[u32], task: Option[EmbeddingTask], label: StrBuf, limits: Option[EmbeddingLimits], observed: usize,
+}
+
+impl BoundEmbedding {
+    fn fetch(self, inputs: Slice[Slice[u8]], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi) {
+        let google = self.provider.protocol() == Protocol.Google;
+        let extra = if self.label.is_empty() { None } else { Some(self.label.as_slice()) };
+        let config = EmbeddingConfig { dimensions: self.dimensions, task: self.task, limits: self.limits,
+            title: if google { extra } else { None }, user: if google { None } else { extra }, ..default };
+        var settings = options;
+        settings.embedding = Some(config);
+        with EmbeddingModel = self.provider;
+        return EmbeddingModel.embed_many(inputs, settings, stop);
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let BoundEmbedding { provider, dimensions: _, task: _, label, limits: _, observed: _ } = move self;
+        (move label).dispose();
+        (move provider).dispose();
+    }
+}
+
+linear struct CachedEmbedding { source: usize, input: StrBuf, vector: Vec[f64] }
+impl CachedEmbedding {
+    pub fn dispose(own self) can(Alloc) {
+        let CachedEmbedding { source: _, input, vector } = move self;
+        (move input).dispose();
+        (move vector).dispose();
+    }
+}
+
+fn digest_hash(k: u64) -> u64 { return k; }
+fn digest_eq(a: u64, b: u64) -> bool { return a == b; }
+
+fn cached_embedding[const C: usize](inout cache: Cache[u64, CachedEmbedding, C], owner: OwnerKey, source: usize, text: Slice[u8], now_ns: u64)
+    -> Result[Option[Vec[f64]], AiError] can(Alloc) {
+    let hash = siphash24(owner.serial(), source as u64, text);
+    let hit = cache.with::[Result[Option[Vec[f64]], AiError]](hash, now_ns, |own v| (move v).dispose(), |v| {
+        // A digest collision is a miss. Never share vectors across sources.
+        if v.source != source || !v.input.eq_slice(text) { return Ok(None); }
+        let copy = try v.vector.clone() else |e| return Err(AiError.Allocation);
+        return Ok(Some(move copy));
+    });
+    return match move hit { Some(result) => move result, None => Ok(None) };
+}
+
+/// N is the number of outstanding tickets. C bounds the shared LRU cache.
+/// A zero TTL or capacity preserves duplicate rows in each provider request.
+pub linear struct EmbeddingPool[const N: usize, const C: usize] {
+    owner: OwnerKey, sources: LinearVec[BoundEmbedding], resolver: EmbeddingResolver[N],
+    cache: Cache[u64, CachedEmbedding, C], ttl_ns: u64,
+}
+
+impl[const N: usize, const C: usize] EmbeddingPool[N, C] {
+    pub fn new(delay_ns: u64, batch_size: usize, ttl_ns: u64) -> Option[EmbeddingPool[N, C]] can(Alloc) {
+        if N == 0usize || batch_size == 0usize { return None; }
+        let owner = try OwnerKey.fresh();
+        let resolver = try EmbeddingResolver::[N].new(delay_ns, batch_size);
+        return Some(EmbeddingPool { owner: owner, sources: LinearVec::[BoundEmbedding].new(), resolver: move resolver,
+            cache: Cache::[u64, CachedEmbedding, C].new(0u64, digest_hash, digest_eq), ttl_ns: ttl_ns });
+    }
+
+    pub fn register(inout self, own provider: Provider, config: EmbeddingConfig)
+        -> Result[EmbeddingSource, AiError] can(Alloc, Block, Ffi) {
+        if let Err(e) = config.validate(provider.protocol()) { (move provider).dispose(); return Err(e); }
+        let label = try copy(config.user ?? config.title ?? "") else |e| { (move provider).dispose(); return Err(e); };
+        let source = EmbeddingSource { owner: self.owner, index: self.sources.len() };
+        try self.sources.push_or_dispose(BoundEmbedding { provider: move provider, label: move label,
+            dimensions: config.dimensions, task: config.task, limits: config.limits, observed: 0usize }) else |e| return Err(AiError.Allocation);
+        return Ok(source);
+    }
+
+    /// Read the configured size before any request, for example to select a vector index.
+    pub fn dimensions(self, source: EmbeddingSource) -> Result[Option[u32], AiError] {
+        ensure(source.owner.same(self.owner), AiError.InvalidRequest);
+        return Ok(self.sources.with::[Option[u32]](source.index, |s| s.dimensions) ?? return Err(AiError.InvalidRequest));
+    }
+
+    pub fn submit(inout self, source: EmbeddingSource, text: Slice[u8], now_ns: u64)
+        -> Result[EmbeddingTicket, AiError] can(Alloc) {
+        ensure(source.owner.same(self.owner) && text.len() > 0usize && is_valid_utf8(text), AiError.InvalidRequest);
+        let limits = self.sources.with::[EmbeddingLimits](source.index, |s| s.limits ?? EmbeddingLimits { ..default })
+            ?? return Err(AiError.InvalidRequest);
+        ensure(text.len() <= min(limits.max_input_bytes, limits.max_batch_bytes), AiError.Limit);
+        let index = self.resolver.free;
+        ensure(index != N, AiError.Limit);
+        if C == 0usize || self.ttl_ns == 0u64 { return self.resolver.submit(source.index as u64, text, now_ns); }
+        let hit = try cached_embedding::[C](inout self.cache, self.owner, source.index, text, now_ns);
+        if let Some(vector) = move hit {
+            let key = EmbeddingKey { partition: source.index as u64, index: index };
+            let ticket = try self.resolver.queue.submit_checked(key, now_ns, |k| Some(Ok(())))
+                else |e| { (move vector).dispose(); return Err(AiError.Limit); };
+            self.resolver.free = self.resolver.next[index];
+            if let Some(old) = replace::[Option[Vec[f64]]](inout self.resolver.results[index], Some(move vector)) { (move old).dispose(); }
+            return Ok(EmbeddingTicket { ticket: ticket, index: index });
+        }
+        return self.resolver.submit(source.index as u64, text, now_ns);
+    }
+
+    pub fn deadline(self) -> Option[u64] { return self.resolver.deadline(); }
+    pub fn poll(inout self, ticket: EmbeddingTicket) -> Result[Option[Vec[f64]], AiError] can(Alloc) {
+        return self.resolver.poll(ticket);
+    }
+    pub fn cancel(inout self, ticket: EmbeddingTicket) -> Result[(), AiError] can(Alloc) {
+        return self.resolver.cancel(ticket);
+    }
+    pub fn clear(inout self) can(Alloc) { self.cache.clear(|own v| (move v).dispose()); }
+
+    /// Evict exactly one cached vector. Existing tickets retain their results.
+    pub fn invalidate(inout self, source: EmbeddingSource, text: Slice[u8], now_ns: u64) -> Result[bool, AiError] can(Alloc) {
+        ensure(source.owner.same(self.owner) && source.index < self.sources.len(), AiError.InvalidRequest);
+        let hash = siphash24(self.owner.serial(), source.index as u64, text);
+        return Ok(self.cache.invalidate_when(hash, now_ns,
+            |v| v.source == source.index && v.input.eq_slice(text), |own v| (move v).dispose()));
+    }
+
+    fn resolve(inout self, entries: Slice[BatchRequest[EmbeddingKey]], now_ns: u64, options: Options, stop: Cancellation)
+        -> Result[Usage, AiError] can(Alloc, Block, Ffi) {
+        let _ = try options.timeout(stop);
+        let source = entries[0].key.partition as usize;
+        let caching = C > 0usize && self.ttl_ns != 0u64;
+        var unique = StrMap::[usize].new();
+        defer (move unique).dispose();
+        var rows = [N; N];
+        var inputs: [Slice[u8]; N] = [""; N];
+        var count = 0usize;
+        for i in 0usize..entries.len() {
+            let index = entries[i].key.index;
+            let text = self.resolver.inputs[index].as_slice();
+            if caching {
+                // A sealed earlier batch may have warmed this key since submit.
+                let hit = try cached_embedding::[C](inout self.cache, self.owner, source, text, now_ns);
+                if let Some(vector) = move hit {
+                    if let Some(old) = replace::[Option[Vec[f64]]](inout self.resolver.results[index], Some(move vector)) { (move old).dispose(); }
+                    // A later failure of the uncached rows must not poison this ticket.
+                    let _ = self.resolver.queue.complete(entries[i], Ok(()));
+                    continue;
+                }
+                if let Some(row) = unique.get(text) { rows[i] = row; continue; }
+                let _ = try unique.insert(text, count) else |e| return Err(AiError.Allocation);
+            }
+            rows[i] = count;
+            inputs[count] = text;
+            count += 1usize;
+        }
+        if count == 0usize { return Ok(Usage { ..default }); }
+        let result = self.sources.with::[Result[Embeddings, AiError]](source, |bound| bound.fetch(inputs[..count], options, stop));
+        let batch = match move result { Some(v) => try move v, None => return Err(AiError.InvalidRequest) };
+        defer (move batch).dispose();
+        ensure(batch.len() == count, AiError.Embedding(EmbeddingFailure.Count(count, batch.len())));
+        let width = self.sources.with::[usize](source, |s| s.observed) ?? return Err(AiError.InvalidRequest);
+        ensure(width == 0usize || width == batch.dimensions(), AiError.Embedding(EmbeddingFailure.Width(width, batch.dimensions())));
+        for i in 0usize..entries.len() {
+            if rows[i] != N { try self.resolver.store(entries[i].key.index, batch, rows[i]); }
+        }
+        // Stage only the entries that will survive the insertion sequence.
+        // No cache mutation can fail after the final cancellation check.
+        var staged = LinearVec::[CachedEmbedding].new();
+        defer (move staged).dispose();
+        if caching {
+            for j in 0usize..min(C, count) {
+                let i = count - j - 1usize;
+                let key = try copy(inputs[i]);
+                var vector = Vec::[f64].new();
+                let row = batch.row(i) ?? { (move vector).dispose(); (move key).dispose(); return Err(AiError.InvalidResponse); };
+                try vector.extend_from_slice(row) else |e| { (move vector).dispose(); (move key).dispose(); return Err(AiError.Allocation); };
+                try staged.push_or_dispose(CachedEmbedding { source: source, input: move key, vector: move vector })
+                    else |e| return Err(AiError.Allocation);
+            }
+        }
+        let _ = try options.timeout(stop);
+        let _ = self.sources.with_mut::[()](source, |inout s| { s.observed = batch.dimensions(); });
+        while let Some(entry) = staged.pop() {
+            let hash = siphash24(self.owner.serial(), source as u64, entry.input.as_slice());
+            if let Some(old) = self.cache.put(hash, move entry, Some(saturating_add(now_ns, self.ttl_ns))) { (move old).dispose(); }
+        }
+        return batch.usage.native();
+    }
+
+    /// Drive one eligible source. Transport deadlines apply to the entire batch.
+    pub fn dispatch(inout self, now_ns: u64, flush: bool, options: Options, stop: Cancellation)
+        -> Option[Result[Usage, AiError]] can(Alloc, Block, Ffi) {
+        let batch = self.resolver.queue.take(now_ns, flush, N) ?? return None;
+        let entries = batch.as_slice();
+        let outcome = if options.embedding == None { self.resolve(entries, now_ns, options, stop) } else { Err(AiError.InvalidRequest) };
+        for entry in entries {
+            if !self.resolver.queue.active(entry) { continue; }
+            match outcome {
+                Err(e) => { let _ = self.resolver.queue.interrupt(entry, Err(e)); }
+                Ok(_) => { let _ = self.resolver.queue.complete(entry, Ok(())); }
+            }
+        }
+        return Some(outcome);
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let EmbeddingPool { owner: _, sources, resolver, cache, ttl_ns: _ } = move self;
+        (move resolver).dispose();
+        (move cache).close(|own v| (move v).dispose());
+        (move sources).dispose();
+    }
+}

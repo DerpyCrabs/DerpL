@@ -1,0 +1,1744 @@
+import std.alloc.str.{StrBuf};
+import std.core.storage.{Unstored, replace};
+import std.alloc.stream.{SplitLines, LineEnding, LineError};
+import std.core.stream.{Pull};
+import std.alloc.map.{LinearStrMap, StrMap};
+import std.alloc.vec.{Vec, LinearVec};
+import std.core.text.{slice_starts_with, slice_eq, slice_find_byte, parse_u64, slice_eq_ascii_ci};
+import std.core.json.{JsonScanner, JsonEvent};
+import std.codec.json_dom.{json_quote, JsonDoc, JsonWriter, JSON_OBJECT, JSON_ARRAY, JSON_NULL};
+import std.linux.reactor.{Cancellation, timeout_ms};
+import std.protocol.sse.{next_sse_line, SseFieldKind};
+import http_client.{
+    HttpClientErr, Request, MultiClient, MultiStream, MultiRequest, TransferInfo, Flow, Upload, ResponsePart as
+    HttpPart,
+};
+import std.protocol.http1.{next_header};
+import std.core.retry.{Attempt};
+
+import errors.{AiError, provider_failure, http_failure, stream_failure, transport, write_error, parse, copy};
+import options.{Protocol, Options};
+import history.{Chat};
+import content.{Reasoning, WebSearch, ClaudeCodeVersion, ToolSearch, HostedTools, HostedKind, HostedPart, image_record};
+import events.{
+    Finish, Usage, Summary, OpenAiServiceTier, HttpResponseDetails, ProviderStop, FinishSignals, FinishPart,
+    capture_headers, ResponseMetadata, ReasoningInfo, Event,
+};
+import toolkit.{ApprovalRequest, Call, parse_tool_json, NativeNames, Toolkit};
+import application_tools.{OpenAiTool};
+import tool_parameters.{OpenAiParameters};
+import request.{encode_request};
+import values.{string, optional_text, content_index, field, object, Span, store_text, hosted_field, copy_field};
+import frames.{PartialCall, FrameState};
+import transport.{Stream, StreamSource, read_chunk};
+import models.{LanguageModel};
+import clients.{Provider};
+import openai_schema.{one_of, OpenAiSchema};
+import provider_events.{ClaudeHosted};
+import mcp.{McpIds, mcp_params, mcp_result, mcp_failed};
+
+// A plain Responses text delta needs neither a DOM nor an owned token.
+// Escaped strings and compound values take the general path.
+@view
+struct PlainDelta { id: Slice[u8], index: u64, text: Slice[u8] }
+fn plain_delta(bytes: Slice[u8]) -> Option[PlainDelta] {
+    var id_start = 0usize;
+    var id_end = 0usize;
+    var index = 0u64;
+    var scan = JsonScanner.new(bytes);
+    if !match scan.next_event() { Ok(JsonEvent.ObjectStart) => true, _ => false } { return None; }
+    var typed = false;
+    var start = 0usize;
+    var end = 0usize;
+    loop {
+        let field = match scan.next_event() {
+            Ok(JsonEvent.Key(key)) => if slice_eq(key, "type") { 1u8 } else if slice_eq(key, "delta") { 2u8 }
+                else if slice_eq(key, "item_id") { 3u8 } else if slice_eq(key, "content_index") { 4u8 } else { 0u8 },
+            Ok(JsonEvent.ObjectEnd) => break,
+            _ => return None,
+        };
+        match scan.next_event() {
+            Ok(JsonEvent.Str(s)) => {
+                if field == 1u8 {
+                    if typed || !slice_eq(s, "response.output_text.delta") { return None; }
+                    typed = true;
+                }
+                if field == 2u8 {
+                    if start != 0usize || slice_find_byte(s, '\\') != None { return None; }
+                    end = scan.position() - 1usize;
+                    start = end - s.len();
+                }
+                if field == 3u8 {
+                    if id_start != 0usize || slice_find_byte(s, '\\') != None { return None; }
+                    id_end = scan.position() - 1usize;
+                    id_start = id_end - s.len();
+                }
+                if field == 4u8 { return None; }
+            }
+            Ok(JsonEvent.Number(n)) => {
+                if field == 4u8 { index = parse_u64(n) ?? return None; }
+                else if field != 0u8 { return None; }
+            }
+            Ok(JsonEvent.Bool(_)) | Ok(JsonEvent.Null) => if field != 0u8 { return None; },
+            _ => return None,
+        }
+    }
+    if typed && start > 0usize && match scan.next_event() { Ok(JsonEvent.Eof) => true, _ => false } {
+        return Some(PlainDelta { id: if id_start == 0usize { "0" } else { bytes[id_start..id_end] }, index: index, text: bytes[start..end] });
+    }
+    return None;
+}
+
+pub fn response_arguments(data: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+    let params = try parse_tool_json(data);
+    defer (move params).dispose();
+    ensure(params.kind(params.root()) == JSON_OBJECT, AiError.InvalidResponse);
+    return Ok(());
+}
+
+fn publish_function[cap E](entries: LinearStrMap[OpenAiParameters],call: Call,limit: usize,
+    visit: inout scoped fn(Event) -> Result[(),AiError] can(E)) -> Result[(),AiError] can(Alloc,E) {
+    let params = try OpenAiParameters.decode(entries,call);
+    defer (move params).dispose();
+    if params.is_empty() { return visit(Event.ToolCall(call)); }
+    ensure(params.len() <= limit,AiError.Limit);
+    var normalized = call;
+    normalized.arguments = params.as_slice();
+    return visit(Event.ToolCall(normalized));
+}
+
+fn call_id(doc: JsonDoc, item: u32) -> Result[Slice[u8], AiError] {
+    if let Some(id) = try optional_text(doc, item, "call_id") { return Ok(id); }
+    return string(doc, item, "id");
+}
+
+pub fn openai_hosted(kind: Slice[u8]) -> bool {
+    return OpenAiTool.hosted_call(kind, false) != None;
+}
+
+// Keep only partial lines across network reads. Return to the caller
+// between events so a cancelled visitor stops decoding the same chunk.
+fn sse_event(inout lines: SplitLines, inout data: StrBuf, bytes: Slice[u8], inout pos: usize, limit: usize)
+    -> Result[bool, AiError] can(Alloc) {
+    let result = lines.pull::[(), AiError](bytes, inout pos, false, |raw| {
+        if raw.len() == 0usize { return Ok(Some(())); }
+        let line = next_sse_line(raw, true) ?? return Err(AiError.InvalidResponse);
+        if line.kind == SseFieldKind.Data {
+            if !data.is_empty() { try data.push_byte('\n') else |e| return Err(AiError.Allocation); }
+            ensure(data.len() <= limit && line.value.len() <= limit - data.len(), AiError.Limit);
+            try data.push_slice(line.value) else |e| return Err(AiError.Allocation);
+        }
+        return Ok(None);
+    });
+    let state = try result else |e| return Err(match e {
+        LineError.TooLong => AiError.Limit, LineError.Allocation => AiError.Allocation, LineError.Decode(cause) => cause,
+    });
+    return Ok(match state { Pull.Item(_) => true, _ => false });
+}
+
+pub enum Seen { Local, Hosted, Claude(ClaudeHosted), ClaudeMcp(Span, Span), Reasoning, Complete }
+
+// Responses repeats streamed items in the terminal output array. Allow
+// exactly that second appearance, never duplicate items in either source.
+pub fn first_item(inout seen: StrMap[Seen], id: Slice[u8], kind: Seen, final: bool) -> Result[bool, AiError] can(Alloc) {
+    ensure(id.len() > 0usize, AiError.InvalidResponse);
+    let prev = try seen.insert(id, if final { Seen.Complete } else { kind }) else |e| return Err(AiError.Allocation);
+    if prev == None { return Ok(true); }
+    ensure(final && prev == Some(kind), AiError.DuplicateCall);
+    return Ok(false);
+}
+
+// Keep annotations or refusal fragments only until the matching text end.
+pub fn append_fragment(inout pending: LinearStrMap[StrBuf], id: Slice[u8], first: Slice[u8], separator: Slice[u8], fragment: Slice[u8])
+    -> Result[(), AiError] can(Alloc) {
+    if !pending.contains(id) {
+        let old = try pending.insert(id, StrBuf.new()) else |err| {
+            let Unstored { item: rejected, reason: _ } = move err;
+            (move rejected).dispose();
+            return Err(AiError.Allocation);
+        };
+        if let Some(extra) = move old { (move extra).dispose(); return Err(AiError.InvalidResponse); }
+    }
+    return pending.with_mut::[Result[(), AiError]](id, |inout buffer| {
+        let prefix = if buffer.is_empty() { first } else { separator };
+        buffer.append(prefix);
+        buffer.append(fragment);
+        ensure(!buffer.failed(), AiError.Allocation);
+        return Ok(());
+    }) ?? Err(AiError.InvalidResponse);
+}
+
+// A terminal Responses snapshot can include text omitted from the SSE stream.
+// Track the high water mark per item. Only refusals need to be assembled here.
+struct TextProgress {
+    id: Span, next: u64 = 0u64, annotations: usize = 0usize,
+    closed: bool = false, terminal: bool = false, refusal: bool = false,
+}
+linear struct TextBlocks { positions: StrMap[usize], ids: StrBuf, items: Vec[TextProgress], refusals: LinearStrMap[StrBuf] }
+
+impl TextBlocks {
+    fn count(self) -> usize { return self.items.len(); }
+
+    fn new() -> TextBlocks {
+        return TextBlocks { positions: StrMap::[usize].new(), ids: StrBuf.new(), items: Vec::[TextProgress].new(),
+            refusals: LinearStrMap::[StrBuf].new() };
+    }
+
+    fn dispose(own self) can(Alloc) {
+        let TextBlocks { positions, ids, items, refusals } = move self;
+        (move refusals).dispose();
+        (move positions).dispose();
+        (move ids).dispose();
+        (move items).dispose();
+    }
+
+    fn begin[cap E](inout self, id: Slice[u8], explicit: bool, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[usize, AiError] can(Alloc, E) {
+        ensure(!id.is_empty(), AiError.InvalidResponse);
+        if let Some(at) = self.positions.get(id) {
+            ensure(!explicit, AiError.InvalidResponse);
+            return Ok(at);
+        }
+        let at = self.items.len();
+        let key = try store_text(inout self.ids, id);
+        let _ = try self.positions.insert(id, at) else |e| return Err(AiError.Allocation);
+        try self.items.push(TextProgress { id: key, ..default }) else |e| return Err(AiError.Allocation);
+        try visit(Event.TextStart(id));
+        return Ok(at);
+    }
+
+    fn delta[cap E](inout self, id: Slice[u8], index: u64, value: Slice[u8], snapshot: bool,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        return self.content(id, index, value, snapshot, false, visit);
+    }
+
+    fn content[cap E](inout self, id: Slice[u8], index: u64, value: Slice[u8], snapshot: bool, refusal: bool,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        let at = try self.begin(id, false, visit);
+        var item = self.items.as_slice()[at];
+        if snapshot && index < item.next { return Ok(()); }
+        ensure(!item.closed && index <= item.next && index < u64.MAX && index + 1u64 >= item.next, AiError.InvalidResponse);
+        let fresh = index == item.next;
+        ensure(fresh || item.refusal == refusal, AiError.InvalidResponse);
+        item.next = index + 1u64;
+        item.refusal = refusal;
+        let _ = self.items.set(at, item);
+        if refusal { return append_fragment(inout self.refusals, id, "", if fresh { "\n\n" } else { "" }, value); }
+        return visit(Event.TextDelta(id, value));
+    }
+
+    fn end[cap E](inout self, at: usize, final: bool, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        var item = self.items.as_slice()[at];
+        ensure(!item.terminal && (!item.closed || final), AiError.InvalidResponse);
+        if !item.closed {
+            let id = item.id.read(self.ids);
+            if let Some(explanation) = self.refusals.remove(id) {
+                defer (move explanation).dispose();
+                try visit(Event.TextEnd(id, explanation.as_slice()));
+            } else { try visit(Event.TextEnd(id, "")); }
+        }
+        item.closed = true;
+        item.terminal = final;
+        let _ = self.items.set(at, item);
+        return Ok(());
+    }
+
+    fn close_open[cap E](inout self, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        for i in 0usize..self.items.len() {
+            if !self.items.as_slice()[i].closed { try self.end(i, true, visit); }
+        }
+        return Ok(());
+    }
+}
+
+// One progress record per Responses item. A completed summary is kept open
+// until the next summary or item completion supplies the encrypted content.
+// Never allocate an array indexed by an untrusted summary_index.
+enum ThoughtState { Open, Pending, Closed, Final }
+struct ThoughtProgress {
+    item: Span, key: Span, encrypted: Span, index: u64,
+    state: ThoughtState, emitted: bool,
+}
+linear struct ThoughtBlocks {
+    positions: StrMap[usize], bytes: StrBuf, items: Vec[ThoughtProgress],
+}
+
+impl ThoughtBlocks {
+    fn new() -> ThoughtBlocks {
+        return ThoughtBlocks { positions: StrMap::[usize].new(), bytes: StrBuf.new(), items: Vec::[ThoughtProgress].new() };
+    }
+
+    fn dispose(own self) can(Alloc) {
+        let ThoughtBlocks { positions, bytes, items } = move self;
+        (move positions).dispose();
+        (move bytes).dispose();
+        (move items).dispose();
+    }
+
+    fn end[cap E](inout self, at: usize, final: bool, encrypted: Slice[u8],
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        var item = self.items.as_slice()[at];
+        ensure(item.state != ThoughtState.Final, AiError.InvalidResponse);
+        if item.state != ThoughtState.Closed {
+            let proof = if encrypted.is_empty() { item.encrypted.read(self.bytes) } else { encrypted };
+            try visit(Event.ReasoningEnd(ReasoningInfo { id: item.key.read(self.bytes), item_id: item.item.read(self.bytes),
+                encrypted_content: proof, ..default }));
+        }
+        item.state = if final { ThoughtState.Final } else { ThoughtState.Closed };
+        let _ = self.items.set(at, item);
+        return Ok(());
+    }
+
+    fn begin[cap E](inout self, id: Slice[u8], index: u64, encrypted: Slice[u8],
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[usize, AiError] can(Alloc, E) {
+        ensure(!id.is_empty(), AiError.InvalidResponse);
+        let previous = self.positions.get(id);
+        var at = self.items.len();
+        if let Some(slot) = previous {
+            at = slot;
+            let old = self.items.as_slice()[slot];
+            if old.index == index {
+                ensure(old.state == ThoughtState.Open, AiError.InvalidResponse);
+                return Ok(at);
+            }
+            ensure(index > 0u64 && index - 1u64 == old.index &&
+                (old.state == ThoughtState.Pending || old.state == ThoughtState.Closed), AiError.InvalidResponse);
+            try self.end(slot, false, "", visit);
+        } else {
+            // A summary can start mid-item when output_item.added was
+            // omitted. The index is an ID suffix, never an allocation size.
+            let _ = try self.positions.insert(id, at) else |e| return Err(AiError.Allocation);
+        }
+        let start = self.bytes.len();
+        let item = try store_text(inout self.bytes, id);
+        self.bytes.write_byte(':');
+        self.bytes.write_u64(index);
+        ensure(!self.bytes.failed(), AiError.Allocation);
+        let key = Span.range(start, self.bytes.len());
+        let proof = if previous != None && encrypted.is_empty() { self.items.as_slice()[at].encrypted }
+            else { try store_text(inout self.bytes, encrypted) };
+        let state = ThoughtProgress { item: item, key: key, encrypted: proof, index: index,
+            state: ThoughtState.Open, emitted: false };
+        if previous == None { try self.items.push(state) else |e| return Err(AiError.Allocation); }
+        else { let _ = self.items.set(at, state); }
+        try visit(Event.ReasoningStart(ReasoningInfo { id: key.read(self.bytes), item_id: id,
+            encrypted_content: proof.read(self.bytes), ..default }));
+        return Ok(at);
+    }
+
+    fn delta[cap E](inout self, id: Slice[u8], index: u64, text: Slice[u8], snapshot: bool,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        if snapshot {
+            if let Some(slot) = self.positions.get(id) {
+                let item = self.items.as_slice()[slot];
+                if index < item.index || (index == item.index && (item.emitted || item.state == ThoughtState.Closed)) {
+                    return Ok(());
+                }
+                if index > item.index && item.state == ThoughtState.Open {
+                    try self.end(slot, false, "", visit);
+                }
+                if index == item.index && item.state == ThoughtState.Pending {
+                    var reopened = item;
+                    reopened.state = ThoughtState.Open;
+                    let _ = self.items.set(slot, reopened);
+                }
+            }
+        }
+        let at = try self.begin(id, index, "", visit);
+        var state = self.items.as_slice()[at];
+        state.emitted = true;
+        let _ = self.items.set(at, state);
+        return visit(Event.ReasoningDelta(ReasoningInfo { id: state.key.read(self.bytes), item_id: id, ..default }, text));
+    }
+
+    fn ready[cap E](inout self, id: Slice[u8], index: u64, stored: bool,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        let at = self.positions.get(id) ?? return Err(AiError.InvalidResponse);
+        var state = self.items.as_slice()[at];
+        ensure(state.index == index && state.state == ThoughtState.Open, AiError.InvalidResponse);
+        if stored { return self.end(at, false, "", visit); }
+        state.state = ThoughtState.Pending;
+        let _ = self.items.set(at, state);
+        return Ok(());
+    }
+
+    fn close_open[cap E](inout self, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        for i in 0usize..self.items.len() {
+            if self.items.as_slice()[i].state != ThoughtState.Final { try self.end(i, true, "", visit); }
+        }
+        return Ok(());
+    }
+}
+
+fn summary_index(doc: JsonDoc, node: u32) -> Result[u64, AiError] {
+    if doc.obj_get(node, "summary_index") == None { return Ok(0u64); }
+    return Ok(doc.obj_get_u64(node, "summary_index") ?? return Err(AiError.InvalidResponse));
+}
+
+// Responses uses a wire item ID, a positional output_index and a distinct
+// call_id for local functions. Keep a bounded entry per started tool. Never
+// allocate by output_index, which is supplied by the server.
+linear struct ResponseTool {
+    native: Option[OpenAiTool], patch_done: bool,
+    index: u64, item: StrBuf, id: StrBuf, name: StrBuf, container: StrBuf,
+    value: StrBuf, local: bool, code: bool, emitted: bool, complete: bool, stored: bool, images: u64,
+}
+
+impl ResponseTool {
+    pub fn dispose(own self) can(Alloc) {
+        let ResponseTool { native: _, patch_done: _, index: _, item, id, name, container, value, local: _, code: _, emitted: _, complete: _, stored: _, images: _ } = move self;
+        (move item).dispose();
+        (move id).dispose();
+        (move name).dispose();
+        (move container).dispose();
+        (move value).dispose();
+    }
+
+    fn send[cap E](self, json: Slice[u8], preview: bool, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        return visit(Event.Hosted(HostedPart { api: Protocol.OpenAI, id: self.id.as_slice(), name: self.name.as_slice(),
+            kind: HostedKind.Call, json: json, preview: preview, ..default }));
+    }
+
+    fn start[cap E](inout self, preview: bool, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        if self.local || self.code {
+            try visit(Event.ToolCallStart(self.index, self.id.as_slice(), self.name.as_slice(), !self.local));
+        }
+        if self.code {
+            var prefix = StrBuf.new();
+            defer (move prefix).dispose();
+            prefix.append("{\"container_id\":");
+            try json_quote(self.container.as_slice(), inout prefix) else |e| return Err(write_error(e));
+            prefix.append(",\"code\":");
+            ensure(!prefix.failed(), AiError.Allocation);
+            try visit(Event.ToolArgumentsDelta(self.id.as_slice(), prefix.as_slice()));
+        } else if !self.local && (self.name.eq_slice("file_search_call") || self.name.eq_slice("image_generation_call") ||
+            (preview && self.name.eq_slice("web_search_call"))) {
+            if preview && self.name.eq_slice("web_search_call") {
+                try visit(Event.ToolCallStart(self.index, self.id.as_slice(), self.name.as_slice(), true));
+                try visit(Event.ToolArgumentsEnd(self.id.as_slice()));
+            }
+            try self.send("{}", preview && self.name.eq_slice("web_search_call"), visit);
+            self.emitted = true;
+        }
+        return Ok(());
+    }
+
+    fn delta[cap E](inout self, bytes: Slice[u8], limit: usize, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        ensure(!self.emitted && !self.complete, AiError.InvalidResponse);
+        ensure(bytes.len() <= limit - self.value.len(), AiError.Limit);
+        if bytes.is_empty() { return Ok(()); }
+        if self.local { try visit(Event.ToolArgumentsDelta(self.id.as_slice(), bytes)); }
+        else {
+            var escaped = StrBuf.new();
+            defer (move escaped).dispose();
+            try json_quote(bytes, inout escaped) else |e| return Err(write_error(e));
+            let start = if self.value.is_empty() { 0usize } else { 1usize };
+            try visit(Event.ToolArgumentsDelta(self.id.as_slice(), escaped.as_slice()[start..escaped.len() - 1usize]));
+        }
+        try self.value.push_slice(bytes) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    fn update[cap E](inout self, doc: JsonDoc, key: Slice[u8], code: bool, done: bool,
+        entries: LinearStrMap[OpenAiParameters], limit: usize, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        let root = doc.root();
+        ensure(self.native == None && self.item.eq_slice(key) &&
+            (if code { self.code } else { self.local }),AiError.InvalidResponse);
+        if !done { return self.delta(try string(doc,root,"delta"),limit,visit); }
+        if let Some(name) = try optional_text(doc,root,"name") {
+            ensure(self.name.eq_slice(name),AiError.InvalidResponse);
+        }
+        let value = try string(doc,root,if code { "code" } else { "arguments" });
+        return self.finish(Some(value),entries,limit,visit);
+    }
+
+    fn close_item[cap E](inout self, doc: JsonDoc, item: u32, entries: LinearStrMap[OpenAiParameters],
+        limit: usize, visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[bool, AiError] can(Alloc, E) {
+        if self.code {
+            if let Some(container) = try optional_text(doc, item, "container_id") {
+                ensure(self.container.eq_slice(container), AiError.InvalidResponse);
+            }
+        }
+        if self.local || self.code {
+            let field_name = if self.local { "arguments" } else { "code" };
+            let raw = doc.obj_get(item, field_name);
+            var value: Option[Slice[u8]] = None;
+            if let Some(n) = raw {
+                if !self.code || doc.kind(n) != JSON_NULL { value = Some(try string(doc, item, field_name)); }
+            }
+            if !self.emitted { try self.finish(value,entries,limit,visit); }
+            else if let Some(v) = value { ensure(self.value.eq_slice(v), AiError.InvalidResponse); }
+        }
+        self.complete = true;
+        return Ok(self.emitted);
+    }
+
+    fn finish[cap E](inout self, value: Option[Slice[u8]], entries: LinearStrMap[OpenAiParameters],limit: usize, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        ensure(!self.emitted && !self.complete, AiError.InvalidResponse);
+        let id = self.id.as_slice();
+        let data = value ?? self.value.as_slice();
+        // The done event can supply the tail of a partially streamed call.
+        // Keep the entire value for comparison with a subsequent item.done.
+        if self.local { ensure(slice_starts_with(data, self.value.as_slice()), AiError.InvalidResponse); }
+        else if !self.value.is_empty() { ensure(self.value.eq_slice(data), AiError.InvalidResponse); }
+        if self.local {
+            ensure(value != None || !data.is_empty(), AiError.Incomplete);
+            try response_arguments(data);
+            try visit(Event.ToolArgumentsEnd(id));
+            try publish_function(entries,Call { id: id, name: self.name.as_slice(), arguments: data, item_id: self.item.as_slice(), stored: self.stored, ..default },limit,visit);
+        } else {
+            var params = JsonWriter.new();
+            params.begin_object();
+            params.field_str("container_id", self.container.as_slice());
+            if value == None && data.is_empty() { params.field_null("code"); } else { params.field_str("code", data); }
+            params.end_object();
+            let encoded = try (move params).finish() else |e| return Err(write_error(e));
+            defer (move encoded).dispose();
+            if !self.value.is_empty() { try visit(Event.ToolArgumentsDelta(id, "\"}")); }
+            else {
+                var suffix = StrBuf.new();
+                defer (move suffix).dispose();
+                if let Some(code) = value {
+                    try json_quote(code, inout suffix) else |e| return Err(write_error(e));
+                } else { suffix.append("null"); }
+                suffix.append("}");
+                ensure(!suffix.failed(), AiError.Allocation);
+                try visit(Event.ToolArgumentsDelta(id, suffix.as_slice()));
+            }
+            try visit(Event.ToolArgumentsEnd(id));
+            try self.send(encoded.as_slice(), false, visit);
+        }
+        if let Some(text) = value {
+            let start = self.value.len();
+            if text.len() > start { try self.value.push_slice(text[start..]) else |e| return Err(AiError.Allocation); }
+        }
+        self.emitted = true;
+        return Ok(());
+    }
+}
+
+fn patch_head(doc: JsonDoc, item: u32, inout target: StrBuf) -> Result[bool, AiError] can(Alloc) {
+    let operation = try field(doc, item, "operation");
+    let kind = try string(doc, operation, "type");
+    let remove = slice_eq(kind, "delete_file");
+    ensure(remove || one_of(kind, ["create_file", "update_file"]), AiError.InvalidResponse);
+    target.append("{\"call_id\":");
+    try json_quote(try string(doc, item, "call_id"), inout target) else |e| return Err(write_error(e));
+    target.append(",\"operation\":{\"type\":\"");
+    target.append(kind);
+    target.append("\",\"path\":");
+    try json_quote(try string(doc, operation, "path"), inout target) else |e| return Err(write_error(e));
+    target.append(if remove { "}}" } else { ",\"diff\":\"" });
+    ensure(!target.failed(), AiError.Allocation);
+    return Ok(remove);
+}
+
+fn native_arguments(tool: OpenAiTool, doc: JsonDoc, item: u32) -> Result[StrBuf, AiError] can(Alloc) {
+    var data = StrBuf.new();
+    errdefer (move data).dispose();
+    if tool == OpenAiTool.ApplyPatch {
+        if !try patch_head(doc, item, inout data) {
+            let operation = try field(doc, item, "operation");
+            let diff = try string(doc, operation, "diff");
+            data.truncate(data.len() - 1usize);
+            try json_quote(diff, inout data) else |e| return Err(write_error(e));
+            data.append("}}");
+        }
+    } else {
+        data.append("{\"action\":");
+        try doc.serialize(try field(doc, item, "action"), inout data) else |e| return Err(write_error(e));
+        data.append("}");
+    }
+    ensure(!data.failed(), AiError.Allocation);
+    return Ok(move data);
+}
+
+impl ResponseTool {
+    fn start_patch[cap E](inout self, doc: JsonDoc, item: u32, limit: usize,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        self.patch_done = try patch_head(doc, item, inout self.value);
+        ensure(self.value.len() <= limit, AiError.Limit);
+        try visit(Event.ToolCallStart(self.index, self.id.as_slice(), self.name.as_slice(), false));
+        try visit(Event.ToolArgumentsDelta(self.id.as_slice(), self.value.as_slice()));
+        if self.patch_done { try visit(Event.ToolArgumentsEnd(self.id.as_slice())); }
+        return Ok(());
+    }
+
+    fn patch_part[cap E](inout self, data: Slice[u8], last: bool, limit: usize,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        ensure(self.native == Some(OpenAiTool.ApplyPatch) && !self.patch_done && !self.complete, AiError.InvalidResponse);
+        var escaped = StrBuf.new();
+        defer (move escaped).dispose();
+        try json_quote(data, inout escaped) else |e| return Err(write_error(e));
+        let delta = escaped.as_slice()[1usize..escaped.len() - 1usize];
+        ensure(delta.len() <= limit - self.value.len(), AiError.Limit);
+        if !data.is_empty() {
+            try self.value.push_slice(delta) else |e| return Err(AiError.Allocation);
+            try visit(Event.ToolArgumentsDelta(self.id.as_slice(), delta));
+        }
+        if last {
+            ensure(3usize <= limit - self.value.len(), AiError.Limit);
+            try self.value.push_slice("\"}}") else |e| return Err(AiError.Allocation);
+            try visit(Event.ToolArgumentsDelta(self.id.as_slice(), "\"}}"));
+            try visit(Event.ToolArgumentsEnd(self.id.as_slice()));
+            self.patch_done = true;
+        }
+        return Ok(());
+    }
+
+    fn finish_native[cap E](inout self, data: Slice[u8], limit: usize,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        ensure(data.len() <= limit, AiError.Limit);
+        if self.native == Some(OpenAiTool.ApplyPatch) && !self.patch_done {
+            // Some compatible servers put the entire diff in the final item.
+            ensure(slice_starts_with(data, self.value.as_slice()), AiError.InvalidResponse);
+            let tail = data[self.value.len()..];
+            if !tail.is_empty() {
+                try self.value.push_slice(tail) else |e| return Err(AiError.Allocation);
+                try visit(Event.ToolArgumentsDelta(self.id.as_slice(), tail));
+            }
+            try visit(Event.ToolArgumentsEnd(self.id.as_slice()));
+            self.patch_done = true;
+        } else if !self.complete && self.native != Some(OpenAiTool.ApplyPatch) {
+            try self.value.push_slice(data) else |e| return Err(AiError.Allocation);
+        }
+        ensure(self.value.eq_slice(data), AiError.InvalidResponse);
+        self.complete = true;
+        return Ok(());
+    }
+}
+
+impl Decoder {
+    fn patch_event[cap E](inout self, doc: JsonDoc, done: bool, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        let root = doc.root();
+        let key = try string(doc, root, "item_id");
+        let index = doc.obj_get_u64(root, "output_index") ?? return Err(AiError.InvalidResponse);
+        let limit = self.event_limit;
+        for i in 0usize..self.responses.len() {
+            let outcome = self.responses.with_mut::[Result[bool, AiError]](i, |inout slot| {
+                if slot.index != index { return Ok(false); }
+                ensure(slot.item.eq_slice(key), AiError.InvalidResponse);
+                let delta = if done { "" } else { try string(doc, root, "delta") };
+                try slot.patch_part(delta, done, limit, visit);
+                return Ok(true);
+            }) ?? return Err(AiError.InvalidResponse);
+            if try outcome { return Ok(()); }
+        }
+        return Err(AiError.InvalidResponse);
+    }
+
+    fn native_item[cap E](inout self, doc: JsonDoc, item: u32, tool: OpenAiTool, final: bool, index: u64,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        ensure(self.mapper.openai(tool.name()) == Some(tool), AiError.UnknownTool);
+        let id = try string(doc, item, "call_id");
+        let key = try string(doc, item, "id");
+        ensure(!id.is_empty() && !key.is_empty(), AiError.InvalidResponse);
+        ensure(slice_eq((try optional_text(doc, item, "status")) ?? "completed", "completed"), AiError.Incomplete);
+        let first = try first_item(inout self.seen, id, Seen.Local, final);
+        let data = try native_arguments(tool, doc, item);
+        defer (move data).dispose();
+        let limit = self.event_limit;
+        ensure(data.len() <= limit, AiError.Limit);
+        for i in 0usize..self.responses.len() {
+            let outcome = self.responses.with_mut::[Result[bool, AiError]](i, |inout slot| {
+                if !slot.id.eq_slice(id) && !slot.item.eq_slice(key) && (final || slot.index != index) { return Ok(false); }
+                ensure(slot.id.eq_slice(id) && slot.item.eq_slice(key) && slot.native == Some(tool) &&
+                    (final || slot.index == index), AiError.InvalidResponse);
+                try slot.finish_native(data.as_slice(), limit, visit);
+                return Ok(true);
+            }) ?? return Err(AiError.InvalidResponse);
+            if try outcome { break; }
+        }
+        if !first { return Ok(()); }
+        ensure(self.summary.calls < self.call_limit, AiError.Limit);
+        try response_arguments(data.as_slice());
+        try visit(Event.ToolCall(Call { id: id, name: tool.name(), item_id: key, stored: self.openai_store, arguments: data.as_slice(), ..default }));
+        self.summary.calls += 1usize;
+        return Ok(());
+    }
+}
+
+fn hosted_record(doc: JsonDoc, item: u32, name: Slice[u8], result: bool, status: Slice[u8])
+    -> Result[StrBuf, AiError] can(Alloc) {
+    if slice_eq(name, "image_generation_call") {
+        if result { return image_record(doc, item, status, false); }
+        return copy("{}");
+    }
+    var out = JsonWriter.new();
+    out.begin_object();
+    if result { out.field_str("status", status); }
+    if slice_eq(name, "web_search_call") {
+        try hosted_field(inout out, doc, item, "action", true) else |e| { (move out).dispose(); return Err(e); };
+    } else if slice_eq(name, "code_interpreter_call") {
+        if !result {
+            let container = doc.obj_get_str(item, "container_id") ?? { (move out).dispose(); return Err(AiError.InvalidResponse); };
+            out.field_str("container_id", container);
+        }
+        try hosted_field(inout out, doc, item, if result { "outputs" } else { "code" }, false)
+            else |e| { (move out).dispose(); return Err(e); };
+    } else if result {
+        try hosted_field(inout out, doc, item, "queries", false) else |e| { (move out).dispose(); return Err(e); };
+        try hosted_field(inout out, doc, item, "results", false) else |e| { (move out).dispose(); return Err(e); };
+    }
+    out.end_object();
+    return match (move out).finish() { Ok(v) => Ok(move v), Err(e) => Err(write_error(e)) };
+}
+
+pub linear struct Decoder {
+    signals: FinishSignals, finish_data: StrBuf, text: TextBlocks, current: StrBuf, metadata_seen: bool,
+    thoughts: ThoughtBlocks, thought_id: StrBuf, redacted: bool, google_index: u64,
+    openai_parameters: LinearStrMap[OpenAiParameters],
+    claude_schemas: LinearStrMap[StrBuf], claude_names: StrBuf, caller: StrBuf, claude_code: ClaudeCodeVersion, claude_search: Option[ToolSearch],
+    seen: StrMap[Seen], claude_pending: usize, claude_index: u64, buffered: bool, structured: StrBuf, mapper: NativeNames,
+    pending: LinearVec[PartialCall], call_limit: usize,
+    mcp: McpIds, responses: LinearVec[ResponseTool], hosted_limit: usize, openai_store: bool, preview: bool,
+    api: Protocol, done: bool, fail_on_error: bool, thinking: bool, server: bool, summary: Summary,
+    id: StrBuf, name: StrBuf, args: StrBuf,
+    line: SplitLines, data: StrBuf, remaining: usize, event_limit: usize,
+}
+
+impl Decoder {
+    fn openai_details(inout self, doc: JsonDoc, node: u32) -> Result[(), AiError] can(Alloc) {
+        let tier = doc.obj_get_str_slice(node, "service_tier");
+        let diagnostics = doc.obj_get(node, "prompt_cache_diagnostics");
+        self.signals.service_tier = OpenAiServiceTier.response(tier);
+        if self.signals.service_tier == None && diagnostics == None { return Ok(()); }
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.begin_field_object("openai");
+        if self.signals.service_tier != None { out.field_str("serviceTier", tier); }
+        if let Some(data) = diagnostics {
+            try copy_field(inout out, "promptCacheDiagnostics", doc, data) else |e| { (move out).dispose(); return Err(e); };
+        }
+        out.end_object();
+        out.end_object();
+        let value = try (move out).finish() else |e| return Err(write_error(e));
+        let old = replace::[StrBuf](inout self.finish_data, move value);
+        (move old).dispose();
+        return Ok(());
+    }
+
+    fn google_details(inout self, doc: JsonDoc, candidate: u32) -> Result[(), AiError] can(Alloc) {
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.begin_field_object("google");
+        for key in ["groundingMetadata", "safetyRatings", "urlContextMetadata", "usageMetadata"] {
+            let from = if slice_eq(key, "usageMetadata") { doc.root() } else { candidate };
+            try hosted_field(inout out, doc, from, key, true) else |e| { (move out).dispose(); return Err(e); };
+        }
+        out.end_object();
+        out.end_object();
+        let value = try (move out).finish() else |e| return Err(write_error(e));
+        let old = replace::[StrBuf](inout self.finish_data, move value);
+        (move old).dispose();
+        return Ok(());
+    }
+
+    // Anthropic sends cumulative output counts but only changed usage
+    // fields. Merge by key so a delta can replace one counter with zero.
+    fn anthropic_details(inout self, doc: JsonDoc, message: u32, delta: bool) -> Result[(), AiError] can(Alloc) {
+        let previous = try parse(if self.finish_data.is_empty() { "{}" } else { self.finish_data.as_slice() });
+        defer (move previous).dispose();
+        let old = previous.obj_get(previous.root(), "anthropic") ?? previous.root();
+        let outer = if delta { doc.root() } else { message };
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.begin_field_object("anthropic");
+        let fields = ["container", "context_management", "stop_sequence", "stop_details"];
+        let labels = ["container", "contextManagement", "stopSequence", "stopDetails"];
+        for i in 0usize..fields.len() {
+            let node = if i == 1usize { outer } else { message };
+            let current = doc.obj_get(node, fields[i]);
+            if current != None && doc.kind(current ?? 0u32) != JSON_NULL {
+                try copy_field(inout out, labels[i], doc, current ?? 0u32) else |e| { (move out).dispose(); return Err(e); };
+            } else {
+                try hosted_field(inout out, previous, old, labels[i], false) else |e| { (move out).dispose(); return Err(e); };
+            }
+        }
+        let usage = doc.obj_get(outer, "usage");
+        out.begin_field_object("usage");
+        if let Some(before) = previous.obj_get(old, "usage") {
+            var child = previous.obj_first_child(before);
+            while let Some(n) = child {
+                child = previous.node_next_sibling(n);
+                let key = previous.node_key_slice(n);
+                if usage != None && doc.obj_get(usage ?? 0u32, key) != None { continue; }
+                try copy_field(inout out, key, previous, n) else |e| { (move out).dispose(); return Err(e); };
+            }
+        }
+        if let Some(now) = usage {
+            var child = doc.obj_first_child(now);
+            while let Some(n) = child {
+                child = doc.node_next_sibling(n);
+                try copy_field(inout out, doc.node_key_slice(n), doc, n) else |e| { (move out).dispose(); return Err(e); };
+            }
+        }
+        out.end_object();
+        out.end_object();
+        out.end_object();
+        let value = try (move out).finish() else |e| return Err(write_error(e));
+        let prior = replace::[StrBuf](inout self.finish_data, move value);
+        (move prior).dispose();
+        return Ok(());
+    }
+
+    fn emit_finish[cap E](self, summary: Summary, status: u16, headers: Slice[u8], truncated: bool,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        if !summary.has_finish { return Ok(()); }
+        return visit(Event.Finished(FinishPart { signals: self.signals, summary: summary,
+            metadata: if self.finish_data.is_empty() { "{}" } else { self.finish_data.as_slice() },
+            response: if status == 0u16 { None } else { Some(HttpResponseDetails { status: status, headers: headers, truncated: truncated }) } }));
+    }
+}
+
+impl Decoder {
+    fn new(api: Protocol, options: Options) -> Decoder {
+        let hosted = options.hosted ?? HostedTools { ..default };
+        let search = hosted.web_search ?? WebSearch { ..default };
+        return Decoder {
+            signals: FinishSignals { ..default }, finish_data: StrBuf.new(), text: TextBlocks.new(), current: StrBuf.new(), metadata_seen: false,
+            thoughts: ThoughtBlocks.new(), thought_id: StrBuf.new(), redacted: false, google_index: 0u64,
+            claude_code: match hosted.code_execution { Some(code) => code.anthropic ?? ClaudeCodeVersion.August2025, None => ClaudeCodeVersion.August2025 },
+            openai_parameters: LinearStrMap::[OpenAiParameters].new(),
+            claude_schemas: LinearStrMap::[StrBuf].new(), claude_search: if hosted.tool_search.len() == 1usize { Some(hosted.tool_search[0usize]) } else { None }, claude_names: StrBuf.new(), caller: StrBuf.new(),
+            seen: StrMap::[Seen].new(), claude_pending: 0usize, claude_index: 0u64, buffered: options.buffered, structured: StrBuf.new(), mapper: NativeNames.empty(),
+            pending: LinearVec::[PartialCall].new(), call_limit: options.max_tool_calls,
+            mcp: McpIds.new(), responses: LinearVec::[ResponseTool].new(), hosted_limit: options.max_hosted_calls, openai_store: options.openai_store, preview: search.preview,
+            api: api, done: false, fail_on_error: options.openai_fail_on_error, thinking: false, server: false, summary: Summary { has_finish: true, usage: Usage { ..default }, finish: if api == Protocol.Anthropic { Finish.Unknown } else { Finish.Stop }, calls: 0usize, hosted_calls: 0usize },
+            id: StrBuf.new(), name: StrBuf.new(), args: StrBuf.new(), line: SplitLines.new(options.max_event_bytes, LineEnding.Any), data: StrBuf.new(),
+            remaining: options.max_response_bytes, event_limit: options.max_event_bytes,
+        };
+    }
+
+    fn dispose(own self) can(Alloc) {
+        let Decoder { openai_parameters, mcp, signals: _, finish_data, thoughts, thought_id, redacted: _, google_index: _, seen, claude_schemas, claude_names, caller, claude_code: _, claude_search: _, claude_pending: _, claude_index: _, text, responses, hosted_limit: _, openai_store: _, preview: _, current, metadata_seen: _, buffered: _, structured, mapper: _, pending, call_limit: _, api: _, done: _, fail_on_error: _, thinking: _, server: _,
+            summary: _, id, name, args, line, data, remaining: _, event_limit: _ } = move self;
+        (move text).dispose();
+        (move thoughts).dispose();
+        (move thought_id).dispose();
+        (move finish_data).dispose();
+        (move openai_parameters).dispose();
+        (move claude_schemas).dispose();
+        (move claude_names).dispose();
+        (move caller).dispose();
+        (move structured).dispose();
+        (move current).dispose();
+        (move seen).dispose();
+        (move pending).dispose();
+        (move mcp).dispose();
+        (move responses).dispose();
+        (move id).dispose();
+        (move name).dispose();
+        (move args).dispose();
+        (move line).dispose();
+        (move data).dispose();
+    }
+
+    fn metadata[cap E](inout self, doc: JsonDoc, node: u32,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        if self.metadata_seen { return Ok(()); }
+        let google = self.api == Protocol.Google;
+        let id = (try optional_text(doc, node, if google { "responseId" } else { "id" })) ?? "";
+        let model = (try optional_text(doc, node, if google { "modelVersion" } else { "model" })) ?? "";
+        let key = if self.api == Protocol.ChatCompletions { "created" } else { "created_at" };
+        let created = doc.obj_get_u64(node, key);
+        if doc.obj_get(node, key) != None && created == None { return Err(AiError.InvalidResponse); }
+        if id.is_empty() && model.is_empty() && created == None { return Ok(()); }
+        self.metadata_seen = true;
+        return visit(Event.ResponseMetadata(ResponseMetadata { id: id, model_id: model, created_at: created, ..default }));
+    }
+
+    fn begin_numbered[cap E](inout self, index: u64, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        ensure(self.current.is_empty(), AiError.InvalidResponse);
+        self.current.write_u64(index);
+        ensure(!self.current.failed(), AiError.Allocation);
+        let _ = try self.text.begin(self.current.as_slice(), true, visit);
+        return Ok(());
+    }
+
+    fn end_numbered[cap E](inout self, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        if self.current.is_empty() { return Ok(()); }
+        let at = self.text.positions.get(self.current.as_slice()) ?? return Err(AiError.InvalidResponse);
+        try self.text.end(at, true, visit);
+        self.current.clear();
+        return Ok(());
+    }
+
+    fn response_start[cap E](inout self, doc: JsonDoc, item: u32, kind: Slice[u8], index: u64,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        let native = OpenAiTool.from_wire(kind);
+        let local = slice_eq(kind, "function_call") || native != None;
+        let code = slice_eq(kind, "code_interpreter_call");
+        let key = try string(doc, item, "id");
+        let id = if local { try call_id(doc, item) } else { key };
+        let name = match native {
+            // Patch deltas can be observed without a toolkit. native_item
+            // still requires registration before publishing an executable call.
+            Some(OpenAiTool.ApplyPatch) => self.mapper.custom_name("apply_patch"),
+            Some(tool) => { ensure(self.mapper.openai(tool.name()) == native, AiError.UnknownTool); tool.name() }
+            None => if local { try string(doc, item, "name") } else { kind },
+        };
+        ensure(native != None || self.mapper.openai(name) == None, AiError.InvalidResponse);
+        ensure(!key.is_empty() && !id.is_empty() && !name.is_empty(), AiError.InvalidResponse);
+        ensure(!self.seen.contains(id), AiError.DuplicateCall);
+        var count = 0usize;
+        for i in 0usize..self.responses.len() {
+            let check = self.responses.with::[Result[(), AiError]](i, |slot| {
+                ensure(slot.index != index && !slot.item.eq_slice(key) && !slot.id.eq_slice(id), AiError.DuplicateCall);
+                if slot.local == local { count += 1usize; }
+                return Ok(());
+            }) ?? return Err(AiError.InvalidResponse);
+            try check;
+        }
+        ensure(count < (if local { self.call_limit } else { self.hosted_limit }), AiError.Limit);
+        let container = if code { try string(doc, item, "container_id") } else { "" };
+        ensure(!code || !container.is_empty(), AiError.InvalidResponse);
+        var slot = ResponseTool { native: native, patch_done: false, index: index, item: StrBuf.new(), id: StrBuf.new(), name: StrBuf.new(),
+            container: StrBuf.new(), value: StrBuf.new(), local: local, code: code, emitted: false, complete: false, stored: self.openai_store, images: 0u64 };
+        slot.item.append(key);
+        slot.id.append(id);
+        slot.name.append(name);
+        slot.container.append(container);
+        if slot.item.failed() || slot.id.failed() || slot.name.failed() || slot.container.failed() {
+            (move slot).dispose();
+            return Err(AiError.Allocation);
+        }
+        let started = match native {
+            Some(OpenAiTool.ApplyPatch) => slot.start_patch(doc, item, self.event_limit, visit),
+            Some(_) => Ok(()),
+            None => slot.start(self.preview, visit),
+        };
+        try started else |e| { (move slot).dispose(); return Err(e); };
+        try self.responses.push_or_dispose(move slot) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    fn partial_image[cap E](inout self, doc: JsonDoc, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        let root = doc.root();
+        let key = try string(doc, root, "item_id");
+        let index = doc.obj_get_u64(root, "output_index") ?? return Err(AiError.InvalidResponse);
+        let image = doc.obj_get_u64(root, "partial_image_index") ?? return Err(AiError.InvalidResponse);
+        for i in 0usize..self.responses.len() {
+            let outcome = self.responses.with_mut::[Result[bool, AiError]](i, |inout slot| {
+                if slot.index != index { return Ok(false); }
+                ensure(!slot.local && slot.name.eq_slice("image_generation_call") && slot.item.eq_slice(key) &&
+                    !slot.complete && slot.images == image && image < 3u64, AiError.InvalidResponse);
+                let result = try image_record(doc, root, "completed", true);
+                defer (move result).dispose();
+                try visit(Event.Hosted(HostedPart { api: Protocol.OpenAI, kind: HostedKind.Result, id: key,
+                    name: "image_generation_call", json: result.as_slice(), partial_image_index: Some(image), ..default }));
+                slot.images += 1u64;
+                return Ok(true);
+            }) ?? return Err(AiError.InvalidResponse);
+            if try outcome { return Ok(()); }
+        }
+        return Err(AiError.InvalidResponse);
+    }
+
+    fn response_delta[cap E](inout self, doc: JsonDoc, code: bool, done: bool,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        let root = doc.root();
+        let key = try string(doc, root, "item_id");
+        let index = doc.obj_get_u64(root, "output_index") ?? return Err(AiError.InvalidResponse);
+        let limit = self.event_limit;
+        for i in 0usize..self.responses.len() {
+            if self.responses.at[i].index != index { continue; }
+            return self.responses.at[i].update(doc,key,code,done,self.openai_parameters,limit,visit);
+        }
+        return Err(AiError.InvalidResponse);
+    }
+
+    fn response_item[cap E](inout self, doc: JsonDoc, item: u32, kind: Slice[u8], final: bool, index: u64,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        let local = slice_eq(kind, "function_call");
+        let id = if local { try call_id(doc, item) } else { try string(doc, item, "id") };
+        let key = (try optional_text(doc, item, "id")) ?? id;
+        let name = if local { try string(doc, item, "name") } else { kind };
+        ensure(!name.is_empty() && !key.is_empty() && self.mapper.openai(name) == None, AiError.InvalidResponse);
+        let first = try first_item(inout self.seen, id, if local { Seen.Local } else { Seen.Hosted }, final);
+        var emitted = false;
+        for i in 0usize..self.responses.len() {
+            if !self.responses.at[i].id.eq_slice(id) && !self.responses.at[i].item.eq_slice(key) && (final || self.responses.at[i].index != index) { continue; }
+            ensure(self.responses.at[i].item.eq_slice(key) && self.responses.at[i].id.eq_slice(id) &&
+                self.responses.at[i].name.eq_slice(name) && self.responses.at[i].local == local && (final || self.responses.at[i].index == index), AiError.InvalidResponse);
+            emitted = try self.responses.at[i].close_item(doc,item,self.openai_parameters,self.event_limit,visit);
+            break;
+        }
+        if !first { return Ok(()); }
+        if local {
+            ensure(self.summary.calls < self.call_limit, AiError.Limit);
+            if !emitted {
+                let arguments = (try optional_text(doc, item, "arguments")) ?? "{}";
+                try response_arguments(arguments);
+                let item_id = doc.obj_get_str_slice(item, "id");
+                try publish_function(self.openai_parameters,Call { id: id, name: name, item_id: item_id, stored: self.openai_store && !item_id.is_empty(),
+                    arguments: arguments, ..default },self.event_limit,visit);
+            }
+            self.summary.calls += 1usize;
+            return Ok(());
+        }
+        ensure(self.summary.hosted_calls < self.hosted_limit, AiError.Limit);
+        let approval = slice_eq(kind, "mcp_approval_request");
+        if approval || slice_eq(kind, "mcp_call") {
+            let params = try mcp_params(doc, item);
+            defer (move params).dispose();
+            let response = try mcp_result(doc, item);
+            defer (move response).dispose();
+            if approval {
+                let key = (try optional_text(doc, item, "approval_request_id")) ?? id;
+                let call = try self.mcp.issue(key, id);
+                defer (move call).dispose();
+                ensure(call.len() <= self.event_limit, AiError.Limit);
+                try visit(Event.Hosted(HostedPart { api: self.api, kind: HostedKind.Call, id: call.as_slice(),
+                    name: "mcp_call", json: params.as_slice(), ..default }));
+                try visit(Event.ToolApprovalRequest(ApprovalRequest { approval_id: key, tool_call_id: call.as_slice(),
+                    mcp_request: Some(response.as_slice()) }));
+            } else {
+                let key = doc.obj_get_str_slice(item, "approval_request_id");
+                let call = self.mcp.lookup(key) ?? id;
+                try visit(Event.Hosted(HostedPart { api: self.api, kind: HostedKind.Call, id: call, name: kind,
+                    approval_request_id: key, json: params.as_slice(), ..default }));
+                try visit(Event.Hosted(HostedPart { api: self.api, kind: HostedKind.Result, id: call, item_id: id, name: kind,
+                    json: response.as_slice(), failed: mcp_failed(doc, item), stored: self.openai_store, ..default }));
+            }
+            self.summary.hosted_calls += 1usize;
+            return Ok(());
+        }
+        let tool = OpenAiTool.hosted_call(kind, self.preview) ?? return Err(AiError.InvalidResponse);
+        let status = (try optional_text(doc, item, "status")) ?? (if tool == OpenAiTool.CodeInterpreter ||
+            tool == OpenAiTool.ImageGeneration { "completed" } else { return Err(AiError.InvalidResponse); });
+        if tool != OpenAiTool.ImageGeneration {
+            if !tool.execution_result(doc, item, status, true) {
+                if tool == OpenAiTool.WebSearch && !tool.hosted_parameters(doc, item) { return Err(AiError.InvalidToolCall); }
+                return Err(AiError.InvalidResponse);
+            }
+        }
+        // File search and preview start at item.added. A standalone
+        // item.done only supplies their result, unlike stable web search.
+        let result_only = !final && (tool == OpenAiTool.FileSearch || tool == OpenAiTool.WebSearchPreview);
+        if !emitted && !result_only {
+            let params = if tool == OpenAiTool.WebSearchPreview { try copy("{}") }
+                else { try hosted_record(doc, item, kind, false, status) };
+            defer (move params).dispose();
+            try visit(Event.Hosted(HostedPart { api: self.api, kind: HostedKind.Call, id: id, name: kind,
+                json: params.as_slice(), preview: tool == OpenAiTool.WebSearchPreview, ..default }));
+        }
+        let result = try hosted_record(doc, item, kind, true, status);
+        defer (move result).dispose();
+        try visit(Event.Hosted(HostedPart { api: self.api, kind: HostedKind.Result, id: id, name: kind,
+            json: result.as_slice(), failed: !slice_eq(status, "completed"), stored: self.openai_store,
+            preview: tool == OpenAiTool.WebSearchPreview, ..default }));
+        self.summary.hosted_calls += 1usize;
+        return Ok(());
+    }
+
+    fn openai_item[cap E](inout self, doc: JsonDoc, item: u32, final: bool, ordinal: u64,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        let kind = try string(doc, item, "type");
+        if slice_eq(kind, "reasoning") {
+            let id = try string(doc, item, "id");
+            if !(try first_item(inout self.seen, id, Seen.Reasoning, final)) { return Ok(()); }
+            self.args.clear();
+            // Anonymous deltas from compatible endpoints belong to the next
+            // completed item. Signed replay always uses the real item ID.
+            let key = if self.thinking { "0" } else { id };
+            let encrypted = doc.obj_get_str_slice(item, "encrypted_content");
+            if self.thoughts.positions.get(key) == None {
+                let _ = try self.thoughts.begin(key, 0u64, encrypted, visit);
+            }
+            if let Some(summary) = doc.obj_get(item, "summary") {
+                ensure(doc.kind(summary) == JSON_ARRAY, AiError.InvalidResponse);
+                var child = doc.array_first_child(summary);
+                var part = 0u64;
+                while let Some(p) = child {
+                    child = doc.node_next_sibling(p);
+                    try self.thoughts.delta(key, part, try string(doc, p, "text"), true, visit);
+                    part += 1u64;
+                }
+                try doc.serialize(summary, inout self.args) else |e| return Err(write_error(e));
+            }
+            let at = self.thoughts.positions.get(key) ?? return Err(AiError.InvalidResponse);
+            try self.thoughts.end(at, true, encrypted, visit);
+            self.thinking = false;
+            let earlier = self.thoughts.items.as_slice()[at].encrypted.read(self.thoughts.bytes);
+            try visit(Event.ReasoningBlock(Reasoning.OpenAI(id, if self.args.is_empty() { "[]" } else { self.args.as_slice() },
+                if encrypted.is_empty() { earlier } else { encrypted }, self.openai_store)));
+        } else if let Some(native) = OpenAiTool.from_wire(kind) {
+            try self.native_item(doc, item, native, final, ordinal, visit);
+        } else if openai_hosted(kind) || slice_eq(kind, "mcp_approval_request") || slice_eq(kind, "function_call") {
+            try self.response_item(doc, item, kind, final, ordinal, visit);
+        } else if slice_eq(kind, "message") {
+            if self.buffered && !self.structured.is_empty() && slice_eq(doc.obj_get_str_slice(item, "phase"), "commentary") {
+                return Ok(());
+            }
+            let supplied = try optional_text(doc, item, "id");
+            var fallback = StrBuf.new();
+            defer (move fallback).dispose();
+            if supplied == None {
+                fallback.write_u64(ordinal);
+                ensure(!fallback.failed(), AiError.Allocation);
+            }
+            let id = supplied ?? fallback.as_slice();
+            let at = try self.text.begin(id, false, visit);
+            let content = try field(doc, item, "content");
+            ensure(doc.kind(content) == JSON_ARRAY, AiError.InvalidResponse);
+            var child = doc.array_first_child(content);
+            var index = 0u64;
+            var annotation = 0usize;
+            while let Some(p) = child {
+                child = doc.node_next_sibling(p);
+                let part = try string(doc, p, "type");
+                let refused = slice_eq(part, "refusal");
+                ensure(refused || slice_eq(part, "output_text"), AiError.InvalidResponse);
+                if refused { self.summary.finish = Finish.Refusal; }
+                let value = try string(doc, p, if refused { "refusal" } else { "text" });
+                try self.text.content(id, index, value, true, refused, visit);
+                index += 1u64;
+                if let Some(annotations) = doc.obj_get(p, "annotations") {
+                    ensure(doc.kind(annotations) == JSON_ARRAY, AiError.InvalidResponse);
+                    var note = doc.array_first_child(annotations);
+                    while let Some(n) = note {
+                        note = doc.node_next_sibling(n);
+                        annotation += 1usize;
+                        if annotation <= self.text.items.as_slice()[at].annotations { continue; }
+                        try object(doc, n, inout self.args);
+                        try visit(Event.Source(self.api, supplied ?? "", self.args.as_slice()));
+                    }
+                }
+            }
+            var state = self.text.items.as_slice()[at];
+            state.annotations = max(annotation, state.annotations);
+            let _ = self.text.items.set(at, state);
+            try self.text.end(at, final, visit);
+        }
+        return Ok(());
+    }
+
+    fn openai[cap E](inout self, doc: JsonDoc, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        let root = doc.root();
+        if self.buffered { return self.openai_finish(doc, root, false, visit); }
+        let kind = try string(doc, root, "type");
+        if slice_eq(kind, "response.created") {
+            try self.metadata(doc, try field(doc, root, "response"), visit);
+        } else if slice_eq(kind, "response.output_text.delta") || slice_eq(kind, "response.refusal.delta") {
+            let refusal = slice_eq(kind, "response.refusal.delta");
+            if refusal { self.summary.finish = Finish.Refusal; }
+            try self.text.content((try optional_text(doc, root, "item_id")) ?? "0", try content_index(doc, root),
+                try string(doc, root, "delta"), false, refusal, visit);
+        } else if slice_eq(kind, "response.output_text.done") || slice_eq(kind, "response.refusal.done") {
+            let refusal = slice_eq(kind, "response.refusal.done");
+            if refusal { self.summary.finish = Finish.Refusal; }
+            try self.text.content((try optional_text(doc, root, "item_id")) ?? "0", try content_index(doc, root),
+                try string(doc, root, if refusal { "refusal" } else { "text" }), true, refusal, visit);
+        } else if slice_eq(kind, "response.output_text.annotation.added") {
+            let item = try optional_text(doc, root, "item_id");
+            let at = try self.text.begin(item ?? "0", false, visit);
+            var state = self.text.items.as_slice()[at];
+            ensure(!state.closed, AiError.InvalidResponse);
+            try object(doc, try field(doc, root, "annotation"), inout self.args);
+            try visit(Event.Source(self.api, item ?? "", self.args.as_slice()));
+            state.annotations += 1usize;
+            let _ = self.text.items.set(at, state);
+        } else if slice_eq(kind, "response.reasoning_summary_text.delta") || slice_eq(kind, "response.reasoning_text.delta") {
+            let item = try optional_text(doc, root, "item_id");
+            if item == None { self.thinking = true; }
+            try self.thoughts.delta(item ?? "0", try summary_index(doc, root), try string(doc, root, "delta"), false, visit);
+        } else if slice_eq(kind, "response.reasoning_summary_part.added") {
+            let _ = try self.thoughts.begin(try string(doc, root, "item_id"), try summary_index(doc, root), "", visit);
+        } else if slice_eq(kind, "response.reasoning_summary_part.done") {
+            try self.thoughts.ready(try string(doc, root, "item_id"), try summary_index(doc, root), self.openai_store, visit);
+        } else if slice_eq(kind, "response.function_call_arguments.delta") || slice_eq(kind, "response.function_call_arguments.done") {
+            try self.response_delta(doc, false, slice_eq(kind, "response.function_call_arguments.done"), visit);
+        } else if slice_eq(kind, "response.code_interpreter_call_code.delta") || slice_eq(kind, "response.code_interpreter_call_code.done") {
+            try self.response_delta(doc, true, slice_eq(kind, "response.code_interpreter_call_code.done"), visit);
+        } else if slice_eq(kind, "response.apply_patch_call_operation_diff.delta") || slice_eq(kind, "response.apply_patch_call_operation_diff.done") {
+            try self.patch_event(doc, slice_eq(kind, "response.apply_patch_call_operation_diff.done"), visit);
+        } else if slice_eq(kind, "response.image_generation_call.partial_image") {
+            try self.partial_image(doc, visit);
+        } else if slice_eq(kind, "response.output_item.added") {
+            let item = try field(doc, root, "item");
+            let item_type = try string(doc, item, "type");
+            if slice_eq(item_type, "message") {
+                let _ = try self.text.begin(try string(doc, item, "id"), true, visit);
+            } else if slice_eq(item_type, "reasoning") {
+                let key = try string(doc, item, "id");
+                ensure(!self.thoughts.positions.contains(key), AiError.InvalidResponse);
+                let _ = try self.thoughts.begin(key, 0u64, doc.obj_get_str_slice(item, "encrypted_content"), visit);
+            } else if slice_eq(item_type, "function_call") || openai_hosted(item_type) || slice_eq(item_type, "mcp_approval_request") || OpenAiTool.from_wire(item_type) != None {
+                try self.response_start(doc, item, item_type, doc.obj_get_u64(root, "output_index") ?? 0u64, visit);
+            }
+        } else if slice_eq(kind, "response.output_item.done") {
+            try self.openai_item(doc, try field(doc, root, "item"), false, doc.obj_get_u64(root, "output_index") ?? 0u64, visit);
+        } else if slice_eq(kind, "response.completed") || slice_eq(kind, "response.done") || slice_eq(kind, "response.incomplete") {
+            return self.openai_finish(doc, try field(doc, root, "response"), slice_eq(kind, "response.incomplete"), visit);
+        } else if slice_eq(kind, "error") {
+            // A standalone error can be followed by more parts. Clean EOF
+            // after it carries no finish reason or usage.
+            self.summary.has_finish = false;
+            try object(doc, root, inout self.args);
+            try visit(Event.Error(self.args.as_slice()));
+        } else if slice_eq(kind, "response.failed") {
+            let response = try field(doc, root, "response");
+            if self.fail_on_error { return Err(provider_failure(self.api, doc, response)); }
+            if let Some(error) = doc.obj_get(response, "error") {
+                if doc.kind(error) != JSON_NULL {
+                    try object(doc, error, inout self.args);
+                    try visit(Event.Error(self.args.as_slice()));
+                }
+            }
+            try self.openai_details(doc, response);
+            if let Some(u) = doc.obj_get(response, "usage") { self.summary.usage.openai(doc, u, false); }
+            self.summary.finish = Finish.Error;
+            self.summary.has_finish = true;
+            self.done = true;
+        }
+        return Ok(());
+    }
+
+    fn openai_finish[cap E](inout self, doc: JsonDoc, response: u32, incomplete: bool,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        ensure(doc.kind(response) == JSON_OBJECT, AiError.InvalidResponse);
+        self.summary.has_finish = true;
+        if let Some(error) = doc.obj_get(response, "error") {
+            if doc.kind(error) != JSON_NULL { return Err(provider_failure(self.api, doc, response)); }
+        }
+        try self.metadata(doc, response, visit);
+        try self.openai_details(doc, response);
+        if let Some(u) = doc.obj_get(response, "usage") { self.summary.usage.openai(doc, u, false); }
+        let status = doc.obj_get_str(response, "status") ?? "completed";
+        let details_present = if let Some(node) = doc.obj_get(response, "incomplete_details") { doc.kind(node) != JSON_NULL } else { false };
+        if incomplete || slice_eq(status, "incomplete") || (slice_eq(status, "completed") && details_present) {
+            let details = try field(doc, response, "incomplete_details");
+            let reason = try string(doc, details, "reason");
+            self.signals.stop = ProviderStop.from_label(reason);
+            self.summary.finish = if slice_eq(reason, "max_output_tokens") || slice_eq(reason, "length") { Finish.Length }
+                else if slice_eq(reason, "content_filter") { Finish.Refusal } else { Finish.Unknown };
+        } else { ensure(slice_eq(status, "completed"), AiError.Incomplete); }
+        if let Some(output) = doc.obj_get(response, "output") {
+            ensure(doc.kind(output) == JSON_ARRAY, AiError.InvalidResponse);
+            var child = doc.array_first_child(output);
+            var ordinal = 0u64;
+            while let Some(item) = child {
+                child = doc.node_next_sibling(item);
+                // Only complete calls survive truncation, so a follow-up
+                // request can correlate their synthesized failure results.
+                let kind = try string(doc, item, "type");
+                if self.summary.finish == Finish.Stop || slice_eq(kind, "message") ||
+                    ((slice_eq(kind, "function_call") || OpenAiTool.from_wire(kind) != None) && slice_eq(doc.obj_get_str_slice(item, "status"), "completed")) {
+                    try self.openai_item(doc, item, true, ordinal, visit);
+                }
+                ordinal += 1u64;
+            }
+        } else { ensure(!self.buffered, AiError.InvalidResponse); }
+        try self.check_response_tools(self.summary.finish.complete(), false);
+        self.done = true;
+        return Ok(());
+    }
+
+    fn check_response_tools(inout self, complete: bool, eof: bool) -> Result[(), AiError] {
+        for i in 0usize..self.responses.len() {
+            // Some compatible endpoints finish a local call with arguments.done
+            // and omit both output_item.done and the terminal output array.
+            let pending = self.responses.with::[Result[bool, AiError]](i, |slot| {
+                let emitted = slot.local && slot.emitted;
+                ensure(!complete || slot.complete || emitted || (eof && slot.patch_done), AiError.Incomplete);
+                return Ok(!slot.complete && emitted);
+            }) ?? return Err(AiError.InvalidResponse);
+            if try pending {
+                ensure(self.summary.calls < self.call_limit, AiError.Limit);
+                self.summary.calls += 1usize;
+            }
+        }
+        return Ok(());
+    }
+
+    // A clean SSE end can follow the last item instead of response.completed.
+    // Preserve the absence of a finish part and reject unfinished siblings.
+    fn openai_eof(inout self) -> Result[(), AiError] {
+        ensure(self.api == Protocol.OpenAI && !self.buffered, AiError.Incomplete);
+        ensure(!self.responses.is_empty() || self.summary.calls > 0usize || self.summary.hosted_calls > 0usize ||
+            !self.text.items.is_empty() || !self.thoughts.items.is_empty(), AiError.Incomplete);
+        for item in self.text.items.as_slice() { ensure(item.closed, AiError.Incomplete); }
+        for item in self.thoughts.items.as_slice() { ensure(item.state == ThoughtState.Final, AiError.Incomplete); }
+        try self.check_response_tools(true, true);
+        self.summary.has_finish = false;
+        self.done = true;
+        return Ok(());
+    }
+
+    fn dispatch[cap E](inout self, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        if self.data.is_empty() { return Ok(()); }
+        defer self.data.clear();
+        if self.data.eq_slice("[DONE]") {
+            if !self.done && !self.buffered && self.api == Protocol.ChatCompletions {
+                ensure(!self.text.items.is_empty() || !self.pending.is_empty(), AiError.Incomplete);
+                return self.complete_chat(visit);
+            }
+            if !self.summary.has_finish { self.done = true; }
+            if !self.done { try self.openai_eof(); }
+            return Ok(());
+        }
+        ensure(!self.done || self.api == Protocol.ChatCompletions, AiError.InvalidResponse);
+        if self.api == Protocol.OpenAI && !self.buffered {
+            if let Some(part) = plain_delta(self.data.as_slice()) {
+                return self.text.delta(part.id, part.index, part.text, false, visit);
+            }
+        }
+        var doc = try parse(self.data.as_slice());
+        defer (move doc).dispose();
+        if self.api == Protocol.OpenAI && !self.buffered {
+            let root = doc.root();
+            if one_of(doc.obj_get_str_slice(root, "type"), ["error", "response.failed"]) {
+                if self.fail_on_error {
+                    return Err(provider_failure(self.api, doc, doc.obj_get(root, "response") ?? root));
+                }
+                try OpenAiSchema.ResponseStreamEvent.decode(inout doc, root);
+            }
+        }
+        return match self.api {
+            Protocol.OpenAI => self.openai(doc, visit),
+            Protocol.ChatCompletions => self.completions(doc, visit),
+            Protocol.Anthropic => self.anthropic(doc, visit),
+            Protocol.Google => self.google(doc, visit),
+        };
+    }
+
+    fn feed[cap E](inout self, bytes: Slice[u8], visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        ensure(bytes.len() <= self.remaining, AiError.Limit);
+        self.remaining -= bytes.len();
+        var pos = 0usize;
+        while pos < bytes.len() { try self.feed_one(bytes,inout pos,visit); }
+        return Ok(());
+    }
+
+    fn feed_one[cap E](inout self, bytes: Slice[u8], inout pos: usize,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc,E) {
+        if self.stop_reading() { pos = bytes.len(); return Ok(()); }
+        if self.buffered {
+            try self.data.push_slice(bytes) else |e| return Err(AiError.Allocation);
+            pos = bytes.len();
+        } else if try sse_event(inout self.line, inout self.data, bytes, inout pos, self.event_limit) {
+            try self.dispatch(visit);
+        }
+        return Ok(());
+    }
+
+    fn stop_reading(self) -> bool {
+        return self.api == Protocol.OpenAI && self.done && (self.summary.finish == Finish.Error || !self.summary.has_finish);
+    }
+
+    fn finish[cap E](inout self, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Summary, AiError] can(Alloc, E) {
+        if self.buffered { try self.dispatch(visit); }
+        ensure(self.line.buffered() == 0usize && self.data.is_empty(), AiError.Incomplete);
+        if !self.done && self.summary.has_finish { try self.openai_eof(); }
+        if !self.summary.has_finish {
+            self.summary.finish = Finish.Unknown;
+            return Ok(self.summary);
+        }
+        if self.api == Protocol.OpenAI && self.summary.finish == Finish.Error { return Ok(self.summary); }
+        try self.text.close_open(visit);
+        try self.thoughts.close_open(visit);
+        try self.end_thought(visit);
+        var summary = self.summary;
+        // The providers count cached prompts and thinking differently.
+        if self.api == Protocol.Anthropic {
+            if self.claude_pending > 0usize && self.signals.stop == Some(ProviderStop.ToolUse) { summary.finish = Finish.Tools; }
+            ensure(self.claude_pending == 0usize || summary.finish == Finish.Pause || summary.finish == Finish.Tools ||
+                !summary.finish.complete(), AiError.Incomplete);
+            let cached = checked_add(summary.usage.cache_read, summary.usage.cache_write) ?? return Err(AiError.InvalidResponse);
+            summary.usage.input = checked_add(summary.usage.input, cached) ?? return Err(AiError.InvalidResponse);
+        } else if self.api == Protocol.Google {
+            summary.usage.input = checked_add(summary.usage.input, summary.usage.tool_input) ?? return Err(AiError.InvalidResponse);
+            summary.usage.output = checked_add(summary.usage.output, summary.usage.reasoning) ?? return Err(AiError.InvalidResponse);
+        }
+        if summary.calls > 0usize && summary.finish == Finish.Stop { summary.finish = Finish.Tools; }
+        return Ok(summary);
+    }
+}
+
+/// Replay, test or feed an external transport through the same bounded decoder.
+pub fn decode_stream[cap E](api: Protocol, chunks: Slice[Slice[u8]], options: Options,
+    visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[Summary, AiError] can(Alloc, E) {
+    var decoder = Decoder.new(api, options);
+    defer (move decoder).dispose();
+    for chunk in chunks { try decoder.feed(chunk, visit); }
+    let summary = try decoder.finish(visit);
+    try decoder.emit_finish(summary, 0u16, "", false, visit);
+    return Ok(summary);
+}
+
+enum Decoding { Native(FrameState), Wire(Decoder) }
+
+// A pull may block. Decoding and all borrowed visits stay on the caller.
+// Each step consumes at most one logical event, independent of HTTP framing.
+pub linear struct ResponseReader {
+    stream: Stream, format: Decoding, socket: Option[JsonDoc],
+    pos: usize, length: usize, eof: bool, failure: Option[AiError],
+}
+
+impl ResponseReader {
+    fn open(chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation,
+        attempt: Attempt, inout source: StreamSource) -> Result[ResponseReader,AiError] can(Alloc,Block,Ffi,LanguageModel) {
+        source = StreamSource.empty();
+        let _ = try options.timeout(stop);
+        let stream = try LanguageModel.open(chat, kit, options, schema, stop, attempt);
+        errdefer LanguageModel.release(move stream);
+        if let Stream.Http(_, route, _) = stream { source = route; }
+        if let Stream.Socket(route, _) = stream { source = route; }
+        if let Stream.Parts(route, _) = stream { source = route; }
+        let wire = match stream {
+            Stream.Http(p, _, _) => Some(p), Stream.Replay(p, _) => Some(p), Stream.Socket(_, _) => Some(Protocol.OpenAI),
+            Stream.Parts(_,_) => None,
+        };
+        let format = if let Some(api) = wire {
+            source.set_protocol(api);
+            var decoder = Decoder.new(api, options);
+            errdefer (move decoder).dispose();
+            if api == Protocol.OpenAI {
+                try chat.load_mcp_ids(inout decoder.mcp);
+                let strict = if let Stream.Replay(_,_) = stream { options.strict_json } else { source.tool_strict() };
+                try kit.openai_parameters(options,strict ?? true,inout decoder.openai_parameters);
+            }
+            if api == Protocol.Anthropic {
+                let strict = if let Stream.Replay(_, _) = stream {
+                    options.claude_strict("")
+                } else { source.tool_strict() };
+                try kit.claude_schemas(options, strict, inout decoder.claude_schemas);
+            }
+            if api == Protocol.Anthropic || api == Protocol.OpenAI { decoder.mapper = try kit.native_names(); }
+            if (api == Protocol.Anthropic || api == Protocol.OpenAI) && !schema.is_empty() {
+                try decoder.structured.push_slice(options.response_name()) else |e| return Err(AiError.Allocation);
+            }
+            Decoding.Wire(move decoder)
+        } else { Decoding.Native(FrameState.new(options.max_response_bytes)) };
+        return Ok(ResponseReader { stream: move stream, format: move format, socket: None,
+            pos: 0usize, length: 0usize, eof: false, failure: None });
+    }
+
+    fn release(own self) can(Alloc,Block,Ffi,LanguageModel) {
+        let ResponseReader { stream, format, socket, pos: _, length: _, eof: _, failure: _ } = move self;
+        if let Some(frame) = move socket { (move frame).dispose(); }
+        match move format {
+            Decoding.Wire(decoder) => (move decoder).dispose(),
+            Decoding.Native(frames) => (move frames).dispose(),
+        }
+        LanguageModel.release(move stream);
+    }
+
+    // A terminal wire event can include other parts before transport EOF.
+    fn advances(self, emitted: bool) -> bool {
+        if let Decoding.Native(frames) = self.format { return frames.batch_ended(); }
+        if let Decoding.Wire(decoder) = self.format {
+            if decoder.done { return decoder.summary.finish.complete(); }
+        }
+        return emitted;
+    }
+
+    fn needs_read(self) -> bool { return !self.eof && self.pos == self.length; }
+
+    fn pull(inout self, options: Options, stop: Cancellation) can(Alloc,Block,Ffi) {
+        if let Err(e) = self.read(options,stop) { self.failure = Some(e); }
+    }
+
+    fn read(inout self, options: Options, stop: Cancellation) -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        let ms = try options.timeout(stop);
+        match inout self.stream {
+            Stream.Parts(_,reader) => match inout self.format {
+                Decoding.Native(frames) => return frames.pull(inout reader,options,stop),
+                _ => return Err(AiError.InvalidResponse),
+            },
+            Stream.Socket(_, turn) => {
+                let frame = try turn.receive(options,stop,None);
+                if let Some(old) = replace(inout self.socket,Some(move frame)) { (move old).dispose(); }
+                self.eof = turn.finished();
+                return Ok(());
+            }
+            Stream.Http(_, _, response) => {
+                self.length = try read_chunk(inout response,stop,ms);
+                self.eof = self.length == 0usize;
+            }
+            Stream.Replay(_, data) => {
+                self.length = data.len();
+                self.eof = true;
+            }
+        }
+        self.pos = 0usize;
+        match inout self.format {
+            Decoding.Wire(decoder) => {
+                ensure(self.length <= decoder.remaining,AiError.Limit);
+                decoder.remaining -= self.length;
+            }
+            _ => return Err(AiError.InvalidResponse),
+        }
+        return Ok(());
+    }
+
+    fn step[cap E](inout self, kit: Toolkit, automatic: bool, portable: bool, options: Options, structured: bool, stop: Cancellation, inout source: StreamSource,
+        visit: inout scoped fn(Event) -> Result[(),AiError] can(E))
+        -> Result[Option[Summary],AiError] can(Alloc,Block,Ffi,E) {
+        if let Some(error) = self.failure { return Err(error); }
+        let _ = try options.timeout(stop);
+        var aborted = false;
+        let result = match inout self.format {
+            Decoding.Native(frames) => return frames.receive_parts(options,structured,kit,automatic,portable,|event| {
+                if !portable { let _ = try options.timeout(stop); }
+                return visit(event);
+            }),
+            Decoding.Wire(decoder) => decoder.decode_step(self.stream,inout self.socket,inout self.pos,
+                self.length,self.eof,inout source,|event| {
+                    let _ = try options.timeout(stop);
+                    try visit(event) else |e| { aborted = true; return Err(e); };
+                    return Ok(());
+                }),
+        };
+        if let Err(e) = result {
+            if !aborted {
+                if let Stream.Http(_, _, response) = self.stream { return Err(stream_failure(e,response.headers())); }
+            }
+        }
+        return result;
+    }
+
+}
+
+impl Decoder {
+    fn decode_step[cap E](inout self, stream: Stream, inout socket: Option[JsonDoc], inout pos: usize,
+        length: usize, eof: bool, inout source: StreamSource, visit: inout scoped fn(Event) -> Result[(),AiError] can(E))
+        -> Result[Option[Summary],AiError] can(Alloc,E) {
+        if let Some(frame) = replace(inout socket,None) {
+            defer (move frame).dispose();
+            try self.openai(frame,visit);
+        } else if pos < length {
+            match stream {
+                Stream.Http(_, _, response) => try self.feed_one(response.chunk(),inout pos,visit),
+                Stream.Replay(_, data) => try self.feed_one(data.as_slice(),inout pos,visit),
+                _ => return Err(AiError.InvalidResponse),
+            }
+        }
+        if !self.stop_reading() && (!eof || pos < length) { return Ok(None); }
+        let done = try self.finish(visit);
+        if !self.metadata_seen { source.forget_provider(); }
+        if let Stream.Http(_, _, response) = stream {
+            var safe = StrBuf.new();
+            defer (move safe).dispose();
+            let omitted = try capture_headers(inout safe,response.headers());
+            try self.emit_finish(done,response.status,safe.as_slice(),omitted,visit);
+        } else if let Stream.Socket(_, _) = stream {
+            try self.emit_finish(done,200u16,"",false,visit);
+        } else { try self.emit_finish(done,0u16,"",false,visit); }
+        return Ok(Some(done));
+    }
+}
+
+pub fn receive_response[cap E](automatic: bool, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation,
+    attempt: Attempt, inout source: StreamSource, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+    -> Result[Summary, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+    var reader = try ResponseReader.open(chat,kit,options,schema,stop,attempt,inout source);
+    defer (move reader).release();
+    loop {
+        if reader.needs_read() { reader.pull(options,stop); }
+        if let Some(done) = try reader.step(kit,automatic,chat.portable_results() != None && !options.collecting,options,!schema.is_empty(),stop,inout source,visit) { return Ok(done); }
+    }
+}
+
+// Multiplexed transport. Reserve capacity before parsing a whole curl chunk.
+// On Pause no input has been consumed and curl may replay the bytes verbatim.
+pub linear struct Transfer[linear T] {
+    state: T, decoder: Decoder, request: StrBuf, sent: usize, failure: Option[AiError],
+    rejected: bool, truncated: bool, headers: StrBuf,
+    ready: fn(inout T, usize) -> bool can(Alloc, Ffi, Block),
+    emit: fn(inout T, Event) -> Result[(), AiError] can(Alloc, Ffi, Block),
+}
+
+fn accept_chunk[linear T](inout t: Transfer[T], part: HttpPart, bytes: Slice[u8]) -> Flow can(Alloc, Ffi, Block) {
+    if part == HttpPart.Header {
+        if slice_starts_with(bytes, "HTTP/") {
+            let start = (slice_find_byte(bytes, ' ') ?? return Flow.Abort) + 1usize;
+            if bytes.len() < start + 3usize { return Flow.Abort; }
+            t.rejected = bytes[start] != '2' && bytes[start] != '1';
+            t.headers.clear();
+            t.truncated = false;
+            return Flow.Accept;
+        }
+        if !t.rejected {
+            if slice_find_byte(bytes, ':') == None { return Flow.Accept; }
+            match capture_headers(inout t.headers, bytes) {
+                Ok(omitted) => t.truncated = t.truncated || omitted,
+                Err(e) => { t.failure = Some(e); return Flow.Abort; }
+            }
+            return Flow.Accept;
+        }
+        // Keep only the request ID, rate information and the retry hint.
+        let end = slice_find_byte(bytes, ':') ?? return Flow.Accept;
+        let name = bytes[..end];
+        if slice_eq_ascii_ci(name, "request-id") || slice_eq_ascii_ci(name, "x-request-id")
+            || slice_eq_ascii_ci(name, "x-goog-request-id") || slice_eq_ascii_ci(name, "retry-after")
+            || (end >= 12usize && slice_eq_ascii_ci(name[..12usize], "x-ratelimit-"))
+            || (end >= 20usize && slice_eq_ascii_ci(name[..20usize], "anthropic-ratelimit-")) {
+            if bytes.len() <= 8192usize - t.headers.len() {
+                if let Err(_) = t.headers.push_slice(bytes) { t.failure = Some(AiError.Allocation); return Flow.Abort; }
+            }
+        }
+        return Flow.Accept;
+    }
+    if part != HttpPart.Body { return Flow.Accept; }
+    if t.rejected {
+        let cap_bytes = min(t.decoder.remaining, 16384usize);
+        if bytes.len() > cap_bytes - t.decoder.data.len() { t.decoder.data.clear(); return Flow.Abort; }
+        if let Err(_) = t.decoder.data.push_slice(bytes) { t.failure = Some(AiError.Allocation); return Flow.Abort; }
+        return Flow.Accept;
+    }
+    let ready = t.ready;
+    if !ready(inout t.state, bytes.len()) { return Flow.Pause; }
+    let emit = t.emit;
+    let state = inout t.state;
+    var aborted = false;
+    let result = t.decoder.feed(bytes, |event| {
+        try emit(inout state, event) else |e| { aborted = true; return Err(e); };
+        return Ok(());
+    });
+    if let Err(e) = result {
+        t.failure = Some(if aborted { e } else { stream_failure(e, t.headers.as_slice()) });
+        return Flow.Abort;
+    }
+    return Flow.Accept;
+}
+
+fn supply_request[linear T](inout t: Transfer[T], dst: MutSlice[u8]) -> Upload can(Alloc, Ffi, Block) {
+    let source = t.request.as_slice()[t.sent..];
+    let n = min(source.len(), dst.len());
+    for i in 0usize..n { dst[i] = source[i]; }
+    t.sent += n;
+    return Upload.Bytes(n);
+}
+
+impl[linear T] Transfer[T] {
+    /// Consume the handle returned by MultiClient.next. Even on a transport
+    /// error, the caller recovers the sink with all previously delivered data.
+    pub fn finish(own self, info: TransferInfo) -> (T, Result[Summary, AiError]) can(Alloc, Block, Ffi) {
+        let Transfer { state, decoder, request, sent: _, failure, ready: _, emit, rejected: _, truncated, headers } = move self;
+        defer (move headers).dispose();
+        var parser = move decoder;
+        defer (move request).dispose();
+        defer (move parser).dispose();
+        var output = move state;
+        if let Some(e) = failure { return (move output, Err(e)); }
+        var aborted = false;
+        let result = if info.result == 28i32 { Err(AiError.Timeout) }
+            else if info.status >= 300i64 { Err(http_failure(parser.api, info.status as u16, headers.as_slice(), parser.data.as_slice(), parser.buffered)) }
+            else if info.result != 0i32 { Err(AiError.Transport(HttpClientErr.Curl(info.result))) }
+            else if info.status < 200i64 { Err(AiError.InvalidResponse) }
+            else { parser.finish(|event| {
+                try emit(inout output, event) else |e| { aborted = true; return Err(e); };
+                return Ok(());
+            }) };
+        if let Err(e) = result { return (move output, Err(if aborted { e } else { stream_failure(e, headers.as_slice()) })); }
+        if let Ok(summary) = result {
+            let published = parser.emit_finish(summary, info.status as u16, headers.as_slice(), truncated,
+                |event| emit(inout output, event));
+            if let Err(e) = published { return (move output, Err(e)); }
+        }
+        return (move output, result);
+    }
+
+    pub fn dispose(own self) can(Alloc, T.dispose) {
+        let Transfer { state, decoder, request, sent: _, failure: _, ready: _, emit: _, rejected: _, truncated: _, headers } = move self;
+        (move headers).dispose();
+        (move state).dispose();
+        (move request).dispose();
+        (move decoder).dispose();
+    }
+}
+
+impl Provider {
+    /// One reactor can drive many transfers. Cancel by id on the client.
+    /// idle_ms bounds connect here. Set an absolute deadline to bound the
+    /// entire exchange including time spent waiting on the consumer.
+    pub fn start_multi[linear T](self, inout client: MultiClient[Transfer[T]], chat: Chat, kit: Toolkit,
+        options: Options, own state: T, ready: fn(inout T, usize) -> bool can(Alloc, Block, Ffi),
+        emit: fn(inout T, Event) -> Result[(), AiError] can(Alloc, Block, Ffi))
+        -> Result[u64, AiError] can(Alloc, Block, Ffi, T.dispose) {
+        errdefer (move state).dispose();
+        // Transfer owns the encoded request, not the policy or the prompt.
+        ensure(!kit.has_guards(), AiError.Unsupported);
+        let mapper = if self.api == Protocol.Anthropic || self.api == Protocol.OpenAI { try kit.native_names() } else { NativeNames.empty() };
+        var body = try encode_request(self.api, self.model.as_slice(), chat, kit, options, "");
+        var fields = try self.direct_headers(options, Request { method: "POST", url: self.endpoint(options.buffered),
+            media: "application/json", body: body.as_slice(), ..default })
+            else |e| { (move body).dispose(); return Err(e); };
+        defer (move fields).dispose();
+        fields.apply_body(inout body);
+        let length = body.len();
+        var decoder = Decoder.new(self.api, options);
+        decoder.mapper = mapper;
+        if self.api == Protocol.Anthropic {
+            let strict = options.claude_strict(self.model.as_slice());
+            if let Err(e) = kit.claude_schemas(options, strict, inout decoder.claude_schemas) {
+                (move body).dispose(); (move decoder).dispose(); return Err(e);
+            }
+        }
+        if self.api == Protocol.OpenAI {
+            if let Err(e) = kit.openai_parameters(options,options.strict_json ?? true,inout decoder.openai_parameters) {
+                (move body).dispose(); (move decoder).dispose(); return Err(e);
+            }
+            if let Err(e) = chat.load_mcp_ids(inout decoder.mcp) { (move body).dispose(); (move decoder).dispose(); return Err(e); }
+        }
+        let transfer = Transfer::[T] { state: move state, decoder: move decoder,
+            request: move body, sent: 0usize, failure: None, rejected: false, truncated: false, headers: StrBuf.new(), ready: ready, emit: emit };
+        var stream = try MultiStream::[Transfer[T]].new(move transfer, accept_chunk::[T], supply_request::[T])
+            else |e| return Err(transport(e));
+        errdefer (move stream).dispose();
+        try stream.header("Content-Type", "application/json") else |e| return Err(transport(e));
+        try stream.header("Accept", "application/json") else |e| return Err(transport(e));
+        var pos = 0usize;
+        while pos < fields.encoded().len() {
+            let field = try next_header(fields.encoded()[pos..]) else |e| return Err(AiError.InvalidRequest);
+            try stream.header(field.name, field.value) else |e| return Err(transport(e));
+            pos += field.consumed;
+        }
+        if !self.organization.is_empty() {
+            try stream.header("OpenAI-Organization", self.organization.as_slice()) else |e| return Err(transport(e));
+        }
+        if !self.project.is_empty() {
+            try stream.header("OpenAI-Project", self.project.as_slice()) else |e| return Err(transport(e));
+        }
+        if self.api.openai_compatible() && !self.key.is_empty() {
+            var auth = StrBuf.new();
+            defer (move auth).dispose();
+            auth.append("Bearer ");
+            auth.append(self.key.as_slice());
+            ensure(!auth.failed(), AiError.Allocation);
+            try stream.header("Authorization", auth.as_slice()) else |e| return Err(transport(e));
+        } else if self.api == Protocol.Anthropic {
+            if !self.key.is_empty() { try stream.header("x-api-key", self.key.as_slice()) else |e| return Err(transport(e)); }
+            try stream.header("anthropic-version", self.api_version()) else |e| return Err(transport(e));
+            let beta = try self.betas(chat, kit, options, false);
+            defer (move beta).dispose();
+            if !beta.is_empty() { try stream.header("anthropic-beta", beta.as_slice()) else |e| return Err(transport(e)); }
+        } else if self.api == Protocol.Google && !self.key.is_empty() {
+            try stream.header("x-goog-api-key", self.key.as_slice()) else |e| return Err(transport(e));
+        }
+        let left = try timeout_ms(options.deadline) else |e| return Err(AiError.System(e));
+        ensure(left != 0i32, AiError.Timeout);
+        let req = MultiRequest { method: "POST", url: self.endpoint(options.buffered), upload_length: Some(length as i64),
+            connect_timeout_ms: min(options.idle_ms, i64.MAX as u64) as i64,
+            total_timeout_ms: max(0i32, left) as i64, ..default };
+        return match client.start(move stream, req) { Ok(id) => Ok(id), Err(e) => Err(transport(e)) };
+    }
+}

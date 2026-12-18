@@ -1,0 +1,417 @@
+import std.alloc.str.{StrBuf};
+import std.core.text.{slice_starts_with, slice_eq, slice_find_byte, parse_u64};
+import std.codec.json.{json_dispose_value};
+import std.codec.schema.{ValidationErrors, SchemaErr};
+import std.linux.reactor.{Cancellation};
+import std.core.effect.{Clock};
+import std.codec.base64.{base64url_encode};
+import std.linux.fs.{File, O_DIRECTORY, O_RDONLY, O_NOFOLLOW, create_dir_all, atomic_write_bytes_mode, flock_fd, remove_file};
+import std.linux.posix.{io_code};
+
+import persistence.{PersistenceError};
+import prompts.{Prompt};
+import errors.{AiError, copy};
+import options.{Options};
+import history.{Chat, Generation};
+import events.{Usage, Summary, Event};
+import toolkit.{Toolkit};
+import identifiers.{default_id};
+import models.{LanguageModel};
+import generation.{generate_text, BoundGeneration};
+
+// Persisted conversations. Storage is bound independently of the model so
+// switching providers does not change the conversation namespace.
+pub enum ChatStoreError {
+    NotFound, InvalidId, Conflict, Corrupt, Limit, Clock(i32), Storage(i32),
+    Published(i32), History(AiError), Backing(PersistenceError),
+}
+
+/// A missing or expired record carries its complete requested key.
+pub enum ChatLookupError { NotFound(StrBuf), Store(ChatStoreError) }
+
+impl ChatLookupError {
+    pub fn dispose(own self) can(Alloc) {
+        match move self {
+            ChatLookupError.NotFound(id) => (move id).dispose(),
+            ChatLookupError.Store(_) => {}
+        }
+    }
+}
+
+pub enum SessionError {
+    Model(AiError), Save(ChatStoreError), Both(AiError, ChatStoreError),
+}
+pub struct SessionOptions {
+    pub generate_id: Option[fn() -> Result[StrBuf,AiError] can(Alloc,Block,Ffi)] = None,
+    pub ttl_ms: Option[u64] = None,
+    pub max_bytes: usize = 16777216usize,
+}
+
+pub linear struct StoredChat { pub revision: u64, pub snapshot: StrBuf }
+
+impl StoredChat {
+    pub fn dispose(own self) can(Alloc) {
+        let StoredChat { revision: _, snapshot } = move self;
+        (move snapshot).dispose();
+    }
+}
+
+pub interface ChatStore {
+    // Portable stores exchange Prompt JSON. Native stores retain turn metadata.
+    fn portable(self) -> bool;
+    fn load(self, store: Slice[u8], id: Slice[u8], now_ms: u64, limit: usize)
+        -> Result[StoredChat, ChatStoreError] can(Alloc, Block, Ffi);
+    // Revisioned stores insert on None and never reuse a revision after
+    // expiration. Unconditional backing stores use revision zero throughout.
+    fn commit(self, store: Slice[u8], id: Slice[u8], expected: Option[u64], now_ms: u64,
+        expires_ms: Option[u64], snapshot: Slice[u8]) -> Result[u64, ChatStoreError] can(Alloc, Block, Ffi);
+}
+
+pub fn wall_ms() -> Result[u64, ChatStoreError] can(Clock) {
+    let now = try Clock.wall_time() else |e| return Err(ChatStoreError.Clock(e));
+    ensure(now.unix_secs() >= 0i64, ChatStoreError.Limit);
+    let secs = checked_mul(now.unix_secs() as u64, 1000u64) ?? return Err(ChatStoreError.Limit);
+    return Ok(checked_add(secs, (now.subsec_ns() / 1000000u32) as u64) ?? return Err(ChatStoreError.Limit));
+}
+
+pub linear struct PersistedChat {
+    store: StrBuf, id: StrBuf, revision: Option[u64], options: SessionOptions, pub history: Chat,
+}
+
+fn decode_chat(data: Slice[u8], limit: usize) -> Result[Chat,AiError] can(Alloc,ChatStore) {
+    if !ChatStore.portable() { return Chat.from_json(data,limit); }
+    let prompt = try Prompt.from_json(data,limit);
+    defer (move prompt).dispose();
+    return prompt.to_chat();
+}
+
+fn encode_chat(chat: Chat) -> Result[StrBuf,AiError] can(Alloc,ChatStore) {
+    if !ChatStore.portable() { return chat.export_json(); }
+    let prompt = try chat.prompt();
+    defer (move prompt).dispose();
+    return prompt.export_json();
+}
+
+impl PersistedChat {
+    pub fn id(self) -> Slice[u8] { return self.id.as_slice(); }
+
+    pub fn dispose(own self) can(Alloc) {
+        let PersistedChat { store, id, revision: _, options: _, history } = move self;
+        (move store).dispose();
+        (move id).dispose();
+        (move history).dispose();
+    }
+
+    fn bind(store: Slice[u8], id: Slice[u8], revision: Option[u64], options: SessionOptions, own history: Chat)
+        -> Result[PersistedChat, ChatStoreError] can(Alloc) {
+        errdefer (move history).dispose();
+        let name = try copy(store) else |e| return Err(ChatStoreError.History(e));
+        errdefer (move name).dispose();
+        let key = try copy(id) else |e| return Err(ChatStoreError.History(e));
+        return Ok(PersistedChat { store: move name, id: move key, revision: revision,
+            options: options, history: move history });
+    }
+
+    pub fn get(store: Slice[u8], id: Slice[u8], options: SessionOptions)
+        -> Result[PersistedChat, ChatLookupError] can(Clock, ChatStore, Alloc, Block, Ffi) {
+        let session = try PersistedChat.lookup(store,id,options) else |cause| {
+            if cause != ChatStoreError.NotFound { return Err(ChatLookupError.Store(cause)); }
+            let key = try copy(id) else |e| return Err(ChatLookupError.Store(ChatStoreError.History(e)));
+            return Err(ChatLookupError.NotFound(move key));
+        };
+        return Ok(move session);
+    }
+
+    fn lookup(store: Slice[u8], id: Slice[u8], options: SessionOptions)
+        -> Result[PersistedChat, ChatStoreError] can(Clock, ChatStore, Alloc, Block, Ffi) {
+        ensure(!store.is_empty() && !id.is_empty(), ChatStoreError.InvalidId);
+        let saved = try ChatStore.load(store, id, try wall_ms(), options.max_bytes);
+        defer (move saved).dispose();
+        let chat = try decode_chat(saved.snapshot.as_slice(), options.max_bytes) else |e| return Err(ChatStoreError.History(e));
+        return PersistedChat.bind(store, id, Some(saved.revision), options, move chat);
+    }
+
+    pub fn get_or_create(store: Slice[u8], id: Slice[u8], system: Slice[u8], options: SessionOptions)
+        -> Result[PersistedChat, ChatStoreError] can(Clock, ChatStore, Alloc, Block, Ffi) {
+        match PersistedChat.lookup(store, id, options) {
+            Ok(session) => return Ok(move session),
+            Err(e) => { ensure(e == ChatStoreError.NotFound, e); }
+        }
+        let empty = try Chat.new(system) else |e| return Err(ChatStoreError.History(e));
+        var session = try PersistedChat.bind(store, id, None, options, move empty);
+        match session.save() {
+            Ok(_) => return Ok(move session),
+            Err(e) => {
+                (move session).dispose();
+                ensure(e == ChatStoreError.Conflict, e);
+                return PersistedChat.lookup(store, id, options);
+            }
+        }
+    }
+
+    pub fn save(inout self) -> Result[(), ChatStoreError] can(Clock, ChatStore, Alloc, Block, Ffi) {
+        let data = try encode_chat(self.history) else |e| return Err(ChatStoreError.History(e));
+        defer (move data).dispose();
+        ensure(data.len() <= self.options.max_bytes, ChatStoreError.Limit);
+        let now = try wall_ms();
+        let expires = match self.options.ttl_ms {
+            None => None,
+            Some(ttl) => Some(checked_add(now, ttl) ?? return Err(ChatStoreError.Limit)),
+        };
+        let revision = try ChatStore.commit(self.store.as_slice(), self.id.as_slice(), self.revision,
+            now, expires, data.as_slice());
+        self.revision = Some(revision);
+        return Ok(());
+    }
+
+    /// Save after success and failure. The operation has exclusive access to
+    /// the in-memory history and never runs under the file publication lock.
+    pub fn update[T, cap E](inout self, run: inout scoped fn(inout Chat) -> Result[T, AiError] can(E))
+        -> Result[T, SessionError] can(Clock, ChatStore, Alloc, Block, Ffi, E) {
+        let result = run(inout self.history);
+        return self.complete::[T](self.history.len(),result, |own value| {});
+    }
+
+    fn save_turn(inout self, first: usize) -> Result[(),ChatStoreError] can(Clock,ChatStore,Alloc,Block,Ffi) {
+        try self.history.label_turn(first,self.options.generate_id ?? default_id)
+            else |e| return Err(ChatStoreError.History(e));
+        return self.save();
+    }
+
+    fn complete[linear T](inout self, first: usize, own result: Result[T, AiError],
+        release: scoped fn(own T) -> () can(Alloc))
+        -> Result[T, SessionError] can(Clock, ChatStore, Alloc, Block, Ffi) {
+        let saved = self.save_turn(first);
+        match move result {
+            Err(e) => {
+                if let Err(failure) = saved { return Err(SessionError.Both(e, failure)); }
+                return Err(SessionError.Model(e));
+            }
+            Ok(value) => {
+                if let Err(e) = saved { release(move value); return Err(SessionError.Save(e)); }
+                return Ok(move value);
+            }
+        }
+    }
+
+    pub fn generate_text(inout self, prompt: Slice[u8], kit: Toolkit, options: Options, stop: Cancellation)
+        -> Result[Generation, SessionError] can(Clock, ChatStore, Alloc, Block, Ffi, LanguageModel) {
+        let first = self.history.len();
+        let result = self.history.generate_text(prompt, kit, options, stop);
+        return self.complete::[Generation](first,move result, |own value| (move value).dispose());
+    }
+
+    pub fn generate_bound(inout self, prompt: Option[Slice[u8]], kit: Toolkit, options: Options, stop: Cancellation)
+        -> Result[BoundGeneration, SessionError] can(Clock, ChatStore, Alloc, Block, Ffi, Panic, LanguageModel) {
+        let first = self.history.len();
+        let result = self.history.generate_bound(prompt, kit, options, stop);
+        return self.complete::[BoundGeneration](first,move result, |own value| (move value).dispose());
+    }
+
+    pub fn generate_object[linear T](inout self, prompt: Slice[u8], options: Options, stop: Cancellation,
+        inout errors: ValidationErrors) -> Result[T, SessionError] can(Clock, ChatStore, Alloc, Block, Ffi, LanguageModel) {
+        return self.generate_mapped::[T,T](prompt, options, stop, inout errors,
+            |own value, inout issues| Ok(move value));
+    }
+
+    pub fn generate_mapped[linear Wire, linear T, cap E](inout self, prompt: Slice[u8], options: Options, stop: Cancellation,
+        inout errors: ValidationErrors, decode: inout scoped fn(own Wire, inout ValidationErrors) -> Result[T, SchemaErr] can(E))
+        -> Result[T, SessionError] can(Clock, ChatStore, Alloc, Block, Ffi, LanguageModel, E) {
+        let first = self.history.len();
+        let result = self.history.generate_mapped::[Wire,T](prompt, options, stop, inout errors, decode);
+        return self.complete::[T](first,move result, |own value| json_dispose_value::[T](move value));
+    }
+
+    pub fn stream_text[cap E](inout self, prompt: Slice[u8], kit: Toolkit, options: Options, stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Summary, SessionError] can(Clock, ChatStore, Alloc, Block, Ffi, LanguageModel, E) {
+        let first = self.history.len();
+        let result = self.history.stream_text(prompt, kit, options, stop, visit);
+        return self.complete::[Summary](first,result, |own value| {});
+    }
+
+    pub fn stream_bound[cap E](inout self, prompt: Option[Slice[u8]], kit: Toolkit, options: Options, max_steps: u32,
+        stop: Cancellation, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Usage, SessionError] can(Clock, ChatStore, Alloc, Block, Ffi, Panic, LanguageModel, E) {
+        let first = self.history.len();
+        let result = self.history.stream_bound(prompt, kit, options, max_steps, stop, visit);
+        return self.complete::[Usage](first,result, |own value| {});
+    }
+}
+
+// One private file per chat. The small header allows a compare-and-swap
+// without decoding or copying the previous history on every commit.
+@view
+pub struct FileChatStore { pub directory: Slice[u8] }
+
+struct ChatHeader { revision: u64, expires_ms: Option[u64], start: usize }
+
+impl ChatHeader {
+    fn live(self, now: u64) -> bool {
+        if let Some(end) = self.expires_ms { return now < end; }
+        return true;
+    }
+
+    fn read(file: File, inout data: StrBuf) -> Result[ChatHeader, ChatStoreError] can(Alloc, Block, Ffi) {
+        let _ = try file.read_into(inout data, 64usize) else |e| return Err(ChatStoreError.Storage(io_code(e)));
+        let b = data.as_slice();
+        ensure(slice_starts_with(b, "DCHAT1 "), ChatStoreError.Corrupt);
+        let line = slice_find_byte(b, '\n') ?? return Err(ChatStoreError.Corrupt);
+        ensure(line > 7usize, ChatStoreError.Corrupt);
+        let split = slice_find_byte(b[7usize..line], ' ') ?? return Err(ChatStoreError.Corrupt);
+        let rev = parse_u64(b[7usize..7usize + split]) ?? return Err(ChatStoreError.Corrupt);
+        ensure(rev > 0u64, ChatStoreError.Corrupt);
+        let ttl = b[8usize + split..line];
+        let expires = if slice_eq(ttl, "-") { None } else { Some(parse_u64(ttl) ?? return Err(ChatStoreError.Corrupt)) };
+        return Ok(ChatHeader { revision: rev, expires_ms: expires, start: line + 1usize });
+    }
+}
+
+impl FileChatStore {
+    fn path(self, store: Slice[u8], id: Slice[u8], inout path: StrBuf) -> Result[usize, ChatStoreError] can(Alloc) {
+        ensure(!self.directory.is_empty() && !store.is_empty() && !id.is_empty() &&
+            store.len() <= 180usize && id.len() <= 180usize, ChatStoreError.InvalidId);
+        path.append(self.directory);
+        path.append("/chats-");
+        try base64url_encode(store, inout path) else |e| return Err(ChatStoreError.History(AiError.Allocation));
+        let end = path.len();
+        path.write_byte('/');
+        try base64url_encode(id, inout path) else |e| return Err(ChatStoreError.History(AiError.Allocation));
+        path.append(".chat");
+        ensure(!path.failed(), ChatStoreError.History(AiError.Allocation));
+        return Ok(end);
+    }
+
+    fn open(path: Slice[u8]) -> Result[File, ChatStoreError] can(Alloc, Block, Ffi) {
+        return match File.open(path, O_RDONLY | O_NOFOLLOW, 0u32) {
+            Ok(file) => Ok(move file),
+            Err(2i32) => Err(ChatStoreError.NotFound),
+            Err(e) => Err(ChatStoreError.Storage(e)),
+        };
+    }
+}
+
+impl FileChatStore {
+    fn lock(parent: Slice[u8]) -> Result[File,ChatStoreError] can(Alloc,Block,Ffi) {
+        let dir = try File.open(parent,O_RDONLY | O_DIRECTORY | O_NOFOLLOW,0u32)
+            else |e| return Err(ChatStoreError.Storage(e));
+        errdefer { let _ = (move dir).close(); }
+        try flock_fd(dir.borrow(),true,false) else |e| return Err(ChatStoreError.Storage(e));
+        return Ok(move dir);
+    }
+
+    // One high-water mark per directory fences handles to deleted keys.
+    // Publish and sync it before unlinking any expired snapshot.
+    fn retired(parent: Slice[u8], dir: File, revision: u64) -> Result[u64,ChatStoreError] can(Alloc,Block,Ffi) {
+        var path = StrBuf.new();
+        defer (move path).dispose();
+        path.append(parent);
+        path.append("/.retired");
+        ensure(!path.failed(),ChatStoreError.History(AiError.Allocation));
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        var last = 0u64;
+        match FileChatStore.open(path.as_slice()) {
+            Ok(file) => {
+                defer { let _ = (move file).close(); }
+                let _ = try file.read_into(inout data,21usize) else |e| return Err(ChatStoreError.Storage(io_code(e)));
+                ensure(data.len() <= 20usize,ChatStoreError.Corrupt);
+                last = parse_u64(data.as_slice()) ?? return Err(ChatStoreError.Corrupt);
+                ensure(last > 0u64,ChatStoreError.Corrupt);
+            }
+            Err(ChatStoreError.NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        if revision > last {
+            data.clear();
+            data.write_u64(revision);
+            ensure(!data.failed(),ChatStoreError.History(AiError.Allocation));
+            try atomic_write_bytes_mode(path.as_slice(),data.as_slice(),384u32) else |e| return Err(ChatStoreError.Storage(e));
+            last = revision;
+        }
+        if revision != 0u64 { try dir.sync() else |e| return Err(ChatStoreError.Storage(e)); }
+        return Ok(last);
+    }
+
+    fn expire(path: Slice[u8], parent: Slice[u8], observed: u64) -> Result[(),ChatStoreError] can(Alloc,Block,Ffi) {
+        let dir = try FileChatStore.lock(parent);
+        defer { let _ = (move dir).close(); }
+        // A refresh or recreation may have won the race with this reader.
+        let current = try FileChatStore.open(path);
+        defer { let _ = (move current).close(); }
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        let header = try ChatHeader.read(current,inout data);
+        if header.revision != observed { return Ok(()); }
+        let _ = try FileChatStore.retired(parent,dir,observed);
+        try remove_file(path) else |e| return Err(ChatStoreError.Storage(e));
+        try dir.sync() else |e| return Err(ChatStoreError.Published(e));
+        return Ok(());
+    }
+}
+
+impl ChatStore for FileChatStore {
+    fn portable(self) -> bool { return false; }
+
+    fn load(self, store: Slice[u8], id: Slice[u8], now_ms: u64, limit: usize)
+        -> Result[StoredChat, ChatStoreError] can(Alloc, Block, Ffi) {
+        var path = StrBuf.new();
+        defer (move path).dispose();
+        let end = try self.path(store, id, inout path);
+        let file = try FileChatStore.open(path.as_slice());
+        defer { let _ = (move file).close(); }
+        var snapshot = StrBuf.new();
+        errdefer (move snapshot).dispose();
+        let header = try ChatHeader.read(file, inout snapshot);
+        if !header.live(now_ms) {
+            try FileChatStore.expire(path.as_slice(),path.as_slice()[..end],header.revision);
+            return Err(ChatStoreError.NotFound);
+        }
+        snapshot.discard_prefix(header.start);
+        ensure(snapshot.len() <= limit, ChatStoreError.Limit);
+        let left = checked_add(limit - snapshot.len(), 1usize) ?? return Err(ChatStoreError.Limit);
+        let _ = try file.read_into(inout snapshot, left) else |e| return Err(ChatStoreError.Storage(io_code(e)));
+        ensure(snapshot.len() <= limit, ChatStoreError.Limit);
+        return Ok(StoredChat { revision: header.revision, snapshot: move snapshot });
+    }
+
+    fn commit(self, store: Slice[u8], id: Slice[u8], expected: Option[u64], now_ms: u64,
+        expires_ms: Option[u64], snapshot: Slice[u8]) -> Result[u64, ChatStoreError] can(Alloc, Block, Ffi) {
+        var path = StrBuf.new();
+        defer (move path).dispose();
+        let end = try self.path(store, id, inout path);
+        let parent = path.as_slice()[..end];
+        try create_dir_all(parent, 448u32) else |e| return Err(ChatStoreError.Storage(e));
+        let dir = try FileChatStore.lock(parent);
+        defer { let _ = (move dir).close(); }
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        var previous = 0u64;
+        match FileChatStore.open(path.as_slice()) {
+            Ok(file) => {
+                defer { let _ = (move file).close(); }
+                let header = try ChatHeader.read(file, inout data);
+                let current = if header.live(now_ms) { Some(header.revision) } else { None };
+                ensure(current == expected, ChatStoreError.Conflict);
+                previous = header.revision;
+                data.clear();
+            }
+            Err(ChatStoreError.NotFound) => {
+                ensure(expected == None, ChatStoreError.Conflict);
+                previous = try FileChatStore.retired(parent,dir,0u64);
+            }
+            Err(e) => return Err(e),
+        }
+        let revision = checked_add(previous,1u64) ?? return Err(ChatStoreError.Limit);
+        data.append("DCHAT1 ");
+        data.write_u64(revision);
+        data.write_byte(' ');
+        if let Some(ms) = expires_ms { data.write_u64(ms); } else { data.write_byte('-'); }
+        data.write_byte('\n');
+        data.append(snapshot);
+        ensure(!data.failed(), ChatStoreError.History(AiError.Allocation));
+        try atomic_write_bytes_mode(path.as_slice(), data.as_slice(), 384u32) else |e| return Err(ChatStoreError.Storage(e));
+        try dir.sync() else |e| return Err(ChatStoreError.Published(e));
+        return Ok(revision);
+    }
+}

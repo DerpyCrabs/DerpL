@@ -1,0 +1,1926 @@
+import anthropic_metadata.{check_caller, check_fallback};
+import prompt_options.{PromptOptions};
+import message_ids.{MessageIds};
+import tool_native.{NonFiniteField,DynamicValue};
+import tool_stream.{Update};
+import std.alloc.str.{StrBuf};
+import std.core.storage.{MemErr, replace};
+import std.alloc.map.{StrMap};
+import std.alloc.vec.{Vec, LinearVec};
+import std.codec.base64.{base64_encode};
+import std.core.text.{slice_starts_with, slice_eq, is_valid_utf8, parse_u64};
+import std.core.time.{Instant};
+import std.codec.json_dom.{JsonDoc, JsonWriter, JSON_OBJECT, JSON_ARRAY};
+import std.linux.reactor.{Cancellation};
+import std.core.identity.{OwnerKey};
+
+import errors.{AiError, write_error, parse, copy, FailureContext, AiFailure};
+import options.{Protocol, Options};
+import content.{
+    DocumentData, document_media, Content, Reasoning, ToolChoice, HostedKind, HostedPart, valid_media,
+};
+import events.{
+    Finish, Usage, Summary, OpenAiServiceTier, HttpResponseDetails, ProviderStop, FinishSignals, FinishPart,
+    capture_headers, ResponseMetadata, Event,
+};
+import toolkit.{
+    Call, ApprovalRequest, FailureMode, FailureOrigin, ToolFile, ModelOutputPart, ToolResult,
+    encode_tool_result, checked_tool_result, Toolkit, ToolOutput,
+};
+import application_tools.{OpenAiTool};
+import tool_failures.{diagnostic_json};
+import messages.{Role, Origin, PromptCache};
+import values.{string};
+import transport.{StreamSource, ResponseScope};
+import generation.{BoundGeneration};
+import snapshots.{validate_json_part, validate_inline};
+import prompts.{prompt_part_options,sdk_name};
+import response_json.{PartInput};
+import response_schema_url.{normalized_url};
+import agent.{ToolJob, RoundMode, Agent};
+import live_tools.{StreamResults};
+
+// Keep response details out of token accounting, cross-provider requests and
+// the frequently copied Summary. Ranges refer to a chat's separate buffer.
+struct FinishRecord {
+    signals: FinishSignals,
+    start: usize = 0usize, boundary: usize = 0usize, end: usize = 0usize, status: u16 = 0u16, truncated: bool = false,
+}
+
+impl FinishRecord {
+    fn save(inout details: StrBuf, part: FinishPart) -> Result[FinishRecord, AiError] can(Alloc) {
+        let start = details.len();
+        errdefer details.truncate(start);
+        var status = 0u16;
+        var truncated = false;
+        if let Some(http) = part.response {
+            ensure(http.status >= 200u16 && http.status < 300u16 && http.headers.len() <= 8192usize, AiError.InvalidResponse);
+            status = http.status;
+            truncated = http.truncated;
+            try details.push_slice(http.headers) else |e| return Err(AiError.Allocation);
+        }
+        let boundary = details.len();
+        if !slice_eq(part.metadata, "{}") { try details.push_slice(part.metadata) else |e| return Err(AiError.Allocation); }
+        return Ok(FinishRecord { signals: part.signals, start: start, boundary: boundary, end: details.len(), status: status, truncated: truncated });
+    }
+
+    fn shifted(self, offset: usize) -> FinishRecord {
+        if self.end == 0usize { return self; }
+        return FinishRecord { signals: self.signals, start: self.start - offset, boundary: self.boundary - offset, end: self.end - offset,
+            status: self.status, truncated: self.truncated };
+    }
+
+    fn emit[cap E](self, details: StrBuf, summary: Summary, visit: inout scoped fn(FinishPart) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        if !summary.has_finish { return Ok(()); }
+        let bytes = details.as_slice();
+        let data = if self.end == self.boundary { "{}" } else { bytes[self.boundary..self.end] };
+        return visit(FinishPart { signals: self.signals, summary: summary, metadata: data,
+            response: if self.status == 0u16 { None } else {
+                Some(HttpResponseDetails { status: self.status, headers: bytes[self.start..self.boundary], truncated: self.truncated })
+            } });
+    }
+}
+
+/// An ordered view of the override as sent to the model. Inline files
+/// contain base64 rather than their decoded bytes.
+@view
+pub struct ModelOutput { parts: Slice[Message], bytes: Slice[u8] }
+
+impl ModelOutput {
+    fn fallback(parts: Slice[Message], bytes: Slice[u8]) -> Result[StrBuf, AiError] can(Alloc) {
+        let output = ModelOutput { parts, bytes };
+        return output.to_text();
+    }
+
+    pub fn len(self) -> usize { return self.parts.len(); }
+
+    pub fn get(self, index: usize) -> Option[ModelOutputPart] {
+        if index >= self.parts.len() { return None; }
+        let m = self.parts[index];
+        let b = self.bytes;
+        let data = b[m.name_end..m.text_end];
+        if m.role == Role.Text { return Some(ModelOutputPart.Text(data)); }
+        return Some(ModelOutputPart.File(ToolFile { media_type: b[m.start..m.id_end],
+            file_name: b[m.id_end..m.name_end], data: data, inline: m.role != Role.FileUrl,string_data: m.role == Role.StringFile,
+            document_options: b[m.text_end..m.end] }));
+    }
+
+    pub fn to_text(self) -> Result[StrBuf, AiError] can(Alloc) {
+        var out = StrBuf.new();
+        errdefer (move out).dispose();
+        for i in 0usize..self.len() {
+            if i != 0usize { out.append("\n"); }
+            match self.get(i) ?? return Err(AiError.InvalidToolResult) {
+                ModelOutputPart.Text(text) => out.append(text),
+                ModelOutputPart.File(file) => {
+                    out.append("["); out.append(file.media_type);
+                    if !file.file_name.is_empty() { out.append(" "); out.append(file.file_name); }
+                    out.append(" omitted]");
+                }
+            }
+        }
+        ensure(!out.failed(), AiError.Allocation);
+        return Ok(move out);
+    }
+}
+
+pub struct Message {
+    non_finite: Option[NonFiniteField],
+    role: Role, origin: Origin, cache: PromptCache, mapped: bool, start: usize, id_end: usize, name_end: usize, text_end: usize, end: usize, link_len: usize,
+}
+
+impl Message {
+    fn non_finite(self) -> Option[NonFiniteField] { return self.non_finite; }
+    fn role(self) -> Role { return self.role; }
+    fn mapped(self) -> bool { return self.mapped; }
+    fn origin(self) -> Origin { return self.origin; }
+    fn cache(self) -> PromptCache { return self.cache; }
+    fn id(self, bytes: Slice[u8]) -> Slice[u8] { return bytes[self.start..self.id_end]; }
+    fn name(self, bytes: Slice[u8]) -> Slice[u8] { return bytes[self.id_end..self.name_end]; }
+    fn text(self, bytes: Slice[u8]) -> Slice[u8] { return bytes[self.name_end..self.text_end]; }
+    fn signature(self, bytes: Slice[u8]) -> Slice[u8] { return bytes[self.text_end..self.end - self.link_len]; }
+    // The role selects an OpenAI approval/item ID, Claude caller or MCP server.
+    fn link(self, bytes: Slice[u8]) -> Slice[u8] { return bytes[self.end - self.link_len..self.end]; }
+    fn mcp_call(self, bytes: Slice[u8]) -> bool {
+        return self.role == Role.OpenAIHosted && slice_eq(self.name(bytes), "mcp_call") && self.signature(bytes).is_empty();
+    }
+}
+
+struct ResponseMark { provider: OwnerKey, collected: bool }
+
+pub struct Completed { start: usize, at: usize, summary: Summary, record: FinishRecord, provider: Option[ResponseMark] }
+impl Completed {
+    fn first(self) -> usize { return self.start; }
+    fn limit(self) -> usize { return self.at; }
+    fn summary(self) -> Summary { return self.summary; }
+    fn imported(start: usize, at: usize, summary: Summary) -> Completed {
+        return Completed { start, at, summary, record: FinishRecord { signals: FinishSignals { ..default }, ..default }, provider: None };
+    }
+}
+
+// Only temporary portable requests set portable_start. Records at and
+// after this boundary are pre-resolved results belonging to this reply.
+pub linear struct Chat { portable_start: Option[usize], owner: OwnerKey, labels: MessageIds, extras: PromptOptions, system: StrBuf, bytes: StrBuf, details: StrBuf, items: Vec[Message], turns: Vec[Completed], pending: bool }
+
+impl Chat {
+    pub fn new(system: Slice[u8]) -> Result[Chat, AiError] can(Alloc) {
+        return Ok(Chat { portable_start: None, owner: OwnerKey.fresh() ?? return Err(AiError.Limit), system: try copy(system), labels: MessageIds.new(), extras: PromptOptions.new(), bytes: StrBuf.new(), details: StrBuf.new(), items: Vec::[Message].new(), turns: Vec::[Completed].new(), pending: false });
+    }
+
+    fn stage_decisions(self) -> Result[Chat, AiError] can(Alloc) {
+        var staged = try Chat.new(self.system.as_slice());
+        errdefer (move staged).dispose();
+        try staged.bytes.push_slice(self.bytes.as_slice()) else |e| return Err(AiError.Allocation);
+        try staged.details.push_slice(self.details.as_slice()) else |e| return Err(AiError.Allocation);
+        try staged.items.extend_from_slice(self.items.as_slice()) else |e| return Err(AiError.Allocation);
+        try staged.turns.extend_from_slice(self.turns.as_slice()) else |e| return Err(AiError.Allocation);
+        try staged.labels.copy_from(self.labels);
+        try staged.extras.copy_from(self.extras);
+        staged.pending = self.pending;
+        return Ok(move staged);
+    }
+
+    pub fn len(self) -> usize { return self.items.len(); }
+
+    fn append(inout self, role: Role, id: Slice[u8], name: Slice[u8], text: Slice[u8], signature: Slice[u8])
+        -> Result[(), AiError] can(Alloc) {
+        return self.record(role, id, name, text, signature, Origin.Plain);
+    }
+
+    fn record(inout self, role: Role, id: Slice[u8], name: Slice[u8], text: Slice[u8], signature: Slice[u8], origin: Origin)
+        -> Result[(), AiError] can(Alloc) {
+        return self.record_link(role, id, name, text, signature, origin, "");
+    }
+
+    fn record_link(inout self, role: Role, id: Slice[u8], name: Slice[u8], text: Slice[u8], signature: Slice[u8], origin: Origin, link: Slice[u8])
+        -> Result[(), AiError] can(Alloc) {
+        if !link.is_empty() {
+            if role == Role.Call { try check_caller(link); }
+            else if role == Role.AnthropicHosted {
+                let part = HostedPart { api: Protocol.Anthropic, id, name, json: text, anthropic_server: link,
+                    kind: if signature.is_empty() { HostedKind.Call } else { HostedKind.Result },
+                    failed: slice_eq(signature, "failure"), ..default };
+                try part.check_mcp() else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+            } else { ensure(role == Role.OpenAIHosted && slice_eq(name, "mcp_call"), AiError.InvalidRequest); }
+        }
+        if role == Role.Metadata && !signature.is_empty() { try check_fallback(signature, name); }
+        ensure(!self.pending || role == Role.Approved || role == Role.Denied, AiError.ApprovalRequired);
+        let start = self.bytes.len();
+        errdefer self.bytes.truncate(start);
+        try self.bytes.push_slice(id) else |e| return Err(AiError.Allocation);
+        let id_end = self.bytes.len();
+        try self.bytes.push_slice(name) else |e| return Err(AiError.Allocation);
+        let name_end = self.bytes.len();
+        try self.bytes.push_slice(text) else |e| return Err(AiError.Allocation);
+        let text_end = self.bytes.len();
+        try self.bytes.push_slice(signature) else |e| return Err(AiError.Allocation);
+        try self.bytes.push_slice(link) else |e| return Err(AiError.Allocation);
+        try self.items.push(Message { non_finite: None,mapped: false, link_len: link.len(), role: role, origin: origin, cache: PromptCache.Absent, start: start, id_end: id_end, name_end: name_end,
+            text_end: text_end, end: self.bytes.len() }) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    // A mapped output may be empty. It is independent of the failure
+    // origin and must survive even when no media records follow.
+    fn mark_output(inout self) {
+        let index = self.len() - 1usize;
+        var m = self.items.as_slice()[index];
+        m.mapped = true;
+        let _ = self.items.set(index,m);
+    }
+
+    fn breakpoint(inout self, index: usize, cache: PromptCache) {
+        if cache == PromptCache.Absent { return; }
+        var m = self.items.as_slice()[index];
+        if m.cache == PromptCache.Absent {
+            m.cache = cache;
+            let _ = self.items.set(index, m);
+        }
+    }
+
+    // A message-level breakpoint can only land on a cacheable block
+    // of that message and must not overwrite an explicit part option.
+    fn last_breakpoint(inout self, start: usize, cache: PromptCache) {
+        if cache == PromptCache.Absent { return; }
+        var i = self.len();
+        while i > start {
+            i -= 1usize;
+            let role = self.items.as_slice()[i].role;
+            if role == Role.Assistant || role == Role.Call || role == Role.AnthropicHosted {
+                self.breakpoint(i, cache);
+                return;
+            }
+        }
+    }
+
+    pub fn user(inout self, text: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        return self.append(Role.User, "", "", text, "");
+    }
+
+    pub fn assistant(inout self, text: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        return self.append(Role.Assistant, "", "", text, "");
+    }
+
+    fn mark_arguments(inout self,field: Option[NonFiniteField]) {
+        if field == None { return; }
+        let index = self.len() - 1usize;
+        var m = self.items.as_slice()[index];
+        m.non_finite = field;
+        let _ = self.items.set(index,m);
+    }
+
+    pub fn call(inout self, request: Call) -> Result[(), AiError] can(Alloc) {
+        try validate_json_part(Role.Call, request.id, request.name, request.arguments, request.signature);
+        if request.provider_executed {
+            ensure(request.item_id.is_empty() && request.signature.is_empty() && !request.stored &&
+                request.anthropic_caller.is_empty(),AiError.InvalidRequest);
+            return self.record(Role.Call,request.id,request.name,request.arguments,"",Origin.Provider);
+        }
+        if request.item_id.is_empty() {
+            ensure(!request.stored, AiError.InvalidRequest);
+            try self.record_link(Role.Call, request.id, request.name, request.arguments, request.signature, Origin.Plain, request.anthropic_caller);
+            self.mark_arguments(request.non_finite);
+            return Ok(());
+        }
+        ensure(request.signature.is_empty(), AiError.InvalidRequest);
+        return self.record_link(Role.Call, request.id, request.name, request.arguments, request.item_id,
+            if request.stored { Origin.Stored } else { Origin.OpenAI }, request.anthropic_caller);
+    }
+
+    // A manually collected turn may contain both guarded and immediate calls.
+    // Permit only a matching, unanswered immediate call while suspended.
+    fn immediate(self, request: Call) -> bool {
+        return !request.provider_executed && (!self.pending || self.unanswered(request));
+    }
+
+    fn unanswered(self, request: Call) -> bool {
+        let turn = self.last_turn() ?? return false;
+        let b = self.bytes.as_slice();
+        var found = false;
+        for m in self.items.as_slice()[turn.start..] {
+            if m.role == Role.Approval && slice_eq(b[m.id_end..m.name_end], request.id) { return false; }
+            if !slice_eq(b[m.start..m.id_end], request.id) { continue; }
+            if m.role.result() { return false; }
+            if m.role == Role.Call && slice_eq(b[m.id_end..m.name_end], request.name) &&
+                slice_eq(b[m.name_end..m.text_end], request.arguments) { found = true; }
+        }
+        return found;
+    }
+
+    /// Client tools remain unanswered until the application supplies a
+    /// result. Match by ID, name and arguments in the last generated turn.
+    pub fn for_client_calls[cap E](self, kit: Toolkit, visit: inout scoped fn(Call) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        let turn = self.last_turn() ?? return Ok(());
+        for m in self.items.as_slice()[turn.start..turn.at] {
+            if m.role == Role.Call {
+                try self.with_call(m, |call| {
+                    if !call.provider_executed && kit.client(call.name) && self.unanswered(call) { return visit(call); }
+                    return Ok(());
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    /// Attach a JSON result exactly once, without borrowing call data across
+    /// mutation of the history buffer. Only last-turn client tools are eligible.
+    pub fn answer_client[linear R](inout self, kit: Toolkit, id: Slice[u8], result: R) -> Result[(), AiError] can(Alloc) {
+        var name = StrBuf.new();
+        defer (move name).dispose();
+        try self.for_client_calls(kit, |call| {
+            if slice_eq(call.id, id) { try name.push_slice(call.name) else |e| return Err(AiError.Allocation); }
+            return Ok(());
+        });
+        ensure(!name.is_empty(), AiError.UnknownTool);
+        let encoded = try encode_tool_result::[R](result);
+        defer (move encoded).dispose();
+        let pending = self.pending;
+        self.pending = false;
+        defer { self.pending = pending; }
+        return self.append(Role.Encoded, id, name.as_slice(), encoded.as_slice(), "");
+    }
+
+    fn client_answered(self, kit: Toolkit) -> bool {
+        let turn = self.last_turn() ?? return false;
+        let b = self.bytes.as_slice();
+        for m in self.items.as_slice()[turn.at..] {
+            if m.role.user() { return false; }
+        }
+        for m in self.items.as_slice()[turn.start..turn.at] {
+            if m.role == Role.Call && m.origin != Origin.Provider && kit.client(b[m.id_end..m.name_end]) { return true; }
+        }
+        return false;
+    }
+
+    fn has_result(self, id: Slice[u8]) -> bool {
+        for m in self.items.as_slice() {
+            if m.role.result() && slice_eq(m.id(self.bytes.as_slice()),id) { return true; }
+        }
+        return false;
+    }
+
+    fn complete_immediate(self) -> bool {
+        let turn = self.last_turn() ?? return false;
+        let b = self.bytes.as_slice();
+        for m in self.items.as_slice()[turn.start..turn.at] {
+            if m.role != Role.Call || m.origin == Origin.Provider { continue; }
+            if self.immediate(Call { id: b[m.start..m.id_end], name: b[m.id_end..m.name_end],
+                arguments: b[m.name_end..m.text_end], ..default }) { return false; }
+        }
+        return true;
+    }
+
+    pub fn result(inout self, request: Call, output: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        ensure(self.immediate(request), AiError.ApprovalRequired);
+        let pending = self.pending;
+        self.pending = false;
+        defer { self.pending = pending; }
+        return self.append(Role.Result, request.id, request.name, output, "");
+    }
+
+    /// Visit resolved local calls in prompt order. Preliminary updates never
+    /// enter history. The model's own response parts remain separate.
+    pub fn for_tool_results[cap E](self, visit: inout scoped fn(ToolResult) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        return self.visit_results(0usize, self.len(), visit);
+    }
+
+    fn with_provider_result[cap E](self,m: Message,visit: inout scoped fn(ToolResult) -> Result[(),AiError] can(E))
+        -> Result[(),AiError] can(E) {
+        let bytes = self.bytes.as_slice();
+        return visit(ToolResult { id: m.id(bytes),name: m.name(bytes),encoded_result: m.text(bytes),
+            json: true,provider_executed: true,is_failure: slice_eq(m.signature(bytes),"failure"),..default });
+    }
+
+    fn visit_results[cap E](self, start_index: usize, end: usize,
+        visit: inout scoped fn(ToolResult) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        let b = self.bytes.as_slice();
+        let items = self.items.as_slice()[start_index..end];
+        var i = 0usize;
+        while i < items.len() {
+            let m = items[i];
+            i += 1usize;
+            if m.role == Role.ProviderResult {
+                try self.with_provider_result(m,visit);
+                continue;
+            }
+            if !m.role.result() { continue; }
+            let start = i;
+            while i < items.len() && items[i].role.part() { i += 1usize; }
+            let mapped = m.mapped || i != start;
+            let failure = m.role.failure();
+            try visit(ToolResult { id: b[m.start..m.id_end], name: b[m.id_end..m.name_end],
+                encoded_result: b[m.name_end..m.text_end], json: m.role.encoded(), failure_origin: failure,
+                is_failure: failure != None || m.role == Role.DenialResult,
+                model_output: if mapped { Some(ModelOutput { parts: items[start..i], bytes: b }) } else { None }, ..default });
+        }
+        return Ok(());
+    }
+
+    pub fn user_parts(inout self, parts: Slice[Content]) -> Result[(), AiError] can(Alloc) {
+        return self.parts(Role.User, "", "", parts);
+    }
+
+    pub fn result_parts(inout self, request: Call, parts: Slice[Content]) -> Result[(), AiError] can(Alloc) {
+        ensure(self.immediate(request), AiError.ApprovalRequired);
+        let pending = self.pending;
+        self.pending = false;
+        defer { self.pending = pending; }
+        return self.parts(Role.Result, request.id, request.name, parts);
+    }
+
+    fn parts(inout self, role: Role, id: Slice[u8], name: Slice[u8], parts: Slice[Content]) -> Result[(), AiError] can(Alloc) {
+        ensure(parts.len() > 0usize, AiError.InvalidRequest);
+        let count = self.len();
+        let size = self.bytes.len();
+        errdefer { self.items.truncate(count); self.bytes.truncate(size); }
+        try self.append(role, id, name, "", "");
+        for part in parts { try self.part(part); }
+        return Ok(());
+    }
+
+    fn part(inout self, part: Content) -> Result[(), AiError] can(Alloc) {
+        match part {
+            Content.Text(value) => return self.append(Role.Text, "", "", value, ""),
+            Content.StringFile(media,name,data) => return self.string_file(media,name,data,""),
+            Content.Url(media, url) => return self.attachment(media, "", DocumentData.Url(url), ""),
+            Content.Bytes(media, filename, data) => return self.attachment(media, filename, DocumentData.Bytes(data), ""),
+            Content.Document(doc) => {
+                let meta = try doc.metadata();
+                defer (move meta).dispose();
+                return self.attachment(doc.media_type, doc.file_name, doc.data, meta.as_slice());
+            }
+        }
+    }
+
+    fn string_file(inout self,media: Slice[u8],filename: Slice[u8],data: Slice[u8],options: Slice[u8])
+        -> Result[(),AiError] can(Alloc) {
+        ensure((valid_media(media) || slice_eq(media,"image/*")) && is_valid_utf8(filename) &&
+            is_valid_utf8(data),AiError.InvalidRequest);
+        return self.append(Role.StringFile,media,filename,data,options);
+    }
+
+    fn attachment(inout self, media: Slice[u8], filename: Slice[u8], data: DocumentData, options: Slice[u8])
+        -> Result[(), AiError] can(Alloc) {
+        ensure(valid_media(media) && is_valid_utf8(filename), AiError.InvalidRequest);
+        match data {
+            DocumentData.Url(url) => {
+                let address = try normalized_url(url) else |e| return Err(if e == AiError.InvalidResponse { AiError.InvalidRequest } else { e });
+                defer (move address).dispose();
+                let href = address.as_slice();
+                if slice_eq(media, "text/plain") && slice_starts_with(href, "data:") {
+                    return self.string_file(media, filename, href, options);
+                }
+                ensure(slice_starts_with(href, "https://") || slice_starts_with(href, "http://") ||
+                    slice_starts_with(href, "gs://"), AiError.InvalidRequest);
+                return self.append(Role.FileUrl, media, filename, href, options);
+            }
+            DocumentData.Bytes(raw) => {
+                ensure(!raw.is_empty(), AiError.InvalidRequest);
+                var encoded = StrBuf.new();
+                defer (move encoded).dispose();
+                try base64_encode(raw, inout encoded) else |e| return Err(AiError.Allocation);
+                return self.append(Role.InlineFile, media, filename, encoded.as_slice(), options);
+            }
+        }
+    }
+
+    fn has_documents(self) -> bool {
+        for m in self.items.as_slice() {
+            if (m.role == Role.InlineFile || m.role == Role.StringFile || m.role == Role.FileUrl) &&
+                document_media(self.bytes.as_slice()[m.start..m.id_end]) { return true; }
+        }
+        return false;
+    }
+
+    pub fn reasoning(inout self, block: Reasoning) -> Result[(), AiError] can(Alloc) {
+        match block {
+            Reasoning.OpenAI(id, summary, encrypted, stored) => {
+                let doc = try parse(summary);
+                defer (move doc).dispose();
+                ensure(doc.kind(doc.root()) == JSON_ARRAY && id.len() > 0usize, AiError.InvalidRequest);
+                return self.record(Role.OpenAIReasoning, id, "", summary, encrypted, if stored { Origin.Stored } else { Origin.Plain });
+            }
+            Reasoning.Anthropic(text, signature) => {
+                ensure(signature.len() > 0usize, AiError.InvalidRequest);
+                return self.append(Role.AnthropicThinking, "", "", text, signature);
+            }
+            Reasoning.Chat(text, content) => return self.append(Role.ChatReasoning, "",
+                if content { "reasoning_content" } else { "reasoning" }, text, ""),
+            Reasoning.Redacted(data) => return self.append(Role.AnthropicRedacted, "", "", data, ""),
+            Reasoning.Google(text, signature) => return self.append(Role.GoogleThought, "", "", text, signature),
+        }
+    }
+
+    fn sign_assistant(inout self, signature: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        ensure(self.len() > 0usize, AiError.InvalidResponse);
+        let at = self.len() - 1usize;
+        var m = self.items.as_slice()[at];
+        ensure(m.role == Role.Assistant && m.text_end == m.end, AiError.InvalidResponse);
+        try self.bytes.push_slice(signature) else |e| return Err(AiError.Allocation);
+        m.end = self.bytes.len();
+        let _ = self.items.set(at, m);
+        return Ok(());
+    }
+
+    fn append_history(inout self, source: Chat) -> Result[(), AiError] can(Alloc) {
+        return self.append_since(source, 0usize);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Chat { portable_start: _, owner: _, labels, extras, system, bytes, items, turns, details, pending: _ } = move self;
+        (move labels).dispose();
+        (move extras).dispose();
+        (move details).dispose();
+        (move turns).dispose();
+        (move system).dispose();
+        (move bytes).dispose();
+        (move items).dispose();
+    }
+}
+
+impl Chat {
+    fn last_turn(self) -> Option[Completed] {
+        if self.turns.is_empty() { return None; }
+        return self.turns.get(self.turns.len() - 1usize);
+    }
+
+    // A portable request may resolve decisions from multiple turns together.
+    // The results are appended as a group. A reused ID starts a new call.
+    fn portable_result(self,first: usize,key: Slice[u8]) -> bool {
+        let bytes = self.bytes.as_slice();
+        for m in self.items.as_slice()[first..] {
+            if !slice_eq(m.id(bytes),key) { continue; }
+            if m.role == Role.Call { break; }
+            if m.role.result() { return true; }
+        }
+        return false;
+    }
+
+    // Native snapshots join requests, answers and results within one turn.
+    fn restore_approvals(inout self,portable: bool) -> Result[(), AiError] can(Alloc) {
+        if portable { self.portable_start = Some(self.len()); }
+        var ids = StrMap::[bool].new();
+        defer (move ids).dispose();
+        let b = self.bytes.as_slice();
+        let items = self.items.as_slice();
+        var records = 0usize;
+        for m in items { if m.role.approval() || m.role == Role.DenialResult { records += 1usize; } }
+        if records == 0usize { return Ok(()); }
+        // Portable prompts can contain answers from several assistant turns.
+        // Only a decision without a result requires execution. An unanswered
+        // request stays visible to the provider. Native snapshots suspend.
+        var pending = false;
+        for i in 0usize..self.turns.len() {
+            let turn = self.turns.as_slice()[i];
+            let end = match self.turns.get(i + 1usize) { Some(next) => next.start, None => self.len() };
+            var resolved = false;
+            for r in items[turn.start..turn.at] {
+                if !r.role.request() { continue; }
+                let remote = r.role == Role.McpApproval;
+                ensure(remote || turn.summary.calls > 0usize, AiError.InvalidApproval);
+                let id = b[r.start..r.id_end];
+                let key = b[r.id_end..r.name_end];
+                let previous = try ids.insert(id, true) else |e| return Err(AiError.Allocation);
+                ensure(previous == None, AiError.InvalidApproval);
+                records -= 1usize;
+                var call: Option[Message] = None;
+                for m in items[turn.start..turn.at] {
+                    if (m.role == Role.Call || m.mcp_call(b)) && slice_eq(m.id(b), key) {
+                        ensure(remote == m.mcp_call(b), AiError.InvalidApproval);
+                        if remote && m.start > r.start { continue; }
+                        ensure(call == None && m.start < r.start, AiError.InvalidApproval);
+                        call = Some(m);
+                    }
+                    if m.role.request() && m.start != r.start {
+                        ensure(!slice_eq(b[m.id_end..m.name_end], key), AiError.InvalidApproval);
+                    }
+                }
+                let original = call ?? return Err(AiError.InvalidApproval);
+                var answer: Option[Message] = None;
+                var finished = remote && self.mcp_completed(turn.start, turn.at, r);
+                for m in items[turn.at..end] {
+                    if (m.role == Role.Approved || m.role == Role.Denied) && slice_eq(b[m.start..m.id_end], id) {
+                        ensure(answer == None && slice_eq(b[m.id_end..m.name_end], key), AiError.InvalidApproval);
+                        ensure(!finished, AiError.InvalidApproval);
+                        answer = Some(m);
+                        if remote { finished = true; }
+                        records -= 1usize;
+                    }
+                    if m.role.result() && slice_eq(b[m.start..m.id_end], key) {
+                        let response = answer ?? return Err(AiError.InvalidApproval);
+                        ensure(!finished && (response.role == Role.Denied) == (m.role == Role.DenialResult)
+                            && slice_eq(b[m.id_end..m.name_end], b[original.id_end..original.name_end]), AiError.InvalidApproval);
+                        if m.role == Role.DenialResult {
+                            // The denial is replayed as raw JSON in a Google function response.
+                            if !portable {
+                                let denied = try denial_json(b[response.name_end..response.text_end]);
+                                defer (move denied).dispose();
+                                ensure(denied.eq_slice(b[m.name_end..m.text_end]) && m.text_end == m.end, AiError.InvalidApproval);
+                            }
+                            records -= 1usize;
+                        }
+                        finished = true;
+                    }
+                    if !finished && (!portable || remote) { ensure(!m.role.user() && m.role != Role.Call, AiError.InvalidApproval); }
+                }
+                if portable && !remote {
+                    if !finished && answer != None && !self.portable_result(end,key) { pending = true; }
+                } else if finished { if !remote { resolved = true; } }
+                else {
+                    ensure(i + 1usize == self.turns.len(), AiError.InvalidApproval);
+                    pending = true;
+                }
+            }
+            ensure(!pending || !resolved, AiError.InvalidApproval);
+        }
+        ensure(records == 0usize, AiError.InvalidApproval);
+        self.pending = pending;
+        return Ok(());
+    }
+}
+
+// A Responses assistant message can have annotations interleaved with
+// other text blocks. Match by ID inside one completed turn only.
+@view
+pub struct TextAnnotations {
+    pub refusal: Slice[u8] = "",
+    items: Slice[Message] = [], bytes: Slice[u8] = "", id: Slice[u8] = "",
+}
+
+impl TextAnnotations {
+    fn empty() -> TextAnnotations { return TextAnnotations { ..default }; }
+    fn write_options(inout out: JsonWriter, id: Slice[u8], sig: Slice[u8], name: Slice[u8], cache: PromptCache, parts: Slice[Message], bytes: Slice[u8]) can(Alloc) {
+        prompt_part_options(inout out, id, sig, cache, TextAnnotations { items: parts, bytes, id, refusal: name });
+    }
+
+    fn matches(self, m: Message) -> bool {
+        return m.role == Role.OpenAISource && !self.id.is_empty() && slice_eq(self.bytes[m.start..m.id_end], self.id);
+    }
+
+    /// Raw OpenAI annotations in provider order, local to this message ID and turn.
+    pub fn for_each[cap E](self, visit: inout scoped fn(Slice[u8]) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        if self.id.is_empty() { return Ok(()); }
+        for m in self.items {
+            if self.matches(m) { try visit(self.bytes[m.name_end..m.text_end]); }
+        }
+        return Ok(());
+    }
+
+    fn present(self) -> bool {
+        if self.id.is_empty() { return false; }
+        for m in self.items { if self.matches(m) { return true; } }
+        return false;
+    }
+
+    fn write(self, inout out: JsonWriter, required: bool) can(Alloc) {
+        if !required && !self.present() { return; }
+        out.begin_field_array("annotations");
+        for m in self.items {
+            if self.matches(m) { out.elem_raw(self.bytes[m.name_end..m.text_end]); }
+        }
+        out.end_array();
+    }
+}
+
+pub struct IncrementalPrompt { start: usize, id: Message }
+
+struct PromptMark { provider: ResponseMark, owner: OwnerKey, length: usize }
+
+pub linear struct Generation { adapted: bool = false, pub text: StrBuf, pub reasoning: StrBuf, has_reasoning: bool, pub summary: Summary, parts: Chat, record: FinishRecord, tracked: Option[PromptMark] }
+
+impl Generation {
+    fn adapted(self) -> bool { return self.adapted; }
+
+    /// None means no reasoning part was received. Redacted thinking
+    /// contributes a part with empty display text, distinct from absence.
+    pub fn reasoning_text(self) -> Option[Slice[u8]] {
+        if self.has_reasoning { return Some(self.reasoning.as_slice()); }
+        return None;
+    }
+
+    fn mark_prompt(inout self, chat: Chat, source: StreamSource, stored: bool, collecting: bool) {
+        self.adapted = source.adapted();
+        if let Some(provider) = source.tracker() {
+            // A streamed response ID belongs to the submitted prompt even
+            // when the provider subsequently emits an error part.
+            if !collecting || !source.adapted() || self.summary.finish == Finish.Stop || self.summary.finish == Finish.Tools {
+                let mark = ResponseMark { provider, collected: collecting };
+                self.tracked = Some(PromptMark { provider: mark, owner: chat.owner, length: chat.len() });
+            }
+            // Stored assistant item IDs remain meaningful across connections.
+            // Synthetic IDs and unfinished text must always replay inline.
+            if !stored || !source.adapted() || !self.summary.finish.complete() { return; }
+            for i in 0usize..self.parts.len() {
+                var message = self.parts.items.as_slice()[i];
+                if message.role != Role.Assistant || message.id_end == message.start || message.end != message.text_end { continue; }
+                let id = self.parts.bytes.as_slice()[message.start..message.id_end];
+                if slice_eq(id, "0") { continue; }
+                message.origin = Origin.Stored;
+                let _ = self.parts.items.set(i, message);
+            }
+        }
+    }
+
+    pub fn for_parts[cap E](self, visit: inout scoped fn(ResponsePart) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        try self.parts.visit_parts(0usize, self.parts.len(), visit);
+        return self.record.emit(self.parts.details, self.summary, |part| visit(ResponsePart.Finished(part)));
+    }
+
+    /// Collected provider results use the same SDK names and payloads
+    /// as the portable response encoder. Local results belong to the turn.
+    pub fn for_tool_results[cap E](self,visit: inout scoped fn(ToolResult) -> Result[(),AiError] can(E))
+        -> Result[(),AiError] can(Alloc,E) {
+        return self.for_parts(|part| {
+            if let ResponsePart.ToolResult(result) = part { return visit(result); }
+            if let ResponsePart.Hosted(hosted) = part {
+                if hosted.kind == HostedKind.Result {
+                    var item = ToolResult { id: hosted.id,name: hosted.name,encoded_result: hosted.json,
+                        provider_executed: hosted.provider_executed(),json: true,is_failure: hosted.failed,..default };
+                    if hosted.api == Protocol.OpenAI {
+                        item.name = try sdk_name(if hosted.preview { "web_search_preview_call" } else { hosted.name });
+                        return visit(item);
+                    }
+                    if hosted.api == Protocol.Anthropic {
+                        let data = try hosted.anthropic_value();
+                        defer (move data).dispose();
+                        item.encoded_result = data.as_slice();
+                        return visit(item);
+                    }
+                    ensure(hosted.api == Protocol.Google,AiError.InvalidResponse);
+                    let doc = try parse(hosted.json);
+                    defer (move doc).dispose();
+                    let value = doc.obj_get(doc.root(),"codeExecutionResult") ?? return Err(AiError.InvalidResponse);
+                    var data = StrBuf.new();
+                    defer (move data).dispose();
+                    try doc.serialize(value,inout data) else |e| return Err(write_error(e));
+                    item.encoded_result = data.as_slice();
+                    return visit(item);
+                }
+            }
+            return Ok(());
+        });
+    }
+
+    /// Manual dispatch preserves the model's call ids and original argument strings.
+    pub fn for_calls[cap E](self, visit: inout scoped fn(Call) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        return self.parts.each_ready(visit);
+    }
+
+    pub fn append_to(self, inout chat: Chat) -> Result[(), AiError] can(Alloc) {
+        let mark = chat.turns.len();
+        let start = chat.details.len();
+        errdefer { chat.turns.truncate(mark); chat.details.truncate(start); }
+        try chat.details.push_slice(self.parts.details.as_slice()) else |e| return Err(AiError.Allocation);
+        let info = FinishRecord { signals: self.record.signals, start: start, boundary: self.record.boundary + start, end: chat.details.len(),
+            status: self.record.status, truncated: self.record.truncated };
+        var provider: Option[ResponseMark] = None;
+        if let Some(stamp) = self.tracked {
+            if stamp.owner.same(chat.owner) && stamp.length == chat.len() { provider = Some(stamp.provider); }
+        }
+        try chat.turns.push(Completed { start: chat.len(), at: chat.len() + self.parts.len(), summary: self.summary,
+            record: info, provider: provider })
+            else |e| return Err(AiError.Allocation);
+        ensure(!chat.pending, AiError.ApprovalRequired);
+        let pause = self.parts.has_requests();
+        for request in self.parts.items.as_slice() {
+            if !request.role.request() { continue; }
+            ensure(!chat.has_approval_id(request.id(self.parts.bytes.as_slice())), AiError.InvalidApproval);
+        }
+        try chat.append_history(self.parts);
+        chat.pending = pause;
+        return Ok(());
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Generation { adapted: _, text, reasoning, has_reasoning: _, summary: _, record: _, parts, tracked: _ } = move self;
+        (move reasoning).dispose();
+        (move text).dispose();
+        (move parts).dispose();
+    }
+}
+
+/// Completed assistant parts in their original start order. Values are borrowed
+/// for one visit, including base64 data, raw provider JSON and signatures.
+@view
+pub enum ResponsePart {
+    Metadata(ResponseMetadata),
+    Finished(FinishPart),
+    Text(Slice[u8], Slice[u8], Slice[u8], TextAnnotations), // id, text, signature, annotations
+    Reasoning(Reasoning),
+    ToolCall(Call),
+    ToolResult(ToolResult),
+    ToolApprovalRequest(ApprovalRequest),
+    Hosted(HostedPart),
+    Source(Protocol, Slice[u8], Slice[u8]),
+    File(Slice[u8], Slice[u8], Slice[u8]),
+}
+
+impl Chat {
+    fn visit_parts[cap E](self, start: usize, end: usize,
+        visit: inout scoped fn(ResponsePart) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        let bytes = self.bytes.as_slice();
+        let turn = self.items.as_slice()[start..end];
+        var first_source = 0usize;
+        while first_source < turn.len() && turn[first_source].role != Role.OpenAISource { first_source += 1usize; }
+        for m in turn {
+            let id = bytes[m.start..m.id_end];
+            let name = bytes[m.id_end..m.name_end];
+            let text = bytes[m.name_end..m.text_end];
+            let sig = m.signature(bytes);
+            match m.role {
+                Role.EmptyAssistant => {}
+                Role.Metadata => try visit(ResponsePart.Metadata(ResponseMetadata {
+                    id: id, model_id: name, created_at: parse_u64(text), anthropic_fallback: sig,
+                })),
+                Role.Assistant => try visit(ResponsePart.Text(id, text, sig,
+                    TextAnnotations { items: turn[first_source..], bytes: bytes, id: id, refusal: name })),
+                Role.Approval | Role.McpApproval => try visit(ResponsePart.ToolApprovalRequest(ApprovalRequest {
+                    approval_id: id, tool_call_id: name, mcp_request: if m.role == Role.McpApproval { Some(text) } else { None } })),
+                Role.ProviderResult => try self.with_provider_result(m,|r| visit(ResponsePart.ToolResult(r))),
+                Role.Call => try visit(ResponsePart.ToolCall(Call { non_finite: m.non_finite,id: id, name: name, arguments: text, provider_executed: m.origin == Origin.Provider, anthropic_caller: m.link(bytes),
+                    signature: if m.origin == Origin.Plain { sig } else { "" },
+                    item_id: if m.origin == Origin.Plain { "" } else { sig }, stored: m.origin == Origin.Stored, ..default })),
+                Role.OpenAIReasoning => try visit(ResponsePart.Reasoning(Reasoning.OpenAI(id, text, sig, m.origin == Origin.Stored))),
+                Role.AnthropicThinking => try visit(ResponsePart.Reasoning(Reasoning.Anthropic(text, sig))),
+                Role.AnthropicRedacted => try visit(ResponsePart.Reasoning(Reasoning.Redacted(text))),
+                Role.GoogleThought => try visit(ResponsePart.Reasoning(Reasoning.Google(text, sig))),
+                Role.ChatReasoning => try visit(ResponsePart.Reasoning(Reasoning.Chat(text, slice_eq(name, "reasoning_content")))),
+                Role.GoogleFile => try visit(ResponsePart.File(id, text, sig)),
+                Role.OpenAISource => try visit(ResponsePart.Source(Protocol.OpenAI, id, text)),
+                Role.AnthropicSource => try visit(ResponsePart.Source(Protocol.Anthropic, "", text)),
+                Role.GoogleSource => try visit(ResponsePart.Source(Protocol.Google, "", text)),
+                Role.OpenAIHosted | Role.AnthropicHosted | Role.GoogleHosted => {
+                    let api = if m.role == Role.OpenAIHosted { Protocol.OpenAI }
+                        else if m.role == Role.AnthropicHosted { Protocol.Anthropic } else { Protocol.Google };
+                    let kind = if sig.is_empty() { HostedKind.Call } else { HostedKind.Result };
+                    let preview = api == Protocol.OpenAI && slice_eq(name, "web_search_preview_call");
+                    try visit(ResponsePart.Hosted(HostedPart { api: api, kind: kind, id: id,
+                        name: if preview { "web_search_call" } else { name }, json: text, preview: preview,
+                        failed: slice_eq(sig, "failure"), stored: m.origin == Origin.Stored,
+                        anthropic_server: if api == Protocol.Anthropic { m.link(bytes) } else { "" },
+                        item_id: if api == Protocol.OpenAI && kind == HostedKind.Result { m.link(bytes) } else { "" },
+                        approval_request_id: if api == Protocol.OpenAI && kind == HostedKind.Call { m.link(bytes) } else { "" }, ..default }));
+                }
+                _ => return Err(AiError.InvalidResponse),
+            }
+        }
+        return Ok(());
+    }
+
+    pub fn for_response[cap E](self, index: usize,
+        visit: inout scoped fn(ResponsePart) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        let turn = self.turns.get(index) ?? return Err(AiError.InvalidRequest);
+        try self.visit_parts(turn.start, turn.at, visit);
+        return turn.record.emit(self.details, turn.summary, |part| visit(ResponsePart.Finished(part)));
+    }
+}
+
+struct ActiveText { text: usize, order: usize }
+
+/// Accumulate one model stream. The stream visitor owns no event data.
+/// Commit only a successfully terminated response to a Chat.
+pub linear struct ResponseBuilder {
+    saw_error: bool, order: Chat, google_signature: StrBuf, active: StrMap[ActiveText], texts: LinearVec[StrBuf], summary: Option[Summary], record: FinishRecord,
+    thinking: StrMap[usize], thoughts: LinearVec[StrBuf], replay: StrMap[usize], synthetic: Option[usize],
+}
+
+impl ResponseBuilder {
+    pub fn new() -> Result[ResponseBuilder, AiError] can(Alloc) {
+        return Ok(ResponseBuilder { saw_error: false, order: try Chat.new(""), google_signature: StrBuf.new(), active: StrMap::[ActiveText].new(),
+            texts: LinearVec::[StrBuf].new(), summary: None, record: FinishRecord { signals: FinishSignals { ..default }, ..default }, thinking: StrMap::[usize].new(),
+            thoughts: LinearVec::[StrBuf].new(), replay: StrMap::[usize].new(), synthetic: None });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let ResponseBuilder { saw_error: _, order, google_signature, active, texts, thinking, thoughts, replay, summary: _, record: _, synthetic: _ } = move self;
+        (move google_signature).dispose();
+        (move order).dispose();
+        (move active).dispose();
+        (move texts).dispose();
+        (move thinking).dispose();
+        (move thoughts).dispose();
+        (move replay).dispose();
+    }
+
+    pub fn push(inout self, event: Event) -> Result[(), AiError] can(Alloc) {
+        if let Some(_) = self.summary { return Err(AiError.InvalidResponse); }
+        match event {
+            Event.ResponseMetadata(meta) => {
+                var stamp = StrBuf.new();
+                defer (move stamp).dispose();
+                if let Some(n) = meta.created_at { stamp.write_u64(n); }
+                ensure(!stamp.failed(), AiError.Allocation);
+                try self.order.append(Role.Metadata, meta.id, meta.model_id, stamp.as_slice(), meta.anthropic_fallback);
+            }
+            Event.TextStart(id) => {
+                ensure(!id.is_empty() && !self.active.contains(id), AiError.InvalidResponse);
+                let _ = try self.active.insert(id, ActiveText { text: self.texts.len(), order: self.order.len() }) else |e| return Err(AiError.Allocation);
+                try self.texts.push_or_dispose(StrBuf.new()) else |e| return Err(AiError.Allocation);
+                try self.order.append(Role.Assistant, id, "", "", "");
+            }
+            Event.TextDelta(id, fragment) => {
+                let position = self.active.get(id) ?? return Err(AiError.InvalidResponse);
+                if !self.google_signature.is_empty() {
+                    ensure(self.active.len() == 1usize && position.order + 1usize == self.order.len(), AiError.InvalidResponse);
+                    try self.order.sign_assistant(self.google_signature.as_slice());
+                    self.google_signature.clear();
+                }
+                let result = self.texts.with_mut::[Result[(), MemErr]](position.text,
+                    |inout text| text.push_slice(fragment)) ?? return Err(AiError.InvalidResponse);
+                try result else |e| return Err(AiError.Allocation);
+            }
+            Event.TextEnd(id, refusal) => {
+                let position = self.active.remove(id) ?? return Err(AiError.InvalidResponse);
+                if !refusal.is_empty() {
+                    let old = self.order.items.as_slice()[position.order];
+                    ensure(old.text_end == old.end, AiError.InvalidResponse);
+                    try self.order.append(Role.Assistant, id, refusal, "", "");
+                    let item = self.order.items.pop() ?? return Err(AiError.InvalidResponse);
+                    let _ = self.order.items.set(position.order, item);
+                }
+            }
+            Event.GoogleSignature(signature) => {
+                ensure(self.google_signature.is_empty() && !signature.is_empty(), AiError.InvalidResponse);
+                try self.google_signature.push_slice(signature) else |e| return Err(AiError.Allocation);
+            }
+            Event.ToolCallStart(_, _, _, _) => self.google_signature.clear(),
+            Event.ReasoningStart(info) => {
+                ensure(!info.id.is_empty() && !self.thinking.contains(info.id), AiError.InvalidResponse);
+                let _ = try self.thinking.insert(info.id, self.thoughts.len()) else |e| return Err(AiError.Allocation);
+                try self.thoughts.push_or_dispose(StrBuf.new()) else |e| return Err(AiError.Allocation);
+                // OpenAI signs an entire item, even if its summaries finish
+                // out of order with respect to other assistant items.
+                if !info.item_id.is_empty() && !self.replay.contains(info.item_id) {
+                    let _ = try self.replay.insert(info.item_id, self.order.len()) else |e| return Err(AiError.Allocation);
+                    try self.order.append(Role.OpenAIReasoning, info.item_id, "", "", "");
+                }
+            }
+            Event.ReasoningDelta(info, fragment) => {
+                let position = self.thinking.get(info.id) ?? return Err(AiError.InvalidResponse);
+                let result = self.thoughts.with_mut::[Result[(), MemErr]](position,
+                    |inout text| text.push_slice(fragment)) ?? return Err(AiError.InvalidResponse);
+                try result else |e| return Err(AiError.Allocation);
+            }
+            Event.ReasoningEnd(info) => { ensure(self.thinking.remove(info.id) != None, AiError.InvalidResponse); }
+            Event.ReasoningBlock(block) => {
+                try self.order.reasoning(block);
+                if let Reasoning.OpenAI(id, _, _, _) = block {
+                    var position = self.replay.remove(id);
+                    if position == None { position = self.replay.remove("0"); }
+                    if let Some(at) = position {
+                        let item = self.order.items.pop() ?? return Err(AiError.InvalidResponse);
+                        let _ = self.order.items.set(at, item);
+                    }
+                }
+            }
+            Event.Hosted(part) => {
+                if part.partial_image_index != None {
+                    ensure(part.api == Protocol.OpenAI && part.kind == HostedKind.Result && !part.stored && !part.failed &&
+                        slice_eq(part.name, "image_generation_call"), AiError.InvalidResponse);
+                    return Ok(());
+                }
+                let role = match part.api {
+                    Protocol.OpenAI => Role.OpenAIHosted, Protocol.Anthropic => Role.AnthropicHosted,
+                    Protocol.Google => Role.GoogleHosted, Protocol.ChatCompletions => return Err(AiError.Unsupported),
+                };
+                ensure(!part.failed || part.kind == HostedKind.Result, AiError.InvalidResponse);
+                let kind = if part.failed { "failure" } else if part.kind == HostedKind.Result { "result" } else { "" };
+                if part.anthropic_server.is_empty() { try validate_json_part(role, part.id, part.name, part.json, kind); }
+                else { ensure(role == Role.AnthropicHosted, AiError.InvalidResponse); }
+                ensure(!part.stored || (role == Role.OpenAIHosted && part.kind == HostedKind.Result), AiError.InvalidResponse);
+                ensure(!part.preview || (role == Role.OpenAIHosted && slice_eq(part.name, "web_search_call")), AiError.InvalidResponse);
+                let name = if part.preview { "web_search_preview_call" } else { part.name };
+                try self.order.record_link(role, part.id, name, part.json, kind, if part.stored { Origin.Stored } else { Origin.Plain },
+                    part.history_link());
+            }
+            Event.Source(api, item_id, json) => {
+                let role = match api {
+                    Protocol.OpenAI => Role.OpenAISource, Protocol.Anthropic => Role.AnthropicSource,
+                    Protocol.Google => Role.GoogleSource, Protocol.ChatCompletions => return Err(AiError.Unsupported),
+                };
+                ensure(api == Protocol.OpenAI || item_id.is_empty(), AiError.InvalidRequest);
+                try validate_json_part(role, item_id, "", json, "");
+                try self.order.append(role, item_id, "", json, "");
+            }
+            Event.ResponseFile(media, data, signature) => {
+                try validate_inline(media, data);
+                try self.order.append(Role.GoogleFile, media, "", data, signature);
+            }
+            Event.StructuredObject(input) => {
+                ensure(self.synthetic == None, AiError.InvalidResponse);
+                self.synthetic = Some(self.order.len());
+                try self.order.assistant(input);
+            }
+            Event.ToolApprovalRequest(request) => {
+                try self.order.request_approval(request);
+            }
+            Event.ToolResult(result) => {
+                if result.provider_executed {
+                    ensure(!result.preliminary && result.json && result.model_output == None &&
+                        !result.id.is_empty() && !result.name.is_empty(),AiError.InvalidToolResult);
+                    let doc = try parse(result.encoded_result);
+                    (move doc).dispose();
+                    try self.order.record(Role.ProviderResult,result.id,result.name,result.encoded_result,
+                        if result.is_failure { "failure" } else { "" },Origin.Provider);
+                }
+            }
+            Event.ToolCall(call) => {
+                for m in self.order.items.as_slice() {
+                    if m.role != Role.Call { continue; }
+                    ensure(!slice_eq(self.order.bytes.as_slice()[m.start..m.id_end], call.id), AiError.DuplicateCall);
+                }
+                try self.order.call(call);
+            }
+            Event.Error(_) => { self.saw_error = true; }
+            Event.Finished(part) => {
+                let summary = part.summary;
+                ensure(summary.has_finish, AiError.InvalidResponse);
+                self.record = try FinishRecord.save(inout self.order.details, part);
+                ensure(self.google_signature.is_empty() && (summary.finish == Finish.Error ||
+                    (self.active.is_empty() && self.thinking.is_empty())), AiError.Incomplete);
+                ensure(!self.order.has_requests() || summary.calls > 0usize || summary.hosted_calls > 0usize, AiError.InvalidApproval);
+                self.summary = Some(summary);
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    /// Record successful EOF without a finish part. An in-band error
+    /// can leave a partial text or reasoning block open.
+    pub fn end(inout self, summary: Summary) -> Result[(), AiError] {
+        if let Some(done) = self.summary {
+            ensure(done == summary, AiError.InvalidResponse);
+            return Ok(());
+        }
+        ensure(!summary.has_finish && summary.finish == Finish.Unknown && summary.usage == Usage { ..default },
+            AiError.Incomplete);
+        ensure(self.google_signature.is_empty() && (self.saw_error || (self.active.is_empty() && self.thinking.is_empty())), AiError.Incomplete);
+        var calls = 0usize;
+        for m in self.order.items.as_slice() { if m.role == Role.Call { calls += 1usize; } }
+        // finish validates hosted results and proposals against the full turn.
+        ensure(summary.calls == calls, AiError.InvalidResponse);
+        ensure(!self.order.has_requests() || calls > 0usize || summary.hosted_calls > 0usize, AiError.InvalidApproval);
+        self.summary = Some(summary);
+        return Ok(());
+    }
+
+    pub fn finish(own self) -> Result[Generation, AiError] can(Alloc) {
+        let ResponseBuilder { saw_error: _, order, google_signature, active, texts, thinking, thoughts, replay, summary, record, synthetic } = move self;
+        defer (move google_signature).dispose();
+        defer (move order).dispose();
+        defer (move active).dispose();
+        defer (move texts).dispose();
+        defer (move thinking).dispose();
+        defer (move thoughts).dispose();
+        defer (move replay).dispose();
+        var reasoning = StrBuf.new();
+        errdefer (move reasoning).dispose();
+        for i in 0usize..thoughts.len() {
+            let result = thoughts.with::[Result[(), MemErr]](i, |part| reasoning.push_slice(part.as_slice()))
+                ?? return Err(AiError.InvalidResponse);
+            try result else |e| return Err(AiError.Allocation);
+        }
+        let done = summary ?? return Err(AiError.Incomplete);
+        try order.validate_hosted(0usize, order.len(), done) else |e| return Err(if e == AiError.InvalidRequest { AiError.InvalidResponse } else { e });
+        var text = StrBuf.new();
+        errdefer (move text).dispose();
+        var parts = try Chat.new("");
+        errdefer (move parts).dispose();
+        let bytes = order.bytes.as_slice();
+        var next = 0usize;
+        for i in 0usize..order.len() {
+            let m = order.items.as_slice()[i];
+            // Claude's forced JSON tool replaces all prose, including any
+            // preamble already received before the synthetic tool started.
+            if let Some(position) = synthetic {
+                if position == i {
+                    let payload = bytes[m.name_end..m.text_end];
+                    try text.push_slice(payload) else |e| return Err(AiError.Allocation);
+                    try parts.assistant(payload);
+                    continue;
+                }
+                if m.role == Role.Assistant || m.role == Role.AnthropicSource { continue; }
+            }
+            let id = bytes[m.start..m.id_end];
+            let sig = m.signature(bytes);
+            // Unsigned summaries without a terminal item are display-only.
+            if m.role == Role.OpenAIReasoning && m.name_end == m.text_end { continue; }
+            if m.role == Role.Assistant {
+                let appended = texts.with::[Result[(), AiError]](next, |part| {
+                    try text.push_slice(part.as_slice()) else |e| return Err(AiError.Allocation);
+                    return parts.append(Role.Assistant, id, bytes[m.id_end..m.name_end], part.as_slice(), sig);
+                }) ?? return Err(AiError.InvalidResponse);
+                try appended;
+                next += 1usize;
+            } else {
+                try parts.record_link(m.role, id, m.name(bytes), m.text(bytes), sig, m.origin, m.link(bytes));
+                parts.mark_arguments(m.non_finite);
+            }
+        }
+        try parts.details.push_slice(order.details.as_slice()) else |e| return Err(AiError.Allocation);
+        return Ok(Generation { adapted: false, text: move text, reasoning: move reasoning, has_reasoning: thoughts.len() > 0usize, parts: move parts, summary: done, record: record, tracked: None });
+    }
+}
+
+fn encoded_size(size: usize) -> Option[usize] {
+    let groups = try checked_add(size, 2usize);
+    return checked_mul(groups / 3usize, 4usize);
+}
+
+impl ToolOutput {
+    fn new(limit: usize, mode: FailureMode, deadline: Option[Instant]) -> Result[ToolOutput, AiError] can(Alloc) {
+        return Ok(ToolOutput { content: try Chat.new(""), limit: limit, encoded: StrBuf.new(),
+            mapped: false, capture: false, rejected: None, defected: false, mode: mode, failure: None, stopped: None, deadline: deadline });
+    }
+
+    fn reset_parts(inout self) can(Alloc) {
+        self.content.items.clear();
+        self.content.bytes.clear();
+        self.mapped = false;
+    }
+
+    /// Final success only. An explicit empty override hides even an otherwise
+    /// valid encoded result. A later call replaces all earlier model parts.
+    pub fn model_output(inout self, parts: Slice[Content]) -> Result[(), AiError] can(Alloc) {
+        ensure(self.failure == None, AiError.InvalidToolResult);
+        self.reset_parts();
+        self.mapped = true;
+        for part in parts { try self.push(part); }
+        return Ok(());
+    }
+
+    fn set_encoded[linear R](inout self, result: R) -> Result[(), AiError] can(Alloc) {
+        ensure(self.encoded.is_empty(), AiError.InvalidToolResult);
+        return self.set_json(try checked_tool_result::[R](result));
+    }
+
+    fn set_json(inout self, own value: StrBuf) -> Result[(), AiError] can(Alloc) {
+        errdefer (move value).dispose();
+        ensure(self.encoded.is_empty(), AiError.InvalidToolResult);
+        ensure(value.len() <= self.limit - self.content.bytes.len(), AiError.Limit);
+        let old = replace(inout self.encoded, move value);
+        (move old).dispose();
+        return Ok(());
+    }
+
+    /// Return a domain failure payload without exposing private error text
+    /// or an earlier successful model override.
+    pub fn fail[linear F](inout self, error: F) -> Result[(), AiError] can(Alloc) {
+        if self.mode == FailureMode.Error { return self.reject::[F](error); }
+        self.reset_parts();
+        try self.set_encoded::[F](error);
+        self.failure = Some(FailureOrigin.Handler);
+        return Ok(());
+    }
+
+    /// Only explicitly supplied envelopes can publish application diagnostics.
+    /// Strict capture keeps the envelope private to the caller.
+    pub fn fail_ai(inout self, error: AiFailure) -> Result[(), AiError] can(Alloc) {
+        if self.capture && self.mode == FailureMode.Error {
+            try self.set_failure(FailureOrigin.Handler,try error.export_json());
+            self.stopped = Some(AiError.Handler(error.cause()));
+            return Err(AiError.Handler(error.cause()));
+        }
+        ensure(self.mode == FailureMode.Return, AiError.Handler(error.cause()));
+        ensure(self.encoded.is_empty(), AiError.InvalidToolResult);
+        let payload = try error.export_json();
+        return self.set_failure(FailureOrigin.Handler, move payload);
+    }
+
+    fn set_failure(inout self, origin: FailureOrigin, own payload: StrBuf) -> Result[(), AiError] can(Alloc) {
+        errdefer (move payload).dispose();
+        ensure(payload.len() <= self.limit, AiError.Limit);
+        self.reset_parts();
+        self.failure = Some(origin);
+        let old = replace(inout self.encoded, move payload);
+        (move old).dispose();
+        return Ok(());
+    }
+
+    pub fn push(inout self, part: Content) -> Result[(), AiError] can(Alloc) {
+        ensure(self.failure == None, AiError.InvalidToolResult);
+        let left = self.limit - self.content.bytes.len() - self.encoded.len();
+        self.mapped = true;
+        let size = match part {
+            Content.Document(doc) => {
+                ensure(doc.title.len() <= left && doc.context.len() <= left && doc.file_name.len() <= left, AiError.Limit);
+                let options = try doc.metadata();
+                defer (move options).dispose();
+                let header = checked_add(doc.file_name.len(), doc.media_type.len()) ?? return Err(AiError.Limit);
+                let prefix = checked_add(options.len(), header) ?? return Err(AiError.Limit);
+                let size = match doc.data {
+                    DocumentData.Url(url) => url.len(),
+                    DocumentData.Bytes(data) => encoded_size(data.len()) ?? return Err(AiError.Limit),
+                };
+                let total = checked_add(prefix, size) ?? return Err(AiError.Limit);
+                ensure(total <= left, AiError.Limit);
+                return self.content.attachment(doc.media_type, doc.file_name, doc.data, options.as_slice());
+            }
+            Content.Text(value) => value.len(),
+            Content.Url(media, url) => checked_add(media.len(), url.len()) ?? return Err(AiError.Limit),
+            Content.StringFile(media,filename,data) => {
+                let header = checked_add(media.len(),filename.len()) ?? return Err(AiError.Limit);
+                checked_add(data.len(),header) ?? return Err(AiError.Limit)
+            }
+            Content.Bytes(media, filename, data) => {
+                let encoded = encoded_size(data.len()) ?? return Err(AiError.Limit);
+                let header = checked_add(media.len(), filename.len()) ?? return Err(AiError.Limit);
+                checked_add(encoded, header) ?? return Err(AiError.Limit)
+            }
+        };
+        ensure(size <= left, AiError.Limit);
+        return self.content.part(part);
+    }
+
+    fn complete(inout self, name: Slice[u8], native: Option[OpenAiTool], outcome: Result[(), AiError]) -> Result[(), AiError] can(Alloc) {
+        if let Some(e) = self.stopped { return Err(e); }
+        let error = match outcome {
+            Err(e) => e,
+            Ok(_) => {
+                if let Some(tool) = native {
+                    if self.failure != None { return Ok(()); }
+                    match tool.check_output(self.encoded.as_slice()) { Ok(_) => return Ok(()), Err(e) => e }
+                } else {
+                    if !self.encoded.is_empty() || self.content.len() > 0usize { return Ok(()); }
+                    AiError.InvalidToolResult
+                }
+            }
+        };
+        ensure(self.mode == FailureMode.Return && error != AiError.ToolResultEncoding, error);
+        return self.describe_failure(name,error,"null",None);
+    }
+
+    fn encoding_failure[linear T](inout self, name: Slice[u8], value: T, error: AiError) -> AiError can(Alloc) {
+        if self.capture && error == AiError.ToolResultEncoding {
+            let raw = try diagnostic_json::[T](value) else |e| return e;
+            defer (move raw).dispose();
+            if raw.len() > self.limit { return AiError.Limit; }
+            let description: Option[Slice[u8]] = comptime if is_instance_of::[T,DynamicValue]() { Some("Expected JSON value") } else { None };
+            if let Err(e) = self.describe_failure(name,error,raw.as_slice(),description) { return e; }
+        }
+        return error;
+    }
+
+    fn describe_failure(inout self, name: Slice[u8], error: AiError, result: Slice[u8],description: Option[Slice[u8]]) -> Result[(), AiError] can(Alloc) {
+        // Only tool-domain errors become model input. Cancellation, limits,
+        // failures to encode a result and infrastructure errors always escape.
+        let origin = match error {
+            AiError.ToolParameters => FailureOrigin.Parameters,
+            AiError.ToolFailed | AiError.Handler(_) => FailureOrigin.Handler,
+            AiError.ToolResultEncoding => { ensure(self.capture, error); FailureOrigin.Result },
+            AiError.InvalidToolResult => FailureOrigin.Result,
+            _ => return Err(error),
+        };
+        let payload = if error == AiError.ToolFailed { try copy("{\"_tag\":\"ToolFailed\"}") }
+        else {
+            var method = StrBuf.new();
+            defer (move method).dispose();
+            method.append(name);
+            method.append(".handle");
+            ensure(!method.failed(), AiError.Allocation);
+            let ctx = FailureContext { component: "Toolkit", operation: method.as_slice(), tool_name: name, description, result_json: result, ..default };
+            try error.export_json(ctx)
+        };
+        return self.set_failure(origin, move payload);
+    }
+
+    fn with_result[cap E](self, call: Call, visit: inout scoped fn(ToolResult) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        let parts = self.content.items.as_slice();
+        let bytes = self.content.bytes.as_slice();
+        let encoded = !self.encoded.is_empty();
+        let plain = !encoded && parts.len() == 1usize && parts[0usize].role == Role.Text;
+        let mapped = self.mapped && !plain;
+        let value = if encoded { self.encoded.as_slice() } else if plain { bytes } else { "" };
+        return visit(ToolResult { id: call.id, name: call.name, encoded_result: value, json: encoded,
+            failure_origin: self.failure, is_failure: self.failure != None,
+            model_output: if mapped { Some(ModelOutput { parts: parts, bytes: bytes }) } else { None }, ..default });
+    }
+
+    fn publish[cap E](self, call: Call, inout chat: Chat, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        return self.with_result(call, |result| {
+            let mapped = match result.model_output { Some(_) => true, None => false };
+            let role = match self.failure {
+                Some(FailureOrigin.Parameters) => Role.ParameterFailure,
+                Some(FailureOrigin.Handler) => Role.HandlerFailure,
+                Some(FailureOrigin.Result) => Role.ResultFailure,
+                Some(FailureOrigin.Interrupted) => Role.Interrupted,
+                None => if !result.json { Role.Result } else { Role.Encoded },
+            };
+            try chat.append(role, call.id, call.name, result.encoded_result, "");
+            if mapped {
+                if result.json { chat.mark_output(); }
+                try chat.append_history(self.content);
+            }
+            return visit(Event.ToolResult(result));
+        });
+    }
+}
+
+fn denial_json(reason: Slice[u8]) -> Result[StrBuf, AiError] can(Alloc) {
+    var json = JsonWriter.new();
+    json.begin_object();
+    json.field_str("type", "execution-denied");
+    if !reason.is_empty() { json.field_str("reason", reason); }
+    json.end_object();
+    return match (move json).finish() { Ok(buf) => Ok(move buf), Err(e) => Err(write_error(e)) };
+}
+
+impl Chat {
+    // The request list drives the UI. Dispatch follows the order in which
+    // decisions were submitted, even after a snapshot round trip.
+    fn for_decisions[cap E](self, visit: inout scoped fn(Call, bool, Slice[u8]) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        if self.portable_start != None {
+            for i, turn in self.turns.as_slice() {
+                let end = match self.turns.get(i + 1usize) { Some(next) => next.start, None => self.len() };
+                try self.turn_decisions(turn,end,visit);
+            }
+            return Ok(());
+        }
+        let turn = self.last_turn() ?? return Err(AiError.InvalidApproval);
+        return self.turn_decisions(turn,self.len(),visit);
+    }
+
+    fn turn_decisions[cap E](self,turn: Completed,end: usize,
+        visit: inout scoped fn(Call,bool,Slice[u8]) -> Result[(),AiError] can(E)) -> Result[(),AiError] can(E) {
+        let items = self.items.as_slice();
+        let calls = items[turn.start..turn.at];
+        let bytes = self.bytes.as_slice();
+        var pending = 0usize;
+        for m in calls {
+            if m.role == Role.Approval || (m.role == Role.McpApproval && !self.mcp_completed(turn.start, turn.at, m)) { pending += 1usize; }
+        }
+        let answers = items[turn.at..end];
+        for m in answers {
+            if m.role != Role.Approved && m.role != Role.Denied { continue; }
+            if self.remote_request(m.id(bytes)) {
+                ensure(pending > 0usize, AiError.InvalidApproval);
+                pending -= 1usize;
+                continue;
+            }
+            let key = m.name(bytes);
+            if self.portable_start != None && self.portable_result(turn.at,key) { continue; }
+            var found = false;
+            for request in calls {
+                if request.role != Role.Call || !slice_eq(request.id(bytes), key) { continue; }
+                ensure(pending > 0usize && !found, AiError.InvalidApproval);
+                try self.with_call(request, |call| visit(call, m.role == Role.Approved, m.text(bytes)));
+                pending -= 1usize;
+                found = true;
+            }
+            ensure(found, AiError.InvalidApproval);
+        }
+        ensure(self.portable_start != None || pending == 0usize, AiError.ApprovalRequired);
+        return Ok(());
+    }
+}
+
+impl Agent {
+    fn resume[cap E](self, inout chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        sequential: inout scoped fn(Call, inout ToolOutput) -> Result[(), AiError] can(E),
+        execute: inout scoped fn(Chat, Vec[ToolJob],
+            (inout scoped fn(Update) -> Result[(),AiError] can(E))) -> Result[LinearVec[ToolOutput], AiError] can(E),
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[usize, AiError] can(Alloc, Block, Ffi, E) {
+        let _ = try options.timeout(stop);
+        var accepted = try Chat.new("");
+        defer (move accepted).dispose();
+        var denied = try Chat.new("");
+        defer (move denied).dispose();
+        var count = 0usize;
+        try chat.for_decisions(|call, approved, reason| {
+            ensure(!kit.is_empty(), AiError.ToolkitRequired);
+            count += 1usize;
+            ensure(count <= self.max_calls && count <= options.max_tool_calls, AiError.Limit);
+            if approved {
+                ensure(!kit.client(call.name), AiError.ToolConfiguration);
+                ensure(options.tools != Some(ToolChoice.Disabled) && options.offered(call.name), AiError.UnknownTool);
+                return accepted.call(call);
+            }
+            let text = try denial_json(reason);
+            defer (move text).dispose();
+            ensure(text.len() <= options.max_event_bytes, AiError.Limit);
+            return denied.append(Role.DenialResult, call.id, call.name, text.as_slice(), "");
+        });
+        ensure(count > 0usize, AiError.InvalidApproval);
+        ensure(chat.portable_start != None || chat.complete_immediate(), AiError.Incomplete);
+        let mark = chat.len();
+        let offset = chat.bytes.len();
+        chat.pending = false;
+        var committed = false;
+        errdefer {
+            if !committed {
+                chat.items.truncate(mark); chat.bytes.truncate(offset); chat.pending = true;
+            }
+        }
+        if accepted.len() > 0usize {
+            try self.dispatch(accepted, kit, inout chat, options, stop, sequential, execute, |event| Ok(()));
+        }
+        try chat.append_history(denied);
+        // Resumed decisions form one batch. A visitor can stop delivery,
+        // but must never make an already published decision executable again.
+        committed = true;
+        try chat.visit_results(mark, chat.len(), |result| {
+            let _ = try options.timeout(stop);
+            return visit(Event.ToolResult(result));
+        });
+        return Ok(count);
+    }
+
+    fn resolve[cap E](self, response: Generation, mode: RoundMode, last: bool, inout chat: Chat, kit: Toolkit,
+        options: Options, stop: Cancellation, staged: Option[StreamResults],
+        sequential: inout scoped fn(Call, inout ToolOutput) -> Result[(), AiError] can(E),
+        execute: inout scoped fn(Chat, Vec[ToolJob],
+            (inout scoped fn(Update) -> Result[(),AiError] can(E))) -> Result[LinearVec[ToolOutput], AiError] can(E),
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[bool, AiError] can(Alloc, Block, Ffi, E) {
+        let strict = mode == RoundMode.Agent;
+        let summary = response.summary;
+        let complete = summary.complete();
+        ensure(!strict || !complete || options.tools != Some(ToolChoice.Required) || summary.calls > 0usize || summary.hosted_calls > 0usize, AiError.ToolFailed);
+        var ready = 0usize;
+        var client = false;
+        if summary.calls > 0usize {
+            ensure(options.tools != Some(ToolChoice.Disabled), AiError.ToolFailed);
+            try response.for_calls(|call| {
+                ensure(options.offered(call.name) && kit.find(call.name) != None, AiError.UnknownTool);
+                if kit.client(call.name) { client = true; }
+                else { ready += 1usize; }
+                return Ok(());
+            });
+            ensure(!strict || summary.finish != Finish.Tools || ready == 0usize || client || response.parts.has_requests() || !last, AiError.TurnLimit);
+        }
+        let mark = chat.len();
+        let offset = chat.bytes.len();
+        let turns = chat.turns.len();
+        let details = chat.details.len();
+        // Detached calls write only the resolutions to their own result buffer.
+        if mode != RoundMode.Detached { try response.append_to(inout chat); }
+        let pause = chat.pending;
+        // A synthetic interruption result is committed before the visitor
+        // sees it. A stopped stream keeps that prefix, including the calls
+        // still awaiting results. Internal write failures remain atomic.
+        var delivered = 0usize;
+        var stopped = false;
+        errdefer {
+            if strict || delivered != ready && !stopped {
+                chat.items.truncate(mark); chat.bytes.truncate(offset); chat.turns.truncate(turns);
+                chat.details.truncate(details); chat.pending = false;
+            } else { chat.pending = pause; }
+        }
+        if let Some(batch) = staged {
+            chat.pending = false;
+            try chat.append_history(batch.results);
+            chat.pending = pause;
+            try batch.results.for_tool_results(|result| { delivered += 1usize; return Ok(()); });
+            ensure(!complete || delivered == ready,AiError.Incomplete);
+            if let Some(error) = batch.rejected { return Err(error); }
+        }
+        if ready > 0usize && !complete {
+            chat.pending = false;
+            try Agent.interrupted(response, staged, kit, inout chat, options, stop, |event| {
+                if let Event.ToolResult(result) = event {
+                    if !result.preliminary { delivered += 1usize; }
+                }
+                try visit(event) else |e| { stopped = true; return Err(e); };
+                return Ok(());
+            });
+            chat.pending = pause;
+        } else if ready > 0usize && delivered == 0usize {
+            chat.pending = false;
+            try self.dispatch(response.parts, kit, inout chat, options, stop, sequential, execute, |event| {
+                if let Event.ToolResult(result) = event {
+                    if !result.preliminary { delivered += 1usize; }
+                }
+                return visit(event);
+            });
+            chat.pending = pause;
+        }
+        let _ = try options.timeout(stop);
+        try response.record.emit(response.parts.details, summary, |part| visit(Event.Finished(part)));
+        let has_calls = summary.calls > 0usize || (!strict && summary.hosted_calls > 0usize);
+        if pause || client || summary.finish != Finish.Tools || !has_calls { return Ok(false); }
+        return Ok(strict || !last);
+    }
+}
+
+/// Tokenization is model-specific. Count the system prompt and each message
+/// independently, including framing costs in the selected tokenizer.
+pub interface Tokenizer {
+    fn count(self, text: Slice[u8]) -> Result[usize, AiError];
+}
+
+pub struct ByteTokenizer {}
+
+impl Tokenizer for ByteTokenizer {
+    fn count(self, text: Slice[u8]) -> Result[usize, AiError] {
+        ensure(is_valid_utf8(text), AiError.InvalidRequest);
+        return Ok(text.len());
+    }
+}
+
+impl Chat {
+    fn item_tokens(self, m: Message) -> Result[usize, AiError] can(Tokenizer) {
+        if m.role.approval() || m.role == Role.Metadata || m.role.source() { return Ok(0usize); }
+        let start = if m.role == Role.Assistant { m.name_end } else { m.start };
+        let end = if m.mapped { m.name_end }
+            else if m.role.hosted() || m.origin != Origin.Plain { m.text_end } else { m.end };
+        return Tokenizer.count(self.bytes.as_slice()[start..end]);
+    }
+
+    pub fn count_tokens(self) -> Result[usize, AiError] can(Tokenizer) {
+        var total = try Tokenizer.count(self.system.as_slice());
+        for m in self.items.as_slice() {
+            let count = try self.item_tokens(m);
+            total = checked_add(total, count) ?? return Err(AiError.Limit);
+        }
+        return Ok(total);
+    }
+
+    /// Keep a suffix of complete user turns. Calls and their replies stay together.
+    pub fn truncate(inout self, budget: usize) -> Result[(), AiError] can(Tokenizer) {
+        ensure(!self.pending, AiError.ApprovalRequired);
+        let system = try Tokenizer.count(self.system.as_slice());
+        ensure(system <= budget, AiError.Limit);
+        var remaining = budget - system;
+        var prefix = 0usize;
+        var prefix_bytes = 0usize;
+        for m in self.items.as_slice() {
+            if m.role != Role.System { break; }
+            let cost = try self.item_tokens(m);
+            ensure(cost <= remaining, AiError.Limit);
+            remaining -= cost;
+            prefix += 1usize;
+            prefix_bytes = m.end;
+        }
+        var keep = self.len();
+        var i = self.len();
+        while i > prefix {
+            i -= 1usize;
+            let m = self.items.as_slice()[i];
+            let cost = try self.item_tokens(m);
+            if cost > remaining { break; }
+            remaining -= cost;
+            if m.role.user() { keep = i; }
+        }
+        if keep != prefix { self.owner = OwnerKey.fresh() ?? return Err(AiError.Limit); }
+        self.labels.truncate(prefix,keep);
+        self.extras.truncate(prefix,keep);
+        if keep == self.len() { self.items.truncate(prefix); self.bytes.truncate(prefix_bytes); self.turns.clear(); self.details.clear(); return Ok(()); }
+        if keep == prefix { return Ok(()); }
+        let offset = self.items.as_slice()[keep].start - prefix_bytes;
+        if prefix == 0usize { self.bytes.discard_prefix(offset); }
+        else {
+            let size = self.bytes.len() - offset;
+            let data = self.bytes.as_mut_slice();
+            for index in prefix_bytes..size { data[index] = data[index + offset]; }
+            self.bytes.truncate(size);
+        }
+        let count = self.len() - keep;
+        for j in 0usize..count {
+            let m = self.items.as_slice()[j + keep];
+            let _ = self.items.set(j + prefix, Message { non_finite: m.non_finite,mapped: m.mapped, link_len: m.link_len, role: m.role, origin: m.origin, cache: m.cache, start: m.start - offset, id_end: m.id_end - offset,
+                name_end: m.name_end - offset, text_end: m.text_end - offset, end: m.end - offset });
+        }
+        self.items.truncate(count + prefix);
+        var retained = 0usize;
+        var discarded = 0usize;
+        for index in 0usize..self.turns.len() {
+            let turn = self.turns.as_slice()[index];
+            if turn.at <= keep { discarded = turn.record.end; continue; }
+            let _ = self.turns.set(retained, Completed { start: turn.start - keep + prefix, at: turn.at - keep + prefix,
+                summary: turn.summary, record: turn.record.shifted(discarded), provider: None });
+            retained += 1usize;
+        }
+        self.turns.truncate(retained);
+        self.details.discard_prefix(discarded);
+        return Ok(());
+    }
+}
+
+impl Completed {
+    fn write(self, details: StrBuf, inout out: JsonWriter) can(Alloc) {
+        let usage = self.summary.usage;
+        out.begin_object();
+        out.field_u64("start", self.start as u64);
+        out.field_u64("at", self.at as u64);
+        out.field_str("finish", match self.summary.finish {
+            Finish.Stop => "stop", Finish.Length => "length", Finish.Refusal => "refusal", Finish.Tools => "tools",
+            Finish.Pause => "pause", Finish.Error => "error", Finish.Other => "other", Finish.Unknown => "unknown",
+        });
+        if !self.summary.has_finish { out.field_bool("has_finish", false); }
+        out.field_u64("calls", self.summary.calls as u64);
+        out.field_u64("hosted", self.summary.hosted_calls as u64);
+        out.field_bool("has_input", usage.has_input);
+        out.field_bool("has_output", usage.has_output);
+        out.field_u64("input", usage.input);
+        out.field_u64("output", usage.output);
+        out.field_u64("cache_read", usage.cache_read);
+        out.field_u64("cache_write", usage.cache_write);
+        if usage.cache_write_uncached > 0u64 { out.field_u64("cache_write_uncached", usage.cache_write_uncached); }
+        out.field_u64("reasoning", usage.reasoning);
+        out.field_u64("tool_input", usage.tool_input);
+        let r = self.record;
+        if let Some(reason) = r.signals.stop { out.field_str("provider_stop", reason.label()); }
+        if r.status != 0u16 {
+            out.field_u32("http_status", r.status as u32);
+            out.field_str("headers", details.as_slice()[r.start..r.boundary]);
+            if r.truncated { out.field_bool("truncated", true); }
+        }
+        if r.end != r.boundary { out.field_str("finish_metadata", details.as_slice()[r.boundary..r.end]); }
+        out.end_object();
+    }
+
+    fn read(doc: JsonDoc, n: u32, inout details: StrBuf) -> Result[Completed, AiError] can(Alloc) {
+        let invalid = AiError.InvalidRequest;
+        let reason = try string(doc, n, "finish");
+        let finish = if slice_eq(reason, "stop") { Finish.Stop }
+            else if slice_eq(reason, "tools") { Finish.Tools }
+            else if slice_eq(reason, "length") { Finish.Length }
+            else if slice_eq(reason, "refusal") { Finish.Refusal }
+            else if slice_eq(reason, "pause") { Finish.Pause }
+            else if slice_eq(reason, "error") { Finish.Error }
+            else if slice_eq(reason, "other") { Finish.Other }
+            else if slice_eq(reason, "unknown") { Finish.Unknown }
+            else { return Err(invalid); };
+        let has_finish = if doc.obj_get(n, "has_finish") != None {
+            doc.obj_get_bool(n, "has_finish") ?? return Err(invalid)
+        } else { true };
+        let usage = Usage {
+            has_input: doc.obj_get_bool(n, "has_input") ?? return Err(invalid),
+            has_output: doc.obj_get_bool(n, "has_output") ?? return Err(invalid),
+            input: doc.obj_get_u64(n, "input") ?? return Err(invalid),
+            output: doc.obj_get_u64(n, "output") ?? return Err(invalid),
+            cache_read: doc.obj_get_u64(n, "cache_read") ?? return Err(invalid),
+            cache_write: doc.obj_get_u64(n, "cache_write") ?? return Err(invalid),
+            cache_write_uncached: if doc.obj_get(n, "cache_write_uncached") != None {
+                doc.obj_get_u64(n, "cache_write_uncached") ?? return Err(invalid)
+            } else { 0u64 },
+            reasoning: doc.obj_get_u64(n, "reasoning") ?? return Err(invalid),
+            tool_input: doc.obj_get_u64(n, "tool_input") ?? return Err(invalid),
+        };
+        ensure(usage.cache_write_uncached <= usage.cache_write, invalid);
+        if !has_finish {
+            ensure(finish == Finish.Unknown && usage == Usage { ..default } &&
+                doc.obj_get(n,"provider_stop") == None && doc.obj_get(n,"http_status") == None &&
+                doc.obj_get(n,"finish_metadata") == None, invalid);
+        }
+        let start = doc.obj_get_u64(n, "start") ?? return Err(invalid);
+        let at = doc.obj_get_u64(n, "at") ?? return Err(invalid);
+        let calls = doc.obj_get_u64(n, "calls") ?? return Err(invalid);
+        let hosted = doc.obj_get_u64(n, "hosted") ?? return Err(invalid);
+        ensure(start <= at && calls <= at - start && hosted <= at - start, invalid);
+        let first = details.len();
+        var status = 0u16;
+        var truncated = false;
+        if doc.obj_get(n, "http_status") != None {
+            let code = doc.obj_get_u64(n, "http_status") ?? return Err(invalid);
+            ensure(code >= 200u64 && code < 300u64, invalid);
+            status = code as u16;
+            let block = doc.obj_get_str(n, "headers") ?? return Err(invalid);
+            ensure(block.len() <= 8192usize, invalid);
+            var safe = StrBuf.new();
+            defer (move safe).dispose();
+            let omitted = try capture_headers(inout safe, block) else |e| return Err(if e == AiError.Allocation { e } else { invalid });
+            ensure(!omitted && safe.eq_slice(block), invalid);
+            if doc.obj_get(n, "truncated") != None { truncated = doc.obj_get_bool(n, "truncated") ?? return Err(invalid); }
+            try details.push_slice(block) else |e| return Err(AiError.Allocation);
+        } else { ensure(doc.obj_get(n, "headers") == None && doc.obj_get(n, "truncated") == None, invalid); }
+        let boundary = details.len();
+        var signals = FinishSignals { ..default };
+        if doc.obj_get(n, "provider_stop") != None {
+            let code = doc.obj_get_str(n, "provider_stop") ?? return Err(invalid);
+            signals.stop = Some(ProviderStop.from_label(code) ?? return Err(invalid));
+        }
+        if doc.obj_get(n, "finish_metadata") != None {
+            let raw = doc.obj_get_str(n, "finish_metadata") ?? return Err(invalid);
+            let metadata = try parse(raw) else |e| return Err(if e == AiError.Allocation { e } else { invalid });
+            defer (move metadata).dispose();
+            ensure(metadata.kind(metadata.root()) == JSON_OBJECT, invalid);
+            if let Some(fields) = metadata.obj_get(metadata.root(), "openai") {
+                signals.service_tier = OpenAiServiceTier.response(metadata.obj_get_str_slice(fields, "serviceTier"));
+            }
+            try details.push_slice(raw) else |e| return Err(AiError.Allocation);
+        }
+        let record = FinishRecord { signals, start: first, boundary: boundary, end: details.len(), status: status, truncated: truncated };
+        return Ok(Completed { start: start as usize, at: at as usize, record: record, provider: None, summary: Summary {
+            usage: usage, finish: finish, has_finish, calls: calls as usize, hosted_calls: hosted as usize,
+        } });
+    }
+}
+
+impl BoundGeneration {
+    pub fn dispose(own self) can(Alloc) {
+        let BoundGeneration { response, results, prior: _, offsets } = move self;
+        (move offsets).dispose();
+        (move response).dispose();
+        (move results).dispose();
+    }
+
+    /// Includes client calls and calls awaiting a decision.
+    pub fn for_calls[cap E](self, visit: inout scoped fn(Call) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        for m in self.response.parts.items.as_slice() {
+            if m.role == Role.Call { try self.response.parts.with_call(m, visit); }
+        }
+        return Ok(());
+    }
+
+    pub fn for_tool_results[cap E](self, visit: inout scoped fn(ToolResult) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc,E) {
+        try self.results.visit_results(0usize,self.prior,visit);
+        try self.response.for_tool_results(visit);
+        return self.results.visit_results(self.prior,self.results.len(),visit);
+    }
+
+    /// Effect's collected content puts resumed results first, then the
+    /// model response including finish, then fresh resolutions as they complete.
+    pub fn for_parts[cap E](self, visit: inout scoped fn(PartInput) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        try self.results.visit_results(0usize, self.prior, |r| visit(PartInput.Stream(Event.ToolResult(r))));
+        try self.response.for_parts(|part| {
+            if let ResponsePart.ToolApprovalRequest(r) = part { if r.mcp_request == None { return Ok(()); } }
+            return visit(PartInput.Content(part));
+        });
+        let parts = self.response.parts.items.as_slice();
+        let data = self.response.parts.bytes.as_slice();
+        let results = self.results.items.as_slice();
+        var next = self.prior;
+        // A predicate may finish before or after an unrelated handler.
+        // Offsets count complete result rows, including mapped output parts.
+        var index = 0usize;
+        for request in parts {
+            if request.role != Role.Approval { continue; }
+            let end = self.prior + (self.offsets.get(index) ?? 0usize);
+            ensure(next <= end && end <= results.len(),AiError.InvalidToolResult);
+            try self.results.visit_results(next,end,|r| visit(PartInput.Stream(Event.ToolResult(r))));
+            try visit(PartInput.Content(ResponsePart.ToolApprovalRequest(ApprovalRequest {
+                approval_id: request.id(data), tool_call_id: request.name(data), ..default })));
+            next = end;
+            index += 1usize;
+        }
+        return self.results.visit_results(next, results.len(), |r| visit(PartInput.Stream(Event.ToolResult(r))));
+    }
+}
+
+impl ResponseBuilder {
+    // A finish event has already passed validation when the visitor sees
+    // it. Keep the whole generation even when the visitor stops there.
+    fn interrupted(own self, inout history: Chat, kit: Toolkit, own staged: Option[StreamResults],
+        source: StreamSource, options: Options) -> Result[(), AiError] can(Alloc) {
+        defer { if let Some(batch) = move staged { (move batch).dispose(); } }
+        if staged == None && self.summary != None {
+            var response = try (move self).finish();
+            defer (move response).dispose();
+            response.mark_prompt(history,source,options.openai_store,false);
+            return response.append_to(inout history);
+        }
+        defer (move self).dispose();
+        let count = history.len();
+        let size = history.bytes.len();
+        errdefer { history.items.truncate(count); history.bytes.truncate(size); }
+        let bytes = self.order.bytes.as_slice();
+        var next = 0usize;
+        var calls = 0usize;
+        var client = false;
+        var hosted = false;
+        var approval = false;
+        var tracked: Option[ResponseMark] = None;
+        for m in self.order.items.as_slice() {
+            let id = m.id(bytes);
+            if m.role == Role.Assistant {
+                let added = self.texts.with::[Result[(), AiError]](next, |part| {
+                    // Providers can reuse a closed block's ID. Only the
+                    // currently open, empty placeholder disappears.
+                    if part.is_empty() {
+                        if let Some(active) = self.active.get(id) {
+                            if active.text == next { return Ok(()); }
+                        }
+                    }
+                    return history.append(Role.Assistant, id, m.name(bytes), part.as_slice(), m.signature(bytes));
+                }) ?? return Err(AiError.InvalidResponse);
+                try added;
+                next += 1usize;
+            } else if m.role == Role.Metadata {
+                if source.adapted() && !options.openai_fail_on_error && !id.is_empty() {
+                    if let Some(provider) = source.tracker() {
+                        try history.append(Role.Metadata,id,m.name(bytes),m.text(bytes),"");
+                        tracked = Some(ResponseMark { provider, collected: false });
+                    }
+                }
+            } else {
+                if m.role == Role.OpenAIReasoning && m.name_end == m.text_end { continue; }
+                // ToolCall is the decoded event. Argument fragments and
+                // preliminary results never become history records.
+                if m.role == Role.Call {
+                    calls += 1usize;
+                    if kit.client(m.name(bytes)) { client = true; }
+                }
+                if m.role.hosted() { hosted = true; }
+                if m.role.request() {
+                    ensure(!history.has_approval_id(id),AiError.InvalidApproval);
+                    approval = true;
+                }
+                try history.record_link(m.role,id,m.name(bytes),m.text(bytes),m.signature(bytes),m.origin,m.link(bytes));
+                history.mark_arguments(m.non_finite);
+                history.breakpoint(history.len() - 1usize, m.cache);
+            }
+        }
+        let end = history.len();
+        if let Some(batch) = staged { try history.append_history(batch.results); }
+        // Client results and approval decisions are checked against the
+        // originating range. Never claim a successful finish or token usage.
+        if approval || client || hosted || tracked != None {
+            var turn = try history.inferred_turn(count,end,calls,Finish.Unknown);
+            if tracked != None {
+                turn.provider = tracked;
+                turn.summary.has_finish = false;
+            }
+            try history.turns.push(turn) else |e| return Err(AiError.Allocation);
+            history.pending = approval && history.needs_decisions(count,end);
+        }
+        return Ok(());
+    }
+}
+
+impl Chat {
+    fn previous_id(self, previous: IncrementalPrompt) -> Slice[u8] {
+        return self.bytes.as_slice()[previous.id.start..previous.id.id_end];
+    }
+}
+
+impl IncrementalPrompt {
+    fn offset(self) -> usize { return self.start; }
+}
+
+impl ResponseScope {
+    fn prepare(self, chat: Chat) -> Option[IncrementalPrompt] {
+        let turn = try chat.last_turn();
+        let prior = try turn.provider;
+        if !prior.provider.same(self.key()) || turn.at >= chat.len() || chat.pending { return None; }
+        let items = chat.items.as_slice();
+        var id: Option[Message] = None;
+        var assistant = false;
+        for m in items[turn.start..turn.at] {
+            // Collection looks up the first metadata part. Streams update
+            // the tracker on every metadata part carrying an ID.
+            if m.role == Role.Metadata {
+                if prior.collected {
+                    if id == None { id = Some(m); }
+                } else if m.id_end > m.start { id = Some(m); }
+            }
+            if m.role == Role.Assistant || m.role == Role.Call || m.role == Role.ProviderResult || m.role == Role.OpenAIHosted ||
+                m.role == Role.OpenAIReasoning { assistant = true; }
+        }
+        let meta = try id;
+        if meta.id_end == meta.start { return None; }
+        // A metadata-only turn updates the ID for the entire sent prompt.
+        // Its user messages still follow the last assistant in the suffix.
+        var start = turn.at;
+        if !assistant {
+            start = turn.start;
+            while start > 0usize {
+                let role = items[start - 1usize].role;
+                if role == Role.Assistant || role == Role.Call || role == Role.ProviderResult || role == Role.OpenAIHosted || role == Role.OpenAIReasoning { break; }
+                start -= 1usize;
+            }
+            if start == 0usize { return None; }
+        }
+        var fresh = false;
+        for m in items[start..] {
+            if m.role == Role.Metadata { continue; }
+            if m.role.user() || m.role.result() ||
+                ((m.role == Role.Approved || m.role == Role.Denied) && chat.remote_request(m.id(chat.bytes.as_slice()))) { fresh = true; }
+            else if !m.role.part() && !m.role.approval() { return None; }
+        }
+        if !fresh { return None; }
+        return Some(IncrementalPrompt { start, id: meta });
+    }
+}
+
+impl ResponseBuilder {
+    fn with_call[cap E](self, message: Message, use_call: inout scoped fn(Call) -> Result[(),AiError] can(E))
+        -> Result[(),AiError] can(E) {
+        return self.order.with_call(message,use_call);
+    }
+
+    fn last_message(self) -> Message { return self.order.items.as_slice()[self.order.len()-1usize]; }
+
+    fn approve_message[cap E](inout self, message: Message, id: Slice[u8],
+        visit: inout scoped fn(Event) -> Result[(),AiError] can(E)) -> Result[(),AiError] can(Alloc,E) {
+        let key = try copy(message.id(self.order.bytes.as_slice()));
+        defer (move key).dispose();
+        let request = ApprovalRequest { approval_id: id, tool_call_id: key.as_slice(), ..default };
+        try self.order.request_approval(request);
+        return visit(Event.ToolApprovalRequest(request));
+    }
+}

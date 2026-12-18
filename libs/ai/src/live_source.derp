@@ -1,0 +1,200 @@
+import std.core.effect.{Clock};
+import std.core.telemetry.{ActiveSpan, Tracer};
+import model_span.{operation_span};
+import audio_capture.{AudioFailure, next_audio, capture_error};
+import std.core.channel.{Frame};
+import std.linux.channel_pull.{with_pull};
+import std.alloc.str.{StrBuf};
+import std.core.storage.{MemErr};
+import std.core.text.{is_valid_utf8};
+import std.core.time.{Instant, Duration};
+import std.linux.reactor.{Cancellation};
+import errors.{AiError};
+import options.{Options};
+import realtime.{SegmentUpdate, LiveTranscription, RealtimeConfig, socket_deadline};
+import transcription.{TranscriptionModel};
+
+/// Each pull supplies at most one update. An empty nonblocking pull means
+/// pending. An empty blocking pull after flush means the session is drained.
+pub interface LiveSource {
+    fn append(inout self, bytes: Slice[u8], stop: Cancellation, deadline: Option[Instant])
+        -> Result[(), AiError] can(Alloc, Block, Ffi);
+    fn flush(inout self, stop: Cancellation, deadline: Option[Instant])
+        -> Result[(), AiError] can(Alloc, Block, Ffi);
+    fn pull(inout self, wait: bool, inout frame: LiveFrame, stop: Cancellation, deadline: Option[Instant])
+        -> Result[(), AiError] can(Alloc, Block, Ffi);
+}
+
+pub linear struct LiveFrame {
+    data: StrBuf, id_len: usize, limit: usize, present: bool,
+    final: bool, start: Option[Duration], end: Option[Duration],
+}
+
+impl LiveFrame {
+    fn dispose(own self) can(Alloc) {
+        let LiveFrame { data, id_len: _, limit: _, present: _, final: _, start: _, end: _ } = move self;
+        (move data).dispose();
+    }
+
+    pub fn update(inout self, part: SegmentUpdate) -> Result[(), AiError] can(Alloc) {
+        ensure(!self.present && is_valid_utf8(part.id) && is_valid_utf8(part.text), AiError.InvalidResponse);
+        ensure(part.id.len() <= self.limit && part.text.len() <= self.limit - part.id.len(), AiError.Limit);
+        self.data.clear();
+        try self.data.push_slice(part.id) else |e| return Err(AiError.Allocation);
+        try self.data.push_slice(part.text) else |e| return Err(AiError.Allocation);
+        self.id_len = part.id.len();
+        self.start = part.start;
+        self.end = part.end;
+        self.final = part.final;
+        self.present = true;
+        return Ok(());
+    }
+
+    fn view(self) -> SegmentUpdate {
+        return SegmentUpdate { id: self.data.as_slice()[..self.id_len], text: self.data.as_slice()[self.id_len..],
+            start: self.start, end: self.end, final: self.final };
+    }
+}
+
+pub linear struct CustomSession {
+    source: Box[dyn LiveSource], frame: LiveFrame, remaining: usize, limit: usize,
+    failed: bool, deadline: Option[Instant], flush_ms: Option[u64],
+}
+
+impl CustomSession {
+    fn new[linear S: LiveSource + Send](own source: S, options: Options, flush_ms: Option[u64])
+        -> Result[CustomSession, AiError] can(Alloc) {
+        let reader = try box_dyn::[LiveSource](move source) else |e| return Err(AiError.Allocation);
+        let frame = LiveFrame { data: StrBuf.new(), id_len: 0usize, limit: 0usize, present: false,
+            final: false, start: None, end: None };
+        return Ok(CustomSession { source: move reader, frame: move frame, remaining: options.max_response_bytes,
+            limit: options.max_event_bytes, failed: false, deadline: options.deadline, flush_ms });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let CustomSession { source, frame, remaining: _, limit: _, failed: _, deadline: _, flush_ms: _ } = move self;
+        (move source).dispose();
+        (move frame).dispose();
+    }
+
+    fn check(self, stop: Cancellation) -> Result[(), AiError] can(Ffi) {
+        let options = Options { deadline: self.deadline, ..default };
+        let _ = try options.timeout(stop);
+        return Ok(());
+    }
+
+    fn append(inout self, bytes: Slice[u8], stop: Cancellation) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        ensure(!self.failed, AiError.Incomplete);
+        self.failed = true;
+        try self.check(stop);
+        try self.source.append(bytes, stop, self.deadline);
+        try self.check(stop);
+        self.failed = false;
+        return Ok(());
+    }
+
+    fn next[cap E](inout self, wait: bool, stop: Cancellation,
+        visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(E))
+        -> Result[bool, AiError] can(Alloc, Block, Ffi, E) {
+        ensure(!self.failed, AiError.Incomplete);
+        self.failed = true;
+        try self.check(stop);
+        self.frame.present = false;
+        self.frame.limit = min(self.limit, self.remaining);
+        try self.source.pull(wait, inout self.frame, stop, self.deadline);
+        try self.check(stop);
+        if self.frame.present {
+            self.remaining -= self.frame.data.len();
+            try visit(self.frame.view());
+        }
+        self.failed = false;
+        return Ok(self.frame.present);
+    }
+
+    fn drain[cap E](inout self, stop: Cancellation,
+        visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, E) {
+        ensure(!self.failed, AiError.Incomplete);
+        try self.check(stop);
+        if let Some(ms) = self.flush_ms {
+            ensure(ms > 0u64, AiError.Timeout);
+            self.deadline = try socket_deadline(self.deadline, ms);
+        }
+        try self.source.flush(stop, self.deadline);
+        while try self.next(true, stop, visit) {}
+        return Ok(());
+    }
+}
+
+/// One model span covers opening, all pulls and cleanup. Unsupported
+/// providers fail before opening a stream and therefore have no live span.
+pub fn with_session[X,cap E](config: RealtimeConfig, options: Options, stop: Cancellation,
+    run: inout scoped fn(inout LiveTranscription) -> Result[(), AudioFailure[X]] can(E))
+    -> Result[(), AudioFailure[X]] can(Alloc, Block, Ffi, TranscriptionModel, Clock, Tracer, ActiveSpan, E) {
+    ensure(TranscriptionModel.supports_live(), AudioFailure::[X].Model(AiError.InvalidRequest));
+    return operation_span::[(),AudioFailure[X]]("TranscriptionModel.transcribeLive", interrupted::[X], || {
+        var live = try TranscriptionModel.open_live(config, options, stop) else |e| return Err(AudioFailure::[X].Model(e));
+        defer (move live).dispose();
+        return run(inout live);
+    });
+}
+
+fn interrupted[X](e: AudioFailure[X]) -> bool {
+    return match e { AudioFailure.Model(AiError.Cancelled) => true, _ => false };
+}
+
+/// One session with provider IDs. A failure closes it without retry.
+/// The audio producer and update consumer are borrowed for the call.
+pub fn transcribe_live[X, cap E, cap V](config: RealtimeConfig, options: Options, stop: Cancellation,
+    audio: inout scoped fn(inout StrBuf) -> Result[bool, X] can(E),
+    visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(V))
+    -> Result[(), AudioFailure[X]] can(Alloc, Block, Ffi, TranscriptionModel, Clock, Tracer, ActiveSpan, E, V) {
+    let _ = try options.timeout(stop) else |e| return Err(AudioFailure::[X].Model(e));
+    return with_session::[X](config, options, stop, |inout live| {
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        loop {
+            let _ = try options.timeout(stop) else |e| return Err(AudioFailure::[X].Model(e));
+            data.clear();
+            let more = try audio(inout data) else |e| return Err(AudioFailure::[X].Source(e));
+            ensure(!data.failed(), AudioFailure::[X].Model(AiError.Allocation));
+            if !more { break; }
+            try live.append(data.as_slice(), stop) else |e| return Err(AudioFailure::[X].Model(e));
+            for i in 0usize..32usize {
+                let ready = try live.next(false, stop, visit) else |e| return Err(AudioFailure::[X].Model(e));
+                if !ready { break; }
+            }
+        }
+        try live.drain(stop, visit) else |e| return Err(AudioFailure::[X].Model(e));
+        return Ok(());
+    });
+}
+
+/// Use a cooperative source worker when a microphone read can block. Pending
+/// reads survive each poll interval while the calling task drains the model.
+pub fn transcribe_live_pull[S: Sync, X: Send, cap V](config: RealtimeConfig, options: Options, stop: Cancellation,
+    initial: S, audio: sync scoped fn(inout S, Cancellation) -> Frame[StrBuf, (), X] can(Alloc, Block, Ffi),
+    visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(V))
+    -> Result[(), AudioFailure[X]] can(Alloc, Block, Ffi, Panic, TranscriptionModel, Clock, Tracer, ActiveSpan, V) {
+    let _ = try options.timeout(stop) else |e| return Err(AudioFailure::[X].Model(e));
+    return with_session::[X](config, options, stop, |inout live| {
+        return try with_pull::[StrBuf, (), X, S, Result[(), AudioFailure[X]]](None, initial, audio, |input| {
+            var ended = false;
+            while !ended {
+                let _ = try options.timeout(stop) else |e| return Err(AudioFailure::[X].Model(e));
+                let until = try socket_deadline(options.deadline, 10u64) else |e| return Err(AudioFailure::[X].Model(e));
+                let data = try next_audio(input, stop, until, true, inout ended);
+                if let Some(bytes) = move data {
+                    defer (move bytes).dispose();
+                    try live.append(bytes.as_slice(), stop) else |e| return Err(AudioFailure::[X].Model(e));
+                } else if ended { break; }
+                for i in 0usize..32usize {
+                    let ready = try live.next(false, stop, visit) else |e| return Err(AudioFailure::[X].Model(e));
+                    if !ready { break; }
+                }
+            }
+            try live.drain(stop, visit) else |e| return Err(AudioFailure::[X].Model(e));
+            return Ok(());
+        }) else |e| return Err(AudioFailure::[X].Model(capture_error(e)));
+    });
+}

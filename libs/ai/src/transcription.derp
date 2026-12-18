@@ -1,0 +1,805 @@
+import std.core.effect.{Clock};
+import std.core.telemetry.{ActiveSpan, Tracer};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec};
+import std.codec.base64.{base64_decode, Base64Error};
+import std.core.text.{Utf8, slice_eq, slice_find_byte, is_valid_utf8, slice_trim, parse_u64};
+import std.core.time.{Duration};
+import std.core.float.{is_finite};
+import std.codec.json_dom.{JsonDoc, JsonWriter, JSON_OBJECT, JSON_ARRAY, JSON_STR, JSON_NULL};
+import std.linux.reactor.{Cancellation};
+import http_client.{HttpClientErr, MultipartBody};
+import std.linux.rand.{hex_token};
+
+import application_tools.{safe_integer};
+import errors.{AiError, provider_failure, parse, write_error};
+import transcription_schema.{TranscriptionSchema};
+import options.{Protocol, Options};
+import content.{valid_media};
+import values.{string, optional_text, field, Span, store_text};
+import audio_model.{AudioSettings};
+import clients.{ClientRequest, ClientHeaders};
+import realtime.{RealtimeConfig, LiveTranscription};
+
+// Recording transcription. Audio bytes and configuration are borrowed until
+// the request finishes. All returned strings belong to the transcript.
+@view
+pub enum RecordingData { Bytes(Slice[u8]), Base64(Slice[u8]), Url(Slice[u8]) }
+
+@view
+pub struct Recording {
+    pub data: RecordingData, pub media_type: Slice[u8],
+    pub file_name: Option[Slice[u8]] = None,
+}
+
+/// Portable per-recording hints take precedence over provider settings.
+@view
+pub struct TranscribeOptions {
+    pub audio: Recording,
+    pub language: Option[Slice[u8]] = None,
+}
+
+pub enum OpenAiTranscriptionName { Whisper1, GptTranscribe, Gpt4o, Gpt4oMini, Gpt4oDiarize }
+
+impl OpenAiTranscriptionName {
+    pub fn name(self) -> Slice[u8] {
+        return match self {
+            OpenAiTranscriptionName.Whisper1 => "whisper-1",
+            OpenAiTranscriptionName.GptTranscribe => "gpt-transcribe",
+            OpenAiTranscriptionName.Gpt4o => "gpt-4o-transcribe",
+            OpenAiTranscriptionName.Gpt4oMini => "gpt-4o-mini-transcribe",
+            OpenAiTranscriptionName.Gpt4oDiarize => "gpt-4o-transcribe-diarize",
+        };
+    }
+}
+
+pub enum TranscriptionInclude { Logprobs }
+pub enum TranscriptionFormat { Json, Verbose, Diarized }
+pub enum TimestampGranularity { Word, Segment }
+
+pub struct ServerVad {
+    pub prefix_padding_ms: Option[i64] = None,
+    pub silence_duration_ms: Option[i64] = None,
+    pub threshold: Option[f64] = None,
+}
+
+pub enum AudioChunking { Auto, Server(ServerVad) }
+
+impl ServerVad {
+    fn validate(self) -> Result[(), AiError] {
+        if let Some(prefix) = self.prefix_padding_ms { ensure(safe_integer(prefix), AiError.InvalidRequest); }
+        if let Some(silence) = self.silence_duration_ms { ensure(safe_integer(silence), AiError.InvalidRequest); }
+        if let Some(value) = self.threshold { ensure(is_finite(value), AiError.InvalidRequest); }
+        return Ok(());
+    }
+}
+
+@view
+pub struct TranscriptionConfig {
+    pub model: Option[Slice[u8]] = None,
+    pub language: Option[Slice[u8]] = None,
+    pub prompt: Option[Slice[u8]] = None,
+    pub format: Option[TranscriptionFormat] = None,
+    pub temperature: Option[f64] = None,
+    pub include: Option[Slice[TranscriptionInclude]] = None,
+    pub transform: Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)] = None,
+    pub timestamps: Option[Slice[TimestampGranularity]] = None,
+    pub chunking: Option[AudioChunking] = None,
+    pub speaker_names: Option[Slice[Utf8]] = None,
+    pub speaker_references: Option[Slice[Utf8]] = None,
+    pub max_audio_bytes: Option[usize] = None,
+}
+
+/// Recording offsets are data, independent of the unsigned live clock.
+/// Nanos borrows a signed decimal integer, including values larger than u64.
+@view
+pub enum RecordingTime { Millis(f64), Nanos(Slice[u8]), Infinity, NegativeInfinity }
+
+fn write_nanos(inout buf: StrBuf, text: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+    let negative = text[0] == '-';
+    var first = if negative { 1usize } else { 0usize };
+    while first < text.len() && text[first] == '0' { first += 1usize; }
+    if first < text.len() {
+        if negative { buf.write_byte('-'); }
+        buf.append(text[first..]);
+        ensure(!buf.failed(), AiError.Allocation);
+    }
+    return Ok(());
+}
+
+impl RecordingTime {
+    pub fn duration(self) -> Option[Duration] {
+        match self {
+            RecordingTime.Millis(ms) => {
+                if !(ms >= 0.0f64 && ms <= 18446744073709.0f64 && (ms as u64) as f64 == ms) { return None; }
+                return Duration.from_ms(ms as u64);
+            }
+            RecordingTime.Nanos(text) => return Some(Duration.from_ns(try parse_u64(text))),
+            _ => return None,
+        }
+    }
+
+    fn validate(self) -> Result[(), AiError] {
+        match self {
+            RecordingTime.Millis(ms) => {
+                ensure(is_finite(ms) && (ms >= 4503599627370496.0f64 || ms <= -4503599627370496.0f64
+                    || (ms as i64) as f64 == ms), AiError.InvalidResponse);
+            }
+            RecordingTime.Nanos(text) => {
+                let first = if !text.is_empty() && text[0] == '-' { 1usize } else { 0usize };
+                ensure(first < text.len(), AiError.InvalidResponse);
+                for digit in text[first..] { ensure(digit >= '0' && digit <= '9', AiError.InvalidResponse); }
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    fn store(self, inout buf: StrBuf) -> Result[StoredTime, AiError] can(Alloc) {
+        try self.validate();
+        return Ok(match self {
+            RecordingTime.Millis(ms) => StoredTime { unit: TimeUnit.Millis, millis: ms, digits: Span.range(0usize, 0usize) },
+            RecordingTime.Infinity => StoredTime { unit: TimeUnit.Infinity, digits: Span.range(0usize, 0usize), ..default },
+            RecordingTime.NegativeInfinity => StoredTime { unit: TimeUnit.NegativeInfinity, digits: Span.range(0usize, 0usize), ..default },
+            RecordingTime.Nanos(value) => {
+                let mark = buf.len();
+                try write_nanos(inout buf, value);
+                if mark == buf.len() { StoredTime { unit: TimeUnit.Millis, digits: Span.range(0usize, 0usize), ..default } }
+                else { StoredTime { unit: TimeUnit.Nanos, digits: Span.range(mark, buf.len()), ..default } }
+            }
+        });
+    }
+
+    pub fn write(self, inout out: JsonWriter, key: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        try self.validate();
+        out.begin_field_object(key);
+        match self {
+            RecordingTime.Millis(ms) => {
+                ensure(ms >= -9007199254740991.0f64 && ms <= 9007199254740991.0f64, AiError.InvalidResponse);
+                out.field_str("_tag", "Millis");
+                out.field_i64("value", ms as i64);
+            }
+            RecordingTime.Nanos(value) => {
+                var digits = StrBuf.new();
+                defer (move digits).dispose();
+                try write_nanos(inout digits, value);
+                if digits.is_empty() {
+                    out.field_str("_tag", "Millis");
+                    out.field_i64("value", 0i64);
+                } else {
+                    out.field_str("_tag", "Nanos");
+                    out.field_str("value", digits.as_slice());
+                }
+            }
+            RecordingTime.Infinity => out.field_str("_tag", "Infinity"),
+            RecordingTime.NegativeInfinity => out.field_str("_tag", "NegativeInfinity"),
+        }
+        out.end_object();
+        return Ok(());
+    }
+}
+
+enum TimeUnit { Millis, Nanos, Infinity, NegativeInfinity }
+
+struct StoredTime {
+    unit: TimeUnit, millis: f64 = 0.0f64, digits: Span,
+}
+
+fn read_time(unit: TimeUnit, ms: f64, text: Slice[u8]) -> RecordingTime {
+    return match unit {
+        TimeUnit.Millis => RecordingTime.Millis(ms),
+        TimeUnit.Nanos => RecordingTime.Nanos(text),
+        TimeUnit.Infinity => RecordingTime.Infinity,
+        TimeUnit.NegativeInfinity => RecordingTime.NegativeInfinity,
+    };
+}
+
+// Effect first multiplies seconds by 1000, then rounds fractional
+// milliseconds to nanoseconds, with half ties away from zero.
+fn audio_duration(doc: JsonDoc, n: u32, inout buf: StrBuf) -> Result[StoredTime, AiError] can(Alloc) {
+    let seconds = doc.as_f64(n) ?? return Err(AiError.InvalidResponse);
+    let ms = seconds * 1000.0f64;
+    if !is_finite(ms) {
+        return Ok(if ms < 0.0f64 {
+            StoredTime { unit: TimeUnit.NegativeInfinity, digits: Span.range(0usize, 0usize), ..default }
+        } else {
+            StoredTime { unit: TimeUnit.Infinity, digits: Span.range(0usize, 0usize), ..default }
+        });
+    }
+    if ms >= 4503599627370496.0f64 || ms <= -4503599627370496.0f64 || (ms as i64) as f64 == ms {
+        return Ok(StoredTime { unit: TimeUnit.Millis, millis: ms, digits: Span.range(0usize, 0usize) });
+    }
+    let ns = (if ms < 0.0f64 { -ms } else { ms }) * 1000000.0f64;
+    let mark = buf.len();
+    if ms < 0.0f64 && ns >= 0.5f64 { buf.write_byte('-'); }
+    if ns < 18446744073709551616.0f64 {
+        let whole = ns as u64;
+        buf.write_u64(if ns - (whole as f64) >= 0.5f64 { whole + 1u64 } else { whole });
+    } else {
+        // Above 2^64 the spacing is at least 4096. Split the exact
+        // integer into two decimal groups before restoring the scale.
+        let units = (ns / 4096.0f64) as u64;
+        let low = (units % 1000000u64) * 4096u64;
+        buf.write_u64((units / 1000000u64) * 4096u64 + low / 1000000u64);
+        var place = 100000u64;
+        while place != 0u64 {
+            buf.write_byte('0' + ((low / place % 10u64) as u8));
+            place /= 10u64;
+        }
+    }
+    ensure(!buf.failed(), AiError.Allocation);
+    return Ok(StoredTime { unit: TimeUnit.Nanos, digits: Span.range(mark, buf.len()), ..default });
+}
+
+@view
+pub struct TranscriptionUsage {
+    pub input_tokens: Option[f64] = None, pub output_tokens: Option[f64] = None,
+    pub audio_duration: Option[RecordingTime] = None,
+    // Effect's JSON codec distinguishes an absent key from an explicit
+    // undefined value (encoded as null). Model responses set all three.
+    input_present: bool = false, output_present: bool = false, duration_present: bool = false,
+}
+
+impl TranscriptionUsage {
+    pub fn new(input_tokens: Option[f64], output_tokens: Option[f64], audio_duration: Option[RecordingTime]) -> TranscriptionUsage {
+        return TranscriptionUsage { input_tokens, output_tokens, audio_duration, ..default };
+    }
+
+    fn validate(self) -> Result[(), AiError] {
+        if let Some(value) = self.input_tokens { ensure(is_finite(value), AiError.InvalidResponse); }
+        if let Some(value) = self.output_tokens { ensure(is_finite(value), AiError.InvalidResponse); }
+        return Ok(());
+    }
+
+    /// The portable JSON codec uses tagged durations, separate from the
+    /// OpenAI response's discriminated token or seconds billing record.
+    pub fn decode(doc: JsonDoc, n: u32) -> Result[TranscriptionUsage, AiError] {
+        ensure(doc.kind(n) == JSON_OBJECT, AiError.InvalidResponse);
+        var usage = TranscriptionUsage { ..default };
+        if let Some(input) = doc.obj_get(n, "inputTokens") {
+            usage.input_present = true;
+            if doc.kind(input) != JSON_NULL { usage.input_tokens = try audio_field(doc, n, "inputTokens"); }
+        }
+        if let Some(output) = doc.obj_get(n, "outputTokens") {
+            usage.output_present = true;
+            if doc.kind(output) != JSON_NULL { usage.output_tokens = try audio_field(doc, n, "outputTokens"); }
+        }
+        if let Some(d) = doc.obj_get(n, "audioDuration") {
+            usage.duration_present = true;
+            if doc.kind(d) == JSON_NULL { return Ok(usage); }
+            let tag = try string(doc, d, "_tag");
+            let time = if slice_eq(tag, "Nanos") { RecordingTime.Nanos(try string(doc, d, "value")) }
+                else if slice_eq(tag, "Infinity") { RecordingTime.Infinity }
+                else if slice_eq(tag, "NegativeInfinity") { RecordingTime.NegativeInfinity }
+                else {
+                    ensure(slice_eq(tag, "Millis"), AiError.InvalidResponse);
+                    let ms = doc.obj_get_f64(d, "value") ?? return Err(AiError.InvalidResponse);
+                    ensure(ms >= -9007199254740991.0f64 && ms <= 9007199254740991.0f64, AiError.InvalidResponse);
+                    RecordingTime.Millis(ms)
+                };
+            try time.validate();
+            usage.audio_duration = Some(time);
+        }
+        return Ok(usage);
+    }
+
+    pub fn encode(self) -> Result[StrBuf, AiError] can(Alloc) {
+        try self.validate();
+        var out = JsonWriter.new();
+        out.begin_object();
+        if let Some(value) = self.input_tokens { out.field_f64("inputTokens", value); } else if self.input_present { out.field_null("inputTokens"); }
+        if let Some(value) = self.output_tokens { out.field_f64("outputTokens", value); } else if self.output_present { out.field_null("outputTokens"); }
+        if let Some(d) = self.audio_duration {
+            try d.write(inout out, "audioDuration") else |e| { (move out).dispose(); return Err(e); };
+        } else if self.duration_present { out.field_null("audioDuration"); }
+        out.end_object();
+        return match (move out).finish() { Ok(buf) => Ok(move buf), Err(e) => Err(write_error(e)) };
+    }
+}
+
+@view
+pub enum SegmentId { Unspecified, Number(f64), Text(Slice[u8]) }
+
+@view
+pub struct Segment {
+    pub id: SegmentId, pub start: RecordingTime, pub end: RecordingTime, pub text: Slice[u8],
+    pub speaker: Option[Slice[u8]], pub avg_logprob: Option[f64],
+    pub compression_ratio: Option[f64], pub no_speech_prob: Option[f64],
+}
+
+@view
+pub enum TranscriptPart {
+    Language(Slice[u8]), Segment(Segment),
+    Word(Slice[u8], RecordingTime, RecordingTime),
+    Logprob(Option[Slice[u8]], Option[f64], Option[Slice[f64]]),
+}
+
+@view
+pub struct AudioSegment { pub start: RecordingTime, pub end: RecordingTime, pub text: Slice[u8] }
+
+@view
+pub struct TranscriptionResponse {
+    pub text: Slice[u8],
+    pub language: Option[Slice[u8]] = None,
+    pub duration: Option[RecordingTime] = None,
+    pub segments: Option[Slice[AudioSegment]] = None,
+    pub usage: Option[TranscriptionUsage] = None,
+    pub metadata: Slice[u8] = "{}",
+}
+
+struct TimedText { start: StoredTime, end: StoredTime, text: Span }
+
+pub linear struct Transcript {
+    doc: JsonDoc, bytes: StrBuf, text_span: Span, language_span: Option[Span], custom: bool,
+    length: Option[StoredTime], billed: Option[StoredTime], input: Option[f64], output: Option[f64],
+    segments: Vec[TimedText], pub segment_count: Option[usize],
+}
+
+pub fn audio_time(ns: f64) -> Result[Duration, AiError] {
+    ensure(is_finite(ns) && ns >= 0.0f64 && ns < 18446744073709551616.0f64, AiError.InvalidResponse);
+    return Ok(Duration.from_ns((ns + 0.5f64) as u64));
+}
+
+pub fn audio_field(doc: JsonDoc, n: u32, key: Slice[u8]) -> Result[Option[f64], AiError] {
+    let node = doc.obj_get(n, key) ?? return Ok(None);
+    let number = doc.as_f64(node) ?? return Err(AiError.InvalidResponse);
+    ensure(is_finite(number), AiError.InvalidResponse);
+    return Ok(Some(number));
+}
+
+impl Transcript {
+    pub fn dispose(own self) can(Alloc) {
+        let Transcript { doc, bytes, text_span: _, language_span: _, custom: _, length: _, billed: _,
+            input: _, output: _, segments, segment_count: _ } = move self;
+        (move bytes).dispose();
+        (move segments).dispose();
+        (move doc).dispose();
+    }
+
+    pub fn duration(self) -> Option[RecordingTime] {
+        let time = try self.length;
+        return Some(read_time(time.unit, time.millis, time.digits.read(self.bytes)));
+    }
+
+    pub fn usage(self) -> TranscriptionUsage {
+        let audio = match self.billed { None => None, Some(t) => Some(read_time(t.unit, t.millis, t.digits.read(self.bytes))) };
+        return TranscriptionUsage { input_tokens: self.input, output_tokens: self.output, audio_duration: audio,
+            input_present: true, output_present: true, duration_present: true };
+    }
+
+    pub fn segment(self, index: usize) -> Option[AudioSegment] {
+        let item = try self.segments.get(index);
+        return Some(AudioSegment { text: item.text.read(self.bytes),
+            start: read_time(item.start.unit, item.start.millis, item.start.digits.read(self.bytes)),
+            end: read_time(item.end.unit, item.end.millis, item.end.digits.read(self.bytes)) });
+    }
+
+    /// Copy the provider's views once, including arbitrary precision offsets.
+    pub fn make(response: TranscriptionResponse) -> Result[Transcript, AiError] can(Alloc) {
+        let doc = try parse(response.metadata);
+        errdefer (move doc).dispose();
+        ensure(doc.kind(doc.root()) == JSON_OBJECT && is_valid_utf8(response.text), AiError.InvalidResponse);
+        var bytes = StrBuf.new();
+        errdefer (move bytes).dispose();
+        let text = try store_text(inout bytes, response.text);
+        var language: Option[Span] = None;
+        if let Some(value) = response.language {
+            ensure(is_valid_utf8(value), AiError.InvalidResponse);
+            language = Some(try store_text(inout bytes, value));
+        }
+        let usage = response.usage ?? TranscriptionUsage { ..default };
+        try usage.validate();
+        let parts = response.segments ?? [];
+        var segments = try Vec::[TimedText].with_capacity(parts.len()) else |e| return Err(AiError.Allocation);
+        errdefer (move segments).dispose();
+        for part in parts {
+            ensure(is_valid_utf8(part.text), AiError.InvalidResponse);
+            let line = try store_text(inout bytes, part.text);
+            let start = try part.start.store(inout bytes);
+            let end = try part.end.store(inout bytes);
+            try segments.push(TimedText { start, end, text: line }) else |e| return Err(AiError.Allocation);
+        }
+        var length: Option[StoredTime] = None;
+        var billed: Option[StoredTime] = None;
+        if let Some(t) = response.duration { length = Some(try t.store(inout bytes)); }
+        if let Some(t) = usage.audio_duration { billed = Some(try t.store(inout bytes)); }
+        return Ok(Transcript { doc: move doc, bytes: move bytes, text_span: text, language_span: language,
+            custom: true, length, billed, input: usage.input_tokens, output: usage.output_tokens,
+            segments: move segments, segment_count: if response.segments == None { None } else { Some(parts.len()) } });
+    }
+
+    /// Borrow the provider-keyed metadata object, including empty arrays.
+    pub fn metadata[linear R, cap E](self, read: inout scoped fn(JsonDoc) -> R can(E)) -> R can(E) {
+        return read(self.doc);
+    }
+
+    pub fn text(self) -> Slice[u8] { return self.text_span.read(self.bytes); }
+
+    pub fn language(self) -> Option[Slice[u8]] {
+        let code = try self.language_span;
+        return Some(code.read(self.bytes));
+    }
+
+    pub fn decode(payload: Slice[u8]) -> Result[Transcript, AiError] can(Alloc) {
+        var doc = try parse(payload);
+        errdefer (move doc).dispose();
+        let root = doc.root();
+        if doc.obj_get(root, "error") != None { return Err(provider_failure(Protocol.OpenAI, doc, root)); }
+        ensure(TranscriptionSchema.CreateTranscriptionResponse.accepts(doc, root), AiError.InvalidResponse);
+        var bytes = StrBuf.new();
+        errdefer (move bytes).dispose();
+        let text_span = try store_text(inout bytes, try string(doc, root, "text"));
+        var language_span: Option[Span] = None;
+        if let Some(lang) = doc.obj_get_str(root, "language") { language_span = Some(try store_text(inout bytes, lang)); }
+        else if let Some(list) = doc.obj_get(root, "languages") {
+            if let Some(first) = doc.array_first_child(list) {
+                language_span = Some(try store_text(inout bytes, try string(doc, first, "code")));
+            }
+        }
+        var length: Option[StoredTime] = None;
+        if let Some(n) = doc.obj_get(root, "duration") { length = Some(try audio_duration(doc, n, inout bytes)); }
+        var billed: Option[StoredTime] = None;
+        var input: Option[f64] = None;
+        var output: Option[f64] = None;
+        if let Some(u) = doc.obj_get(root, "usage") {
+            if doc.str_eq(try field(doc, u, "type"), "duration") {
+                billed = Some(try audio_duration(doc, try field(doc, u, "seconds"), inout bytes));
+            } else {
+                input = doc.obj_get_f64(u, "input_tokens");
+                output = doc.obj_get_f64(u, "output_tokens");
+            }
+        }
+        var segments = Vec::[TimedText].new();
+        errdefer (move segments).dispose();
+        var segment_count: Option[usize] = None;
+        if let Some(list) = doc.obj_get(root, "segments") {
+            var next = doc.array_first_child(list);
+            while let Some(item) = next {
+                let start = try audio_duration(doc, try field(doc, item, "start"), inout bytes);
+                let end = try audio_duration(doc, try field(doc, item, "end"), inout bytes);
+                let text = try store_text(inout bytes, try string(doc, item, "text"));
+                try segments.push(TimedText { start, end, text }) else |e| return Err(AiError.Allocation);
+                next = doc.node_next_sibling(item);
+            }
+            segment_count = Some(segments.len());
+        }
+        try project_metadata(inout doc, root);
+        return Ok(Transcript { doc: move doc, bytes: move bytes, text_span, language_span,
+            custom: false, length, billed, input, output, segments: move segments, segment_count });
+    }
+
+    pub fn for_parts[cap E](self, visit: inout scoped fn(TranscriptPart) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        if self.custom {
+            for i in 0usize..self.segments.len() {
+                let part = self.segment(i) ?? return Err(AiError.InvalidResponse);
+                try visit(TranscriptPart.Segment(Segment { id: SegmentId.Unspecified, start: part.start, end: part.end,
+                    text: part.text, speaker: None, avg_logprob: None, compression_ratio: None, no_speech_prob: None }));
+            }
+            return Ok(());
+        }
+        return transcript_parts(self, self.doc, visit);
+    }
+}
+
+// Move only schema fields into the public metadata tree. Keep the original
+// timestamps in provider seconds. Moving nodes preserves numeric values
+// and avoids copying large token arrays or exposing unrelated provider data.
+fn project_metadata(inout doc: JsonDoc, source: u32) -> Result[(), AiError] can(Alloc) {
+    let root = try doc.add_object() else |e| return Err(AiError.Allocation);
+    let provider = try doc.add_object() else |e| return Err(AiError.Allocation);
+    ensure(try doc.obj_set(root, "openai", provider) else |e| return Err(write_error(e)), AiError.InvalidResponse);
+    for key in ["languages", "segments", "words", "logprobs"] {
+        let list = doc.obj_get(source, key) ?? continue;
+        ensure(doc.kind(list) == JSON_ARRAY, AiError.InvalidResponse);
+        let target = try doc.add_array() else |e| return Err(AiError.Allocation);
+        ensure(try doc.obj_set(provider, key, target) else |e| return Err(write_error(e)), AiError.InvalidResponse);
+        var next = doc.array_first_child(list);
+        while let Some(item) = next {
+            next = doc.node_next_sibling(item);
+            ensure(doc.kind(item) == JSON_OBJECT, AiError.InvalidResponse);
+            if slice_eq(key, "languages") {
+                let code = try field(doc, item, "code");
+                ensure(doc.kind(code) == JSON_STR && doc.obj_remove(item, "code") && doc.array_push(target, code), AiError.InvalidResponse);
+                continue;
+            }
+            let entry = try doc.add_object() else |e| return Err(AiError.Allocation);
+            ensure(doc.array_push(target, entry), AiError.InvalidResponse);
+            if slice_eq(key, "segments") {
+                try project_fields(inout doc, item, entry, ["id", "start", "end", "text", "speaker", "avg_logprob", "compression_ratio", "no_speech_prob"]);
+            } else if slice_eq(key, "words") {
+                try project_fields(inout doc, item, entry, ["word", "start", "end"]);
+            } else {
+                try project_fields(inout doc, item, entry, ["token", "logprob", "bytes"]);
+            }
+        }
+    }
+    ensure(doc.set_root(root), AiError.InvalidResponse);
+    return Ok(());
+}
+
+fn project_fields(inout doc: JsonDoc, item: u32, target: u32, fields: Slice[Slice[u8]]) -> Result[(), AiError] can(Alloc) {
+    for key in fields {
+        let child = doc.obj_get(item, key) ?? continue;
+        ensure(doc.obj_remove(item, key), AiError.InvalidResponse);
+        let added = try doc.obj_set(target, key, child) else |e| return Err(write_error(e));
+        ensure(added, AiError.InvalidResponse);
+    }
+    return Ok(());
+}
+
+// Traverse linked children once per collection. A reusable numeric buffer holds
+// one logprob's bytes, never the entire recording or a second token array.
+fn transcript_parts[cap E](transcript: Transcript, doc: JsonDoc, visit: inout scoped fn(TranscriptPart) -> Result[(), AiError] can(E))
+    -> Result[(), AiError] can(Alloc, E) {
+    var index = 0usize;
+    var bytes = Vec::[f64].new();
+    defer (move bytes).dispose();
+    var times = StrBuf.new();
+    defer (move times).dispose();
+    let provider = try field(doc, doc.root(), "openai");
+    for key in ["languages", "segments", "words", "logprobs"] {
+        let group = doc.obj_get(provider, key) ?? continue;
+        ensure(doc.kind(group) == JSON_ARRAY, AiError.InvalidResponse);
+        var child = doc.array_first_child(group);
+        while let Some(n) = child {
+            child = doc.node_next_sibling(n);
+            if slice_eq(key, "languages") {
+                try visit(TranscriptPart.Language(doc.str_slice(n)));
+            } else if slice_eq(key, "logprobs") {
+                let raw = doc.obj_get(n, "bytes");
+                if let Some(arr) = raw {
+                    ensure(doc.kind(arr) == JSON_ARRAY, AiError.InvalidResponse);
+                    bytes.clear();
+                    var next = doc.array_first_child(arr);
+                    while let Some(node) = next {
+                        next = doc.node_next_sibling(node);
+                        let value = doc.as_f64(node) ?? return Err(AiError.InvalidResponse);
+                        try bytes.push(value) else |e| return Err(AiError.Allocation);
+                    }
+                }
+                try visit(TranscriptPart.Logprob(try optional_text(doc, n, "token"), try audio_field(doc, n, "logprob"),
+                    if raw != None { Some(bytes.as_slice()) } else { None }));
+            } else {
+                if slice_eq(key, "words") {
+                    times.clear();
+                    let start = try audio_duration(doc, try field(doc, n, "start"), inout times);
+                    let end = try audio_duration(doc, try field(doc, n, "end"), inout times);
+                    try visit(TranscriptPart.Word(try string(doc, n, "word"),
+                        read_time(start.unit, start.millis, start.digits.read(times)),
+                        read_time(end.unit, end.millis, end.digits.read(times))));
+                } else {
+                    let part = transcript.segment(index) ?? return Err(AiError.InvalidResponse);
+                    index += 1usize;
+                    let id = try field(doc, n, "id");
+                    let label = if doc.kind(id) == JSON_STR { SegmentId.Text(doc.str_slice(id)) }
+                        else { SegmentId.Number((try audio_field(doc, n, "id")) ?? return Err(AiError.InvalidResponse)) };
+                    try visit(TranscriptPart.Segment(Segment { id: label, start: part.start, end: part.end,
+                        text: part.text, speaker: try optional_text(doc, n, "speaker"),
+                        avg_logprob: try audio_field(doc, n, "avg_logprob"), compression_ratio: try audio_field(doc, n, "compression_ratio"),
+                        no_speech_prob: try audio_field(doc, n, "no_speech_prob") }));
+                }
+            }
+        }
+    }
+    return Ok(());
+}
+
+pub interface TranscriptionModel {
+    fn supports_live(self) -> bool;
+    fn open_live(self, config: RealtimeConfig, options: Options, stop: Cancellation)
+        -> Result[LiveTranscription, AiError] can(Alloc, Block, Ffi);
+    fn transcribe(self, request: TranscribeOptions, config: TranscriptionConfig, options: Options, stop: Cancellation)
+        -> Result[Transcript, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan);
+}
+
+fn audio_form_error(e: HttpClientErr) -> AiError {
+    return if e == HttpClientErr.OutOfMemory { AiError.Allocation } else { AiError.InvalidRequest };
+}
+
+pub fn audio_form_field(inout body: MultipartBody, name: Slice[u8], value: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+    ensure(is_valid_utf8(value), AiError.InvalidRequest);
+    // FormData serializes every text line break as CRLF, including lone CR.
+    if slice_find_byte(value,'\n') != None || slice_find_byte(value,'\r') != None {
+        var normalized = StrBuf.new();
+        defer (move normalized).dispose();
+        var i = 0usize;
+        while i < value.len() {
+            let b = value[i];
+            i += 1usize;
+            if b == '\r' || b == '\n' {
+                if b == '\r' && i < value.len() && value[i] == '\n' { i += 1usize; }
+                normalized.append("\r\n");
+            } else { normalized.write_byte(b); }
+        }
+        ensure(!normalized.failed(),AiError.Allocation);
+        try body.add_field(name,normalized.as_slice()) else |e| return Err(audio_form_error(e));
+        return Ok(());
+    }
+    try body.add_field(name, value) else |e| return Err(audio_form_error(e));
+    return Ok(());
+}
+
+fn audio_number(inout body: MultipartBody, name: Slice[u8], value: f64) -> Result[(), AiError] can(Alloc) {
+    ensure(is_finite(value), AiError.InvalidRequest);
+    var buf = StrBuf.new();
+    defer (move buf).dispose();
+    try buf.push_f64(value) else |e| return Err(AiError.Allocation);
+    return audio_form_field(inout body, name, buf.as_slice());
+}
+
+fn audio_file(inout body: MultipartBody, audio: Recording, limit: usize) -> Result[(), AiError] can(Alloc) {
+    let mime = audio.media_type;
+    for b in mime { ensure(b >= 32u8 && b < 127u8, AiError.InvalidRequest); }
+    let base = slice_trim(mime[..slice_find_byte(mime, ';') ?? mime.len()]);
+    ensure(valid_media(base), AiError.InvalidRequest);
+    var inferred = StrBuf.new();
+    defer (move inferred).dispose();
+    if audio.file_name == None {
+        let slash = slice_find_byte(base, '/') ?? return Err(AiError.InvalidRequest);
+        inferred.append("audio.");
+        inferred.append(if slice_eq(base, "audio/mpeg") { "mp3" }
+            else if slice_eq(base, "audio/wave") || slice_eq(base, "audio/x-wav") { "wav" }
+            else if slice_eq(base, "audio/x-m4a") { "m4a" } else { base[slash + 1usize..] });
+        ensure(!inferred.failed(), AiError.Allocation);
+    }
+    let name = audio.file_name ?? inferred.as_slice();
+    ensure(!name.is_empty() && is_valid_utf8(name), AiError.InvalidRequest);
+    var raw = StrBuf.new();
+    defer (move raw).dispose();
+    let data = match audio.data {
+        RecordingData.Url(_) => return Err(AiError.InvalidRequest),
+        RecordingData.Bytes(bytes) => bytes,
+        RecordingData.Base64(value) => {
+            ensure(value.len() / 4usize <= limit / 3usize + 1usize, AiError.Limit);
+            try base64_decode(value, inout raw) else |e| return Err(match e {
+                Base64Error.InvalidBase64 => AiError.InvalidRequest, Base64Error.OutOfMemory => AiError.Allocation,
+            });
+            raw.as_slice()
+        }
+    };
+    ensure(data.len() <= limit, AiError.Limit);
+    try body.add_file("file", name, mime, data) else |e| return Err(audio_form_error(e));
+    return Ok(());
+}
+
+fn audio_body(audio: Recording, limit: usize) -> Result[MultipartBody,AiError] can(Alloc,Block,Ffi) {
+    var boundary = StrBuf.new();
+    defer (move boundary).dispose();
+    try hex_token(20usize, inout boundary) else |e| return Err(if e == 12i32 { AiError.Allocation } else { AiError.System(e) });
+    var body = try MultipartBody.new(boundary.as_slice()) else |e| return Err(audio_form_error(e));
+    errdefer (move body).dispose();
+    try audio_file(inout body,audio,limit);
+    return Ok(move body);
+}
+
+// FormData applies String to each repeated item. Nested arrays use the
+// comma-separated spelling of Array.toString, including empty null slots.
+fn form_text(doc: JsonDoc,node: u32,inout out: StrBuf) -> Result[(),AiError] can(Alloc) {
+    let kind = doc.kind(node);
+    if kind == JSON_ARRAY {
+        var next = doc.array_first_child(node);
+        while let Some(item) = next {
+            if doc.kind(item) != JSON_NULL { try form_text(doc,item,inout out); }
+            next = doc.node_next_sibling(item);
+            if next != None { out.write_byte(','); }
+        }
+    } else if kind == JSON_OBJECT { out.append("[object Object]"); }
+    else if kind == JSON_STR { out.append(doc.str_slice(node)); }
+    else if kind == JSON_NULL { out.append("null"); }
+    else if let Some(b) = doc.as_bool(node) { out.write_bool(b); }
+    else {
+        let n = doc.as_f64(node) ?? return Err(AiError.InvalidRequest);
+        if n == 0.0f64 { out.write_byte('0'); }
+        else { out.write_f64(n); }
+    }
+    ensure(!out.failed(),AiError.Allocation);
+    return Ok(());
+}
+
+fn form_fields(doc: JsonDoc,node: u32,inout path: StrBuf,inout value: StrBuf,inout body: MultipartBody)
+    -> Result[(),AiError] can(Alloc) {
+    let mark = path.len();
+    var next = doc.obj_first_child(node);
+    while let Some(field) = next {
+        next = doc.node_next_sibling(field);
+        let kind = doc.kind(field);
+        if kind == JSON_NULL { continue; }
+        let name = doc.node_key_slice(field);
+        if node == doc.root() && (slice_eq(name,"file") || slice_eq(name,"fileName")) { continue; }
+        if node != doc.root() { path.write_byte('['); }
+        path.append(name);
+        if node != doc.root() { path.write_byte(']'); }
+        if kind == JSON_ARRAY { path.append("[]"); }
+        ensure(!path.failed(),AiError.Allocation);
+        if kind == JSON_OBJECT { try form_fields(doc,field,inout path,inout value,inout body); }
+        else {
+            var current = if kind == JSON_ARRAY { doc.array_first_child(field) } else { Some(field) };
+            while let Some(item) = current {
+                value.truncate(0usize);
+                try form_text(doc,item,inout value);
+                try audio_form_field(inout body,path.as_slice(),value.as_slice());
+                current = if kind == JSON_ARRAY { doc.node_next_sibling(item) } else { None };
+            }
+        }
+        path.truncate(mark);
+    }
+    return Ok(());
+}
+
+pub fn transcription_form(audio: Recording, fields: JsonDoc, limit: usize)
+    -> Result[MultipartBody,AiError] can(Alloc,Block,Ffi) {
+    ensure(fields.kind(fields.root()) == JSON_OBJECT,AiError.InvalidRequest);
+    var body = try audio_body(audio,limit);
+    errdefer (move body).dispose();
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    var value = StrBuf.new();
+    defer (move value).dispose();
+    try form_fields(fields,fields.root(),inout path,inout value,inout body);
+    try body.finish() else |e| return Err(audio_form_error(e));
+    return Ok(move body);
+}
+
+impl TranscriptionConfig {
+    pub fn with_override[linear T, cap E](self, next: TranscriptionConfig,
+        run: inout scoped fn(TranscriptionConfig) -> T can(E)) -> T can(E) {
+        return run(TranscriptionConfig {
+            model: if next.model == None { self.model } else { next.model },
+            language: if next.language == None { self.language } else { next.language },
+            prompt: if next.prompt == None { self.prompt } else { next.prompt },
+            format: if next.format == None { self.format } else { next.format },
+            temperature: if next.temperature == None { self.temperature } else { next.temperature },
+            include: if next.include == None { self.include } else { next.include },
+            transform: if next.transform == None { self.transform } else { next.transform },
+            timestamps: if next.timestamps == None { self.timestamps } else { next.timestamps },
+            chunking: if next.chunking == None { self.chunking } else { next.chunking },
+            speaker_names: if next.speaker_names == None { self.speaker_names } else { next.speaker_names },
+            speaker_references: if next.speaker_references == None { self.speaker_references } else { next.speaker_references },
+            max_audio_bytes: if next.max_audio_bytes == None { self.max_audio_bytes } else { next.max_audio_bytes },
+        });
+    }
+
+    fn request(self, audio: Recording, model: Slice[u8], defaults: AudioSettings) -> Result[MultipartBody, AiError] can(Alloc, Block, Ffi) {
+        let name = self.model ?? model;
+        ensure(!name.is_empty(), AiError.InvalidRequest);
+        var body = try audio_body(audio,self.max_audio_bytes ?? 26214400usize);
+        errdefer (move body).dispose();
+        try audio_form_field(inout body, "model", name);
+        if let Some(prompt) = self.prompt { try audio_form_field(inout body, "prompt", prompt); }
+        if let Some(format) = self.format {
+            try audio_form_field(inout body, "response_format", match format {
+                TranscriptionFormat.Json => "json", TranscriptionFormat.Verbose => "verbose_json",
+                TranscriptionFormat.Diarized => "diarized_json",
+            });
+        }
+        if let Some(t) = self.temperature { try audio_number(inout body, "temperature", t); }
+        if let Some(fields) = self.include {
+            for item in fields {
+                match item { TranscriptionInclude.Logprobs => try audio_form_field(inout body, "include[]", "logprobs") }
+            }
+        }
+        if let Some(times) = self.timestamps {
+            for granularity in times {
+                try audio_form_field(inout body, "timestamp_granularities[]",
+                    if granularity == TimestampGranularity.Word { "word" } else { "segment" });
+            }
+        }
+        if let Some(strategy) = self.chunking {
+            match strategy {
+                AudioChunking.Auto => try audio_form_field(inout body, "chunking_strategy", "auto"),
+                AudioChunking.Server(vad) => {
+                    try vad.validate();
+                    try audio_form_field(inout body, "chunking_strategy[type]", "server_vad");
+                    if let Some(prefix) = vad.prefix_padding_ms { try audio_number(inout body, "chunking_strategy[prefix_padding_ms]", prefix as f64); }
+                    if let Some(silence) = vad.silence_duration_ms { try audio_number(inout body, "chunking_strategy[silence_duration_ms]", silence as f64); }
+                    if let Some(threshold) = vad.threshold { try audio_number(inout body, "chunking_strategy[threshold]", threshold); }
+                }
+            }
+        }
+        try defaults.append_speakers(inout body, self.speaker_names, self.speaker_references);
+        if let Some(lang) = self.language { try audio_form_field(inout body, "language", lang); }
+        try body.finish() else |e| return Err(audio_form_error(e));
+        return Ok(move body);
+    }
+}

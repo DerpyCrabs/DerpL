@@ -1,0 +1,343 @@
+// Portable sessions keep the prompt itself as the authoritative history.
+// A native chat is a temporary provider view. In particular, stream block
+// identifiers are not OpenAI item IDs, and finish details belong to the reply.
+import std.alloc.str.{StrBuf};
+import response_tracker.{ResponseTracking,PreparedPrompt};
+import std.alloc.map.{StrMap};
+import std.codec.schema.{ValidationErrors};
+import std.core.effect.{Clock};
+import std.core.telemetry.{SpanOptions,ActiveSpan,Tracer};
+import std.linux.reactor.{Cancellation};
+import errors.{AiError};
+import messages.{Role};
+import events.{Event,Finish,Summary,Usage};
+import generation.{BoundGeneration};
+import object_tools.{BoundObject};
+import history.{Chat,Generation,ResponsePart};
+import models.{PartModel,PartSource};
+import options.{Options,StreamTextOptions,ToolResolution};
+import prompts.{Prompt,RawInput};
+import span_transform.{CurrentSpanTransformer,SpanParts,SpanTransformer};
+import telemetry.{trace_text};
+import toolkit.{Toolkit};
+
+// Keep the prepared input alive independently of the mutable tracker.
+// Streaming metadata can update tracking while the provider still reads it.
+linear struct PreparedRequest { id: StrBuf,input: Option[Prompt] }
+impl PreparedRequest {
+    fn new(prompt: Prompt,settings: Options) -> Result[PreparedRequest,AiError] can(Alloc,ResponseTracking) {
+        var id = StrBuf.new();
+        errdefer (move id).dispose();
+        let input = if settings.incremental_fallback { None } else { try ResponseTracking.lookup(prompt,inout id) };
+        return Ok(PreparedRequest { id: move id,input: move input });
+    }
+
+    fn use[linear A,cap E](self,prompt: Prompt,settings: Options,
+        run: inout scoped fn(Prompt,Options) -> Result[A,AiError] can(E)) -> Result[A,AiError] can(E) {
+        var options = settings;
+        options.portable_prompt = Some(prompt.view());
+        options.prepared = None;
+        if let Some(input) = self.input {
+            options.prepared = Some(PreparedPrompt { previous_response_id: self.id.as_slice(),prompt: input.view() });
+            return run(prompt,options);
+        }
+        return run(prompt,options);
+    }
+
+    fn dispose(own self) can(Alloc) {
+        let PreparedRequest { id,input } = move self;
+        (move id).dispose();
+        if let Some(value) = move input { (move value).dispose(); }
+    }
+}
+
+impl Chat {
+    fn portable_results(self) -> Option[usize] { return self.portable_start; }
+
+    // Stage approvals once, before choosing a suffix or attempting a fallback.
+    // Only the provider sees the cleaned copy. The returned results also enter
+    // the original history through the normal response commit.
+    fn resolve_prompt(prompt: Prompt,inout chat: Chat,kit: Toolkit,settings: Options,stop: Cancellation)
+        -> Result[Option[Prompt],AiError] can(Alloc,Block,Ffi,Panic) {
+        var ids = StrMap::[bool].new();
+        defer (move ids).dispose();
+        for m in chat.items.as_slice() {
+            if m.role() != Role.Approved && m.role() != Role.Denied { continue; }
+            let id = m.id(chat.bytes.as_slice());
+            if !chat.remote_request(id) { let _ = try ids.insert(id,true) else |e| return Err(AiError.Allocation); }
+        }
+        if ids.is_empty() || kit.is_empty() {
+            ensure(!chat.awaiting_approval() || ids.is_empty(),AiError.ToolkitRequired);
+            return Ok(None);
+        }
+        let count = chat.len();
+        if chat.awaiting_approval() {
+            let _ = try settings.timeout(stop);
+            try kit.require_handlers(settings);
+            try chat.resume_bound(kit,settings,stop,|event| Ok(()));
+        }
+        var clean = try prompt.strip_decisions(ids);
+        errdefer (move clean).dispose();
+        var provider = try clean.view().import_history(true);
+        errdefer (move provider).dispose();
+        if chat.len() > count {
+            let results = try chat.prompt_from(count);
+            defer (move results).dispose();
+            try clean.concat(results);
+            try provider.append_since(chat,count);
+        }
+        (replace(inout chat,move provider)).dispose();
+        return Ok(Some(move clean));
+    }
+
+}
+
+fn with_resolved[linear A,cap E](prompt: Prompt,own clean: Option[Prompt],
+    run: inout scoped fn(Prompt) -> Result[A,AiError] can(E))
+    -> Result[A,AiError] can(Alloc,E) {
+    if let Some(sent) = move clean {
+        defer (move sent).dispose();
+        return run(sent);
+    }
+    return run(prompt);
+}
+
+fn mark_reply(prompt: Prompt,reply: Generation) -> Result[(),AiError] can(Alloc,ResponseTracking) {
+    var first = true;
+    return reply.for_parts(|part| {
+        if let ResponsePart.Metadata(info) = part {
+            if first && !info.id.is_empty() { try ResponseTracking.record(prompt,info.id); }
+            first = false;
+        }
+        return Ok(());
+    });
+}
+
+fn mark_stream(prompt: Prompt,event: Event) -> Result[(),AiError] can(Alloc,ResponseTracking) {
+    if let Event.ResponseMetadata(info) = event {
+        if !info.id.is_empty() { try ResponseTracking.record(prompt,info.id); }
+    }
+    return Ok(());
+}
+
+impl[C,linear S: PartSource + Send] CurrentSpanTransformer for PartModel[C,S] {
+    fn current(self) -> Option[SpanTransformer] { return self.span_transformer; }
+}
+
+impl[C,linear S: PartSource + Send] PartModel[C,S] {
+    pub fn capture_transformer(self) -> PartModel[C,S] can(CurrentSpanTransformer) {
+        var captured = self;
+        captured.span_transformer = CurrentSpanTransformer.current();
+        return captured;
+    }
+
+    fn contextual(self,inout options: Options) can(CurrentSpanTransformer) {
+        if options.span_transformer == None { options.span_transformer = CurrentSpanTransformer.current(); }
+    }
+
+    /// One independent request. The input can borrow a portable history
+    /// and is never modified, including during automatic tool resolution.
+    pub fn generate_text(self,input: RawInput,kit: Toolkit,settings: Options,stop: Cancellation)
+        -> Result[BoundGeneration,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,ResponseTracking,CurrentSpanTransformer) {
+        let prompt = try Prompt.make(input);
+        defer (move prompt).dispose();
+        var chat = try prompt.view().import_history(true);
+        defer (move chat).dispose();
+        var options = settings;
+        self.contextual(inout options);
+        return self.collect_prompt(prompt,inout chat,kit,options,stop);
+    }
+
+    fn collect_prompt(self,prompt: Prompt,inout chat: Chat,kit: Toolkit,options: Options,stop: Cancellation)
+        -> Result[BoundGeneration,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,ResponseTracking) {
+        let clean = try Chat.resolve_prompt(prompt,inout chat,kit,options,stop);
+        return with_resolved::[BoundGeneration](prompt,move clean,|sent| {
+            let prepared = try PreparedRequest.new(sent,options);
+            defer (move prepared).dispose();
+            let reply = try prepared.use::[BoundGeneration](sent,options,|p,o| self.trace_bound(chat,kit,o,stop));
+            errdefer (move reply).dispose();
+            try mark_reply(sent,reply.response);
+            return Ok(move reply);
+        });
+    }
+
+    pub fn stream_text[cap E](self,input: RawInput,kit: Toolkit,settings: Options,resolution: ToolResolution,stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(),AiError] can(E))
+        -> Result[Summary,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,ResponseTracking,CurrentSpanTransformer,E) {
+        let prompt = try Prompt.make(input);
+        defer (move prompt).dispose();
+        var chat = try prompt.view().import_history(true);
+        defer (move chat).dispose();
+        var options = settings;
+        self.contextual(inout options);
+        var stopped = false;
+        return self.stream_prompt(prompt,inout chat,kit,options,resolution,stop,|provider,event| {
+            if stopped { return Ok(()); }
+            try visit(event) else |e| { stopped = true; return Err(e); };
+            return Ok(());
+        });
+    }
+
+    fn stream_prompt[cap E](self,prompt: Prompt,inout chat: Chat,kit: Toolkit,settings: Options,resolution: ToolResolution,
+        stop: Cancellation,visit: inout scoped fn(Chat,Event) -> Result[(),AiError] can(E))
+        -> Result[Summary,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,ResponseTracking,E) {
+        let clean = try Chat.resolve_prompt(prompt,inout chat,kit,settings,stop);
+        return with_resolved::[Summary](prompt,move clean,|sent| {
+            let prepared = try PreparedRequest.new(sent,settings);
+            defer (move prepared).dispose();
+            return prepared.use::[Summary](sent,settings,|sent,options| {
+                if resolution == ToolResolution.Manual || kit.is_empty() {
+                    let request = options.for_operation(false,resolution == ToolResolution.Automatic);
+                    return self.trace_stream(chat,kit,request,stop,|id,event| {
+                        try mark_stream(sent,event);
+                        return visit(chat,event);
+                    });
+                }
+                return self.trace_stream_bound(chat,kit,options,stop,|id,event| {
+                    try mark_stream(sent,event);
+                    return visit(chat,event);
+                });
+            });
+        });
+    }
+
+    pub fn generate_object[linear T](self,input: RawInput,kit: Toolkit,settings: Options,allow_empty: bool,
+        stop: Cancellation,inout errors: ValidationErrors)
+        -> Result[BoundObject[T],AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,ResponseTracking,CurrentSpanTransformer) {
+        let prompt = try Prompt.make(input);
+        defer (move prompt).dispose();
+        var chat = try prompt.view().import_history(true);
+        defer (move chat).dispose();
+        return self.project::[T](prompt,inout chat,kit,settings,allow_empty,stop,inout errors);
+    }
+
+    fn project[linear T](self,prompt: Prompt,inout chat: Chat,kit: Toolkit,settings: Options,allow_empty: bool,
+        stop: Cancellation,inout errors: ValidationErrors)
+        -> Result[BoundObject[T],AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,ResponseTracking,CurrentSpanTransformer) {
+        var options = settings;
+        self.contextual(inout options);
+        let clean = try Chat.resolve_prompt(prompt,inout chat,kit,options,stop);
+        return with_resolved::[BoundObject[T]](prompt,move clean,|sent| {
+            let prepared = try PreparedRequest.new(sent,options);
+            defer (move prepared).dispose();
+            let reply = try prepared.use::[BoundObject[T]](sent,options,|p,o|
+                self.trace_bound_mapped::[T,T](chat,kit,o,allow_empty,stop,inout errors,
+                    |own value,inout issues| Ok(move value)));
+            errdefer (move reply).dispose();
+            try mark_reply(sent,reply.turn.response);
+            return Ok(move reply);
+        });
+    }
+
+    pub fn chat_text(self,inout history: Prompt,input: RawInput,kit: Toolkit,settings: Options,stop: Cancellation)
+        -> Result[Generation,AiError] can(Alloc,Block,Ffi,Clock,Tracer,ActiveSpan,ResponseTracking,CurrentSpanTransformer) {
+        let span = SpanOptions { ..default };
+        return span.scoped_span::[Generation,AiError]("Chat.generateText",|id| {
+            var next = try history.joined(input);
+            errdefer (move next).dispose();
+            let chat = try next.view().import_history(true);
+            defer (move chat).dispose();
+            var options = settings;
+            self.contextual(inout options);
+            let prepared = try PreparedRequest.new(next,options);
+            defer (move prepared).dispose();
+            let reply = try prepared.use::[Generation](next,options,|p,o| self.trace_generate(chat,kit,o,stop,|span,value| {}));
+            errdefer (move reply).dispose();
+            try mark_reply(next,reply);
+            var parts = SpanParts.new(None,usize.MAX);
+            try parts.record_reply(chat,reply) else |e| { (move parts).dispose(); return Err(e); };
+            try (move parts).append_history(inout next);
+            (replace(inout history,move next)).dispose();
+            return Ok(move reply);
+        });
+    }
+
+    pub fn chat_bound(self,inout history: Prompt,input: RawInput,kit: Toolkit,settings: Options,stop: Cancellation)
+        -> Result[BoundGeneration,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,ResponseTracking,CurrentSpanTransformer) {
+        let span = SpanOptions { ..default };
+        return span.scoped_span::[BoundGeneration,AiError]("Chat.generateText",|id| {
+            var next = try history.joined(input);
+            errdefer (move next).dispose();
+            var chat = try next.view().import_history(true);
+            defer (move chat).dispose();
+            var options = settings;
+            self.contextual(inout options);
+            let reply = try self.collect_prompt(next,inout chat,kit,options,stop);
+            errdefer (move reply).dispose();
+            var parts = SpanParts.new(None,usize.MAX);
+            try parts.record_bound(chat,reply) else |e| { (move parts).dispose(); return Err(e); };
+            try (move parts).append_history(inout next);
+            (replace(inout history,move next)).dispose();
+            return Ok(move reply);
+        });
+    }
+
+    pub fn chat_object[linear T](self,inout history: Prompt,input: RawInput,kit: Toolkit,settings: Options,allow_empty: bool,
+        stop: Cancellation,inout errors: ValidationErrors)
+        -> Result[BoundObject[T],AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,ResponseTracking,CurrentSpanTransformer) {
+        let span = SpanOptions { ..default };
+        return span.scoped_span::[BoundObject[T],AiError]("Chat.generateObject",|id| {
+            var next = try history.joined(input);
+            errdefer (move next).dispose();
+            var chat = try next.view().import_history(true);
+            defer (move chat).dispose();
+            let options = settings.for_schema::[T]();
+            let _ = trace_text(id,"effect.ai.object_name",options.response_name());
+            let reply = try self.project::[T](next,inout chat,kit,options,allow_empty,stop,inout errors);
+            errdefer (move reply).dispose();
+            var parts = SpanParts.new(None,usize.MAX);
+            try parts.record_bound(chat,reply.turn) else |e| { (move parts).dispose(); return Err(e); };
+            try (move parts).append_history(inout next);
+            (replace(inout history,move next)).dispose();
+            return Ok(move reply);
+        });
+    }
+
+    /// Default to a single automatic round. A zero budget still performs
+    /// one request. A manual call without a result stops the step loop.
+    pub fn chat_stream[cap E](self,inout history: Prompt,input: RawInput,kit: Toolkit,settings: Options,
+        stream: StreamTextOptions,stop: Cancellation,visit: inout scoped fn(Event) -> Result[(),AiError] can(E))
+        -> Result[Usage,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,ResponseTracking,CurrentSpanTransformer,E) {
+        let span = SpanOptions { ..default };
+        return span.scoped_span::[Usage,AiError]("Chat.streamText",|id| {
+            let next = try history.joined(input);
+            (replace(inout history,move next)).dispose();
+            var options = settings;
+            self.contextual(inout options);
+            var total = Usage { has_input: true,has_output: true,..default };
+            var steps = max(stream.max_steps,1u32);
+            while steps != 0u32 {
+                var chat = try history.view().import_history(true);
+                defer (move chat).dispose();
+                var parts = SpanParts.new(None,usize.MAX);
+                var pending = StrMap::[bool].new();
+                defer (move pending).dispose();
+                var calls = false;
+                var stopped = false;
+                let result = self.stream_prompt(history,inout chat,kit,options,stream.resolution,stop,|provider,event| {
+                    try parts.record_event(provider,event);
+                    if stopped { return Ok(()); }
+                    if let Event.ToolCall(call) = event {
+                        if !call.provider_executed {
+                            calls = true;
+                            let _ = try pending.insert(call.id,true) else |e| return Err(AiError.Allocation);
+                        }
+                    }
+                    if let Event.ToolResult(reply) = event {
+                        if !reply.provider_executed && !reply.preliminary { let _ = pending.remove(reply.id); }
+                    }
+                    try visit(event) else |e| { stopped = true; return Err(e); };
+                    return Ok(());
+                });
+                try (move parts).append_history(inout history);
+                let summary = try result;
+                try total.add(summary.usage);
+                steps -= 1u32;
+                if steps == 0u32 || !summary.has_finish || summary.finish != Finish.Tools || !calls || pending.len() != 0usize {
+                    break;
+                }
+            }
+            return Ok(total);
+        });
+    }
+}

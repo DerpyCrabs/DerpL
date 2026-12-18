@@ -1,0 +1,1429 @@
+import std.alloc.map.{StrMap};
+import std.core.identity.{OwnerKey};
+import anthropic_metadata.{mcp_envelope, caller_option, write_anthropic_tool};
+import prompt_options.{PromptOptions};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec};
+import std.core.text.{Utf8, slice_starts_with, slice_eq, is_valid_utf8};
+import std.codec.json_dom.{JsonDoc, JsonWriter, JsonErr, JSON_OBJECT, JSON_ARRAY, JSON_NULL, JSON_STR};
+
+import response_json.{fold_metadata};
+import errors.{AiErrorReason, AiError, write_error, parse, copy};
+import options.{Protocol};
+import history.{ModelOutput, Message, Chat, TextAnnotations, ByteTokenizer};
+import content.{
+    DocumentData, Document, document_media, document_options, Content, Reasoning, HostedKind, HostedPart,
+};
+import events.{Finish};
+import toolkit.{Call, ApprovalRequest, ApprovalResponse, ToolResult, tool_error};
+import messages.{Role, Origin, PromptCache};
+import values.{string, optional_text, field, object, copy_field};
+import std.codec.schema.{SchemaCursor};
+import prompt_schema.{PromptIssues,PromptIssueKind};
+import snapshots.{validate_json_part, validate_inline};
+import provider_events.{ClaudeHosted};
+
+// Portable Effect Prompt encoding. Retain the original provider options here,
+// independently of the smaller set that can be used as live Chat records.
+pub enum PromptRole { System, User, Assistant, Tool }
+struct PromptEntry { key: OwnerKey, role: PromptRole, start: usize, end: usize }
+pub linear struct Prompt { bytes: StrBuf, messages: Vec[PromptEntry], identity: Option[OwnerKey] }
+
+/// The per-record chat counter cannot capture cross-message token merges. A
+/// full prompt encoder sees the current candidate with all options intact.
+@view
+pub struct PromptView {
+    bytes: Slice[u8],
+    entries: Slice[PromptEntry],
+    identity: Option[OwnerKey],
+}
+
+impl PromptView {
+    pub fn len(self) -> usize { return self.entries.len(); }
+
+    /// Whole prompt identity is distinct from equality of messages. Slices
+    /// that do not represent a complete prompt have no such identity.
+    pub fn same(self,other: PromptView) -> bool {
+        let left = self.identity ?? return false;
+        return left.same(other.identity ?? return false);
+    }
+
+    pub fn for_messages[cap E](self, visit: inout scoped fn(PromptRole, Slice[u8]) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        for m in self.entries { try visit(m.role, self.bytes[m.start..m.end]); }
+        return Ok(());
+    }
+}
+
+pub interface PromptTokenizer {
+    fn encode(self, prompt: PromptView, inout ids: Vec[u32]) -> Result[(), AiError] can(Alloc, Block, Ffi);
+}
+
+/// Adapt an owned vocabulary or encoder state to the whole-prompt service.
+/// The callback can release partial output by failing. The caller owns ids.
+pub linear struct PromptEncoder[linear S] {
+    state: S,
+    run: fn(S,PromptView,inout Vec[u32]) -> Result[(),AiError] can(Alloc,Block,Ffi),
+}
+
+impl[linear S] PromptEncoder[S] {
+    pub fn make(own state: S,run: fn(S,PromptView,inout Vec[u32]) -> Result[(),AiError] can(Alloc,Block,Ffi))
+        -> PromptEncoder[S] {
+        return PromptEncoder::[S] { state: move state,run };
+    }
+
+    pub fn dispose(own self) can(S.dispose) {
+        let PromptEncoder { state,run: _ } = move self;
+        (move state).dispose();
+    }
+}
+
+impl[linear S] PromptTokenizer for PromptEncoder[S] {
+    fn encode(self,prompt: PromptView,inout ids: Vec[u32]) -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        return (self.run)(self.state,prompt,inout ids);
+    }
+}
+
+impl PromptTokenizer for ByteTokenizer {
+    fn encode(self, prompt: PromptView, inout ids: Vec[u32]) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        return prompt.for_messages(|role, json| {
+            try ids.reserve(json.len()) else |e| return Err(AiError.Allocation);
+            for b in json { try ids.push(b as u32) else |e| return Err(AiError.Allocation); }
+            return Ok(());
+        });
+    }
+}
+
+impl Prompt {
+    fn message_key(self, index: usize) -> u64 { return self.messages.as_slice()[index].key.serial(); }
+    fn message_role(self, index: usize) -> PromptRole { return self.messages.as_slice()[index].role; }
+
+    pub fn view(self) -> PromptView { return self.suffix(0usize); }
+
+    fn suffix(self, start: usize) -> PromptView {
+        return PromptView { bytes: self.bytes.as_slice(), entries: self.messages.as_slice()[start..],
+            identity: if start == 0usize { self.identity } else { None } };
+    }
+
+    pub fn tokenize(self) -> Result[Vec[u32], AiError] can(Alloc, Block, Ffi, PromptTokenizer) {
+        return self.view().tokenize();
+    }
+
+    pub fn truncate(self, budget: usize) -> Result[Prompt, AiError] can(Alloc, Block, Ffi, PromptTokenizer) {
+        return self.view().truncate(budget);
+    }
+
+    fn extend_view(inout self, other: PromptView) -> Result[(), AiError] can(Alloc) {
+        if other.len() == 0usize { return Ok(()); }
+        let size = self.bytes.len();
+        let count = self.len();
+        let offset = other.entries[0usize].start;
+        try self.messages.reserve(other.len()) else |e| return Err(AiError.Allocation);
+        errdefer { self.bytes.truncate(size); self.messages.truncate(count); }
+        try self.bytes.push_slice(other.bytes[offset..]) else |e| return Err(AiError.Allocation);
+        for m in other.entries {
+            try self.messages.push(PromptEntry { key: m.key, role: m.role, start: size + (m.start - offset), end: size + (m.end - offset) })
+                else |e| return Err(AiError.Allocation);
+        }
+        self.identity = OwnerKey.fresh();
+        return Ok(());
+    }
+}
+
+@view
+pub enum PromptPart {
+    Content(Content),
+    Reasoning(Reasoning),
+    Call(Call),
+    Result(ToolResult),
+    Hosted(HostedPart),
+    Approval(ApprovalRequest),
+    Decision(ApprovalResponse),
+}
+
+@view
+pub struct PromptMessage {
+    pub role: PromptRole,
+    pub parts: Slice[PromptPart],
+    pub options: Slice[u8] = "{}",
+    pub part_options: Slice[Utf8] = [],
+}
+
+@view
+pub enum RawInput { Text(Slice[u8]), Messages(Slice[PromptMessage]), History(PromptView) }
+
+impl PromptView {
+    fn tail(self, start: usize) -> PromptView {
+        return PromptView { bytes: self.bytes, entries: self.entries[start..],
+            identity: if start == 0usize { self.identity } else { None } };
+    }
+
+    pub fn tokenize(self) -> Result[Vec[u32], AiError] can(Alloc, Block, Ffi, PromptTokenizer) {
+        var ids = Vec::[u32].new();
+        errdefer (move ids).dispose();
+        try PromptTokenizer.encode(self, inout ids);
+        return Ok(move ids);
+    }
+
+    /// Examine one additional preceding message at a time. Stop on the
+    /// first overflow even if longer candidates would cost fewer tokens.
+    /// No candidate owns prompt bytes. Copy just the accepted suffix.
+    pub fn truncate(self, budget: usize) -> Result[Prompt, AiError] can(Alloc, Block, Ffi, PromptTokenizer) {
+        var keep = self.len();
+        var ids = Vec::[u32].new();
+        defer (move ids).dispose();
+        while keep > 0usize {
+            ids.clear();
+            try PromptTokenizer.encode(self.tail(keep - 1usize), inout ids);
+            if ids.len() > budget { break; }
+            keep -= 1usize;
+        }
+        var result = Prompt.empty();
+        errdefer (move result).dispose();
+        try result.extend_view(self.tail(keep));
+        return Ok(move result);
+    }
+
+}
+
+impl RawInput {
+    /// Borrow an existing history, or normalize raw input once before the
+    /// suffix search. An encoder never observes a partially built prompt.
+    pub fn normalized[linear A,cap E](self, run: inout scoped fn(PromptView) -> Result[A,AiError] can(E))
+        -> Result[A,AiError] can(Alloc,E) {
+        if let RawInput.History(view) = self { return run(view); }
+        let prompt = try Prompt.make(self);
+        defer (move prompt).dispose();
+        return run(prompt.view());
+    }
+
+    pub fn tokenize(self) -> Result[Vec[u32],AiError] can(Alloc,Block,Ffi,PromptTokenizer) {
+        return self.normalized::[Vec[u32]](|prompt| prompt.tokenize());
+    }
+
+    pub fn truncate(self,budget: usize) -> Result[Prompt,AiError] can(Alloc,Block,Ffi,PromptTokenizer) {
+        return self.normalized::[Prompt](|prompt| prompt.truncate(budget));
+    }
+}
+
+impl PromptMessage {
+    fn plain_text(self) -> Result[Option[Slice[u8]],AiError] can(Alloc) {
+        if self.parts.len() != 1usize || self.role == PromptRole.Tool { return Ok(None); }
+        if let PromptPart.Content(value) = self.parts[0] {
+            if let Content.Text(text) = value {
+                if !self.part_options.is_empty() {
+                    let fields = try parse(self.part_options[0].bytes());
+                    defer (move fields).dispose();
+                    ensure(fields.kind(fields.root()) == JSON_OBJECT,AiError.InvalidRequest);
+                    if fields.obj_len(fields.root()) != 0usize { return Ok(None); }
+                }
+                ensure(is_valid_utf8(text),AiError.InvalidRequest);
+                return Ok(Some(text));
+            }
+        }
+        return Ok(None);
+    }
+
+    fn encode(self, inout scratch: Chat) -> Result[StrBuf, AiError] can(Alloc) {
+        let options = try parse(self.options);
+        defer (move options).dispose();
+        ensure(options.kind(options.root()) == JSON_OBJECT, AiError.InvalidRequest);
+        if !self.part_options.is_empty() {
+            ensure(self.role != PromptRole.System && self.part_options.len() == self.parts.len(),AiError.InvalidRequest);
+        }
+        let scalar = try self.plain_text();
+        ensure(self.role != PromptRole.System || scalar != None,AiError.InvalidRequest);
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.field_str("role", self.role.label());
+        out.field_raw("options", self.options);
+        if let Some(text) = scalar {
+            out.field_str("content",text);
+        } else {
+            out.begin_field_array("content");
+            for i, part in self.parts {
+                if !self.part_options.is_empty() {
+                    try scratch.write_configured(part,self.role,self.part_options[i].bytes(),inout out)
+                        else |e| { (move out).dispose(); return Err(e); };
+                } else {
+                    try scratch.write_part(part, self.role, inout out) else |e| { (move out).dispose(); return Err(e); };
+                }
+            }
+            out.end_array();
+        }
+        out.end_object();
+        return match (move out).finish() { Ok(buf) => Ok(move buf), Err(e) => Err(write_error(e)) };
+    }
+}
+
+impl Prompt {
+    /// Copy the borrowed input. History retains existing message identities.
+    /// Approval and hosted pair correlation are checked on conversion to Chat.
+    pub fn make(input: RawInput) -> Result[Prompt, AiError] can(Alloc) {
+        var prompt = Prompt.empty();
+        errdefer (move prompt).dispose();
+        try prompt.extend_input(input);
+        if let RawInput.History(history) = input {
+            if history.identity != None { prompt.identity = history.identity; }
+        }
+        return Ok(move prompt);
+    }
+
+    /// Keep both operands available, including when input borrows this prompt.
+    pub fn joined(self,input: RawInput) -> Result[Prompt,AiError] can(Alloc) {
+        var prompt = Prompt.empty();
+        errdefer (move prompt).dispose();
+        try prompt.extend_view(self.view());
+        try prompt.extend_input(input);
+        return Ok(move prompt);
+    }
+
+    fn extend_input(inout self,input: RawInput) -> Result[(),AiError] can(Alloc) {
+        match input {
+            RawInput.Text(text) => return self.text(PromptRole.User,text),
+            RawInput.History(history) => return self.extend_view(history),
+            RawInput.Messages(messages) => {
+                for message in messages { try self.message(message); }
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn message(inout self, message: PromptMessage) -> Result[(), AiError] can(Alloc) {
+        var scratch = try Chat.new("");
+        defer (move scratch).dispose();
+        let data = try message.encode(inout scratch) else |e| return Err(if e == AiError.InvalidResponse { AiError.InvalidRequest } else { e });
+        defer (move data).dispose();
+        return self.push(message.role, data.as_slice());
+    }
+}
+
+impl PromptRole {
+    pub fn label(self) -> Slice[u8] {
+        return match self {
+            PromptRole.System => "system", PromptRole.User => "user",
+            PromptRole.Assistant => "assistant", PromptRole.Tool => "tool",
+        };
+    }
+
+    fn read(value: Slice[u8]) -> Result[PromptRole, AiError] {
+        for role in [PromptRole.System, PromptRole.User, PromptRole.Assistant, PromptRole.Tool] {
+            if slice_eq(value, role.label()) { return Ok(role); }
+        }
+        return Err(AiError.InvalidRequest);
+    }
+}
+
+impl PromptPart {
+    pub fn validate_node(doc: JsonDoc,node: u32) -> Result[(),AiError] can(Alloc) {
+        let _ = try PromptPart.decode(doc,node,None);
+        return Ok(());
+    }
+}
+
+enum SystemUpdate { Set, Prepend, Append }
+
+impl Prompt {
+    pub fn empty() -> Prompt { return Prompt { bytes: StrBuf.new(), messages: Vec::[PromptEntry].new(), identity: OwnerKey.fresh() }; }
+    pub fn len(self) -> usize { return self.messages.len(); }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Prompt { bytes, messages, identity: _ } = move self;
+        (move bytes).dispose();
+        (move messages).dispose();
+    }
+
+    fn push(inout self, role: PromptRole, json: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        return self.push_key(role,json,OwnerKey.fresh() ?? return Err(AiError.Limit));
+    }
+
+    fn push_key(inout self, role: PromptRole, json: Slice[u8], key: OwnerKey) -> Result[(), AiError] can(Alloc) {
+        let start = self.bytes.len();
+        errdefer self.bytes.truncate(start);
+        try self.bytes.push_slice(json) else |e| return Err(AiError.Allocation);
+        try self.messages.push(PromptEntry { key, start: start, end: self.bytes.len(), role: role }) else |e| return Err(AiError.Allocation);
+        self.identity = OwnerKey.fresh();
+        return Ok(());
+    }
+
+    pub fn for_messages[cap E](self, visit: inout scoped fn(PromptRole, Slice[u8]) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        return self.suffix(0usize).for_messages(visit);
+    }
+
+    pub fn validate_node(doc: JsonDoc, node: u32) -> Result[(), AiError] can(Alloc) {
+        let parts = doc.obj_get(node,"content") ?? return Err(AiError.InvalidRequest);
+        return Prompt.walk(doc,parts,|child| {
+            let _ = try PromptMessage.decode(doc,child);
+            return Ok(());
+        });
+    }
+
+    fn walk[cap E](doc: JsonDoc, parts: u32, visit: inout scoped fn(u32) -> Result[(),AiError] can(E))
+        -> Result[(),AiError] can(E) {
+        ensure(doc.kind(parts) == JSON_ARRAY,AiError.InvalidRequest);
+        var child = doc.array_first_child(parts);
+        while let Some(node) = child {
+            try visit(node);
+            child = doc.node_next_sibling(node);
+        }
+        return Ok(());
+    }
+
+    pub fn from_messages(doc: JsonDoc,parts: u32) -> Result[Prompt,AiError] can(Alloc) {
+        var prompt = Prompt.empty();
+        errdefer (move prompt).dispose();
+        try prompt.messages.reserve(doc.array_len(parts)) else |e| return Err(AiError.Allocation);
+        try Prompt.walk(doc,parts,|node| prompt.append_node(doc,node));
+        return Ok(move prompt);
+    }
+
+    fn append_node(inout self,doc: JsonDoc,node: u32) -> Result[(),AiError] can(Alloc) {
+        let start = self.bytes.len();
+        errdefer self.bytes.truncate(start);
+        let message = try PromptMessage.header(doc,node);
+        var out = JsonWriter.new();
+        try message.write(doc,inout out) else |e| { (move out).dispose(); return Err(e); };
+        try (move out).finish_into(inout self.bytes) else |e| return Err(write_error(e));
+        let key = OwnerKey.fresh() ?? return Err(AiError.Limit);
+        try self.messages.push(PromptEntry { key,start,end: self.bytes.len(),role: message.role })
+            else |e| return Err(AiError.Allocation);
+        self.identity = OwnerKey.fresh();
+        return Ok(());
+    }
+
+    /// Consume every input on schema failure, reporting each invalid message.
+    /// Source failure preempts validation, as with materializing the iterator.
+    pub fn from_iterable[cap E](inout errors: PromptIssues,
+        next: inout scoped fn() -> Result[Option[JsonDoc],AiError] can(E)) -> Result[Prompt,AiError] can(Alloc,E) {
+        let mark = errors.mark();
+        var prompt = Prompt.empty();
+        errdefer (move prompt).dispose();
+        var index = 0usize;
+        loop {
+            let item = try next() else |e| { errors.restore(mark); return Err(e); };
+            let doc = (move item) ?? break;
+            defer (move doc).dispose();
+            // After a rejection, validate the rest without retaining more history.
+            let status = if errors.leaves.len() == mark.first_leaf { prompt.append_node(doc,doc.root()) }
+                else { match PromptMessage.validate_node(doc,doc.root()) { Ok(_) => Ok(()), Err(e) => Err(e) } };
+            if let Err(e) = status {
+                ensure(e == AiError.InvalidRequest,e);
+                var path = try SchemaCursor.new() else |e| return Err(AiError.Allocation);
+                defer (move path).dispose();
+                let _ = try path.push_index(index) else |e| return Err(AiError.Allocation);
+                try PromptMessage.diagnose(doc,doc.root(),inout path,inout errors);
+            }
+            ensure(index != usize.MAX,AiError.Limit);
+            index += 1usize;
+        }
+        if errors.leaves.len() != mark.first_leaf {
+            try errors.group(mark,PromptIssueKind.Composite);
+            return Err(AiError.InvalidRequest);
+        }
+        return Ok(move prompt);
+    }
+
+    pub fn from_json(encoded: Slice[u8], max_bytes: usize) -> Result[Prompt, AiError] can(Alloc) {
+        ensure(encoded.len() <= max_bytes, AiError.Limit);
+        let doc = try parse(encoded) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+        defer (move doc).dispose();
+        return Prompt.from_messages(doc,doc.obj_get(doc.root(),"content") ?? return Err(AiError.InvalidRequest));
+    }
+
+    pub fn export_json(self) -> Result[StrBuf, AiError] can(Alloc) {
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.begin_field_array("content");
+        for m in self.messages.as_slice() { out.elem_raw(self.bytes.as_slice()[m.start..m.end]); }
+        out.end_array();
+        out.end_object();
+        return match (move out).finish() { Ok(buf) => Ok(move buf), Err(e) => Err(write_error(e)) };
+    }
+
+    pub fn text(inout self, role: PromptRole, value: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        return self.cached_text(role, value, PromptCache.Absent, "", "");
+    }
+
+    fn cached_text(inout self, role: PromptRole, value: Slice[u8], cache: PromptCache, label: Slice[u8], options: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        ensure(role != PromptRole.Tool && is_valid_utf8(value), AiError.InvalidRequest);
+        var out = JsonWriter.new();
+        out.begin_object();
+        message_options(inout out,cache,label,options);
+        out.field_str("role", role.label());
+        out.field_str("content", value);
+        out.end_object();
+        let encoded = try (move out).finish() else |e| return Err(write_error(e));
+        defer (move encoded).dispose();
+        return self.push(role, encoded.as_slice());
+    }
+
+    pub fn concat(inout self, other: Prompt) -> Result[(), AiError] can(Alloc) {
+        return self.extend_view(other.suffix(0usize));
+    }
+
+    // Effect prependSystem and appendSystem keep the original messages and
+    // insert a new instruction based on the first system message.
+    fn change(self, value: Slice[u8], mode: SystemUpdate) -> Result[Prompt, AiError] can(Alloc) {
+        var result = Prompt.empty();
+        errdefer (move result).dispose();
+        var text = StrBuf.new();
+        defer (move text).dispose();
+        if mode != SystemUpdate.Append { try text.push_slice(value) else |e| return Err(AiError.Allocation); }
+        if mode != SystemUpdate.Set {
+            for m in self.messages.as_slice() {
+                if m.role != PromptRole.System { continue; }
+                let doc = try parse(self.bytes.as_slice()[m.start..m.end]);
+                defer (move doc).dispose();
+                try text.push_slice(try string(doc, doc.root(), "content")) else |e| return Err(AiError.Allocation);
+                break;
+            }
+        }
+        if mode == SystemUpdate.Append { try text.push_slice(value) else |e| return Err(AiError.Allocation); }
+        try result.text(PromptRole.System, text.as_slice());
+        if mode == SystemUpdate.Set {
+            for m in self.messages.as_slice() {
+                if m.role != PromptRole.System { try result.push_key(m.role, self.bytes.as_slice()[m.start..m.end],m.key); }
+            }
+        } else { try result.concat(self); }
+        return Ok(move result);
+    }
+
+    pub fn set_system(self, value: Slice[u8]) -> Result[Prompt, AiError] can(Alloc) { return self.change(value, SystemUpdate.Set); }
+    pub fn prepend_system(self, value: Slice[u8]) -> Result[Prompt, AiError] can(Alloc) { return self.change(value, SystemUpdate.Prepend); }
+    pub fn append_system(self, value: Slice[u8]) -> Result[Prompt, AiError] can(Alloc) { return self.change(value, SystemUpdate.Append); }
+}
+
+pub fn prompt_option(doc: JsonDoc, part: u32, provider: Slice[u8]) -> Option[u32] {
+    let options = doc.obj_get(part, "options") ?? return None;
+    let value = doc.obj_get(options, provider) ?? return None;
+    return if doc.kind(value) == JSON_NULL { None } else { Some(value) };
+}
+
+fn provider_text(doc: JsonDoc, part: u32, provider: Slice[u8], key: Slice[u8]) -> Slice[u8] {
+    let options = prompt_option(doc, part, provider) ?? return "";
+    return doc.obj_get_str_slice(options, key);
+}
+
+// Portable prompts carry the provider SDK value under its public name.
+// Native records additionally carry the wire operation and storage policy.
+fn openai_tool(name: Slice[u8]) -> Option[Slice[u8]] {
+    if slice_eq(name, "OpenAiWebSearch") { return Some("web_search_call"); }
+    if slice_eq(name, "OpenAiWebSearchPreview") { return Some("web_search_preview_call"); }
+    if slice_eq(name, "OpenAiCodeInterpreter") { return Some("code_interpreter_call"); }
+    if slice_eq(name, "OpenAiFileSearch") { return Some("file_search_call"); }
+    if slice_eq(name, "OpenAiMcp") { return Some("mcp_call"); }
+    if slice_eq(name, "OpenAiImageGeneration") { return Some("image_generation_call"); }
+    return None;
+}
+
+pub fn sdk_name(name: Slice[u8]) -> Result[Slice[u8], AiError] {
+    if slice_eq(name, "web_search_call") { return Ok("OpenAiWebSearch"); }
+    if slice_eq(name, "web_search_preview_call") { return Ok("OpenAiWebSearchPreview"); }
+    if slice_eq(name, "code_interpreter_call") { return Ok("OpenAiCodeInterpreter"); }
+    if slice_eq(name, "file_search_call") { return Ok("OpenAiFileSearch"); }
+    if slice_eq(name, "mcp_call") { return Ok("OpenAiMcp"); }
+    if slice_eq(name, "image_generation_call") { return Ok("OpenAiImageGeneration"); }
+    return Err(AiError.Unsupported);
+}
+
+impl ClaudeHosted {
+    fn wire(self) -> Slice[u8] {
+        return match self {
+            ClaudeHosted.WebSearch => "web_search", ClaudeHosted.WebFetch => "web_fetch",
+            ClaudeHosted.BM25 => "tool_search_tool_bm25", ClaudeHosted.Regex => "tool_search_tool_regex",
+            ClaudeHosted.Program => "code_execution", ClaudeHosted.Bash => "bash_code_execution",
+            ClaudeHosted.Editor => "text_editor_code_execution",
+        };
+    }
+
+    fn from_prompt(name: Slice[u8], doc: JsonDoc, value: u32, call: bool) -> Result[ClaudeHosted, AiError] {
+        if slice_eq(name, "AnthropicCodeExecution") {
+            let code = doc.obj_get_str_slice(value, "type");
+            if call {
+                if slice_eq(code, "bash_code_execution") { return Ok(ClaudeHosted.Bash); }
+                if slice_eq(code, "text_editor_code_execution") { return Ok(ClaudeHosted.Editor); }
+                if slice_eq(code, "programmatic-tool-call") || (doc.obj_get(value, "type") == None && doc.obj_get_str(value, "code") != None) {
+                    return Ok(ClaudeHosted.Program);
+                }
+            } else {
+                // The exact result discriminant and payload are checked by failure().
+                if slice_starts_with(code, "bash_code_execution_") { return Ok(ClaudeHosted.Bash); }
+                if slice_starts_with(code, "text_editor_code_execution_") { return Ok(ClaudeHosted.Editor); }
+                if slice_eq(code, "encrypted_code_execution_result") || slice_starts_with(code, "code_execution_") {
+                    return Ok(ClaudeHosted.Program);
+                }
+            }
+            return Err(AiError.InvalidRequest);
+        }
+        for tool in [ClaudeHosted.WebSearch, ClaudeHosted.WebFetch, ClaudeHosted.BM25, ClaudeHosted.Regex] {
+            if slice_eq(name, tool.name()) { return Ok(tool); }
+        }
+        return Err(AiError.Unsupported);
+    }
+
+    fn envelope(self, call: bool, id: Slice[u8], doc: JsonDoc, value: u32) -> Result[StrBuf, AiError] can(Alloc) {
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.field_str("type", if call { "server_tool_use" } else { self.result() });
+        out.field_str(if call { "id" } else { "tool_use_id" }, id);
+        if call {
+            out.field_str("name", self.wire());
+            if self == ClaudeHosted.Program || self == ClaudeHosted.Bash || self == ClaudeHosted.Editor {
+                out.begin_field_object("input");
+                var next = doc.obj_first_child(value);
+                while let Some(node) = next {
+                    next = doc.node_next_sibling(node);
+                    let key = doc.node_key_slice(node);
+                    if !slice_eq(key, "type") {
+                        try copy_field(inout out, key, doc, node) else |e| { (move out).dispose(); return Err(e); };
+                    }
+                }
+                out.end_object();
+            } else {
+                try copy_field(inout out, "input", doc, value) else |e| { (move out).dispose(); return Err(e); };
+            }
+        } else if (self == ClaudeHosted.BM25 || self == ClaudeHosted.Regex) && doc.kind(value) == JSON_ARRAY {
+            out.begin_field_object("content");
+            out.field_str("type", "tool_search_tool_search_result");
+            try copy_field(inout out, "tool_references", doc, value) else |e| { (move out).dispose(); return Err(e); };
+            out.end_object();
+        } else {
+            try copy_field(inout out, "content", doc, value) else |e| { (move out).dispose(); return Err(e); };
+        }
+        out.end_object();
+        return match (move out).finish() { Ok(buf) => Ok(move buf), Err(e) => Err(write_error(e)) };
+    }
+}
+
+impl Chat {
+    fn import_hosted(inout self, doc: JsonDoc, p: u32, call: bool) -> Result[(), AiError] can(Alloc) {
+        ensure(doc.obj_get(p, "modelOutput") == None, AiError.Unsupported);
+        let id = try string(doc, p, "id");
+        let name = try string(doc, p, "name");
+        ensure(!id.is_empty() && !name.is_empty(), AiError.InvalidRequest);
+        let value = try field(doc, p, if call { "params" } else { "result" });
+        let kind = if call { "" } else if doc.obj_get_bool(p, "isFailure") == Some(true) { "failure" } else { "result" };
+        if let Some(settings) = prompt_option(doc, p, "anthropic") {
+            if let Some(mcp) = doc.obj_get(settings, "mcp_tool") {
+                if doc.kind(mcp) != JSON_NULL {
+                    let server = try string(doc, mcp, "server");
+                    ensure(!server.is_empty(), AiError.InvalidRequest);
+                    let block = try mcp_envelope(doc, p, call, server);
+                    defer (move block).dispose();
+                    return self.record_link(Role.AnthropicHosted, id, name, block.as_slice(), kind, Origin.Plain, server);
+                }
+            }
+        }
+        if slice_eq(name, "GoogleCodeExecution") {
+            let signature = provider_text(doc, p, "google", "thoughtSignature");
+            var out = JsonWriter.new();
+            out.begin_object();
+            try copy_field(inout out, if call { "executableCode" } else { "codeExecutionResult" }, doc, value)
+                else |e| { (move out).dispose(); return Err(e); };
+            if !signature.is_empty() { out.field_str("thoughtSignature", signature); }
+            out.end_object();
+            let block = try (move out).finish() else |e| return Err(write_error(e));
+            defer (move block).dispose();
+            try validate_json_part(Role.GoogleHosted, id, name, block.as_slice(), kind);
+            return self.append(Role.GoogleHosted, id, name, block.as_slice(), kind);
+        }
+        if let Some(key) = openai_tool(name) {
+            let item = provider_text(doc, p, "openai", "itemId");
+            let mcp = slice_eq(key, "mcp_call");
+            var data = StrBuf.new();
+            defer (move data).dispose();
+            if call && slice_eq(key, "mcp_call") {
+                try doc.serialize(value, inout data) else |e| return Err(write_error(e));
+            } else { try object(doc, value, inout data); }
+            try validate_json_part(Role.OpenAIHosted, id, key, data.as_slice(), kind);
+            let link = if !mcp { "" } else if call { provider_text(doc, p, "openai", "approvalRequestId") } else { item };
+            return self.record_link(Role.OpenAIHosted, id, key, data.as_slice(), kind, Origin.Plain, link);
+        }
+        let tool = try ClaudeHosted.from_prompt(name, doc, value, call);
+        let block = try tool.envelope(call, id, doc, value);
+        defer (move block).dispose();
+        try validate_json_part(Role.AnthropicHosted, id, name, block.as_slice(), kind);
+        return self.append(Role.AnthropicHosted, id, name, block.as_slice(), kind);
+    }
+}
+
+fn write_prompt_hosted(inout out: JsonWriter, role: Role, name: Slice[u8], id: Slice[u8], data: Slice[u8], sig: Slice[u8], cache: PromptCache, link: Slice[u8], synthesize: bool)
+    -> Result[(), AiError] can(Alloc) {
+    let mcp = role == Role.AnthropicHosted && !link.is_empty();
+    if synthesize && !mcp && !link.is_empty() && sig.is_empty() {
+        out.begin_field_object("options");
+        out.begin_field_object("openai");
+        out.field_str("approvalRequestId", link);
+        out.end_object();
+        out.end_object();
+    } else if synthesize && !mcp && role != Role.GoogleHosted { prompt_part_options(inout out, link, "", cache, TextAnnotations.empty()); }
+    let part = HostedPart { api: if role == Role.OpenAIHosted { Protocol.OpenAI }
+            else if role == Role.GoogleHosted { Protocol.Google } else { Protocol.Anthropic },
+        name: name, id: id, json: data, failed: slice_eq(sig, "failure"), anthropic_server: if mcp { link } else { "" },
+        kind: if sig.is_empty() { HostedKind.Call } else { HostedKind.Result }, ..default };
+    return part.write_fields(inout out, true, synthesize);
+}
+
+impl Prompt {
+    /// Check approvals and hosted pairs against each assistant turn.
+    /// A provider-executed call never becomes an executable local call.
+    pub fn to_chat(self) -> Result[Chat, AiError] can(Alloc) {
+        return self.view().to_chat();
+    }
+}
+
+impl RawInput {
+    pub fn to_chat(self) -> Result[Chat,AiError] can(Alloc) {
+        return self.normalized::[Chat](|view| view.to_chat());
+    }
+}
+
+impl PromptView {
+    pub fn to_chat(self) -> Result[Chat, AiError] can(Alloc) {
+        return self.import_history(false);
+    }
+
+    fn import_history(self,portable: bool) -> Result[Chat,AiError] can(Alloc) {
+        var chat = try Chat.new("");
+        errdefer (move chat).dispose();
+        for m in self.entries {
+            let doc = try parse(self.bytes[m.start..m.end]);
+            defer (move doc).dispose();
+            let content = try field(doc, doc.root(), "content");
+            let first = chat.len();
+            try chat.import_message(m.role, doc, content, portable);
+            if let Some(info) = prompt_option(doc,doc.root(),PERSISTED) {
+                let label = try string(doc,info,"messageId");
+                try chat.label_range(first,label);
+            }
+        }
+        try chat.restore_approvals(portable);
+        return Ok(move chat);
+    }
+}
+
+impl Chat {
+    fn import_file(inout self, doc: JsonDoc, p: u32, assistant: bool) -> Result[(), AiError] can(Alloc) {
+        let media = try string(doc, p, "mediaType");
+        let name = doc.obj_get_str_slice(p, "fileName");
+        let node = try field(doc, p, "data");
+        let url = slice_eq(doc.obj_get_str_slice(node, "_tag"), "URL");
+        let data = if doc.kind(node) == JSON_STR { doc.str_slice(node) }
+            else if url { doc.obj_get_str_slice(node, "href") } else { doc.obj_get_str_slice(node, "base64") };
+        let raw = doc.kind(node) == JSON_STR && !assistant;
+        if !url && !raw { try validate_inline(media, data); }
+        if assistant {
+            ensure(!url, AiError.Unsupported);
+            return self.append(Role.GoogleFile, media, name, data, provider_text(doc, p, "google", "thoughtSignature"));
+        }
+        if let Some(options) = prompt_option(doc, p, "anthropic") {
+            if document_media(media) {
+                let enabled = match doc.obj_get(options, "citations") {
+                    None => false, Some(node) => doc.obj_get_bool(node, "enabled") ?? false,
+                };
+                let metadata = Document { media_type: media, data: DocumentData.Bytes(""), file_name: name,
+                    title: doc.obj_get_str_slice(options, "documentTitle"), context: doc.obj_get_str_slice(options, "documentContext"),
+                    citations: enabled };
+                let signature = try metadata.metadata();
+                defer (move signature).dispose();
+                if url { return self.attachment(media, name, DocumentData.Url(data), signature.as_slice()); }
+                if raw { return self.string_file(media,name,data,signature.as_slice()); }
+                return self.append(Role.InlineFile, media, name, data, signature.as_slice());
+            }
+        }
+        if url { return self.attachment(media, name, DocumentData.Url(data), ""); }
+        if raw { return self.string_file(media,name,data,""); }
+        return self.append(Role.InlineFile, media, name, data, "");
+    }
+
+    fn import_parts(inout self, doc: JsonDoc, parts: u32) -> Result[(), AiError] can(Alloc) {
+        var child = doc.array_first_child(parts);
+        while let Some(p) = child {
+            child = doc.node_next_sibling(p);
+            try self.extras.capture(self.len(),doc,p,false);
+            if slice_eq(doc.obj_get_str_slice(p, "type"), "text") { try self.part(Content.Text(try string(doc, p, "text"))); }
+            else { try self.import_file(doc, p, false); }
+            self.breakpoint(self.len() - 1usize, try PromptCache.read(doc, p));
+        }
+        return Ok(());
+    }
+
+    fn import_thought(inout self, doc: JsonDoc, p: u32) -> Result[Option[u32], AiError] can(Alloc) {
+        let next = doc.node_next_sibling(p);
+        let id = provider_text(doc, p, "openai", "itemId");
+        let text = try string(doc, p, "text");
+        if !id.is_empty() {
+            var out = JsonWriter.new();
+            out.begin_array();
+            var encrypted: Slice[u8] = "";
+            var child: Option[u32] = Some(p);
+            while let Some(part) = child {
+                if !slice_eq(doc.obj_get_str_slice(part, "type"), "reasoning") ||
+                    !slice_eq(provider_text(doc, part, "openai", "itemId"), id) { break; }
+                if part != p {
+                    try self.extras.capture(self.len(),doc,part,false) else |e| { (move out).dispose(); return Err(e); };
+                }
+                let sig = provider_text(doc, part, "openai", "encryptedContent");
+                if !sig.is_empty() { encrypted = sig; }
+                let summary = doc.obj_get_str_slice(part, "text");
+                out.begin_object();
+                out.field_str("type", "summary_text");
+                out.field_str("text", summary);
+                out.end_object();
+                child = doc.node_next_sibling(part);
+            }
+            out.end_array();
+            let value = try (move out).finish() else |e| return Err(write_error(e));
+            defer (move value).dispose();
+            try self.append(Role.OpenAIReasoning, id, "", value.as_slice(), encrypted);
+            return Ok(child);
+        }
+        if let Some(options) = prompt_option(doc, p, "anthropic") {
+            let info = doc.obj_get(options, "info") ?? return Err(AiError.InvalidRequest);
+            let kind = doc.obj_get_str_slice(info, "type");
+            if slice_eq(kind, "thinking") {
+                try self.reasoning(Reasoning.Anthropic(text, doc.obj_get_str_slice(info, "signature")));
+            } else {
+                ensure(slice_eq(kind, "redacted_thinking"), AiError.InvalidRequest);
+                let data = doc.obj_get_str(info, "redactedData") ?? return Err(AiError.InvalidRequest);
+                try self.reasoning(Reasoning.Redacted(data));
+            }
+        } else if prompt_option(doc, p, "google") != None {
+            try self.reasoning(Reasoning.Google(text, provider_text(doc, p, "google", "thoughtSignature")));
+        } else {
+            ensure(prompt_option(doc, p, "openai") == None, AiError.Unsupported);
+            try self.reasoning(Reasoning.Chat(text, true));
+        }
+        return Ok(next);
+    }
+
+    fn import_decision(inout self, doc: JsonDoc, p: u32) -> Result[(), AiError] can(Alloc) {
+        let id = try string(doc, p, "approvalId");
+        let turn = self.last_turn() ?? return Err(AiError.InvalidApproval);
+        for m in self.items.as_slice()[turn.first()..turn.limit()] {
+            if m.role().request() && slice_eq(m.id(self.bytes.as_slice()), id) {
+                let key = try copy(m.name(self.bytes.as_slice()));
+                defer (move key).dispose();
+                let approved = doc.obj_get_bool(p, "approved") ?? return Err(AiError.InvalidApproval);
+                return self.append(if approved { Role.Approved } else { Role.Denied }, id, key.as_slice(), doc.obj_get_str_slice(p, "reason"), "");
+            }
+        }
+        return Err(AiError.InvalidApproval);
+    }
+
+    fn denied(self, id: Slice[u8]) -> bool {
+        let turn = self.last_turn() ?? return false;
+        for m in self.items.as_slice()[turn.limit()..] {
+            if m.role() == Role.Denied && slice_eq(m.name(self.bytes.as_slice()), id) { return true; }
+        }
+        return false;
+    }
+
+    fn import_message(inout self, role: PromptRole, doc: JsonDoc, content: u32, portable: bool) -> Result[(), AiError] can(Alloc) {
+        let start = self.len();
+        let message_cache = try PromptCache.read(doc, doc.root());
+        try self.extras.capture(start,doc,doc.root(),true);
+        if doc.kind(content) == JSON_ARRAY && doc.array_len(content) == 0usize {
+            let empty = match role {
+                PromptRole.User => Role.EmptyUser,
+                PromptRole.Assistant => Role.EmptyAssistant,
+                PromptRole.Tool => Role.EmptyTool,
+                PromptRole.System => return Err(AiError.InvalidRequest),
+            };
+            try self.append(empty,"","","","");
+            if role != PromptRole.Assistant { return Ok(()); }
+        }
+        if role == PromptRole.System {
+            try self.append(Role.System, "", "", doc.str_slice(content), "");
+            self.breakpoint(start, message_cache);
+            return Ok(());
+        }
+        if role == PromptRole.User {
+            if doc.kind(content) == JSON_STR { try self.user(doc.str_slice(content)); }
+            else {
+                try self.user("");
+                try self.import_parts(doc, content);
+            }
+            self.breakpoint(self.len() - 1usize, message_cache);
+            return Ok(());
+        }
+        var calls = 0usize;
+        if doc.kind(content) == JSON_STR { try self.assistant(doc.str_slice(content)); }
+        var child = doc.array_first_child(content);
+        while let Some(p) = child {
+            child = doc.node_next_sibling(p);
+            let tag = try string(doc, p, "type");
+            let index = self.len();
+            let cache = try PromptCache.read(doc, p);
+            try self.extras.capture(index,doc,p,false);
+            if slice_eq(tag, "text") {
+                let item = provider_text(doc, p, "openai", "itemId");
+                try self.append(Role.Assistant, item, provider_text(doc, p, "openai", "refusal"), try string(doc, p, "text"),
+                    provider_text(doc, p, "google", "thoughtSignature"));
+                if let Some(oa) = prompt_option(doc, p, "openai") {
+                    if let Some(notes) = doc.obj_get(oa, "annotations") {
+                        ensure(doc.kind(notes) == JSON_ARRAY || doc.kind(notes) == JSON_NULL, AiError.InvalidRequest);
+                        var next = doc.array_first_child(notes);
+                        while let Some(n) = next {
+                            next = doc.node_next_sibling(n);
+                            ensure(!item.is_empty() && doc.kind(n) == JSON_OBJECT && doc.obj_get_str(n, "type") != None, AiError.InvalidRequest);
+                            var raw = StrBuf.new();
+                            defer (move raw).dispose();
+                            try object(doc, n, inout raw);
+                            try self.append(Role.OpenAISource, item, "", raw.as_slice(), "");
+                        }
+                    }
+                }
+            } else if slice_eq(tag, "reasoning") {
+                child = try self.import_thought(doc, p);
+            } else if slice_eq(tag, "file") {
+                try self.import_file(doc, p, true);
+            } else if slice_eq(tag, "tool-approval-request") {
+                let details = provider_text(doc, p, "openai", "mcpRequest");
+                try self.request_approval(ApprovalRequest {
+                    tool_call_id: try string(doc, p, "toolCallId"), approval_id: try string(doc, p, "approvalId"),
+                    mcp_request: if details.is_empty() { None } else { Some(details) } });
+            } else if slice_eq(tag, "tool-approval-response") {
+                try self.import_decision(doc, p);
+            } else {
+                if doc.obj_get_bool(p, "providerExecuted") == Some(true) {
+                    ensure(role == PromptRole.Assistant, AiError.InvalidRequest);
+                    let call = slice_eq(tag, "tool-call");
+                    try self.import_hosted(doc, p, call) else |e| {
+                        if !portable || e != AiError.Unsupported {
+                            return Err(if e == AiError.InvalidResponse { AiError.InvalidRequest } else { e });
+                        }
+                        ensure(doc.obj_get(p,"modelOutput") == None,AiError.Unsupported);
+                        var params = StrBuf.new();
+                        defer (move params).dispose();
+                        let id = try string(doc,p,"id");
+                        let name = try string(doc,p,"name");
+                        ensure(!id.is_empty() && !name.is_empty(),AiError.InvalidRequest);
+                        try doc.serialize(try field(doc,p,if call { "params" } else { "result" }),inout params)
+                            else |err| return Err(write_error(err));
+                        if call {
+                            try self.call(Call { id,name,arguments: params.as_slice(),provider_executed: true,..default });
+                        } else {
+                            let failed = doc.obj_get_bool(p,"isFailure") ?? return Err(AiError.InvalidRequest);
+                            try self.record(Role.ProviderResult,id,name,params.as_slice(),if failed { "failure" } else { "" },Origin.Provider);
+                        }
+                    };
+                    self.last_breakpoint(index, cache);
+                    continue;
+                }
+                let id = try string(doc, p, "id");
+                let name = try string(doc, p, "name");
+                ensure(!id.is_empty() && !name.is_empty(), AiError.InvalidRequest);
+                var value = StrBuf.new();
+                defer (move value).dispose();
+                if slice_eq(tag, "tool-call") {
+                    try doc.serialize(try field(doc,p,"params"),inout value) else |e| return Err(write_error(e));
+                    let settings = prompt_option(doc, p, "anthropic");
+                    let caller = match settings { Some(n) => doc.obj_get(n, "caller"), None => None };
+                    let raw = if caller != None && doc.kind(caller ?? 0u32) != JSON_NULL {
+                        try caller_option(doc, caller ?? 0u32)
+                    } else { StrBuf.new() };
+                    defer (move raw).dispose();
+                    try self.call(Call { id: id, name: name, arguments: value.as_slice(), anthropic_caller: raw.as_slice(),
+                        item_id: provider_text(doc, p, "openai", "itemId"),
+                        signature: provider_text(doc, p, "google", "thoughtSignature"), ..default });
+                    calls += 1usize;
+                } else {
+                    ensure(role == PromptRole.Tool, AiError.Unsupported);
+                    let result = try field(doc, p, "result");
+                    try doc.serialize(result, inout value) else |e| return Err(write_error(e));
+                    let mapped = doc.obj_get(p, "modelOutput");
+                    let failed = doc.obj_get_bool(p, "isFailure") ?? return Err(AiError.InvalidRequest);
+                    let kind = if failed {
+                        let error = match tool_error(doc, result) { Some(fields) => Some(fields.reason()), None => None };
+                        if self.denied(id) { Role.DenialResult }
+                        else if error == Some(AiErrorReason.ToolParameterValidation) { Role.ParameterFailure }
+                        else if error == Some(AiErrorReason.InvalidToolResult) { Role.ResultFailure }
+                        else if slice_eq(doc.obj_get_str_slice(result, "type"), "execution-interrupted")
+                            && doc.obj_get_str(result, "reason") != None { Role.Interrupted }
+                        else { Role.HandlerFailure }
+                    } else { Role.Encoded };
+                    try self.append(kind, id, name, value.as_slice(), "");
+                    if let Some(output) = mapped {
+                        self.mark_output();
+                        try self.import_parts(doc, output);
+                    }
+                }
+            }
+            if role == PromptRole.Assistant { self.last_breakpoint(index, cache); }
+            else if slice_eq(tag, "tool-result") {
+                self.breakpoint(index, cache);
+                if child == None { self.breakpoint(index, message_cache); }
+            }
+        }
+        if role == PromptRole.Assistant && self.len() > start {
+            self.last_breakpoint(start, message_cache);
+            let turn = try self.inferred_turn(start,self.len(),calls,if calls > 0usize { Finish.Tools } else { Finish.Stop });
+            try self.turns.push(turn) else |e| return Err(AiError.Allocation);
+        }
+        return Ok(());
+    }
+}
+
+pub fn prompt_part_options(inout out: JsonWriter, item: Slice[u8], signature: Slice[u8], cache: PromptCache, notes: TextAnnotations) can(Alloc) {
+    out.begin_field_object("options");
+    if cache != PromptCache.Absent {
+        out.begin_field_object("anthropic");
+        cache.write(inout out, "cacheControl", false);
+        out.end_object();
+    }
+    if !item.is_empty() || !notes.refusal.is_empty() {
+        out.begin_field_object("openai");
+        if !item.is_empty() { out.field_str("itemId", item); }
+        if !notes.refusal.is_empty() { out.field_str("refusal", notes.refusal); }
+        notes.write(inout out, false);
+        out.end_object();
+    }
+    if !signature.is_empty() {
+        out.begin_field_object("google");
+        out.field_str("thoughtSignature", signature);
+        out.end_object();
+    }
+    out.end_object();
+}
+
+fn write_prompt_media(inout out: JsonWriter, part: Message, bytes: Slice[u8], options: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+    let media = part.id(bytes);
+    let name = part.name(bytes);
+    let data = part.text(bytes);
+    let sig = part.signature(bytes);
+    out.begin_object();
+    if !options.is_empty() { out.field_raw("options",options); }
+    if part.role() == Role.Text {
+        if options.is_empty() { prompt_part_options(inout out, "", "", part.cache(), TextAnnotations.empty()); }
+        out.field_str("type", "text");
+        out.field_str("text", data);
+    } else {
+        if options.is_empty() && (part.role() == Role.GoogleFile || sig.is_empty()) {
+            prompt_part_options(inout out, "", sig, part.cache(), TextAnnotations.empty());
+        } else if options.is_empty() {
+            let doc = try document_options(media, sig);
+            defer (move doc).dispose();
+            out.begin_field_object("options");
+            out.begin_field_object("anthropic");
+            part.cache().write(inout out, "cacheControl", false);
+            out.begin_field_object("citations");
+            out.field_bool("enabled", doc.obj_get_bool(doc.root(), "citations") ?? false);
+            out.end_object();
+            if let Some(title) = doc.obj_get_str(doc.root(), "title") { out.field_str("documentTitle", title); }
+            if let Some(context) = doc.obj_get_str(doc.root(), "context") { out.field_str("documentContext", context); }
+            out.end_object();
+            out.end_object();
+        }
+        out.field_str("type", "file");
+        out.field_str("mediaType", media);
+        if !name.is_empty() { out.field_str("fileName", name); }
+        if part.role() == Role.StringFile {
+            out.field_str("data",data);
+            out.end_object();
+            return Ok(());
+        }
+        out.begin_field_object("data");
+        let url = part.role() == Role.FileUrl;
+        out.field_str("_tag", if url { "URL" } else { "Uint8Array" });
+        out.field_str(if url { "href" } else { "base64" }, data);
+        out.end_object();
+    }
+    out.end_object();
+    return Ok(());
+}
+
+fn write_prompt_part(inout out: JsonWriter, m: Message, parts: Slice[Message], bytes: Slice[u8],
+    extras: PromptOptions, item: usize) -> Result[(), AiError] can(Alloc) {
+    let options = extras.part(item,0usize);
+    let id = m.id(bytes);
+    let name = m.name(bytes);
+    let data = m.text(bytes);
+    let sig = m.signature(bytes);
+    if m.role() == Role.GoogleFile { return write_prompt_media(inout out, m, bytes, options); }
+    if m.role() == Role.OpenAIReasoning {
+        let doc = try parse(data);
+        defer (move doc).dispose();
+        var child = doc.array_first_child(doc.root());
+        var position = 0usize;
+        loop {
+            let text = match child { Some(node) => try string(doc, node, "text"), None => "", };
+            out.begin_object();
+            let original = extras.part(item,position);
+            position += 1usize;
+            if !original.is_empty() { out.field_raw("options",original); }
+            else {
+                out.begin_field_object("options");
+                out.begin_field_object("openai");
+                out.field_str("itemId", id);
+                if !sig.is_empty() { out.field_str("encryptedContent", sig); }
+                out.end_object();
+                out.end_object();
+            }
+            out.field_str("type", "reasoning");
+            out.field_str("text", text);
+            out.end_object();
+            child = match child { Some(node) => doc.node_next_sibling(node), None => None };
+            if child == None { break; }
+        }
+        return Ok(());
+    }
+    out.begin_object();
+    if !options.is_empty() { out.field_raw("options",options); }
+    if m.role().hosted() {
+        try write_prompt_hosted(inout out, m.role(), name, id, data, sig, m.cache(), m.link(bytes),options.is_empty());
+    } else if m.role() == Role.Assistant {
+        if options.is_empty() { TextAnnotations.write_options(inout out, if sig.is_empty() { id } else { "" }, sig, name, m.cache(), parts, bytes); }
+        out.field_str("type", "text");
+        out.field_str("text", data);
+    } else if m.role() == Role.Call || m.role() == Role.ProviderResult || m.role().result() {
+        let call = m.role() == Role.Call;
+        if options.is_empty() {
+            if call && !m.link(bytes).is_empty() { try write_anthropic_tool(inout out, true, m.link(bytes), ""); }
+            else if m.origin() == Origin.Provider { out.field_raw("options","{}"); }
+            else if m.origin() != Origin.Plain { prompt_part_options(inout out, sig, "", m.cache(), TextAnnotations.empty()); }
+            else { prompt_part_options(inout out, "", sig, m.cache(), TextAnnotations.empty()); }
+        }
+        out.field_str("type", if call { "tool-call" } else { "tool-result" });
+        out.field_str("id", id);
+        out.field_str("name", name);
+        out.field_bool("providerExecuted", m.origin() == Origin.Provider);
+        if call { out.field_raw("params", data); }
+        else {
+            out.field_bool("isFailure", m.role().failure() != None || m.role() == Role.DenialResult ||
+                (m.role() == Role.ProviderResult && slice_eq(sig,"failure")));
+            if m.role() == Role.ProviderResult || m.role().encoded() { out.field_raw("result", data); }
+            else { out.field_str("result", data); }
+            if m.mapped() || !parts.is_empty() {
+                out.begin_field_array("modelOutput");
+                for i, part in parts {
+                    try write_prompt_media(inout out, part, bytes,extras.part(item + 1usize + i,0usize));
+                }
+                out.end_array();
+            }
+        }
+    } else if m.role().approval() {
+        if options.is_empty() && m.role() == Role.McpApproval && !data.is_empty() {
+            out.begin_field_object("options");
+            out.begin_field_object("openai");
+            out.field_str("mcpRequest", data);
+            out.end_object();
+            out.end_object();
+        } else if options.is_empty() { out.field_raw("options", "{}"); }
+        out.field_str("approvalId", id);
+        if m.role().request() {
+            out.field_str("type", "tool-approval-request");
+            out.field_str("toolCallId", name);
+        } else {
+            out.field_str("type", "tool-approval-response");
+            out.field_bool("approved", m.role() == Role.Approved);
+            if !data.is_empty() { out.field_str("reason", data); }
+        }
+    } else if m.role() == Role.AnthropicThinking || m.role() == Role.AnthropicRedacted {
+        let redacted = m.role() == Role.AnthropicRedacted;
+        if options.is_empty() {
+            out.begin_field_object("options");
+            out.begin_field_object("anthropic");
+            out.begin_field_object("info");
+            out.field_str("type", if redacted { "redacted_thinking" } else { "thinking" });
+            out.field_str(if redacted { "redactedData" } else { "signature" }, if redacted { data } else { sig });
+            out.end_object();
+            out.end_object();
+            out.end_object();
+        }
+        out.field_str("type", "reasoning");
+        out.field_str("text", if redacted { "" } else { data });
+    } else if m.role() == Role.GoogleThought || m.role() == Role.ChatReasoning {
+        if options.is_empty() {
+            out.begin_field_object("options");
+            if m.role() == Role.GoogleThought {
+                out.begin_field_object("google");
+                if !sig.is_empty() { out.field_str("thoughtSignature", sig); }
+                out.end_object();
+            }
+            out.end_object();
+        }
+        out.field_str("type", "reasoning");
+        out.field_str("text", data);
+    } else { return Err(AiError.Unsupported); }
+    out.end_object();
+    return Ok(());
+}
+
+const PERSISTED: Slice[u8] = "effect/ai/Chat/Persisted";
+
+fn message_options(inout out: JsonWriter, cache: PromptCache, label: Slice[u8], options: Slice[u8]) can(Alloc) {
+    if !options.is_empty() { out.field_raw("options",options); return; }
+    out.begin_field_object("options");
+    if cache != PromptCache.Absent {
+        out.begin_field_object("anthropic");
+        cache.write(inout out, "cacheControl", false);
+        out.end_object();
+    }
+    if !label.is_empty() {
+        out.begin_field_object(PERSISTED);
+        out.field_str("messageId",label);
+        out.end_object();
+    }
+    out.end_object();
+}
+
+fn portable_role(m: Message) -> PromptRole {
+    if m.role().user() { return PromptRole.User; }
+    if m.role() == Role.EmptyTool { return PromptRole.Tool; }
+    if m.role() == Role.System { return PromptRole.System; }
+    if m.role().result() || m.role() == Role.Approved || m.role() == Role.Denied { return PromptRole.Tool; }
+    return PromptRole.Assistant;
+}
+
+impl Chat {
+    fn label_range(inout self, first: usize, label: Slice[u8]) -> Result[(),AiError] can(Alloc) {
+        let end = self.len();
+        if end > first { try self.labels.add(first,end,label); }
+        return Ok(());
+    }
+
+    fn label_turn(inout self, first: usize, generate: fn() -> Result[StrBuf,AiError] can(Alloc,Block,Ffi))
+        -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        let end = self.len();
+        if first >= end { return Ok(()); }
+        var previous = first;
+        while previous > 0usize {
+            previous -= 1usize;
+            let item = self.items.as_slice()[previous];
+            if item.role().part() || item.role().source() || item.role() == Role.Metadata { continue; }
+            if portable_role(item) == PromptRole.Assistant && self.labels.extend(first,end) { return Ok(()); }
+            break;
+        }
+        let id = try generate();
+        defer (move id).dispose();
+        return self.label_range(first,id.as_slice());
+    }
+
+    fn portable(self, start_at: usize, inout prompt: Prompt) -> Result[(), AiError] can(Alloc) {
+        if start_at == 0usize && !self.system.is_empty() { try prompt.text(PromptRole.System, self.system.as_slice()); }
+        let items = self.items.as_slice();
+        let bytes = self.bytes.as_slice();
+        var index = start_at;
+        var turn = 0usize;
+        while index < items.len() {
+            let first = items[index];
+            if first.role() == Role.Metadata || first.role().source() { index += 1usize; continue; }
+            let role = portable_role(first);
+            let label = self.labels.get(index);
+            let options = self.extras.message(index);
+            while turn < self.turns.len() && self.turns.as_slice()[turn].first() <= index { turn += 1usize; }
+            let end = match self.turns.get(turn) { None => items.len(), Some(t) => t.first() };
+            let next = index + 1usize;
+            if role == PromptRole.System || (first.role() == Role.User && (next == end || !items[next].role().part()))
+                || (first.role() == Role.Assistant && self.extras.part(index,0usize).is_empty() && first.id(bytes).is_empty() && first.name(bytes).is_empty() && first.signature(bytes).is_empty() &&
+                    (next == end || portable_role(items[next]) != role)) {
+                try prompt.cached_text(role, first.text(bytes), first.cache(),label,options);
+                index = next;
+                continue;
+            }
+            var out = JsonWriter.new();
+            out.begin_object();
+            message_options(inout out,PromptCache.Absent,label,options);
+            out.field_str("role", role.label());
+            out.begin_field_array("content");
+            let head = index;
+            while index < end {
+                if index > head && !self.extras.message(index).is_empty() { break; }
+                let m = items[index];
+                if m.role() == Role.Metadata || m.role().source() { index += 1usize; continue; }
+                if m.role().empty_message() {
+                    if index == head { index += 1usize; }
+                    break;
+                }
+                if portable_role(m) != role || !slice_eq(label,self.labels.get(index)) { break; }
+                index += 1usize;
+                let start = index;
+                while index < end && items[index].role().part() { index += 1usize; }
+                if role == PromptRole.User {
+                    for i in start..index {
+                        if let Err(e) = write_prompt_media(inout out, items[i], bytes, self.extras.part(i,0usize)) { (move out).dispose(); return Err(e); }
+                    }
+                    break;
+                }
+                let tail = if m.role() == Role.Assistant { end } else { index };
+                if let Err(e) = write_prompt_part(inout out, m, items[start..tail], bytes, self.extras, start - 1usize) { (move out).dispose(); return Err(e); }
+            }
+            out.end_array();
+            out.end_object();
+            let value = try (move out).finish() else |e| return Err(write_error(e));
+            defer (move value).dispose();
+            try prompt.push(role, value.as_slice());
+        }
+        return Ok(());
+    }
+
+    /// Interchange preserves OpenAI text annotations but omits separate source records and accounting.
+    /// Use export_json when exact native replay is required.
+    pub fn prompt(self) -> Result[Prompt, AiError] can(Alloc) { return self.prompt_from(0usize); }
+
+    fn prompt_from(self, start_at: usize) -> Result[Prompt,AiError] can(Alloc) {
+        var result = Prompt.empty();
+        errdefer (move result).dispose();
+        try self.portable(start_at,inout result);
+        return Ok(move result);
+    }
+}
+
+impl ModelOutput {
+    fn write_media(self, inout out: JsonWriter) -> Result[(), AiError] can(Alloc) {
+        for part in self.parts { try write_prompt_media(inout out, part, self.bytes,""); }
+        return Ok(());
+    }
+}
+
+impl Chat {
+    // One typed reasoning block can expand into several portable parts.
+    // Share its additional provider settings across those summaries.
+    fn write_configured(inout self, part: PromptPart, role: PromptRole, fields: Slice[u8], inout out: JsonWriter)
+        -> Result[(), AiError] can(Alloc) {
+        var buffer = JsonWriter.new();
+        buffer.begin_array();
+        try self.write_part(part,role,inout buffer) else |e| { (move buffer).dispose(); return Err(e); };
+        buffer.end_array();
+        let data = try (move buffer).finish() else |e| return Err(write_error(e));
+        defer (move data).dispose();
+        var doc = try parse(data.as_slice());
+        defer (move doc).dispose();
+        let overlay = try doc.parse_node(fields) else |e| return Err(match e {
+            JsonErr.OutOfMemory => AiError.Allocation, _ => AiError.InvalidRequest,
+        });
+        ensure(doc.kind(overlay) == JSON_OBJECT,AiError.InvalidRequest);
+        var next = doc.array_first_child(doc.root());
+        while let Some(node) = next {
+            next = doc.node_next_sibling(node);
+            out.begin_object();
+            var member = doc.obj_first_child(node);
+            while let Some(child) = member {
+                member = doc.node_next_sibling(child);
+                let key = doc.node_key_slice(child);
+                if !slice_eq(key,"options") { try copy_field(inout out,key,doc,child); }
+            }
+            if let Some(original) = doc.obj_get(node,"options") {
+                let sources = [original,overlay];
+                try fold_metadata(inout out,"options",doc,sources[..]);
+            } else { out.field_raw("options",fields); }
+            out.end_object();
+        }
+        return Ok(());
+    }
+
+    fn write_part(inout self, part: PromptPart, role: PromptRole, inout out: JsonWriter) -> Result[(), AiError] can(Alloc) {
+        let invalid = AiError.InvalidRequest;
+        let assistant = role == PromptRole.Assistant;
+        let start = self.len();
+        match part {
+            PromptPart.Content(value) => {
+                ensure(role == PromptRole.User || assistant, invalid);
+                try self.part(value);
+                return write_prompt_media(inout out, self.items.as_slice()[start], self.bytes.as_slice(),"");
+            }
+            PromptPart.Reasoning(block) => { ensure(assistant, invalid); try self.reasoning(block); }
+            PromptPart.Call(request) => { ensure(assistant, invalid); try self.call(request); }
+            PromptPart.Approval(request) => { ensure(assistant, invalid); try self.request_approval(request); }
+            PromptPart.Decision(answer) => {
+                ensure(role == PromptRole.Tool && !answer.approval_id.is_empty(), invalid);
+                try self.append(if answer.approved { Role.Approved } else { Role.Denied }, answer.approval_id, "", answer.reason, "");
+            }
+            PromptPart.Result(result) => {
+                ensure((if result.provider_executed { assistant } else { role == PromptRole.Tool }) && !result.preliminary && !result.id.is_empty() && !result.name.is_empty(), invalid);
+                if result.json {
+                    let doc = try parse(result.encoded_result);
+                    (move doc).dispose();
+                }
+                out.begin_object();
+                out.field_raw("options", "{}");
+                out.field_str("type", "tool-result");
+                out.field_str("id", result.id);
+                out.field_str("name", result.name);
+                out.field_bool("providerExecuted", result.provider_executed);
+                out.field_bool("isFailure", result.is_failure);
+                if result.json { out.field_raw("result", result.encoded_result); }
+                else { out.field_str("result", result.encoded_result); }
+                if let Some(output) = result.model_output {
+                    out.begin_field_array("modelOutput");
+                    try output.write_media(inout out);
+                    out.end_array();
+                }
+                out.end_object();
+                return Ok(());
+            }
+            PromptPart.Hosted(part) => {
+                ensure(assistant && part.provider_executed() && (!part.failed || part.kind == HostedKind.Result), invalid);
+                ensure(part.api != Protocol.ChatCompletions, AiError.Unsupported);
+                ensure(!part.preview || (part.api == Protocol.OpenAI && slice_eq(part.name, "web_search_call")), invalid);
+                let name = if part.preview { "web_search_preview_call" } else { part.name };
+                let record = if part.api == Protocol.Anthropic { Role.AnthropicHosted }
+                    else if part.api == Protocol.Google { Role.GoogleHosted } else { Role.OpenAIHosted };
+                let kind = if part.failed { "failure" } else if part.kind == HostedKind.Result { "result" } else { "" };
+                if part.anthropic_server.is_empty() { try validate_json_part(record, part.id, name, part.json, kind); }
+                else { ensure(record == Role.AnthropicHosted, invalid); }
+                try self.record_link(record, part.id, name, part.json, kind, Origin.Plain, part.history_link());
+            }
+        }
+        let items = self.items.as_slice();
+        return write_prompt_part(inout out, items[start], items[start + 1usize..], self.bytes.as_slice(),self.extras,start);
+    }
+}
+
+impl PromptMessage {
+    pub fn validate_node(doc: JsonDoc, node: u32) -> Result[PromptRole, AiError] can(Alloc) {
+        return Ok((try PromptMessage.decode(doc,node)).role);
+    }
+}
+
+// Filtering rebuilds every assistant and tool message. User and system
+// messages keep their identity, which determines the next tracker hit.
+impl Prompt {
+    fn strip_decisions(self, ids: StrMap[bool]) -> Result[Prompt,AiError] can(Alloc) {
+        var clean = Prompt.empty();
+        errdefer (move clean).dispose();
+        for message in self.messages.as_slice() {
+            let raw = self.bytes.as_slice()[message.start..message.end];
+            if message.role == PromptRole.User || message.role == PromptRole.System {
+                try clean.push_key(message.role,raw,message.key);
+                continue;
+            }
+            let doc = try parse(raw);
+            defer (move doc).dispose();
+            let content = try field(doc,doc.root(),"content");
+            if doc.kind(content) != JSON_ARRAY {
+                try clean.push(message.role,raw);
+                continue;
+            }
+            var out = JsonWriter.new();
+            defer (move out).dispose();
+            out.begin_object();
+            out.field_str("role",message.role.label());
+            if let Some(options) = doc.obj_get(doc.root(),"options") { try copy_field(inout out,"options",doc,options); }
+            out.begin_field_array("content");
+            var child = doc.array_first_child(content);
+            var kept = false;
+            var bytes = StrBuf.new();
+            defer (move bytes).dispose();
+            while let Some(node) = child {
+                child = doc.node_next_sibling(node);
+                let tag = try string(doc,node,"type");
+                if slice_eq(tag,"tool-approval-request") || slice_eq(tag,"tool-approval-response") {
+                    if ids.contains(try string(doc,node,"approvalId")) { continue; }
+                }
+                bytes.clear();
+                try doc.serialize(node,inout bytes) else |e| return Err(write_error(e));
+                out.elem_raw(bytes.as_slice());
+                kept = true;
+            }
+            if !kept { continue; }
+            out.end_array();
+            out.end_object();
+            let json = try out.completed() else |e| return Err(write_error(e));
+            try clean.push(message.role,json);
+        }
+        return Ok(move clean);
+    }
+}

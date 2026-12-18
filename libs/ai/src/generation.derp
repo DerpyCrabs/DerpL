@@ -1,0 +1,680 @@
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec};
+import std.codec.json.{json_dispose_value};
+import std.codec.schema.{ValidationErrors, SchemaErr};
+import std.linux.reactor.{Cancellation};
+import std.core.retry.{Attempt, PlanEvent, Exposure, PartialStream};
+import std.core.text.{trim_unicode, slice_contains, slice_starts_with};
+import std.core.telemetry.{SpanId, Tracer};
+
+import errors.{AiError,FailureContext,FailureUsage};
+import options.{Protocol, Options};
+import history.{Chat, Generation, ResponsePart, ResponseBuilder};
+import events.{Usage, Summary, FinishPart, Event};
+import toolkit.{Toolkit};
+import structured.{decode_output,output_type};
+import object_tools.{BoundObject, project_turn};
+import transport.{StreamSource, ResponseScope, stream_attempt};
+import models.{LanguageModel, ResponseFormat};
+import span_transform.{SpanTransformer,SpanParts};
+import telemetry.{trace_text, GenAI, trace_metadata, trace_completion, trace_summary};
+import plans.{deliver, drive};
+import agent.{RoundMode, Agent};
+import live_tools.{live_turn, StreamResults};
+import std.core.effect.{Clock};
+import std.core.telemetry.{ActiveSpan, NullTracer, SpanContext};
+import std.linux.effect.{SystemClock};
+
+pub fn stream_planned[cap E](chat: Chat, kit: Toolkit, options: Options, stop: Cancellation, partial: PartialStream,
+    visit: inout scoped fn(Event) -> Result[(), AiError] can(E),
+    observe: inout scoped fn(PlanEvent[AiError]) -> () can(E))
+    -> Result[Summary, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+    var source = StreamSource.empty();
+    return stream_marked(chat, kit, options, stop, partial, inout source, visit, observe);
+}
+
+fn stream_marked[cap E](chat: Chat, kit: Toolkit, options: Options, stop: Cancellation, partial: PartialStream,
+    inout source: StreamSource, visit: inout scoped fn(Event) -> Result[(), AiError] can(E),
+    observe: inout scoped fn(PlanEvent[AiError]) -> () can(E))
+    -> Result[Summary, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+    let request = options.for_operation(false,false);
+    return drive::[Summary](request, stop, partial, |info, inout exposure| {
+        return stream_attempt(false, chat, kit, request, "", stop, info, inout source, |event| deliver(inout exposure, event, visit));
+    }, observe);
+}
+
+pub fn stream_text[cap E](chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+    visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+    -> Result[Summary, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+    return stream_planned(chat, kit, options, stop, PartialStream.Stop, visit, |event| {});
+}
+
+pub fn generate_object[linear T](chat: Chat, options: Options, stop: Cancellation, inout errors: ValidationErrors)
+    -> Result[T, AiError] can(Alloc, Block, Ffi, LanguageModel) {
+    let turn = try object_turn::[T](chat, options, stop, inout errors);
+    let ObjectTurn { result, response } = move turn;
+    (move response).dispose();
+    return Ok(move result);
+}
+
+/// A required projection with its original provider response.
+pub linear struct ObjectTurn[linear T] { pub result: T, pub response: Generation }
+
+impl[linear T] ObjectTurn[T] {
+    pub fn dispose(own self) can(Alloc) {
+        let ObjectTurn { result, response } = move self;
+        json_dispose_value::[T](move result);
+        (move response).dispose();
+    }
+}
+
+fn object_turn[linear T](chat: Chat, options: Options, stop: Cancellation, inout errors: ValidationErrors)
+    -> Result[ObjectTurn[T], AiError] can(Alloc, Block, Ffi, LanguageModel) {
+    let kit = Toolkit.new();
+    defer (move kit).dispose();
+    let turn = try generate_object_response::[T](chat, kit, options, false, stop, inout errors);
+    return (move turn).required();
+}
+
+/// The response owns the original validated parts and the optional typed
+/// projection. An empty value does not discard tool calls or metadata.
+pub linear struct GeneratedObject[linear T] { pub value: Option[T], pub response: Generation }
+
+impl[linear T] GeneratedObject[T] {
+    pub fn required(own self) -> Result[ObjectTurn[T], AiError] can(Alloc) {
+        let GeneratedObject { value, response } = move self;
+        if let Some(obj) = move value { return Ok(ObjectTurn::[T] { result: move obj, response: move response }); }
+        let usage = response.summary.usage;
+        (move response).dispose();
+        return Err(AiError.StructuredOutput(usage));
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let GeneratedObject { value, response } = move self;
+        if let Some(obj) = move value { json_dispose_value::[T](move obj); }
+        (move response).dispose();
+    }
+}
+
+pub fn generate_object_response[linear T](chat: Chat, kit: Toolkit, options: Options, allow_empty: bool,
+    stop: Cancellation, inout errors: ValidationErrors)
+    -> Result[GeneratedObject[T], AiError] can(Alloc, Block, Ffi, LanguageModel) {
+    return generate_mapped::[T,T](chat, kit, options, allow_empty, stop, inout errors,
+        |own value, inout issues| Ok(move value));
+}
+
+/// Wire supplies the provider-facing schema. The decoder owns one validated
+/// value per attempt. It can apply stricter constraints and change the type
+/// without copying the raw response or exposing a failed attempt to history.
+pub fn generate_mapped[linear Wire, linear T, cap E](chat: Chat, kit: Toolkit, options: Options, allow_empty: bool,
+    stop: Cancellation, inout errors: ValidationErrors,
+    decode: inout scoped fn(own Wire, inout ValidationErrors) -> Result[T, SchemaErr] can(E))
+    -> Result[GeneratedObject[T], AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+    return generate_observed::[Wire,T](chat,kit,options,allow_empty,stop,inout errors,decode,|reply,schema| Ok(()));
+}
+
+fn generate_observed[linear Wire, linear T, cap E](chat: Chat, kit: Toolkit, options: Options, allow_empty: bool,
+    stop: Cancellation, inout errors: ValidationErrors,
+    decode: inout scoped fn(own Wire, inout ValidationErrors) -> Result[T, SchemaErr] can(E),
+    observe: inout scoped fn(Generation,Slice[u8]) -> Result[(),AiError] can(E))
+    -> Result[GeneratedObject[T], AiError] can(Alloc,Block,Ffi,LanguageModel,E) {
+    var schema = StrBuf.new();
+    defer (move schema).dispose();
+    try output_type::[Wire](inout schema);
+    let mark = errors.len();
+    let request = options.for_schema::[Wire]();
+    return drive::[GeneratedObject[T]](request, stop, PartialStream.Stop, |info, inout exposure| {
+        errors.truncate(mark);
+        var source = StreamSource.empty();
+        let generation = try generation_attempt(Collection.Manual, chat, kit, request, schema.as_slice(), stop, info, inout source,
+            inout exposure, |event| Ok(()));
+        errdefer (move generation).dispose();
+        try observe(generation,schema.as_slice());
+        let value = try project_object::[Wire,T](generation,source,request,schema.as_slice(),allow_empty,inout errors,decode);
+        return Ok(GeneratedObject::[T] { value: move value, response: move generation });
+    }, |event| {});
+}
+
+// ECMAScript trim includes U+FEFF and excludes U+0085. Preserve the
+// original bytes for the JSON decoder when any content remains.
+fn blank_output(input: Slice[u8]) -> bool {
+    var rest = trim_unicode(input);
+    while slice_starts_with(rest, "\xef\xbb\xbf") {
+        rest = trim_unicode(rest[3usize..]);
+    }
+    return rest.is_empty() && !slice_contains(input, "\xc2\x85");
+}
+
+pub fn project_object[linear Wire,linear T,cap E](generation: Generation,source: StreamSource,options: Options,
+    schema: Slice[u8],allow_empty: bool,
+    inout errors: ValidationErrors,decode: inout scoped fn(own Wire,inout ValidationErrors) -> Result[T,SchemaErr] can(E))
+    -> Result[Option[T],AiError] can(Alloc,Block,Ffi,E) {
+    let result = project_value::[Wire,T](generation,source,options,schema,allow_empty,inout errors,decode);
+    if let Err(AiError.StructuredOutput(usage)) = result {
+        if let Some(report) = options.structured_failure {
+            let input = generation.text.as_slice();
+            let counts = match FailureUsage.from_usage(usage) { Ok(value) => Some(value), Err(_) => None };
+            report(FailureContext { component: "LanguageModel", operation: "generateObject", response_text: input,
+                description: if input.is_empty() { Some("No text content in response") } else { None },
+                usage: counts, ..default }, errors);
+        }
+    }
+    return move result;
+}
+
+fn project_value[linear Wire,linear T,cap E](generation: Generation,source: StreamSource,options: Options,schema: Slice[u8],allow_empty: bool,
+    inout errors: ValidationErrors,decode: inout scoped fn(own Wire,inout ValidationErrors) -> Result[T,SchemaErr] can(E))
+    -> Result[Option[T],AiError] can(Alloc,E) {
+    let input = generation.text.as_slice();
+    let mark = errors.len();
+    // Effect resolves the codec after provider/handler completion, even
+    // for an allowed empty answer. Decoding only runs for a present value.
+    var transformed = StrBuf.new();
+    defer (move transformed).dispose();
+    var changed = false;
+    if let Some(factory) = source.codec_transformer {
+        let codec = try (factory.transform)(schema) else |e| return Err(if e == AiError.Allocation { e } else { AiError.UnsupportedSchema });
+        defer (move codec).dispose();
+        if let Some(adapt) = codec.decode {
+            if !(allow_empty && blank_output(input)) && !input.is_empty() {
+                let data = try adapt(input,inout errors) else |e| return Err(match e {
+                    SchemaErr.OutOfMemory => AiError.Allocation, _ => AiError.StructuredOutput(generation.summary.usage),
+                });
+                let old = replace(inout transformed,move data);
+                (move old).dispose();
+                changed = true;
+            }
+        }
+    }
+    if allow_empty && blank_output(input) { return Ok(None); }
+    let bytes = if changed { transformed.as_slice() } else { input };
+    let wire = try decode_output::[Wire](generation.adapted(), schema, bytes, options.object_filters, inout errors) else |e| return Err(match e {
+        SchemaErr.OutOfMemory => AiError.Allocation, _ => AiError.StructuredOutput(generation.summary.usage),
+    });
+    let obj = try decode(move wire, inout errors) else |e| return Err(match e {
+        SchemaErr.OutOfMemory => AiError.Allocation, _ => AiError.StructuredOutput(generation.summary.usage),
+    });
+    if errors.len() > mark {
+        json_dispose_value::[T](move obj);
+        return Err(AiError.StructuredOutput(generation.summary.usage));
+    }
+    return Ok(Some(move obj));
+}
+
+pub enum Collection { Manual, Bound, Agent }
+
+fn generation_attempt[cap E](mode: Collection, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8],
+    stop: Cancellation, info: Attempt, inout source: StreamSource, inout exposure: Exposure,
+    visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+    -> Result[Generation, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+    let first = read_generation(mode,chat,kit,options,schema,stop,info,inout source,inout exposure,visit);
+    let generation = try move first else |e| {
+        ensure(source.restart_collection,e);
+        return read_generation(mode,chat,kit,options.retry_full(),schema,stop,info,inout source,inout exposure,visit);
+    };
+    return Ok(move generation);
+}
+
+fn read_generation[cap E](mode: Collection, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8],
+    stop: Cancellation, info: Attempt, inout source: StreamSource, inout exposure: Exposure,
+    visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+    -> Result[Generation, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+    var builder = try ResponseBuilder.new();
+    let request = options.for_operation(mode != Collection.Agent,mode != Collection.Manual);
+    let result = stream_attempt(mode != Collection.Manual, chat, kit, request, schema, stop, info, inout source, |event| {
+        try builder.push(event);
+        if mode == Collection.Agent {
+            // The agent must publish terminal tool results before the finish.
+            if let Event.Finished(_) = event { return Ok(()); }
+            return deliver(inout exposure, event, visit);
+        }
+        return Ok(());
+    });
+    let done = try result else |e| { (move builder).dispose(); return Err(e); };
+    try builder.end(done) else |e| { (move builder).dispose(); return Err(e); };
+    var generation = try (move builder).finish();
+    generation.mark_prompt(chat, source, options.openai_store, request.collecting);
+    return Ok(move generation);
+}
+
+pub fn collect[cap E](mode: Collection, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation,
+    visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+    -> Result[Generation, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+    return drive::[Generation](options, stop, PartialStream.Stop, |info, inout exposure| {
+        var source = StreamSource.empty();
+        return generation_attempt(mode, chat, kit, options, schema, stop, info, inout source, inout exposure, visit);
+    }, |event| {});
+}
+
+pub fn generate_text(chat: Chat, kit: Toolkit, options: Options, stop: Cancellation)
+    -> Result[Generation, AiError] can(Alloc, Block, Ffi, LanguageModel) {
+    return collect(Collection.Manual, chat, kit, options, "", stop, |event| Ok(()));
+}
+
+/// Resolve one response without changing the submitted history. Ordinary
+/// calls borrow it directly. Resumed decisions need a private prompt because
+/// their results must be sent to the model before requesting the next turn.
+pub fn generate_bound(chat: Chat, kit: Toolkit, options: Options, stop: Cancellation)
+    -> Result[BoundGeneration, AiError] can(Alloc, Block, Ffi, Panic, LanguageModel) {
+    return drive::[BoundGeneration](options,stop,PartialStream.Stop,|info,inout exposure| {
+        return bound_request::[BoundGeneration](chat,kit,options,"",stop,info,|own turn,source| Ok(move turn));
+    },|event| {});
+}
+
+pub fn bound_request[linear A,cap E](chat: Chat,kit: Toolkit,options: Options,schema: Slice[u8],stop: Cancellation,info: Attempt,
+    finish: inout scoped fn(own BoundGeneration,StreamSource) -> Result[A,AiError] can(E))
+    -> Result[A,AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,E) {
+    let _ = try options.timeout(stop);
+    if chat.awaiting_approval() {
+        var staged = try chat.stage_decisions();
+        defer (move staged).dispose();
+        return staged.bound_turn::[A](None, kit, options, schema, stop, info, finish);
+    }
+    try kit.require_handlers(options);
+    try chat.for_client_calls(kit, |call| Err(AiError.Incomplete));
+    var source = StreamSource.empty();
+    var exposure = Exposure.Private;
+    var response = try generation_attempt(Collection.Bound,chat,kit,options,schema,stop,info,inout source,inout exposure,|event| Ok(()));
+    var offsets = Vec::[usize].new();
+    let staged = try response.resolve_guards(chat,kit,options,stop,inout offsets) else |e| {
+        (move offsets).dispose(); (move response).dispose(); return Err(e);
+    };
+    let turn = try resolve_detached(chat,move response,kit,options,stop,move staged,move offsets,|event| Ok(()));
+    return finish(move turn,source);
+}
+
+/// Stream one model response with automatic server handlers. Only resumed
+/// approvals require a private copy of the input. The caller owns replay.
+pub fn stream_bound[cap E](chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+    visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+    -> Result[Summary, AiError] can(Alloc, Block, Ffi, Panic, LanguageModel, E) {
+    let _ = try options.timeout(stop);
+    try kit.require_handlers(options);
+    try chat.for_client_calls(kit, |call| Err(AiError.Incomplete));
+    if chat.awaiting_approval() {
+        let staged = try chat.resolve_approvals(kit, options, stop, visit);
+        defer (move staged).dispose();
+        return stream_detached(staged,kit,options,stop,visit);
+    }
+    return stream_detached(chat,kit,options,stop,visit);
+}
+
+fn stream_detached[cap E](chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+    visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+    -> Result[Summary,AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,E) {
+    var batch = StreamResults { results: try Chat.new(""), rejected: None };
+    var builder = try ResponseBuilder.new() else |e| { (move batch).dispose(); return Err(e); };
+    with Clock = SystemClock {}, Tracer = NullTracer.new(), ActiveSpan = SpanContext.new();
+    var source = StreamSource.empty();
+    try live_turn(chat,kit,options,stop,inout builder,inout batch,inout source,None,visit) else |e| {
+        (move builder).dispose();
+        (move batch).dispose();
+        return Err(e);
+    };
+    var response = try (move builder).finish() else |e| { (move batch).dispose(); return Err(e); };
+    response.mark_prompt(chat,source,options.openai_store,false);
+    let answer = try resolve_detached(chat,move response,kit,options,stop,Some(move batch),Vec::[usize].new(),visit);
+    defer (move answer).dispose();
+    return Ok(answer.response.summary);
+}
+
+fn resolve_detached[cap E](chat: Chat,own response: Generation,kit: Toolkit,options: Options,stop: Cancellation,
+    own staged: Option[StreamResults],own offsets: Vec[usize],visit: inout scoped fn(Event) -> Result[(),AiError] can(E))
+    -> Result[BoundGeneration,AiError] can(Alloc,Block,Ffi,Panic,E) {
+    defer { if let Some(batch) = move staged { (move batch).dispose(); } }
+    errdefer (move response).dispose();
+    errdefer (move offsets).dispose();
+    var results = try Chat.new("");
+    errdefer (move results).dispose();
+    if let Some(first) = chat.portable_results() { try results.append_since(chat,first); }
+    let prior = results.len();
+    let runner = Agent { max_turns: 1u32, max_calls: options.max_tool_calls };
+    // Effect offers the synthesized interruption results as a single array.
+    // Finish recording it after a portable visitor rejects the first result.
+    let grouped = chat.portable_results() != None && !response.summary.complete();
+    var rejected: Option[AiError] = None;
+    let _ = try runner.resolve(response, RoundMode.Detached, true, inout results, kit, options, stop, staged,
+        |call, inout output| kit.invoke(call, stop, None, inout output),
+        |answer, jobs, notify| kit.merge_jobs(answer, jobs, options, stop, staged != None, notify), |event| {
+            try visit(event) else |e| {
+                if !grouped { return Err(e); }
+                if rejected == None { rejected = Some(e); }
+            };
+            return Ok(());
+        });
+    if let Some(e) = rejected { return Err(e); }
+    return Ok(BoundGeneration { response: move response, results: move results, prior, offsets: move offsets });
+}
+
+impl Chat {
+    /// Resolve decisions before a manual turn. Only the staged prompt
+    /// advances. The caller receives the prior results before any fresh parts.
+    pub fn resolve_approvals[cap E](self, kit: Toolkit, options: Options, stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Chat, AiError] can(Alloc, Block, Ffi, Panic, E) {
+        let _ = try options.timeout(stop);
+        ensure(self.awaiting_approval(),AiError.InvalidApproval);
+        try kit.require_handlers(options);
+        var staged = try self.stage_decisions();
+        errdefer (move staged).dispose();
+        try staged.resume_bound(kit, options, stop, visit);
+        return Ok(move staged);
+    }
+
+    fn resume_bound[cap E](inout self, kit: Toolkit, options: Options, stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, Panic, E) {
+        let runner = Agent { max_turns: 1u32, max_calls: options.max_tool_calls };
+        let _ = try runner.resume(inout self, kit, options, stop,
+            |call, inout output| kit.invoke(call, stop, None, inout output),
+            |response, jobs, notify| kit.execute_jobs(response, jobs, options, stop), visit);
+        return Ok(());
+    }
+
+    pub fn generate_text(inout self, prompt: Slice[u8], kit: Toolkit, options: Options, stop: Cancellation)
+        -> Result[Generation, AiError] can(Alloc, Block, Ffi, LanguageModel) {
+        let count = self.len();
+        let size = self.bytes.len();
+        errdefer { self.items.truncate(count); self.bytes.truncate(size); }
+        try self.user(prompt);
+        let response = try collect(Collection.Manual, self, kit, options, "", stop, |event| Ok(()));
+        errdefer (move response).dispose();
+        try response.append_to(inout self);
+        return Ok(move response);
+    }
+
+    /// Collect exactly one model response and resolve its server calls.
+    /// No result is published until the whole operation succeeds.
+    pub fn generate_bound(inout self, prompt: Option[Slice[u8]], kit: Toolkit, options: Options, stop: Cancellation)
+        -> Result[BoundGeneration, AiError] can(Alloc, Block, Ffi, Panic, LanguageModel) {
+        return drive::[BoundGeneration](options,stop,PartialStream.Stop,|info,inout exposure| {
+            return self.bound_turn::[BoundGeneration](prompt,kit,options,"",stop,info,|own turn,source| Ok(move turn));
+        },|event| {});
+    }
+
+    fn bound_turn[linear A,cap E](inout self,prompt: Option[Slice[u8]],kit: Toolkit,options: Options,
+        schema: Slice[u8],stop: Cancellation,info: Attempt,finish: inout scoped fn(own BoundGeneration,StreamSource) -> Result[A,AiError] can(E))
+        -> Result[A,AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,E) {
+        try kit.require_handlers(options);
+        try self.for_client_calls(kit, |call| Err(AiError.Incomplete));
+        let count = self.len();
+        let size = self.bytes.len();
+        let turns = self.turns.len();
+        let details = self.details.len();
+        let pending = self.pending;
+        errdefer {
+            self.items.truncate(count); self.bytes.truncate(size);
+            self.turns.truncate(turns); self.details.truncate(details); self.pending = pending;
+        }
+        if let Some(message) = prompt { try self.user(message); }
+        let runner = Agent { max_turns: 1u32, max_calls: options.max_tool_calls };
+        var results = try Chat.new("");
+        errdefer (move results).dispose();
+        if pending {
+            try self.resume_bound(kit, options, stop, |event| Ok(()));
+            try results.append_since(self, count);
+        }
+        let prior = results.len();
+        var source = StreamSource.empty();
+        var exposure = Exposure.Private;
+        var response = try generation_attempt(Collection.Bound,self,kit,options,schema,stop,info,inout source,inout exposure,|event| Ok(()));
+        errdefer (move response).dispose();
+        var offsets = Vec::[usize].new();
+        errdefer (move offsets).dispose();
+        let staged = try response.resolve_guards(self,kit,options,stop,inout offsets);
+        defer { if let Some(batch) = move staged { (move batch).dispose(); } }
+        let _ = try runner.resolve(response, RoundMode.Chat, true, inout self, kit, options, stop, staged,
+            |call, inout output| kit.invoke(call, stop, None, inout output),
+            |answer, jobs, notify| kit.merge_jobs(answer, jobs, options, stop, false, notify), |event| Ok(()));
+        let turn = self.last_turn() ?? return Err(AiError.InvalidResponse);
+        try results.append_since(self, turn.limit());
+        return finish(BoundGeneration { response: move response, results: move results, prior: prior, offsets: move offsets },source);
+    }
+
+    pub fn generate_object[linear T](inout self, prompt: Slice[u8], options: Options, stop: Cancellation,
+        inout errors: ValidationErrors) -> Result[T, AiError] can(Alloc, Block, Ffi, LanguageModel) {
+        return self.generate_mapped::[T,T](prompt, options, stop, inout errors,
+            |own value, inout issues| Ok(move value));
+    }
+
+    pub fn generate_mapped[linear Wire, linear T, cap E](inout self, prompt: Slice[u8], options: Options, stop: Cancellation,
+        inout errors: ValidationErrors, decode: inout scoped fn(own Wire, inout ValidationErrors) -> Result[T, SchemaErr] can(E))
+        -> Result[T, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+        let count = self.len();
+        let size = self.bytes.len();
+        errdefer { self.items.truncate(count); self.bytes.truncate(size); }
+        try self.user(prompt);
+        let kit = Toolkit.new();
+        defer (move kit).dispose();
+        let answer = try generate_mapped::[Wire,T](self, kit, options, false, stop, inout errors, decode);
+        let turn = try (move answer).required();
+        let ObjectTurn { result, response } = move turn;
+        defer (move response).dispose();
+        errdefer json_dispose_value::[T](move result);
+        try response.append_to(inout self);
+        return Ok(move result);
+    }
+
+    pub fn stream_text[cap E](inout self, prompt: Slice[u8], kit: Toolkit, options: Options, stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Summary, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+        let response = try self.read_turn(prompt, kit, options, stop, visit);
+        defer (move response).dispose();
+        try response.append_to(inout self);
+        return Ok(response.summary);
+    }
+
+    /// The chat step budget is inclusive. A tool call on the final round
+    /// still runs and commits its result. None resumes existing history.
+    pub fn stream_bound[cap E](inout self, prompt: Option[Slice[u8]], kit: Toolkit, options: Options, max_steps: u32,
+        stop: Cancellation, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Usage, AiError] can(Alloc, Block, Ffi, Panic, LanguageModel, E) {
+        try kit.require_handlers(options);
+        if let Some(message) = prompt {
+            try self.for_client_calls(kit, |call| Err(AiError.Incomplete));
+            try self.user(message);
+        }
+        let runner = Agent { max_turns: max(max_steps, 1u32), max_calls: usize.MAX };
+        return runner.bound_rounds(RoundMode.Chat,inout self,kit,options,stop,visit);
+    }
+
+    fn read_turn[cap E](inout self, prompt: Slice[u8], kit: Toolkit,
+        options: Options, stop: Cancellation, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Generation, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+        var builder = try ResponseBuilder.new();
+        try self.user(prompt) else |e| { (move builder).dispose(); return Err(e); };
+        var source = StreamSource.empty();
+        let result = stream_marked(self, kit, options, stop, PartialStream.Stop, inout source, |event| {
+            try builder.push(event);
+            return visit(event);
+        }, |event| {});
+        let done = try result else |e| {
+            try (move builder).interrupted(inout self,kit,None,source,options);
+            return Err(e);
+        };
+        try builder.end(done) else |e| { (move builder).dispose(); return Err(e); };
+        var response = try (move builder).finish();
+        response.mark_prompt(self, source, options.openai_store, false);
+        return Ok(move response);
+    }
+}
+
+pub struct ModelSpan {
+    span: SpanId, api: Option[Protocol], parent: Option[SpanTransformer], tracking: Option[ResponseScope],
+}
+
+impl ModelSpan {
+    fn new(span: SpanId, api: Option[Protocol], parent: Option[SpanTransformer], tracking: Option[ResponseScope]) -> ModelSpan {
+        return ModelSpan { span, api, parent, tracking };
+    }
+
+    fn transformer(self, options: Options) -> Option[SpanTransformer] {
+        if let Some(local) = options.span_transformer { return Some(local); }
+        return self.parent;
+    }
+
+    fn transform(self, chat: Chat, kit: Toolkit, options: Options, reply: Generation, format: ResponseFormat)
+        can(Alloc,Block,Ffi,Tracer,ActiveSpan) {
+        let hook = self.transformer(options) ?? return;
+        var parts = SpanParts.new(self.api,hook.max_bytes);
+        parts.collected(chat,reply);
+        (move parts).finish(hook,self.span,self.tracking,chat,kit,options,format,false,None);
+    }
+
+    fn bound(self, chat: Chat, kit: Toolkit, settings: Options, stop: Cancellation)
+        -> Result[BoundGeneration,AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,Tracer,ActiveSpan) {
+        return drive::[BoundGeneration](settings,stop,PartialStream.Stop,|info,inout exposure| {
+            return bound_request::[BoundGeneration](chat,kit,settings,"",stop,info,|own turn,source| {
+                errdefer (move turn).dispose();
+                try self.observe_bound(chat,kit,settings,turn,ResponseFormat.Text);
+                return Ok(move turn);
+            });
+        },|event| {});
+    }
+
+    fn observe_bound(self,chat: Chat,kit: Toolkit,settings: Options,turn: BoundGeneration,format: ResponseFormat)
+        -> Result[(),AiError] can(Alloc,Block,Ffi,Tracer,ActiveSpan) {
+        let options = settings.for_operation(true,true);
+        if self.span.sampled() { try self.answer(turn.response,options.buffered); }
+        if let Some(hook) = self.transformer(options) {
+            var parts = SpanParts.new(self.api,hook.max_bytes);
+            parts.bound(chat,turn);
+            (move parts).finish(hook,self.span,self.tracking,chat,kit,options,format,false,None);
+        }
+        return Ok(());
+    }
+
+    fn bound_mapped[linear Wire,linear T,cap E](self, chat: Chat, kit: Toolkit, settings: Options, allow_empty: bool,
+        stop: Cancellation, inout errors: ValidationErrors,
+        decode: inout scoped fn(own Wire,inout ValidationErrors) -> Result[T,SchemaErr] can(E))
+        -> Result[BoundObject[T],AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,Tracer,ActiveSpan,E) {
+        var schema = StrBuf.new();
+        defer (move schema).dispose();
+        try output_type::[Wire](inout schema);
+        let options = settings.for_schema::[Wire]();
+        if self.span.sampled() { let _ = trace_text(self.span,"effect.ai.object_name",options.response_name()); }
+        let mark = errors.len();
+        return drive::[BoundObject[T]](options,stop,PartialStream.Stop,|info,inout exposure| {
+            errors.truncate(mark);
+            return bound_request::[BoundObject[T]](chat,kit,options,schema.as_slice(),stop,info,|own turn,source| {
+                let format = ResponseFormat.Json(options.response_name(),schema.as_slice());
+                try self.observe_bound(chat,kit,options,turn,format) else |e| { (move turn).dispose(); return Err(e); };
+                return project_turn::[Wire,T](move turn,source,options,schema.as_slice(),allow_empty,inout errors,decode);
+            });
+        },|event| {});
+    }
+
+    fn bound_stream[cap E](self, chat: Chat, kit: Toolkit, settings: Options, stop: Cancellation,
+        visit: inout scoped fn(SpanId,Event) -> Result[(),AiError] can(E))
+        -> Result[Summary,AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,Tracer,ActiveSpan,E) {
+        let options = settings.for_operation(false,true);
+        return self.observe_stream(chat,kit,options,visit,|emit| stream_bound(chat,kit,options,stop,emit));
+    }
+
+    fn summary(self, part: FinishPart, buffered: bool) can(Tracer) {
+        match self.api {
+            Some(api) => trace_summary(api, self.span, part, buffered),
+            None => trace_completion(self.span, part.summary),
+        }
+    }
+
+    fn stream[cap E](self, chat: Chat, kit: Toolkit, settings: Options, stop: Cancellation,
+        visit: inout scoped fn(SpanId, Event) -> Result[(), AiError] can(E))
+        -> Result[Summary, AiError] can(Alloc, Block, Ffi, LanguageModel, Tracer, ActiveSpan, E) {
+        let options = settings.for_operation(false,false);
+        return self.observe_stream(chat,kit,options,visit,|emit| stream_text(chat,kit,options,stop,emit));
+    }
+
+    fn observe_stream[cap E](self, chat: Chat, kit: Toolkit, options: Options,
+        visit: inout scoped fn(SpanId,Event) -> Result[(),AiError] can(E),
+        read: inout scoped fn((inout scoped fn(Event) -> Result[(),AiError] can(E))) -> Result[Summary,AiError] can(E))
+        -> Result[Summary,AiError] can(Alloc,Block,Ffi,Tracer,ActiveSpan,E) {
+        return self.observe_events(chat,kit,options,visit,|emit| {
+            if let Some(first) = chat.portable_results() {
+                var rejected: Option[AiError] = None;
+                try chat.visit_results(first,chat.len(),|part| {
+                    try emit(Event.ToolResult(part)) else |e| { if rejected == None { rejected = Some(e); } };
+                    return Ok(());
+                });
+                if let Some(e) = rejected { return Err(e); }
+            }
+            return read(emit);
+        });
+    }
+
+    fn observe_events[cap E](self, chat: Chat, kit: Toolkit, options: Options,
+        visit: inout scoped fn(SpanId,Event) -> Result[(),AiError] can(E),
+        read: inout scoped fn((inout scoped fn(Event) -> Result[(),AiError] can(E))) -> Result[Summary,AiError] can(E))
+        -> Result[Summary,AiError] can(Alloc,Block,Ffi,Tracer,ActiveSpan,E) {
+        if let Some(hook) = self.transformer(options) {
+            var parts = SpanParts.new(self.api,hook.max_bytes);
+            let result = read(|event| {
+                self.observe(event,options.buffered);
+                parts.event(chat,event);
+                return visit(self.span,event);
+            });
+            let error = match result { Err(e) => Some(e), Ok(_) => None };
+            (move parts).finish(hook,self.span,self.tracking,chat,kit,options,ResponseFormat.Text,true,error);
+            return result;
+        }
+        return read(|event| {
+            self.observe(event,options.buffered);
+            return visit(self.span,event);
+        });
+    }
+
+    fn observe(self, event: Event, buffered: bool) can(Tracer) {
+        if self.span.sampled() {
+            match event {
+                Event.ResponseMetadata(meta) => trace_metadata(self.span, meta),
+                Event.Finished(part) => self.summary(part, buffered),
+                _ => {}
+            }
+        }
+    }
+
+    fn answer(self, value: Generation, buffered: bool) -> Result[(), AiError] can(Tracer) {
+        try value.for_parts(|part| {
+            if let ResponsePart.Metadata(meta) = part { trace_metadata(self.span, meta); }
+            if let ResponsePart.Finished(info) = part { self.summary(info, buffered); }
+            return Ok(());
+        });
+        return Ok(());
+    }
+
+    fn generate[cap E](self, chat: Chat, kit: Toolkit, settings: Options, stop: Cancellation,
+        transform: inout scoped fn(SpanId, Generation) -> () can(E))
+        -> Result[Generation, AiError] can(Alloc, Block, Ffi, LanguageModel, Tracer, ActiveSpan, E) {
+        let options = settings.for_operation(true,false);
+        let reply = try generate_text(chat, kit, options, stop);
+        errdefer (move reply).dispose();
+        if self.span.sampled() { try self.answer(reply, options.buffered); }
+        self.transform(chat,kit,options,reply,ResponseFormat.Text);
+        if self.span.sampled() { transform(self.span, reply); }
+        return Ok(move reply);
+    }
+
+    fn object[linear T](self, chat: Chat, settings: Options, stop: Cancellation, inout errors: ValidationErrors)
+        -> Result[T, AiError] can(Alloc, Block, Ffi, LanguageModel, Tracer, ActiveSpan) {
+        let options = settings.for_schema::[T]().for_operation(true,false);
+        if self.span.sampled() { let _ = trace_text(self.span, "effect.ai.object_name", options.response_name()); }
+        let kit = Toolkit.new();
+        defer (move kit).dispose();
+        let reply = try generate_observed::[T,T](chat,kit,options,false,stop,inout errors,
+            |own value,inout issues| Ok(move value),|generation,schema| {
+                if self.span.sampled() { try self.answer(generation,options.buffered); }
+                self.transform(chat,kit,options,generation,ResponseFormat.Json(options.response_name(),schema));
+                return Ok(());
+            });
+        let turn = try (move reply).required();
+        let ObjectTurn { result,response } = move turn;
+        (move response).dispose();
+        return Ok(move result);
+    }
+}
+
+/// A single collected turn. Resumed decisions and newly executed calls
+/// belong to this answer even after the caller releases the chat.
+pub linear struct BoundGeneration {
+    pub response: Generation, results: Chat, prior: usize, offsets: Vec[usize],
+}

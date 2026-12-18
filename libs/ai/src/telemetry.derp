@@ -1,0 +1,601 @@
+import std.alloc.str.{StrBuf};
+import std.codec.json_dom.{JsonWriter};
+import std.linux.task.{UNBOUNDED};
+import std.codec.schema.{ValidationErrors,SchemaErr};
+import std.linux.reactor.{Cancellation};
+import std.core.text.{SmallStr, Utf8, slice_eq};
+import std.core.effect.{Clock};
+import std.core.retry.{Attempt};
+import std.core.telemetry.{SpanId, SpanKind, SpanOptions, Tracer, ActiveSpan, Value, TextList};
+
+import errors.{AiError};
+import options.{Protocol, Sampling, Options, OpenAiHistory};
+import history.{Chat, Generation};
+import content.{Thinking, ToolChoice};
+import events.{Usage, Summary, FinishPart, ResponseMetadata, Event};
+import toolkit.{Call, Toolkit, parse_tool_json};
+import embeddings.{Embeddings, EmbeddingUsage};
+import transport.{Stream};
+import models.{LanguageModel, PartSource, PartModel};
+import clients.{Provider};
+import plans.{StreamPolicy};
+import generation.{ModelSpan,BoundGeneration};
+import object_tools.{BoundObject};
+
+// Only this binding needs a real tracer. Keep it private to the operation
+// that opened the span so a provider never receives a stale span handle.
+struct PartSession[C, linear S: PartSource] { model: PartModel[C, S], span: SpanId }
+
+impl[C, linear S: PartSource + Send] LanguageModel for PartSession[C, S] {
+    fn open(self, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation, attempt: Attempt)
+        -> Result[Stream, AiError] can(Alloc, Block, Ffi, Tracer) {
+        return self.model.open_parts(self.span, chat, kit, options, schema, stop, attempt);
+    }
+
+    fn retries(self, index: usize, start_ns: u64) -> Result[Option[StreamPolicy], AiError] can(Alloc) { return Ok(None); }
+    fn release(self, own stream: Stream) can(Alloc, Block, Ffi) { (move stream).dispose(); }
+}
+
+@view
+pub struct SpanAttribute { pub name: Slice[u8], pub value: Option[Value] }
+
+// TypeScript's FormatAttributeName tests Uppercase<C> == C. For
+// identifier bytes this includes underscores and digits. The runtime
+// addSpanAttributes callback is independently selectable.
+comptime fn byte_count(key: Slice[u8]) -> usize {
+    var i = 0usize;
+    for ch in key { i += 1usize; }
+    return i;
+}
+
+comptime fn byte_matches(key: Slice[u8],index: usize,expected: u8) -> bool {
+    var i = 0usize;
+    for ch in key {
+        if i == index { return ch == expected; }
+        i += 1usize;
+    }
+    return false;
+}
+
+comptime fn prefix_matches(key: Slice[u8],prefix: Slice[u8]) -> bool {
+    var i = 0usize;
+    for ch in prefix {
+        if !byte_matches(key,i,ch) { return false; }
+        i += 1usize;
+    }
+    return byte_matches(key,i,'.');
+}
+
+comptime fn matches_suffix(source: Slice[u8],key: Slice[u8],start: usize) -> bool {
+    var i = start;
+    for ch in source {
+        if ch >= 128u8 { return false; }
+        if ch < 'a' || ch > 'z' {
+            if !byte_matches(key,i,'_') { return false; }
+            i += 1usize;
+        }
+        let lower = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch };
+        if !byte_matches(key,i,lower) { return false; }
+        i += 1usize;
+    }
+    return i == byte_count(key);
+}
+
+pub comptime fn matches_attribute_name(source: Slice[u8],formatted: Slice[u8]) -> bool {
+    return matches_suffix(source,formatted,0usize);
+}
+
+/// Verify a concrete wire record against its source without erasing any
+/// field types. Key order is irrelevant. Each destination occurs once.
+pub comptime fn matches_prefixed_attributes[Source,Target](prefix: Slice[u8]) -> bool {
+    if field_count::[Source]() != field_count::[Target]() { return false; }
+    comptime for f in fields_of::[Source]() {
+        var found = false;
+        comptime for t in fields_of::[Target]() {
+            let key = comptime if t.has_attr("json","rename") { t.attr_str("json","rename") } else { t.name };
+            if prefix_matches(key,prefix) && matches_suffix(f.name,key,byte_count(prefix) + 1usize) {
+                if found || !is_same_type::[f.type,t.type]() { return false; }
+                found = true;
+            }
+        }
+        if !found { return false; }
+    }
+    return true;
+}
+
+fn attribute_value[T](v: T) -> Option[Value] {
+    comptime if is_option::[T]() {
+        static_assert(!is_option::[option_elem[T]](),"Nested optional telemetry value");
+        return attribute_value::[option_elem[T]](v ?? return None);
+    } else if is_same_type::[T,bool]() { return Some(Value.Bool(v)); }
+    else if is_same_type::[T,i64]() { return Some(Value.Int(v)); }
+    else if is_same_type::[T,f64]() { return Some(Value.Double(v)); }
+    else if is_same_type::[T,SmallStr[128]]() { return Some(Value.Text(v)); }
+    else if is_same_type::[T,TextList]() { return Some(Value.Texts(v)); }
+    else {
+        static_assert(is_same_type::[T,Value](),"Unsupported telemetry attribute type");
+        return Some(v);
+    }
+}
+
+/// A reusable prefix and key transformation. Skip absent values before
+/// transforming their keys. The default transform handles ASCII camelCase.
+@view
+pub struct SpanAttributeWriter {
+    pub prefix: Slice[u8],
+    pub transform: Option[fn(Slice[u8]) -> Option[SmallStr[64]]] = None,
+}
+
+impl SpanAttributeWriter {
+    fn write(self, span: SpanId, name: Slice[u8], value: Option[Value]) -> bool can(Tracer) {
+        let v = value ?? return true;
+        var key = SmallStr::[64].from_slice(self.prefix) ?? return false;
+        if !key.push_byte('.') { return false; }
+        if let Some(format) = self.transform {
+            let suffix = format(name) ?? return false;
+            if !key.push_slice(suffix.as_slice()) { return false; }
+        } else {
+            for c in name {
+                if c >= 'A' && c <= 'Z' {
+                    if !key.push_byte('_') || !key.push_byte(c + 32u8) { return false; }
+                } else if !key.push_byte(c) { return false; }
+            }
+        }
+        return span.attribute(key.as_slice(), v);
+    }
+
+    pub fn add_to(self, span: SpanId, fields: Slice[SpanAttribute]) -> bool can(Tracer) {
+        var ok = true;
+        for field in fields { ok = self.write(span, field.name, field.value) && ok; }
+        return ok;
+    }
+
+    /// Field names are taken from the declaration in order. Dynamic and
+    /// record attributes share the same prefix, transform and null handling.
+    pub fn record[T](self, span: SpanId, values: T) -> bool can(Tracer) {
+        static_assert(is_struct::[T](), "Expected an attribute record");
+        var ok = true;
+        comptime for f in fields_of::[T]() {
+            ok = self.write(span,f.name,attribute_value::[f.type](field(values,f))) && ok;
+        }
+        return ok;
+    }
+}
+
+pub fn annotate(span: SpanId, prefix: Slice[u8], name: Slice[u8], value: Option[Value]) -> bool can(Tracer) {
+    let writer = SpanAttributeWriter { prefix, ..default };
+    return writer.write(span, name, value);
+}
+
+pub fn trace_text(span: SpanId, key: Slice[u8], value: Slice[u8]) -> bool can(Tracer) {
+    if value.is_empty() { return true; }
+    return span.attribute(key, Value.Text(SmallStr::[128].from_slice(value) ?? return false));
+}
+
+fn optional_text(span: SpanId, key: Slice[u8], value: Option[Slice[u8]]) -> bool can(Tracer) {
+    let text = value ?? return true;
+    return span.attribute(key, Value.Text(SmallStr::[128].from_slice(text) ?? return false));
+}
+
+/// Arguments can contain confidential data. Capture is opt-in.
+pub struct ToolTracing { pub record_arguments: bool = false }
+
+impl ToolTracing {
+    /// Lend the complete attributes to a span writer before it applies its
+    /// storage limits. An invalid argument never suppresses the call identity.
+    pub fn for_attributes[cap C](self,call: Call,write: inout scoped fn(Slice[u8],Slice[u8]) -> bool can(C))
+        -> bool can(Alloc,C) {
+        var ok = write("gen_ai.tool.name",call.name);
+        if !call.id.is_empty() { ok = write("gen_ai.tool.call.id",call.id) && ok; }
+        if !self.record_arguments { return ok; }
+        let doc = try parse_tool_json(call.arguments) else |e| return false;
+        defer (move doc).dispose();
+        let compact = try Toolkit.stringify_tool_arguments(doc,doc.root()) else |e| return false;
+        defer (move compact).dispose();
+        return write("gen_ai.tool.call.arguments",compact.as_slice()) && ok;
+    }
+
+    pub fn add_to(self, span: SpanId, call: Call) -> bool can(Alloc, Tracer) {
+        if !span.sampled() { return true; }
+        return self.for_attributes(call,|key,text| optional_text(span,key,Some(text)));
+    }
+}
+
+fn trace_count(span: SpanId, key: Slice[u8], value: u64) -> bool can(Tracer) {
+    if value > i64.MAX as u64 { return false; }
+    return span.attribute(key, Value.Int(value as i64));
+}
+
+fn trace_list(span: SpanId, key: Slice[u8], values: Slice[Utf8]) -> bool can(Tracer) {
+    var list = TextList.new();
+    for text in values { if !list.push(text.bytes()) { return false; } }
+    return span.attribute(key, Value.Texts(list));
+}
+
+@view
+pub struct OpenAiTelemetry {
+    pub request_tier: Option[Slice[u8]] = None,
+    pub response_tier: Option[Slice[u8]] = None,
+    pub system_fingerprint: Option[Slice[u8]] = None,
+}
+
+pub struct AnthropicTelemetry {
+    pub extended_thinking: Option[bool] = None,
+    pub thinking_budget_tokens: Option[u32] = None,
+    pub stop_reason: Option[SmallStr[128]] = None,
+}
+
+impl AnthropicTelemetry {
+    /// The reference adapter lets a span transformer opt into these fields.
+    pub fn from_turn(options: Options, part: FinishPart) -> AnthropicTelemetry {
+        let budget = match options.thinking { Some(Thinking.Budget(n)) => Some(n), _ => None };
+        return AnthropicTelemetry { extended_thinking: Some(options.thinking != None),
+            thinking_budget_tokens: budget, stop_reason: match part.signals.stop { Some(reason) => SmallStr::[128].from_slice(reason.label()), None => None } };
+    }
+}
+
+@view
+pub enum ProviderTelemetry { OpenAI(OpenAiTelemetry), Anthropic(AnthropicTelemetry) }
+
+impl ProviderTelemetry {
+    fn record(self, span: SpanId) -> bool can(Tracer) {
+        var ok = true;
+        match self {
+            ProviderTelemetry.OpenAI(info) => {
+                ok = optional_text(span, "openai.request.service_tier", info.request_tier);
+                ok = optional_text(span, "openai.response.service_tier", info.response_tier) && ok;
+                ok = optional_text(span, "openai.response.system_fingerprint", info.system_fingerprint) && ok;
+            }
+            ProviderTelemetry.Anthropic(info) => {
+                if let Some(enabled) = info.extended_thinking {
+                    ok = span.attribute("gen_ai.anthropic.request.extended_thinking", Value.Bool(enabled));
+                }
+                if let Some(n) = info.thinking_budget_tokens {
+                    ok = trace_count(span, "gen_ai.anthropic.request.thinking_budget_tokens", n as u64) && ok;
+                }
+                if let Some(reason) = info.stop_reason {
+                    ok = span.attribute("gen_ai.anthropic.response.stop_reason", Value.Text(reason)) && ok;
+                }
+            }
+        }
+        return ok;
+    }
+}
+
+/// Optional sections can be written at request time, on metadata arrival and
+/// on completion. No prompt, response body, headers or URLs are inspected.
+@view
+pub struct GenAI {
+    pub extension: Option[ProviderTelemetry] = None,
+    pub provider: Option[Slice[u8]] = None,
+    pub operation: Option[Slice[u8]] = None,
+    pub output_type: Option[Slice[u8]] = None,
+    pub model: Option[Slice[u8]] = None,
+    pub sampling: Option[Sampling] = None,
+    pub max_tokens: Option[u32] = None,
+    pub encoding_formats: Option[Slice[Utf8]] = None,
+    pub response_id: Option[Slice[u8]] = None,
+    pub response_model: Option[Slice[u8]] = None,
+    pub finish_reasons: Option[Slice[Utf8]] = None,
+    pub usage: Option[Usage] = None,
+}
+
+impl GenAI {
+    /// A rejected field returns false. Other attributes are still offered.
+    pub fn add_to(self, span: SpanId) -> bool can(Tracer) {
+        var ok = optional_text(span, "gen_ai.provider.name", self.provider);
+        ok = optional_text(span, "gen_ai.operation.name", self.operation) && ok;
+        ok = optional_text(span, "gen_ai.output.type", self.output_type) && ok;
+        ok = optional_text(span, "gen_ai.request.model", self.model) && ok;
+        if let Some(maximum) = self.max_tokens { ok = trace_count(span, "gen_ai.request.max_tokens", maximum as u64) && ok; }
+        if let Some(config) = self.sampling {
+            if let Some(t) = config.temperature { ok = span.attribute("gen_ai.request.temperature", Value.Double(t)) && ok; }
+            if let Some(k) = config.top_k { ok = trace_count(span, "gen_ai.request.top_k", k as u64) && ok; }
+            if let Some(p) = config.top_p { ok = span.attribute("gen_ai.request.top_p", Value.Double(p)) && ok; }
+            if let Some(n) = config.frequency_penalty { ok = span.attribute("gen_ai.request.frequency_penalty", Value.Double(n)) && ok; }
+            if let Some(n) = config.presence_penalty { ok = span.attribute("gen_ai.request.presence_penalty", Value.Double(n)) && ok; }
+            if let Some(seed) = config.seed { ok = span.attribute("gen_ai.request.seed", Value.Int(seed)) && ok; }
+            if let Some(stops) = config.stop_sequences { ok = trace_list(span, "gen_ai.request.stop_sequences", stops) && ok; }
+        }
+        if let Some(formats) = self.encoding_formats { ok = trace_list(span, "gen_ai.request.encoding_formats", formats) && ok; }
+        ok = optional_text(span, "gen_ai.response.id", self.response_id) && ok;
+        ok = optional_text(span, "gen_ai.response.model", self.response_model) && ok;
+        if let Some(reasons) = self.finish_reasons { ok = trace_list(span, "gen_ai.response.finish_reasons", reasons) && ok; }
+        if let Some(usage) = self.usage {
+            if usage.has_input { ok = trace_count(span, "gen_ai.usage.input_tokens", usage.input) && ok; }
+            if usage.has_output { ok = trace_count(span, "gen_ai.usage.output_tokens", usage.output) && ok; }
+        }
+        if let Some(ext) = self.extension { ok = ext.record(span) && ok; }
+        return ok;
+    }
+}
+
+impl Protocol {
+    fn telemetry_name(self) -> Slice[u8] {
+        return match self {
+            Protocol.OpenAI | Protocol.ChatCompletions => "openai",
+            Protocol.Anthropic => "anthropic",
+            Protocol.Google => "gcp.gemini",
+        };
+    }
+}
+
+pub fn trace_metadata(span: SpanId, metadata: ResponseMetadata) can(Tracer) {
+    let data = GenAI { response_id: if metadata.id.is_empty() { None } else { Some(metadata.id) },
+        response_model: if metadata.model_id.is_empty() { None } else { Some(metadata.model_id) }, ..default };
+    let _ = data.add_to(span);
+}
+
+pub fn trace_completion(span: SpanId, summary: Summary) can(Tracer) {
+    let text = Utf8.checked(summary.finish.reason()) ?? return;
+    let reasons = [text];
+    let data = GenAI { finish_reasons: Some(reasons[..]), usage: Some(summary.usage), ..default };
+    let _ = data.add_to(span);
+}
+
+pub fn trace_summary(api: Protocol, span: SpanId, part: FinishPart, buffered: bool) can(Tracer) {
+    let summary = part.summary;
+    if api == Protocol.OpenAI {
+        if let Some(tier) = part.signals.service_tier {
+            let extension = ProviderTelemetry.OpenAI(OpenAiTelemetry { response_tier: Some(tier.label()), ..default });
+            let _ = extension.record(span);
+        }
+    }
+    if buffered && (api == Protocol.OpenAI || api == Protocol.Anthropic) {
+        let usage = GenAI { usage: Some(summary.usage), ..default };
+        let _ = usage.add_to(span);
+        if let Some(reason) = part.signals.stop {
+            let text = Utf8.checked(reason.label()) ?? return;
+            let reasons = [text];
+            let _ = trace_list(span, "gen_ai.response.finish_reasons", reasons[..]);
+        }
+    } else { trace_completion(span, summary); }
+    if api == Protocol.Anthropic && summary.usage.has_input {
+        let _ = trace_count(span, "gen_ai.usage.cache_read.input_tokens", summary.usage.cache_read);
+        let _ = trace_count(span, "gen_ai.usage.cache_write.input_tokens", summary.usage.cache_write);
+    }
+}
+
+// The span records the caller's choice even when the provider receives
+// "none" because the toolkit is empty.
+fn trace_choice(span: SpanId, options: Options) can(Alloc, Tracer) {
+    let choice = options.tools ?? ToolChoice.Auto;
+    let mode = match choice {
+        ToolChoice.Auto => "auto", ToolChoice.Disabled => "none", ToolChoice.Required => "required",
+    };
+    let key = "effect.ai.tool_choice";
+    if let Some(name) = options.named_tool {
+        if name.len() > 128usize { return; }
+        var json = JsonWriter.new();
+        json.begin_object();
+        json.field_str("tool",name);
+        json.end_object();
+        let raw = try (move json).finish() else |e| return;
+        defer (move raw).dispose();
+        let _ = trace_text(span,key,raw.as_slice());
+        return;
+    }
+    if choice != ToolChoice.Disabled {
+        if let Some(names) = options.allowed_tools {
+            // A longer list cannot fit the span even before JSON escaping.
+            var remaining = 128usize;
+            for item in names {
+                if remaining < 2usize || item.name.len() > remaining - 2usize { return; }
+                remaining -= item.name.len() + 2usize;
+            }
+            var json = JsonWriter.new();
+            json.begin_object();
+            if options.tools != None { json.field_str("mode", mode); }
+            json.begin_field_array("oneOf");
+            for item in names { json.elem_str(item.name); }
+            json.end_array();
+            json.end_object();
+            let raw = try (move json).finish() else |e| return;
+            defer (move raw).dispose();
+            let _ = trace_text(span, key, raw.as_slice());
+            return;
+        }
+    }
+    let _ = trace_text(span, key, mode);
+}
+
+fn trace_options(span: SpanId, options: Options, output: Slice[u8]) can(Alloc, Tracer) {
+    if !span.sampled() { return; }
+    let _ = trace_text(span, "gen_ai.output.type", output);
+    trace_choice(span, options);
+    if options.tool_concurrency == UNBOUNDED {
+        let _ = trace_text(span, "effect.ai.concurrency", "unbounded");
+    } else {
+        let _ = trace_count(span, "effect.ai.concurrency", options.tool_concurrency as u64);
+    }
+}
+
+impl[C, linear S: PartSource + Send] PartModel[C, S] {
+    fn trace_request(self, span: SpanId, options: Options, output: Slice[u8]) -> ModelSpan can(Alloc, Tracer) {
+        trace_options(span, options, output);
+        let scope = if options.incremental_fallback { None } else { self.tracking };
+        return ModelSpan.new(span, None, self.span_transformer, scope);
+    }
+
+    pub fn trace_bound(self,chat: Chat,kit: Toolkit,options: Options,stop: Cancellation)
+        -> Result[BoundGeneration,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[BoundGeneration,AiError]("LanguageModel.generateText",|span| {
+            with LanguageModel = PartSession::[C,S] { model: self, span: span };
+            let operation = self.trace_request(span,options,"text");
+            return operation.bound(chat,kit,options,stop);
+        });
+    }
+
+    pub fn trace_bound_mapped[linear Wire,linear T,cap E](self,chat: Chat,kit: Toolkit,options: Options,
+        allow_empty: bool,stop: Cancellation,inout errors: ValidationErrors,
+        decode: inout scoped fn(own Wire,inout ValidationErrors) -> Result[T,SchemaErr] can(E))
+        -> Result[BoundObject[T],AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,E) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[BoundObject[T],AiError]("LanguageModel.generateObject",|span| {
+            with LanguageModel = PartSession::[C,S] { model: self, span: span };
+            let operation = self.trace_request(span,options,"json");
+            return operation.bound_mapped::[Wire,T](chat,kit,options,allow_empty,stop,inout errors,decode);
+        });
+    }
+
+    pub fn trace_stream_bound[cap E](self,chat: Chat,kit: Toolkit,options: Options,stop: Cancellation,
+        visit: inout scoped fn(SpanId,Event) -> Result[(),AiError] can(E))
+        -> Result[Summary,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,E) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[Summary,AiError]("LanguageModel.streamText",|span| {
+            with LanguageModel = PartSession::[C,S] { model: self, span: span };
+            let operation = self.trace_request(span,options,"text");
+            return operation.bound_stream(chat,kit,options,stop,visit);
+        });
+    }
+
+    pub fn trace_stream[cap E](self, chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        visit: inout scoped fn(SpanId, Event) -> Result[(), AiError] can(E))
+        -> Result[Summary, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan, E) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[Summary, AiError]("LanguageModel.streamText", |span| {
+            with LanguageModel = PartSession::[C,S] { model: self, span: span };
+            let operation = self.trace_request(span, options, "text");
+            return operation.stream(chat, kit, options, stop, visit);
+        });
+    }
+
+    pub fn trace_generate[cap E](self, chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        transform: inout scoped fn(SpanId, Generation) -> () can(E))
+        -> Result[Generation, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan, E) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[Generation, AiError]("LanguageModel.generateText", |span| {
+            with LanguageModel = PartSession::[C,S] { model: self, span: span };
+            let operation = self.trace_request(span, options, "text");
+            return operation.generate(chat, kit, options, stop, transform);
+        });
+    }
+
+    pub fn trace_object[linear T](self, chat: Chat, options: Options, stop: Cancellation, inout errors: ValidationErrors)
+        -> Result[T, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[T, AiError]("LanguageModel.generateObject", |span| {
+            with LanguageModel = PartSession::[C,S] { model: self, span: span };
+            let operation = self.trace_request(span, options, "json");
+            return operation.object::[T](chat, options, stop, inout errors);
+        });
+    }
+}
+
+impl Provider {
+    fn trace_request(self, span: SpanId, options: Options, output: Slice[u8]) -> ModelSpan can(Alloc, Tracer) {
+        let scope = if self.api == Protocol.OpenAI && options.openai_history == Some(OpenAiHistory.Incremental)
+            && (options.buffered || self.socket == None) { Some(self.tracker) } else { None };
+        let operation = ModelSpan.new(span, Some(self.api), self.span_transformer, scope);
+        if !span.sampled() { return operation; }
+        trace_options(span, options, output);
+        var sampling = options.sampling;
+        // The Responses adapter only annotates temperature and top_p.
+        if self.api == Protocol.OpenAI {
+            if let Some(config) = sampling {
+                sampling = Some(Sampling { temperature: config.temperature, top_p: config.top_p, ..default });
+            }
+        }
+        let request = GenAI { provider: Some(self.api.telemetry_name()), operation: Some("chat"), model: Some(self.model.as_slice()),
+            sampling: sampling, max_tokens: Some(options.token_limit(self.api, self.model.as_slice())), ..default };
+        let _ = request.add_to(span);
+        if self.api == Protocol.OpenAI {
+            if let Some(tier) = options.service_tier {
+                let extension = ProviderTelemetry.OpenAI(OpenAiTelemetry { request_tier: Some(tier), ..default });
+                let _ = extension.record(span);
+            }
+        }
+        if self.api == Protocol.Anthropic {
+            let stops = match options.sampling { Some(config) => config.stop_sequences, None => None };
+            if stops == None { let _ = span.attribute("gen_ai.request.stop_sequences", Value.Texts(TextList.new())); }
+        }
+        return operation;
+    }
+
+    pub fn trace_bound(self,chat: Chat,kit: Toolkit,options: Options,stop: Cancellation)
+        -> Result[BoundGeneration,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[BoundGeneration,AiError]("LanguageModel.generateText",|span| {
+            with LanguageModel = self;
+            let operation = self.trace_request(span,options,"text");
+            return operation.bound(chat,kit,options,stop);
+        });
+    }
+
+    pub fn trace_bound_mapped[linear Wire,linear T,cap E](self,chat: Chat,kit: Toolkit,options: Options,
+        allow_empty: bool,stop: Cancellation,inout errors: ValidationErrors,
+        decode: inout scoped fn(own Wire,inout ValidationErrors) -> Result[T,SchemaErr] can(E))
+        -> Result[BoundObject[T],AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,E) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[BoundObject[T],AiError]("LanguageModel.generateObject",|span| {
+            with LanguageModel = self;
+            let operation = self.trace_request(span,options,"json");
+            return operation.bound_mapped::[Wire,T](chat,kit,options,allow_empty,stop,inout errors,decode);
+        });
+    }
+
+    pub fn trace_stream_bound[cap E](self,chat: Chat,kit: Toolkit,options: Options,stop: Cancellation,
+        visit: inout scoped fn(SpanId,Event) -> Result[(),AiError] can(E))
+        -> Result[Summary,AiError] can(Alloc,Block,Ffi,Panic,Clock,Tracer,ActiveSpan,E) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[Summary,AiError]("LanguageModel.streamText",|span| {
+            with LanguageModel = self;
+            let operation = self.trace_request(span,options,"text");
+            return operation.bound_stream(chat,kit,options,stop,visit);
+        });
+    }
+
+    pub fn trace_stream[cap E](self, chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        visit: inout scoped fn(SpanId, Event) -> Result[(), AiError] can(E))
+        -> Result[Summary, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan, E) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        with LanguageModel = self;
+        return config.scoped_span::[Summary, AiError]("LanguageModel.streamText", |span| {
+            let operation = self.trace_request(span, options, "text");
+            return operation.stream(chat, kit, options, stop, visit);
+        });
+    }
+
+    pub fn trace_generate[cap E](self, chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        transform: inout scoped fn(SpanId, Generation) -> () can(E))
+        -> Result[Generation, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan, E) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        with LanguageModel = self;
+        return config.scoped_span::[Generation, AiError]("LanguageModel.generateText", |span| {
+            let operation = self.trace_request(span, options, "text");
+            return operation.generate(chat, kit, options, stop, transform);
+        });
+    }
+
+    pub fn trace_object[linear T](self, chat: Chat, options: Options, stop: Cancellation, inout errors: ValidationErrors)
+        -> Result[T, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        with LanguageModel = self;
+        return config.scoped_span::[T, AiError]("LanguageModel.generateObject", |span| {
+            let operation = self.trace_request(span, options, "json");
+            return operation.object::[T](chat, options, stop, inout errors);
+        });
+    }
+
+    pub fn trace_embeddings(self, inputs: Slice[Slice[u8]], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        let config = SpanOptions { kind: Some(SpanKind.Client), ..default };
+        return config.scoped_span::[Embeddings, AiError]("EmbeddingModel.embedMany", |span| {
+            if span.sampled() {
+                let formats = [Utf8.checked("float") ?? return Err(AiError.InvalidRequest)];
+                let request = GenAI { provider: Some(self.api.telemetry_name()), operation: Some("embeddings"), model: Some(self.model.as_slice()),
+                    encoding_formats: if self.api.openai_compatible() { Some(formats[..]) } else { None }, ..default };
+                let _ = request.add_to(span);
+            }
+            let result = try self.embedding_batch(inputs, [], options, stop);
+            if span.sampled() {
+                if let EmbeddingUsage.Native(counts) = result.usage {
+                    let usage = GenAI { usage: Some(counts), ..default };
+                    let _ = usage.add_to(span);
+                }
+            }
+            return Ok(move result);
+        });
+    }
+}

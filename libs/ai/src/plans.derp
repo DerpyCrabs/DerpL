@@ -1,0 +1,310 @@
+import std.core.storage.{replace};
+import std.alloc.vec.{LinearVec};
+import std.core.time.{Duration, Instant};
+import std.linux.reactor.{Cancellation, Selector, Selection};
+import std.linux.time.{monotonic};
+import http_client.{StreamingResponse};
+import std.core.effect.{Clock, Rng};
+import std.core.retry.{
+    Schedule, RetryState, Admission, Attempt, Decision as RetryDecision, PlanEvent, RetryError, Exposure,
+    PartialStream, drive_plan,
+};
+import std.linux.effect.{SystemClock, SystemRng};
+
+import errors.{AiError};
+import options.{Options};
+import history.{Chat};
+import events.{Event, Summary};
+import std.core.telemetry.{SpanId, Tracer, ActiveSpan};
+import toolkit.{Toolkit};
+import embeddings.{EmbeddingModel, Embeddings};
+import transport.{Stream};
+import models.{LanguageModel};
+import clients.{Provider};
+
+interface Decisions {
+    fn retry(inout self, error: AiError, at_limit: bool, options: Options, stop: Cancellation) -> Result[bool, AiError] can(Block, Ffi);
+}
+
+pub enum RetryWindow { Stop, Immediate, After(Instant) }
+
+pub struct PolicyState[const N: usize] {
+    driver: RetryState[N],
+    accept: Option[fn(AiError, RetryDecision) -> bool],
+}
+
+impl[const N: usize] Decisions for PolicyState[N] {
+    fn retry(inout self, error: AiError, at_limit: bool, options: Options, stop: Cancellation) -> Result[bool, AiError] can(Block, Ffi) {
+        match try self.retry_window(error, at_limit, options, stop) {
+            RetryWindow.Stop => return Ok(false),
+            RetryWindow.Immediate => {},
+            RetryWindow.After(wake) => try wait_until(wake, stop),
+        }
+        return self.retry_ready(options, stop);
+    }
+}
+
+impl[const N: usize] PolicyState[N] {
+    fn retry_window(inout self, error: AiError, at_limit: bool, options: Options, stop: Cancellation)
+        -> Result[RetryWindow, AiError] can(Block, Ffi) {
+        var rng = SystemRng {};
+        with Clock = SystemClock {}, Rng = inout rng;
+        let _ = try options.timeout(stop);
+        let now = try Clock.monotonic_ns() else |e| return Err(AiError.System(e));
+        let next = try self.driver.next_at(now) else |e| return Err(AiError.System(e));
+        let decision = next ?? return Ok(RetryWindow.Stop);
+        if !allowed(self.accept, error, decision) || at_limit { return Ok(RetryWindow.Stop); }
+        var delay = decision.delay_ns;
+        if let Some(hint) = error.retry_after() {
+            delay = max(delay, hint.as_ns());
+            let wake = checked_add(now, delay) ?? return Err(AiError.Timeout);
+            if !self.driver.in_budget_at(wake) { return Ok(RetryWindow.Stop); }
+        }
+        if delay != 0u64 {
+            let current = try monotonic() else |e| return Err(AiError.System(e));
+            let wake = current.after(Duration.from_ns(delay)) ?? return Err(AiError.Timeout);
+            if let Some(deadline) = options.deadline { ensure(wake.before(deadline), AiError.Timeout); }
+            return Ok(RetryWindow.After(wake));
+        }
+        return Ok(RetryWindow.Immediate);
+    }
+
+    fn retry_ready(inout self, options: Options, stop: Cancellation) -> Result[bool, AiError] can(Block, Ffi) {
+        with Clock = SystemClock {};
+        let _ = try options.timeout(stop);
+        return Ok(try self.driver.in_budget() else |e| return Err(AiError.System(e)));
+    }
+}
+
+/// One owned schedule per active step, created only after the first failure.
+/// It never references the model or the consumer's event callback.
+pub linear struct StreamPolicy {
+    attempts: u32,
+    state: Box[dyn Decisions],
+}
+
+impl StreamPolicy {
+    pub fn dispose(own self) can(Alloc) {
+        let StreamPolicy { attempts: _, state } = move self;
+        (move state).dispose();
+    }
+}
+
+impl[const N: usize] Policy[N] {
+    pub fn start(self, start_ns: u64) -> Result[StreamPolicy, AiError] can(Alloc) {
+        ensure(self.attempts > 0u32, AiError.InvalidRequest);
+        let state = PolicyState::[N].new(self.schedule, start_ns, self.accept);
+        let owned = try box_dyn::[Decisions](state) else |e| return Err(AiError.Allocation);
+        return Ok(StreamPolicy { attempts: self.attempts, state: move owned });
+    }
+}
+
+fn allowed(accept: Option[fn(AiError, RetryDecision) -> bool], error: AiError, decision: RetryDecision) -> bool {
+    if let Some(check) = accept { return check(error, decision); }
+    return error.is_retryable();
+}
+
+pub fn deliver[cap E](inout exposure: Exposure, event: Event,
+    visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+    exposure = Exposure.Published;
+    try visit(event) else |e| { exposure = Exposure.Aborted; return Err(e); };
+    return Ok(());
+}
+
+linear struct PendingPolicy { start_ns: u64, active: Option[StreamPolicy] }
+
+impl PendingPolicy {
+    pub fn dispose(own self) can(Alloc) {
+        let PendingPolicy { start_ns: _, active } = move self;
+        if let Some(step) = move active { (move step).dispose(); }
+    }
+
+    fn admit(inout self, info: Attempt, error: AiError, options: Options, stop: Cancellation)
+        -> Result[bool, AiError] can(Alloc, Block, Ffi, LanguageModel) {
+        if error == AiError.Cancelled { return Err(error); }
+        let _ = try options.timeout(stop);
+        if let None = self.active {
+            let slot = try LanguageModel.retries(info.step_index, self.start_ns);
+            if let Some(old) = replace::[Option[StreamPolicy]](inout self.active, move slot) { (move old).dispose(); }
+        }
+        match inout self.active {
+            Some(step) => {
+                if info.step_index == 0usize && step.attempts == 1u32 { return Ok(false); }
+                return step.state.retry(error, info.step_attempt >= step.attempts, options, stop);
+            }
+            None => return Err(error),
+        }
+    }
+}
+
+fn plan_error(error: RetryError[AiError]) -> AiError {
+    return match error {
+        RetryError.Operation(e) => e, RetryError.Effect(code) => AiError.System(code),
+        RetryError.InvalidPlan => AiError.InvalidRequest,
+    };
+}
+
+pub fn drive[linear T, cap E](options: Options, stop: Cancellation, partial: PartialStream,
+    operation: inout scoped fn(Attempt, inout Exposure) -> Result[T, AiError] can(E),
+    observe: inout scoped fn(PlanEvent[AiError]) -> () can(E))
+    -> Result[T, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+    let _ = try options.timeout(stop);
+    with Clock = SystemClock {};
+    let result = try drive_plan::[T, PendingPolicy, AiError](partial,
+        |index, start| Ok(Some(PendingPolicy { start_ns: start, active: None })),
+        |inout step, info, error, published| {
+            let retry = try step.admit(info, error, options, stop) else |e| return Err(RetryError::[AiError].Operation(e));
+            return Ok(if retry { Admission::[AiError].Run } else { Admission::[AiError].Next(error) });
+        }, operation, observe) else |e| return Err(plan_error(e));
+    return Ok(move result);
+}
+
+pub struct Policy[const N: usize] {
+    pub attempts: u32,
+    pub schedule: Schedule[N],
+    pub accept: Option[fn(AiError, RetryDecision) -> bool] = None,
+}
+
+linear struct Step[const N: usize] { provider: Provider, policy: Policy[N] }
+
+impl[const N: usize] Step[N] {
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Step { provider, policy: _ } = move self;
+        (move provider).dispose();
+    }
+}
+
+pub fn wait_until(wake: Instant, stop: Cancellation) -> Result[(), AiError] can(Ffi, Block) {
+    var selector = Selector::[1].new();
+    let result = try selector.wait([], Some(wake), stop) else |e| return Err(AiError.System(e));
+    return match result { Selection.Timer => Ok(()), _ => Err(AiError.Cancelled) };
+}
+
+/// Generation attempts span decoding and release. Embeddings commit after
+/// a complete batch has been decoded.
+pub linear struct ExecutionPlan[const N: usize] { steps: LinearVec[Step[N]] }
+
+impl[const N: usize] ExecutionPlan[N] {
+    pub fn new() -> ExecutionPlan[N] { return ExecutionPlan::[N] { steps: LinearVec::[Step[N]].new() }; }
+
+    pub fn add(inout self, own provider: Provider, policy: Policy[N]) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        if policy.attempts == 0u32 {
+            (move provider).dispose();
+            return Err(AiError.InvalidRequest);
+        }
+        try self.steps.push_or_dispose(Step::[N] { provider: move provider, policy: policy }) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    pub fn merge(inout self, own other: ExecutionPlan[N]) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        var rest = move other;
+        defer (move rest).dispose();
+        try self.steps.append(inout rest.steps) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    pub fn run[linear T, cap Eff](self, options: Options, stop: Cancellation,
+        operation: inout scoped fn(Provider, Attempt) -> Result[T, AiError] can(Eff),
+        observe: inout scoped fn(PlanEvent[AiError]) -> () can(Eff))
+        -> Result[T, AiError] can(Alloc, Block, Ffi, Eff) {
+        ensure(self.steps.len() != 0usize, AiError.InvalidRequest);
+        with LanguageModel = self;
+        return drive::[T](options, stop, PartialStream.Stop, |info, inout exposure| {
+            let result = self.steps.with::[Result[T, AiError]](info.step_index, |step| operation(step.provider, info));
+            return match move result { Some(r) => move r, None => Err(AiError.InvalidRequest) };
+        }, observe);
+    }
+
+    /// Trace each attempt inside the plan. A visitor failure closes the
+    /// active span before notifying the observer and cannot start a retry.
+    pub fn trace_stream[cap E](self, chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        partial: PartialStream, visit: inout scoped fn(SpanId, Event) -> Result[(), AiError] can(E),
+        observe: inout scoped fn(PlanEvent[AiError]) -> () can(E))
+        -> Result[Summary, AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan, E) {
+        ensure(self.steps.len() != 0usize, AiError.InvalidRequest);
+        with LanguageModel = self;
+        return drive::[Summary](options, stop, partial, |info, inout exposure| {
+            let result = self.steps.with::[Result[Summary, AiError]](info.step_index, |step| {
+                return step.provider.trace_stream(chat, kit, options, stop, |span, event| {
+                    return deliver(inout exposure, event, |part| visit(span, part));
+                });
+            });
+            return result ?? Err(AiError.InvalidRequest);
+        }, observe);
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let ExecutionPlan { steps } = move self;
+        (move steps).dispose();
+    }
+}
+
+impl[const N: usize] EmbeddingModel for ExecutionPlan[N] {
+    fn embed(self, input: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi) {
+        with EmbeddingModel = self;
+        return EmbeddingModel.embed_many([input],options,stop);
+    }
+
+    fn embed_many(self, inputs: Slice[Slice[u8]], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi) {
+        return self.run::[Embeddings](options, stop, |provider, info| {
+            with EmbeddingModel = provider;
+            return EmbeddingModel.embed_many(inputs, options, stop);
+        }, |event| {});
+    }
+}
+
+impl[const N: usize] LanguageModel for ExecutionPlan[N] {
+    fn open(self, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation, attempt: Attempt)
+        -> Result[Stream, AiError] can(Alloc, Block, Ffi) {
+        let stream = self.steps.with::[Result[Stream, AiError]](attempt.step_index, |step| {
+            return step.provider.start(chat, kit, options, schema, stop);
+        });
+        let result = (move stream) ?? return Err(AiError.InvalidRequest);
+        return match try move result {
+            Stream.Http(api, source, response) => {
+                var route = source;
+                route.step = attempt.step_index;
+                Ok(Stream.Http(api, route, move response))
+            }
+            Stream.Socket(source, turn) => {
+                var route = source;
+                route.step = attempt.step_index;
+                Ok(Stream.Socket(route, move turn))
+            }
+            Stream.Replay(api, data) => Ok(Stream.Replay(api, move data)),
+            Stream.Parts(source,reader) => Ok(Stream.Parts(source,move reader)),
+        };
+    }
+
+    fn retries(self, index: usize, start_ns: u64) -> Result[Option[StreamPolicy], AiError] can(Alloc) {
+        let config = self.steps.with::[Policy[N]](index, |step| step.policy) ?? return Ok(None);
+        let state = try config.start(start_ns);
+        return Ok(Some(move state));
+    }
+
+    fn release(self, own stream: Stream) can(Alloc, Block, Ffi) {
+        match move stream {
+            Stream.Http(_, source, response) => {
+                let i = source.step;
+                var pending: Option[StreamingResponse] = Some(move response);
+                let _ = self.steps.with::[()](i, |step| {
+                    if let Some(r) = replace::[Option[StreamingResponse]](inout pending, None) {
+                        step.provider.recycle(move r);
+                    }
+                });
+                if let Some(r) = move pending { (move r).dispose(); }
+            }
+            Stream.Socket(_, turn) => (move turn).dispose(),
+            Stream.Replay(_, data) => (move data).dispose(),
+            Stream.Parts(_,reader) => (move reader).dispose(),
+        }
+    }
+}
+
+impl[const N: usize] PolicyState[N] {
+    fn new(schedule: Schedule[N], start_ns: u64, accept: Option[fn(AiError, RetryDecision) -> bool]) -> PolicyState[N] {
+        return PolicyState::[N] { driver: RetryState::[N].at(schedule, start_ns), accept };
+    }
+}

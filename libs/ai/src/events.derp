@@ -1,0 +1,256 @@
+import std.alloc.str.{StrBuf};
+import std.core.text.{slice_eq, is_valid_utf8, slice_eq_ascii_ci};
+import std.core.telemetry.{Metrics};
+import std.codec.json_dom.{JsonDoc};
+import std.protocol.http1.{find_header, next_header};
+
+import errors.{AiError};
+import options.{Protocol};
+import content.{Reasoning, HostedPart};
+import toolkit.{Call, ApprovalRequest, ToolResult};
+
+pub enum Finish { Stop, Tools, Length, Refusal, Pause, Error, Other, Unknown }
+
+impl Finish {
+    pub fn parse(label: Slice[u8]) -> Option[Finish] {
+        for reason in [Finish.Stop, Finish.Tools, Finish.Length, Finish.Refusal, Finish.Pause, Finish.Error, Finish.Other, Finish.Unknown] {
+            if slice_eq(reason.reason(), label) { return Some(reason); }
+        }
+        return None;
+    }
+
+    /// Only these reasons allow local tool resolution. A provider pause
+    /// leaves continuation to the caller even when every tool has a result.
+    pub fn complete(self) -> bool { return self == Finish.Stop || self == Finish.Tools || self == Finish.Pause; }
+
+    pub fn reason(self) -> Slice[u8] {
+        return match self {
+            Finish.Stop => "stop", Finish.Tools => "tool-calls",
+            Finish.Length => "length", Finish.Refusal => "content-filter",
+            Finish.Pause => "pause", Finish.Error => "error", Finish.Other => "other", Finish.Unknown => "unknown",
+        };
+    }
+}
+pub struct Usage {
+    pub input: u64 = 0u64, pub output: u64 = 0u64,
+    pub cache_read: u64 = 0u64, pub cache_write: u64 = 0u64,
+    // Responses counts cache writes among uncached input tokens. Keep the
+    // overlap additive so totals can combine Responses and Anthropic turns.
+    pub cache_write_uncached: u64 = 0u64,
+    pub reasoning: u64 = 0u64, pub tool_input: u64 = 0u64,
+    pub has_input: bool = false, pub has_output: bool = false,
+}
+
+impl Usage {
+    pub fn uncached_input(self) -> Option[u64] {
+        if !self.has_input { return None; }
+        let separate = checked_sub(self.cache_write, self.cache_write_uncached) ?? return None;
+        let cached = checked_add(self.cache_read, separate) ?? return None;
+        return checked_sub(self.input, cached);
+    }
+
+    pub fn non_reasoning_output(self) -> Option[u64] {
+        if !self.has_output { return None; }
+        return checked_sub(self.output, self.reasoning);
+    }
+
+    pub fn record(self) can(Metrics) {
+        Metrics.counter_add("ai_input_tokens_total", self.input);
+        Metrics.counter_add("ai_output_tokens_total", self.output);
+        if self.cache_read > 0u64 { Metrics.counter_add("ai_cache_read_tokens_total", self.cache_read); }
+        if self.cache_write > 0u64 { Metrics.counter_add("ai_cache_write_tokens_total", self.cache_write); }
+        if self.reasoning > 0u64 { Metrics.counter_add("ai_reasoning_tokens_total", self.reasoning); }
+        if self.tool_input > 0u64 { Metrics.counter_add("ai_tool_input_tokens_total", self.tool_input); }
+    }
+
+    fn add(inout self, turn: Usage) -> Result[(), AiError] {
+        self.input = checked_add(self.input, turn.input) ?? return Err(AiError.Limit);
+        self.output = checked_add(self.output, turn.output) ?? return Err(AiError.Limit);
+        self.cache_read = checked_add(self.cache_read, turn.cache_read) ?? return Err(AiError.Limit);
+        self.cache_write = checked_add(self.cache_write, turn.cache_write) ?? return Err(AiError.Limit);
+        self.cache_write_uncached = checked_add(self.cache_write_uncached, turn.cache_write_uncached) ?? return Err(AiError.Limit);
+        self.reasoning = checked_add(self.reasoning, turn.reasoning) ?? return Err(AiError.Limit);
+        self.tool_input = checked_add(self.tool_input, turn.tool_input) ?? return Err(AiError.Limit);
+        self.has_input = self.has_input && turn.has_input;
+        self.has_output = self.has_output && turn.has_output;
+        return Ok(());
+    }
+
+    fn read(inout self, doc: JsonDoc, u: u32, input: Slice[u8], output: Slice[u8]) {
+        if let Some(n) = doc.obj_get_u64(u, input) { self.input = n; self.has_input = true; }
+        if let Some(n) = doc.obj_get_u64(u, output) { self.output = n; self.has_output = true; }
+    }
+
+    fn openai(inout self, doc: JsonDoc, u: u32, chat: bool) {
+        self.read(doc, u, if chat { "prompt_tokens" } else { "input_tokens" },
+            if chat { "completion_tokens" } else { "output_tokens" });
+        if let Some(details) = doc.obj_get(u, if chat { "prompt_tokens_details" } else { "input_tokens_details" }) {
+            self.cache_read = doc.obj_get_u64(details, "cached_tokens") ?? 0u64;
+            if !chat {
+                self.cache_write = doc.obj_get_u64(details, "cache_write_tokens") ?? 0u64;
+                self.cache_write_uncached = self.cache_write;
+            }
+        }
+        if let Some(details) = doc.obj_get(u, if chat { "completion_tokens_details" } else { "output_tokens_details" }) {
+            self.reasoning = doc.obj_get_u64(details, "reasoning_tokens") ?? 0u64;
+        }
+    }
+
+    fn anthropic(inout self, doc: JsonDoc, u: u32) {
+        self.read(doc, u, "input_tokens", "output_tokens");
+        self.cache_read = doc.obj_get_u64(u, "cache_read_input_tokens") ?? self.cache_read;
+        self.cache_write = doc.obj_get_u64(u, "cache_creation_input_tokens") ?? self.cache_write;
+    }
+}
+
+pub struct Summary {
+    pub usage: Usage,
+    pub finish: Finish,
+    pub has_finish: bool,
+    pub calls: usize,
+    pub hosted_calls: usize,
+}
+
+impl Summary {
+    /// An explicit unknown finish interrupts local execution. A successful
+    /// end with no finish part still allows pending calls to run.
+    pub fn complete(self) -> bool { return !self.has_finish || self.finish.complete(); }
+}
+
+pub enum OpenAiServiceTier { Auto, Default, Flex, Scale, Priority, Fast, Ultrafast }
+
+impl OpenAiServiceTier {
+    fn response(tier: Slice[u8]) -> Option[OpenAiServiceTier] {
+        for value in [OpenAiServiceTier.Auto, OpenAiServiceTier.Default, OpenAiServiceTier.Priority,
+            OpenAiServiceTier.Scale, OpenAiServiceTier.Flex, OpenAiServiceTier.Ultrafast] {
+            if slice_eq(value.label(), tier) { return Some(value); }
+        }
+        return None;
+    }
+
+    pub fn label(self) -> Slice[u8] {
+        return match self {
+            OpenAiServiceTier.Auto => "auto", OpenAiServiceTier.Default => "default",
+            OpenAiServiceTier.Flex => "flex", OpenAiServiceTier.Scale => "scale",
+            OpenAiServiceTier.Priority => "priority", OpenAiServiceTier.Fast => "fast",
+            OpenAiServiceTier.Ultrafast => "ultrafast",
+        };
+    }
+}
+
+@view
+pub struct HttpResponseDetails {
+    pub status: u16, pub headers: Slice[u8], pub truncated: bool = false,
+}
+
+impl HttpResponseDetails {
+    pub fn header(self, name: Slice[u8]) -> Option[Slice[u8]] { return find_header(self.headers, name); }
+}
+
+/// Wire values for buffered OpenAI incomplete responses and Anthropic
+/// message stops. Finish retains the portable execution policy.
+pub enum ProviderStop {
+    MaxOutputTokens, ContentFilter, EndTurn, MaxTokens, StopSequence, ToolUse,
+    PauseTurn, Compaction, Refusal, ContextExceeded,
+}
+
+impl ProviderStop {
+    pub fn label(self) -> Slice[u8] {
+        return match self {
+            ProviderStop.MaxOutputTokens => "max_output_tokens", ProviderStop.ContentFilter => "content_filter",
+            ProviderStop.EndTurn => "end_turn", ProviderStop.MaxTokens => "max_tokens",
+            ProviderStop.StopSequence => "stop_sequence", ProviderStop.ToolUse => "tool_use",
+            ProviderStop.PauseTurn => "pause_turn", ProviderStop.Compaction => "compaction",
+            ProviderStop.Refusal => "refusal", ProviderStop.ContextExceeded => "model_context_window_exceeded",
+        };
+    }
+
+    fn from_label(reason: Slice[u8]) -> Option[ProviderStop] {
+        for value in [ProviderStop.MaxOutputTokens, ProviderStop.ContentFilter, ProviderStop.EndTurn,
+            ProviderStop.MaxTokens, ProviderStop.StopSequence, ProviderStop.ToolUse, ProviderStop.PauseTurn,
+            ProviderStop.Compaction, ProviderStop.Refusal, ProviderStop.ContextExceeded] {
+            if slice_eq(value.label(), reason) { return Some(value); }
+        }
+        return None;
+    }
+}
+
+// Keep the small, recognized response signals separate from the provider
+// metadata blob. Span export must not reparse or forward arbitrary metadata.
+pub struct FinishSignals {
+    pub stop: Option[ProviderStop] = None,
+    pub service_tier: Option[OpenAiServiceTier] = None,
+}
+
+@view
+pub struct FinishPart {
+    pub signals: FinishSignals,
+    pub summary: Summary,
+    pub response: Option[HttpResponseDetails] = None,
+    pub metadata: Slice[u8] = "{}",
+}
+
+// Keep names available for diagnostics, with values only for operational
+// headers. A provider can add new credentials without updating this list.
+pub fn visible_header(name: Slice[u8]) -> bool {
+    if name.len() >= 12usize && slice_eq_ascii_ci(name[..12usize], "x-ratelimit-") { return true; }
+    if name.len() >= 20usize && slice_eq_ascii_ci(name[..20usize], "anthropic-ratelimit-") { return true; }
+    for key in ["request-id", "x-request-id", "x-goog-request-id", "retry-after", "content-type", "date",
+        "content-length", "content-encoding", "openai-processing-ms", "openai-version", "anthropic-version"] {
+        if slice_eq_ascii_ci(name, key) { return true; }
+    }
+    return false;
+}
+
+pub fn capture_headers(inout out: StrBuf, headers: Slice[u8]) -> Result[bool, AiError] can(Alloc) {
+    var pos = 0usize;
+    var truncated = false;
+    while pos < headers.len() {
+        let header = try next_header(headers[pos..]) else |e| return Err(AiError.InvalidResponse);
+        pos += header.consumed;
+        let value = if visible_header(header.name) && is_valid_utf8(header.value) { header.value } else { "<redacted>" };
+        if header.name.len() + value.len() + 4usize > 8192usize - out.len() { truncated = true; continue; }
+        out.append(header.name);
+        out.append(": ");
+        out.append(value);
+        out.append("\r\n");
+        ensure(!out.failed(), AiError.Allocation);
+    }
+    return Ok(truncated);
+}
+
+@view
+pub struct ResponseMetadata {
+    pub id: Slice[u8], pub model_id: Slice[u8], pub created_at: Option[u64], pub anthropic_fallback: Slice[u8] = "",
+}
+
+@view
+pub struct ReasoningInfo {
+    pub id: Slice[u8], pub item_id: Slice[u8] = "",
+    pub encrypted_content: Slice[u8] = "", pub signature: Slice[u8] = "", pub redacted_data: Slice[u8] = "",
+}
+
+@view
+pub enum Event {
+    ResponseMetadata(ResponseMetadata),
+    TextStart(Slice[u8]),
+    TextDelta(Slice[u8], Slice[u8]),
+    TextEnd(Slice[u8], Slice[u8]), // item ID, joined refusal explanation or empty
+    ReasoningStart(ReasoningInfo),
+    ReasoningDelta(ReasoningInfo, Slice[u8]),
+    ReasoningEnd(ReasoningInfo),
+    ReasoningBlock(Reasoning),
+    GoogleSignature(Slice[u8]), // precedes a signed text fragment or a function call
+    ToolCallStart(u64, Slice[u8], Slice[u8], bool), // output index, call ID, name, provider executed
+    ToolArgumentsDelta(Slice[u8], Slice[u8]), // call ID, fragment
+    ToolArgumentsEnd(Slice[u8]),
+    ToolCall(Call),
+    StructuredObject(Slice[u8]),
+    ToolApprovalRequest(ApprovalRequest),
+    ToolResult(ToolResult),
+    Hosted(HostedPart),
+    Source(Protocol, Slice[u8], Slice[u8]), // provider, Responses item ID or empty, raw JSON
+    ResponseFile(Slice[u8], Slice[u8], Slice[u8]), // MIME, base64, thought signature
+    Error(Slice[u8]), // borrowed JSON payload of a stream part, not a failed read
+    Finished(FinishPart),
+}

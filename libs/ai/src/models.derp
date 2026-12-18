@@ -1,0 +1,503 @@
+import provider_settings.{ProviderSettings,AnthropicSettings,AnthropicEffort};
+import model_codec.{ObjectCodec,CodecTransformer,default_codec_transformer};
+import span_transform.{SpanTransformer};
+import std.alloc.str.{StrBuf};
+import std.core.storage.{MemErr, replace};
+import std.core.text.{is_valid_utf8};
+import std.core.time.{Instant};
+import std.linux.reactor.{Cancellation};
+import std.core.retry.{Attempt};
+import std.core.telemetry.{SpanId, SpanOptions, Tracer, NullTracer};
+
+import errors.{AiError, AiErrorReason, copy};
+import options.{Protocol, Sampling, Options};
+import history.{Chat};
+import content.{Thinking, ToolChoice, HostedTools};
+import events.{OpenAiServiceTier};
+import toolkit.{ToolInfo, Toolkit};
+import frames.{PartFrame};
+import transport.{Stream,StreamSource,ResponseScope};
+import response_tracker.{PreparedPrompt};
+import clients.{ClientConfig, Provider, check_google_model};
+import service_client.{ClientService, ServiceModel};
+import plans.{StreamPolicy};
+
+pub interface LanguageModel {
+    fn open(self, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation, attempt: Attempt)
+        -> Result[Stream, AiError] can(Alloc, Block, Ffi);
+    /// Requested lazily on failure. None ends the plan. A step with one
+    /// allowed attempt can still admit its first call after a fallback.
+    fn retries(self, index: usize, start_ns: u64) -> Result[Option[StreamPolicy], AiError] can(Alloc);
+    fn release(self, own stream: Stream) can(Alloc, Block, Ffi);
+}
+
+/// The typed provider path accepts one logical frame per pull. A reader
+/// owns its state. It cannot retain borrowed prompt or schema bytes.
+pub interface PartSource {
+    fn pull(inout self, inout frame: PartFrame, stop: Cancellation, deadline: Option[Instant])
+        -> Result[(), AiError] can(Alloc, Block, Ffi);
+}
+
+@view
+pub enum ResponseFormat { Text, Json(Slice[u8], Slice[u8]) } // object name, JSON Schema
+
+@view
+pub struct ProviderOptions {
+    pub codec_transformer: Option[CodecTransformer] = None,
+    pub incremental: Option[PreparedPrompt] = None,
+    pub incremental_fallback: bool = false,
+    pub request: Options, pub choice: ToolChoice, pub format: ResponseFormat, pub attempt: Attempt, pub span: SpanId,
+}
+
+impl Options {
+    fn provider_choice(self, kit: Toolkit) -> ToolChoice {
+        if kit.is_empty() && !(self.hosted ?? HostedTools { ..default }).any() { return ToolChoice.Disabled; }
+        if self.named_tool != None { return ToolChoice.Required; }
+        return self.tools ?? ToolChoice.Auto;
+    }
+
+    fn offered_tools[cap E](self, kit: Toolkit, visit: inout scoped fn(ToolInfo) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        return kit.for_tools(|info| {
+            if self.offered(info.name) { return visit(info); }
+            return Ok(());
+        });
+    }
+}
+
+impl ProviderOptions {
+    /// Providers can request the transformed wire schema when encoding a
+    /// request. The model separately resolves the decoder after generation.
+    pub fn object_codec(self) -> Result[ObjectCodec,AiError] can(Alloc) {
+        if let ResponseFormat.Json(_,schema) = self.format {
+            if let Some(hook) = self.codec_transformer {
+                let codec = try (hook.transform)(schema);
+                return (move codec).filtered(self.request.object_filters);
+            }
+            return default_codec_transformer(schema,self.request.object_filters);
+        }
+        return Err(AiError.InvalidRequest);
+    }
+
+    pub fn for_tools[cap E](self, kit: Toolkit, visit: inout scoped fn(ToolInfo) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        return self.request.offered_tools(kit, visit);
+    }
+}
+
+/// A shared factory can implement both operations. When supplied, generate
+/// handles collected text and structured output, regardless of transport.
+pub struct PartModel[C, linear S: PartSource] {
+    pub tracking: Option[ResponseScope] = None,
+    pub codec_transformer: Option[CodecTransformer] = None,
+    pub system_messages: Option[fn(C,Options) -> bool can(Alloc,Block,Ffi)] = None,
+    pub span_transformer: Option[SpanTransformer] = None,
+    pub service: C,
+    pub generate: Option[fn(C, Chat, Toolkit, ProviderOptions, Cancellation) -> Result[S, AiError] can(Alloc, Block, Ffi, Tracer)] = None,
+    pub start: fn(C, Chat, Toolkit, ProviderOptions, Cancellation) -> Result[S, AiError] can(Alloc, Block, Ffi, Tracer),
+}
+
+impl[C, linear S: PartSource + Send] PartModel[C, S] {
+    pub fn dispose(own self) {}
+
+    pub fn supports_system_messages_in_history(self, options: Options) -> Option[bool] can(Alloc,Block,Ffi) {
+        let query = self.system_messages ?? return None;
+        return Some(query(self.service, options));
+    }
+
+    fn open_parts(self, span: SpanId, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation, attempt: Attempt)
+        -> Result[Stream, AiError] can(Alloc, Block, Ffi, Tracer) {
+        try options.validate_tools(kit);
+        ensure(!(options.hosted ?? HostedTools { ..default }).any(), AiError.Unsupported);
+        let format = if schema.is_empty() { ResponseFormat.Text } else { ResponseFormat.Json(options.response_name(), schema) };
+        let request = ProviderOptions { codec_transformer: self.codec_transformer, request: options, format: format, attempt: attempt, span: span,
+            incremental: None, incremental_fallback: options.incremental_fallback,
+            choice: options.provider_choice(kit) };
+        if !request.incremental_fallback {
+            if let Some(prepared) = options.prepared {
+                var trimmed = request;
+                trimmed.incremental = Some(prepared);
+                return self.start_parts(chat,kit,trimmed,stop);
+            }
+            if let Some(scope) = self.tracking {
+                if let Some(previous) = scope.prepare(chat) {
+                    let suffix = try chat.prompt_from(previous.offset());
+                    defer (move suffix).dispose();
+                    var trimmed = request;
+                    trimmed.incremental = Some(PreparedPrompt {
+                        previous_response_id: chat.previous_id(previous),
+                        prompt: suffix.suffix(0usize),
+                    });
+                    return self.start_parts(chat,kit,trimmed,stop);
+                }
+            }
+        }
+        return self.start_parts(chat,kit,request,stop);
+    }
+
+    fn start_parts(self,chat: Chat,kit: Toolkit,request: ProviderOptions,stop: Cancellation)
+        -> Result[Stream,AiError] can(Alloc,Block,Ffi,Tracer) {
+        let open = if request.request.collecting { self.generate ?? self.start } else { self.start };
+        let reader = try open(self.service,chat,kit,request,stop) else |error| {
+            ensure(request.incremental != None && error.reason() == AiErrorReason.InvalidRequest,error);
+            let _ = try request.request.timeout(stop);
+            var retry = request;
+            retry.incremental = None;
+            retry.incremental_fallback = true;
+            retry.request = request.request.retry_full();
+            let full = try open(self.service,chat,kit,retry,stop);
+            return Stream.routed_parts::[S](move full,StreamSource.native(self.tracking,false,self.codec_transformer));
+        };
+        return Stream.routed_parts::[S](move reader,StreamSource.native(self.tracking,request.incremental != None,self.codec_transformer));
+    }
+}
+
+impl[C, linear S: PartSource + Send] LanguageModel for PartModel[C, S] {
+    fn open(self, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation, attempt: Attempt)
+        -> Result[Stream, AiError] can(Alloc, Block, Ffi) {
+        let config = SpanOptions { disabled: true, ..default };
+        with Tracer = NullTracer.new();
+        return self.open_parts(config.identify(0u64), chat, kit, options, schema, stop, attempt);
+    }
+
+    fn retries(self, index: usize, start_ns: u64) -> Result[Option[StreamPolicy], AiError] can(Alloc) { return Ok(None); }
+    fn release(self, own stream: Stream) can(Alloc, Block, Ffi) { (move stream).dispose(); }
+}
+
+impl Stream {
+    pub fn parts[linear S: PartSource + Send](own source: S) -> Result[Stream, AiError] can(Alloc) {
+        return Stream.routed_parts::[S](move source,StreamSource.empty());
+    }
+
+    fn routed_parts[linear S: PartSource + Send](own source: S, route: StreamSource) -> Result[Stream,AiError] can(Alloc) {
+        let reader = try box_dyn::[PartSource](move source) else |e| return Err(AiError.Allocation);
+        return Ok(Stream.Parts(route,move reader));
+    }
+
+    /// Release a stream when there is no provider-owned pool to recycle.
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        match move self {
+            Stream.Http(_, _, response) => (move response).dispose(),
+            Stream.Socket(_, turn) => (move turn).dispose(),
+            Stream.Replay(_, data) => (move data).dispose(),
+            Stream.Parts(_,reader) => (move reader).dispose(),
+        }
+    }
+}
+
+/// A provider configuration is a copyable set of request overrides. Borrowed
+/// application data (prompts, tools, headers, deadlines) stays on each call.
+pub struct ModelConfig {
+    pub temperature: Option[f64] = None,
+    pub top_p: Option[f64] = None,
+    pub top_k: Option[u32] = None,
+    pub seed: Option[i64] = None,
+    pub frequency_penalty: Option[f64] = None,
+    pub presence_penalty: Option[f64] = None,
+    pub max_tokens: Option[u32] = None,
+    pub strict_json: Option[bool] = None,
+    pub anthropic_structured_outputs: Option[bool] = None,
+    pub anthropic_effort: Option[Option[AnthropicEffort]] = None,
+    pub parallel_tool_calls: Option[bool] = None,
+    pub mid_conversation_system_messages: Option[bool] = None,
+    pub thinking: Option[Thinking] = None,
+    pub openai_reasoning_model: Option[bool] = None,
+    pub openai_top_logprobs: Option[u32] = None,
+    pub service_tier: Option[OpenAiServiceTier] = None,
+}
+
+impl ModelConfig {
+    fn merge(self, patch: ModelConfig) -> ModelConfig {
+        var config = self;
+        if patch.temperature != None { config.temperature = patch.temperature; }
+        if patch.top_p != None { config.top_p = patch.top_p; }
+        if patch.top_k != None { config.top_k = patch.top_k; }
+        if patch.seed != None { config.seed = patch.seed; }
+        if patch.frequency_penalty != None { config.frequency_penalty = patch.frequency_penalty; }
+        if patch.presence_penalty != None { config.presence_penalty = patch.presence_penalty; }
+        if patch.max_tokens != None { config.max_tokens = patch.max_tokens; }
+        if patch.anthropic_structured_outputs != None { config.anthropic_structured_outputs = patch.anthropic_structured_outputs; }
+        if patch.anthropic_effort != None { config.anthropic_effort = patch.anthropic_effort; }
+        if patch.strict_json != None { config.strict_json = patch.strict_json; }
+        if patch.parallel_tool_calls != None { config.parallel_tool_calls = patch.parallel_tool_calls; }
+        if patch.mid_conversation_system_messages != None { config.mid_conversation_system_messages = patch.mid_conversation_system_messages; }
+        if patch.thinking != None { config.thinking = patch.thinking; }
+        if patch.openai_reasoning_model != None { config.openai_reasoning_model = patch.openai_reasoning_model; }
+        if patch.openai_top_logprobs != None { config.openai_top_logprobs = patch.openai_top_logprobs; }
+        if patch.service_tier != None { config.service_tier = patch.service_tier; }
+        return config;
+    }
+}
+
+pub interface ModelContext {
+    fn config(self) -> ModelConfig;
+    fn provider_name(self, inout target: StrBuf) -> Result[(), MemErr] can(Alloc);
+    fn model_name(self, inout target: StrBuf) -> Result[(), MemErr] can(Alloc);
+}
+
+// A lexical override changes only the requested names. Read omitted names
+// from the surrounding scope before installing the new binding.
+@view
+struct NamedContext { provider: Slice[u8], name: Slice[u8], settings: ModelConfig }
+
+impl ModelContext for NamedContext {
+    fn config(self) -> ModelConfig { return self.settings; }
+    fn provider_name(self, inout target: StrBuf) -> Result[(),MemErr] can(Alloc) { return target.push_slice(self.provider); }
+    fn model_name(self, inout target: StrBuf) -> Result[(),MemErr] can(Alloc) { return target.push_slice(self.name); }
+}
+
+pub fn with_model_names[linear I,linear A](provider: Option[Slice[u8]], name: Option[Slice[u8]], input: I,
+    run: fn(I) -> Result[A,AiError] can(Alloc,Block,Ffi,Panic,ModelContext))
+    -> Result[A,AiError] can(Alloc,Block,Ffi,Panic,ModelContext) {
+    var p = StrBuf.new();
+    defer (move p).dispose();
+    var n = StrBuf.new();
+    defer (move n).dispose();
+    if provider == None { try ModelContext.provider_name(inout p) else |e| return Err(AiError.Allocation); }
+    if name == None { try ModelContext.model_name(inout n) else |e| return Err(AiError.Allocation); }
+    let identity = NamedContext { provider: provider ?? p.as_slice(), name: name ?? n.as_slice(), settings: ModelContext.config() };
+    try check_names(identity.provider,identity.name);
+    with ModelContext = identity;
+    return run(input);
+}
+
+/// Capture owned dependencies once and release the fresh service on every exit.
+pub linear struct ModelLayer[linear C, linear S] {
+    provider: StrBuf, name: StrBuf, defaults: ModelConfig, requirements: C,
+    acquire: fn(C) -> Result[S,AiError] can(Alloc,Block,Ffi),
+}
+
+fn check_names(provider: Slice[u8], name: Slice[u8]) -> Result[(), AiError] {
+    ensure(!provider.is_empty() && !name.is_empty() && is_valid_utf8(provider) && is_valid_utf8(name), AiError.InvalidRequest);
+    return Ok(());
+}
+
+impl[linear C, linear S] ModelLayer[C,S] {
+    pub fn capture_requirements[cap E](provider: Slice[u8], name: Slice[u8], defaults: ModelConfig,
+        capture: inout scoped fn() -> Result[C,AiError] can(E),
+        acquire: fn(C) -> Result[S,AiError] can(Alloc,Block,Ffi)) -> Result[ModelLayer[C,S],AiError] can(Alloc,E) {
+        try check_names(provider,name);
+        let id = try copy(provider);
+        errdefer (move id).dispose();
+        let model = try copy(name);
+        errdefer (move model).dispose();
+        let requirements = try capture();
+        return Ok(ModelLayer::[C,S] { provider: move id, name: move model, defaults, requirements: move requirements, acquire });
+    }
+
+    pub fn provider(self) -> Slice[u8] { return self.provider.as_slice(); }
+    pub fn name(self) -> Slice[u8] { return self.name.as_slice(); }
+
+    /// Lend the acquired service to the program. It can bind any interface
+    /// implemented by S while the layer keeps ownership of its lifetime.
+    pub fn provide_service[linear I,linear A](self, input: I,
+        run: fn(I,S) -> Result[A,AiError] can(Alloc,Block,Ffi,Panic,ModelContext))
+        -> Result[A,AiError] can(Alloc,Block,Ffi,Panic,S.dispose) {
+        let service = try (self.acquire)(self.requirements);
+        defer (move service).dispose();
+        let identity = NamedContext { provider: self.provider(), name: self.name(), settings: self.defaults };
+        with ModelContext = identity;
+        return run(input,service);
+    }
+
+    pub fn dispose(own self) can(Alloc,C.dispose) {
+        let ModelLayer { provider,name,defaults: _,requirements,acquire: _ } = move self;
+        (move requirements).dispose();
+        (move name).dispose();
+        (move provider).dispose();
+    }
+}
+
+impl[linear C, linear S: LanguageModel] ModelLayer[C,S] {
+    pub fn provide[linear I,linear A](self, input: I,
+        run: fn(I) -> Result[A,AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,ModelContext))
+        -> Result[A,AiError] can(Alloc,Block,Ffi,Panic,S.dispose) {
+        let model = try Model::[S].from_layer::[C](self);
+        defer (move model).dispose();
+        with LanguageModel = model, ModelContext = model;
+        return run(input);
+    }
+}
+
+/// The acquisition callback runs once under its required services. The
+/// resulting model owns those resources and can be bound in later scopes.
+pub linear struct Model[linear S: LanguageModel] {
+    provider: StrBuf, name: StrBuf, service: S, settings: ModelConfig, overrides: Option[ModelConfig],
+}
+
+impl[linear S: LanguageModel] Model[S] {
+    pub fn from_layer[linear C](layer: ModelLayer[C,S]) -> Result[Model[S],AiError] can(Alloc,Block,Ffi) {
+        return Model::[S].make(layer.provider(),layer.name(),layer.defaults,|| (layer.acquire)(layer.requirements));
+    }
+
+    pub fn make[cap E](provider: Slice[u8], name: Slice[u8], defaults: ModelConfig,
+        acquire: inout scoped fn() -> Result[S, AiError] can(E)) -> Result[Model[S], AiError] can(Alloc, E) {
+        try check_names(provider,name);
+        let id = try copy(provider);
+        errdefer (move id).dispose();
+        let model = try copy(name);
+        errdefer (move model).dispose();
+        let service = try acquire();
+        return Ok(Model::[S] { provider: move id, name: move model, service: move service, settings: defaults, overrides: None });
+    }
+
+    pub fn provider(self) -> Slice[u8] { return self.provider.as_slice(); }
+    pub fn name(self) -> Slice[u8] { return self.name.as_slice(); }
+
+    /// Only the request-scoped configuration, excluding constructor defaults.
+    pub fn config_override(self) -> Option[ModelConfig] { return self.overrides; }
+
+    /// Exclusive borrowing prevents another task observing scoped overrides.
+    pub fn with_config_override[linear R, cap E](inout self, config: ModelConfig,
+        run: inout scoped fn(inout Model[S]) -> R can(E)) -> R can(E) {
+        let saved = self.settings;
+        let previous = self.overrides;
+        // The Google adapter replaces its nested generationConfig as a unit.
+        // The other adapters spread individual keys over the outer context.
+        if self.provider.eq_slice("google") {
+            self.settings = config;
+            self.overrides = Some(config);
+        } else {
+            self.settings = saved.merge(config);
+            self.overrides = Some((previous ?? ModelConfig { ..default }).merge(config));
+        }
+        defer { self.settings = saved; self.overrides = previous; }
+        return run(inout self);
+    }
+
+    pub fn dispose(own self) can(Alloc, S.dispose) {
+        let Model { provider, name, service, settings: _, overrides: _ } = move self;
+        (move service).dispose();
+        (move name).dispose();
+        (move provider).dispose();
+    }
+}
+
+impl[linear S: LanguageModel] ModelContext for Model[S] {
+    fn config(self) -> ModelConfig { return self.settings; }
+    fn provider_name(self, inout target: StrBuf) -> Result[(), MemErr] can(Alloc) { return target.push_slice(self.provider.as_slice()); }
+    fn model_name(self, inout target: StrBuf) -> Result[(), MemErr] can(Alloc) { return target.push_slice(self.name.as_slice()); }
+}
+
+impl[linear S: LanguageModel] LanguageModel for Model[S] {
+    fn open(self, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation, attempt: Attempt)
+        -> Result[Stream, AiError] can(Alloc, Block, Ffi) {
+        with LanguageModel = self.service;
+        var opts = options;
+        let config = self.settings;
+        var s = opts.sampling ?? Sampling { ..default };
+        if config.temperature != None { s.temperature = config.temperature; }
+        if config.top_p != None { s.top_p = config.top_p; }
+        if config.top_k != None { s.top_k = config.top_k; }
+        if config.seed != None { s.seed = config.seed; }
+        if config.frequency_penalty != None { s.frequency_penalty = config.frequency_penalty; }
+        if config.presence_penalty != None { s.presence_penalty = config.presence_penalty; }
+        if config.temperature != None || config.top_p != None || config.top_k != None || config.seed != None ||
+            config.frequency_penalty != None || config.presence_penalty != None { opts.sampling = Some(s); }
+        if let Some(maximum) = config.max_tokens { opts.max_tokens = Some(maximum); }
+        if config.anthropic_structured_outputs != None { opts.anthropic_structured_outputs = config.anthropic_structured_outputs; }
+        if config.anthropic_effort != None {
+            var claude = match opts.provider_settings {
+                None => AnthropicSettings { ..default },
+                Some(ProviderSettings.Anthropic(current)) => current,
+                _ => return Err(AiError.Unsupported),
+            };
+            claude.effort = config.anthropic_effort;
+            opts.provider_settings = Some(ProviderSettings.Anthropic(claude));
+        }
+        if config.strict_json != None { opts.strict_json = config.strict_json; }
+        if config.parallel_tool_calls != None { opts.parallel_tool_calls = config.parallel_tool_calls; }
+        if config.mid_conversation_system_messages != None { opts.mid_conversation_system_messages = config.mid_conversation_system_messages; }
+        if config.thinking != None { opts.thinking = config.thinking; }
+        if config.openai_reasoning_model != None { opts.openai_reasoning_model = config.openai_reasoning_model; }
+        if config.openai_top_logprobs != None { opts.openai_top_logprobs = config.openai_top_logprobs; }
+        if let Some(tier) = config.service_tier { opts.service_tier = Some(tier.label()); }
+        return LanguageModel.open(chat, kit, opts, schema, stop, attempt);
+    }
+    fn retries(self, index: usize, start_ns: u64) -> Result[Option[StreamPolicy], AiError] can(Alloc) {
+        with LanguageModel = self.service;
+        return LanguageModel.retries(index, start_ns);
+    }
+    fn release(self, own stream: Stream) can(Alloc, Block, Ffi) {
+        with LanguageModel = self.service;
+        LanguageModel.release(move stream);
+    }
+}
+
+impl Provider {
+    /// Ask the acquired provider about the active wire model, including
+    /// scoped Claude model and system message overrides.
+    pub fn model_supports_system_messages_in_history(model: Model[Provider], options: Options) -> bool {
+        var opts = options;
+        if model.settings.mid_conversation_system_messages != None {
+            opts.mid_conversation_system_messages = model.settings.mid_conversation_system_messages;
+        }
+        return model.service.supports_system_messages_in_history(opts);
+    }
+
+    /// Keep ModelContext and the acquired client stable while changing the
+    /// model sent on the wire. Gemini also embeds it in both operation URLs.
+    pub fn with_model_override[linear R,cap E](inout model: Model[Provider], name: Slice[u8],
+        run: inout scoped fn(inout Model[Provider]) -> Result[R,AiError] can(E))
+        -> Result[R,AiError] can(Alloc,E) {
+        try check_names(model.provider(),name);
+        let wire = try copy(name);
+        let saved = replace(inout model.service.model,move wire);
+        defer { (replace(inout model.service.model,move saved)).dispose(); }
+        if model.service.api == Protocol.Google {
+            ensure(model.service.base_size != 0usize,AiError.Unsupported);
+            let config = ClientConfig { api_url: Some(model.service.url.as_slice()[..model.service.base_size]), ..default };
+            let stream = try config.endpoint(Protocol.Google,name,false);
+            let buffered = try config.endpoint(Protocol.Google,name,true) else |e| { (move stream).dispose(); return Err(e); };
+            let prior_stream = replace(inout model.service.url,move stream);
+            let prior_buffered = replace(inout model.service.buffered_url,move buffered);
+            defer {
+                (replace(inout model.service.url,move prior_stream)).dispose();
+                (replace(inout model.service.buffered_url,move prior_buffered)).dispose();
+            }
+            return run(inout model);
+        }
+        return run(inout model);
+    }
+}
+
+impl ServiceModel {
+    pub fn with_model_override[linear R,cap E](inout model: Model[ServiceModel], name: Slice[u8],
+        run: inout scoped fn(inout Model[ServiceModel]) -> Result[R,AiError] can(E))
+        -> Result[R,AiError] can(Alloc,E) {
+        try check_names(model.provider(),name);
+        if model.service.client.protocol() == Protocol.Google { try check_google_model(name); }
+        let wire = try copy(name);
+        let saved = replace(inout model.service.name,move wire);
+        defer { (replace(inout model.service.name,move saved)).dispose(); }
+        return run(inout model);
+    }
+
+    /// Apply a request scope to an already built model. The captured
+    /// credentials stay fixed, and each transform gets a separate tracker.
+    pub fn with_client_config[linear R, cap E](inout model: Model[ServiceModel],
+        run: inout scoped fn(inout Model[ServiceModel]) -> Result[R, AiError] can(E))
+        -> Result[R, AiError] can(ClientService, Alloc, Block, Ffi, E) {
+        let fresh = try ResponseScope.new();
+        let scoped = try ClientService.for_model(model.service.client);
+        let saved = replace(inout model.service.client, move scoped);
+        let tracker = model.service.tracker;
+        model.service.tracker = fresh;
+        defer {
+            let active = replace(inout model.service.client, move saved);
+            (move active).dispose();
+            model.service.tracker = tracker;
+        }
+        return run(inout model);
+    }
+}
+
+pub fn provider_id(api: Protocol) -> Slice[u8] {
+    return match api { Protocol.Google => "google", Protocol.Anthropic => "anthropic", _ => "openai" };
+}
+
+pub fn language_model(api: Protocol, name: Slice[u8], client: ClientConfig, defaults: ModelConfig)
+    -> Result[Model[Provider], AiError] can(Alloc, Block, Ffi) {
+    let provider = provider_id(api);
+    return Model::[Provider].make(provider, name, defaults, || Provider.client(api, name, client));
+}

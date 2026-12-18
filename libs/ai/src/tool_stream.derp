@@ -1,0 +1,296 @@
+// The caller owns event delivery and history. Workers borrow a sender for
+// one call. A bounded concurrent batch uses one queue per invocation
+// and passes just the index of the next readable queue to the caller.
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.core.stream.{Overflow};
+import std.core.cause.{Exit};
+import std.core.time.{Instant};
+import std.linux.thread.{ThreadPool, PoolView};
+import std.linux.queue.{AsyncQueue, Enqueue, ReadError};
+import std.linux.reactor.{CancelToken, Cancellation};
+import std.linux.concurrency.{Unsent};
+import errors.{AiError};
+import tool_values.{Original};
+import options.{Options};
+import toolkit.{ToolOutput, wait_error};
+
+pub enum Update {
+    Approval,
+    Preliminary(usize, StrBuf),
+    Terminal(usize, Result[ToolOutput,AiError]),
+}
+
+impl Update {
+    pub fn dispose(own self) can(Alloc) {
+        match move self {
+            Update.Approval => {}
+            Update.Preliminary(_,bytes) => (move bytes).dispose(),
+            Update.Terminal(_,outcome) => { if let Ok(value) = move outcome { (move value).dispose(); } }
+        }
+    }
+}
+
+@view
+pub struct ProgressPort {
+    queue: Enqueue[Update,u8,u8,1], index: usize,
+    ready: Option[Enqueue[usize,u8,u8,1]],
+    pub opening: Option[Enqueue[(),AiError,u8,1]] = None,
+    pub originals: Option[Enqueue[Original,u8,u8,1]] = None,
+}
+
+impl ProgressPort {
+    // Only typed direct calls retain application values. A producer can be
+    // at most one offer ahead of the bounded stream. Never block on a second
+    // queue while the caller is cancelling or rejecting a progress update.
+    fn retain[linear T](self, value: T, limit: usize) -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        if let Some(queue) = self.originals {
+            let bytes = try Original.capture::[T](value,limit);
+            try queue.try_offer(move bytes) else |rejected| {
+                let Unsent { item,reason } = move rejected;
+                (move item).dispose();
+                return Err(wait_error(reason));
+            };
+        }
+        return Ok(());
+    }
+
+    pub fn send(self, own bytes: StrBuf, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        return self.publish(Update.Preliminary(self.index,move bytes),deadline,stop);
+    }
+
+    fn publish(self, own update: Update, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        try self.queue.offer(move update,deadline,stop) else |rejected| {
+            let Unsent { item,reason } = move rejected;
+            (move item).dispose();
+            return Err(wait_error(reason));
+        };
+        // A successful offer transfers ownership. Publish its index even
+        // if the deadline just elapsed. A failed wakeup ends the receiver.
+        if let Some(ready) = self.ready {
+            try ready.offer(self.index,None,stop) else |e| {
+                let _ = ready.complete(Exit::[(),u8,u8,1].Success(()));
+                return Err(wait_error(e.reason));
+            };
+        }
+        return Ok(());
+    }
+}
+
+pub linear struct StreamBatch {
+    queues: LinearVec[AsyncQueue[Update,u8,u8,1]],
+    ready: Option[AsyncQueue[usize,u8,u8,1]],
+    stop: CancelToken,
+    failed: AtomicBool,
+}
+
+impl StreamBatch {
+    pub fn new(options: Options, count: usize) -> Result[StreamBatch,AiError] can(Alloc,Block,Ffi) {
+        let capacity = options.preliminary_buffer;
+        ensure(capacity > 0usize,AiError.InvalidPreliminaryBuffer);
+        let separate = count > 1usize && options.tool_concurrency > 1usize && capacity != usize.MAX;
+        let size = if separate { count } else { 1usize };
+        var queues = try LinearVec::[AsyncQueue[Update,u8,u8,1]].with_capacity(size)
+            else |e| return Err(AiError.Allocation);
+        errdefer (move queues).dispose();
+        for i in 0usize..size {
+            let queue = try AsyncQueue::[Update,u8,u8,1].new(capacity,Overflow.Backpressure)
+                else |e| return Err(AiError.System(e));
+            try queues.push_or_dispose(move queue) else |e| return Err(AiError.Allocation);
+        }
+        let stop = try CancelToken.new() else |e| return Err(AiError.System(e));
+        errdefer { let _ = (move stop).close(); }
+        if separate {
+            let events = try AsyncQueue::[usize,u8,u8,1].new(usize.MAX,Overflow.Backpressure)
+                else |e| return Err(AiError.System(e));
+            return Ok(StreamBatch { queues: move queues,ready: Some(move events),stop: move stop,failed: AtomicBool.new(false) });
+        }
+        return Ok(StreamBatch { queues: move queues,ready: None,stop: move stop,failed: AtomicBool.new(false) });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let StreamBatch { queues,ready,stop,failed: _ } = move self;
+        (move queues).dispose();
+        if let Some(events) = move ready { (move events).dispose(); }
+        let _ = (move stop).close();
+    }
+
+    fn abort(self) can(Alloc,Block,Ffi) {
+        let _ = self.stop.cancel();
+        if let Some(events) = self.ready { let _ = events.shutdown(); }
+        for i in 0usize..self.queues.len() { let _ = self.queues.at[i].shutdown(); }
+    }
+
+    fn invoke[cap F](self, port: ProgressPort, token: Cancellation,
+        run: scoped fn(usize,Cancellation,ProgressPort) -> Result[ToolOutput,AiError] can(F)) can(Alloc,Block,Ffi,F) {
+        let outcome = run(port.index,token,port);
+        // Keep draining already published updates until the original failure
+        // is delivered, but stop admitting new side effects immediately.
+        if let Err(_) = outcome { self.failed.store(true,Ordering.Release); }
+        if let Err(_) = port.publish(Update.Terminal(port.index,move outcome),None,token) {
+            if let Ok(_) = token.check() { self.abort(); }
+        }
+    }
+
+    pub fn perform[cap F](self, index: usize,
+        run: scoped fn(usize,Cancellation,ProgressPort) -> Result[ToolOutput,AiError] can(F)) can(Alloc,Block,Ffi,F) {
+        let token = self.stop.watch();
+        if self.failed.load(Ordering.Acquire) { return; }
+        if let Err(_) = token.check() { return; }
+        let slot = if self.queues.len() == 1usize { 0usize } else { index };
+        let found = self.queues.with::[()](slot,|queue| {
+            if let Some(events) = self.ready {
+                let port = ProgressPort { index:index,queue:queue.as_enqueue(),ready:Some(events.as_enqueue()),..default };
+                self.invoke(port,token,run);
+            } else {
+                let port = ProgressPort { index:index,queue:queue.as_enqueue(),ready:None,..default };
+                self.invoke(port,token,run);
+            }
+        });
+        if found == None { self.abort(); }
+    }
+
+    fn next(self, deadline: Option[Instant], parent: Cancellation)
+        -> Result[Update,ReadError[u8,u8,1]] can(Alloc,Block,Ffi) {
+        if let Some(events) = self.ready {
+            let index = try events.take(deadline,parent);
+            return self.queues.at[index].try_take();
+        }
+        return self.queues.at[0usize].take(deadline,parent);
+    }
+
+    fn drain[cap F](self, inout pool: PoolView[usize,64], count: usize, options: Options,
+        parent: Cancellation,
+        notify: inout scoped fn(Update) -> Result[(),AiError] can(F))
+        -> Result[(),AiError] can(Alloc,Block,Ffi,F) {
+        // Wake a blocked sender before the pool joins, including when a
+        // visitor rejects a progress event or the parent times out.
+        errdefer self.abort();
+        var sent = 0usize;
+        var finished = 0usize;
+        while finished < count {
+            let _ = try options.timeout(parent);
+            while sent < count && sent - finished < options.tool_concurrency && !self.failed.load(Ordering.Acquire) {
+                let _ = try options.timeout(parent);
+                // Admission is limited by unfinished calls, independent of
+                // the worker FIFO size. Grow only when all workers are busy.
+                try pool.submit_unbounded(sent) else |e| return Err(AiError.System(e.code));
+                sent += 1usize;
+            }
+            let update = try self.next(options.deadline,parent) else |e| {
+                if let ReadError.Wait(reason) = e { return Err(wait_error(reason)); }
+                return Err(AiError.ToolFailed);
+            };
+            defer (move update).dispose();
+            let _ = try options.timeout(parent);
+            if let Update.Terminal(_,outcome) = update {
+                if let Err(e) = outcome { return Err(e); }
+                finished += 1usize;
+            }
+            try notify(update);
+        }
+        return Ok(());
+    }
+
+    pub fn run[cap F](self, count: usize, options: Options, parent: Cancellation,
+        worker: sync scoped fn(own usize) can(Block,Alloc,Ffi,LockLevel <= 65535),
+        notify: inout scoped fn(Update) -> Result[(),AiError] can(F))
+        -> Result[(),AiError] can(Alloc,Block,Ffi,Panic,F) {
+        ensure(options.tool_concurrency > 0usize,AiError.InvalidRequest);
+        let width = min(options.tool_concurrency,count);
+        if width == 0usize { return Ok(()); }
+        var status: Result[(),AiError] = Ok(());
+        try ThreadPool::[usize,64].scoped(1usize,width,worker,|inout pool| {
+            status = self.drain(inout pool,count,options,parent,notify);
+            return Ok(());
+        }) else |e| return Err(AiError.System(e));
+        return status;
+    }
+}
+
+impl ProgressPort {
+    fn live[cap F](index: usize, queue: AsyncQueue[Update,u8,u8,1], ready: AsyncQueue[usize,u8,u8,1], stop: Cancellation,
+        run: scoped fn(ProgressPort) -> Update can(F)) can(Alloc,Block,Ffi,F) {
+        let port = ProgressPort { index, queue: queue.as_enqueue(), ready: Some(ready.as_enqueue()),..default };
+        let outcome = run(port);
+        if let Err(_) = port.publish(move outcome,None,stop) { let _ = ready.shutdown(); }
+    }
+}
+
+import tool_native.{NonFiniteField};
+import toolkit.{Call,Toolkit,ToolExecution};
+import content.{ToolChoice};
+import std.codec.schema.{ParseOptions};
+
+// A direct call may borrow transient slices. Preserve every field across
+// the worker boundary, including the distinction between parse policies.
+pub linear struct DirectCall {
+    data: StrBuf,name: usize,args: usize,signature: usize,item: usize,caller: usize,
+    stored: bool,parse_options: ParseOptions,non_finite: Option[NonFiniteField],
+}
+
+impl DirectCall {
+    pub fn capture(call: Call) -> Result[DirectCall,AiError] can(Alloc) {
+        var data = StrBuf.new();
+        errdefer (move data).dispose();
+        data.append(call.id);
+        let name = data.len();
+        data.append(call.name);
+        let args = data.len();
+        data.append(call.arguments);
+        let signature = data.len();
+        data.append(call.signature);
+        let item = data.len();
+        data.append(call.item_id);
+        let caller = data.len();
+        data.append(call.anthropic_caller);
+        ensure(!data.failed(),AiError.Allocation);
+        return Ok(DirectCall { non_finite: call.non_finite,data: move data,name,args,signature,item,caller,stored: call.stored,
+            parse_options: call.parse_options ?? ParseOptions { ..default } });
+    }
+
+    pub fn view(self) -> Call {
+        let bytes = self.data.as_slice();
+        return Call { non_finite: self.non_finite,id: bytes[..self.name],name: bytes[self.name..self.args],arguments: bytes[self.args..self.signature],
+            signature: bytes[self.signature..self.item],item_id: bytes[self.item..self.caller],
+            anthropic_caller: bytes[self.caller..],stored: self.stored,parse_options: Some(self.parse_options),..default };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let DirectCall { non_finite: _,data,name: _,args: _,signature: _,item: _,caller: _,stored: _,parse_options: _ } = move self;
+        (move data).dispose();
+    }
+}
+
+impl Toolkit {
+    fn direct_index(self,call: Call,options: Options,stop: Cancellation) -> Result[usize,AiError] can(Alloc,Block,Ffi) {
+        let _ = try options.timeout(stop);
+        try options.validate_tools(self);
+        ensure(!call.provider_executed,AiError.InvalidToolCall);
+        ensure(options.max_tool_calls > 0usize && call.arguments.len() <= options.max_event_bytes,AiError.Limit);
+        ensure(options.tools != Some(ToolChoice.Disabled) && options.offered(call.name),AiError.UnknownTool);
+        let i = self.find(call.name) ?? {
+            if let Some(_) = self.failures { try self.record_missing(call,options.max_event_bytes); }
+            return Err(AiError.UnknownTool);
+        };
+        try self.tools.at[i].with_info(|info| {
+            ensure(info.settings.execution == ToolExecution.Server && info.bound,AiError.ToolConfiguration);
+            return Ok(());
+        });
+        if options.preliminary_buffer == 0usize {
+            if let Some(_) = self.failures { try self.record_buffer_defect(call); }
+            return Err(AiError.InvalidPreliminaryBuffer);
+        }
+        ensure(options.tool_concurrency > 0usize,AiError.InvalidRequest);
+        return Ok(i);
+    }
+}
+
+impl Toolkit {
+    fn run_direct(self,index: usize,call: Call,limit: usize,deadline: Option[Instant],token: Cancellation,
+        port: ProgressPort,defected: AtomicBool) -> Result[ToolOutput,AiError] can(Alloc,Block,Ffi) {
+        return self.tools.at[index].direct(self,call,limit,deadline,token,port,defected);
+    }
+}

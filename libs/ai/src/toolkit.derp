@@ -1,0 +1,2924 @@
+import tool_native.{DynamicValue,NonFiniteField,native_issue};
+import tool_values.{Original};
+import options.{ToolResolution};
+import std.linux.mutex.{Mutex};
+import tool_schema.{ToolMarkers, project, named_schema};
+import tool_json.{parse_tool_json as secure_json};
+import tool_failures.{RejectedCall,HandlerError,parameter_error};
+import tool_services.{ToolTransform};
+import std.alloc.str.{StrBuf};
+import std.alloc.map.{LinearStrMap};
+import std.core.storage.{replace, Unstored};
+import std.alloc.arc.{Arc};
+import std.alloc.vec.{LinearVec, Vec};
+import std.core.text.{slice_eq, slice_contains, is_valid_utf8, SmallStr};
+import std.core.json.{JsonScanner, JsonEvent};
+import std.core.time.{Instant};
+import std.codec.json.{json_emit_value, json_dispose_value, json_stringify, json_read_value};
+import std.codec.json_dom.{JsonDoc, JsonWriter, JsonWriteError, JsonErr, JSON_OBJECT, JSON_ARRAY, JSON_NULL};
+import std.codec.schema.{ValidationErrors, SchemaErr, ParseOptions, decode_schema_value, json_schema_value};
+import std.linux.reactor.{Cancellation, WaitError};
+import std.linux.task.{TaskError, concurrent};
+import identifiers.{IdGenerator, IdOptions, RandomIds, default_id};
+import std.core.cause.{Exit};
+import std.core.context.{Context};
+import std.core.stream.{Overflow};
+import std.linux.queue.{AsyncQueue, Enqueue, ReadError};
+import std.linux.concurrency.{Unsent};
+import std.core.telemetry.{Tracer, ActiveSpan};
+
+import tool_stream.{ProgressPort, StreamBatch, Update, DirectCall};
+import errors.{AiError, write_error, schema_error, parse, copy, FailureFields, FailureContext, AiFailure};
+import options.{Protocol, Options};
+import history.{ModelOutput, Chat};
+import content.{ToolChoice};
+import events.{Event};
+import application_tools.{OpenAiTool, AnthropicTool, MappedName};
+import structured.{adapt_schema,OpenAiStructuredOutput};
+import tool_parameters.{ParameterCodec,ParameterTransform,OpenAiParameters};
+import anthropic_model.{claude_tool_schema};
+import telemetry.{annotate, ToolTracing};
+
+@view
+pub struct Call {
+    pub non_finite: Option[NonFiniteField] = None,
+    pub provider_executed: bool = false,
+    pub id: Slice[u8] = "",
+    pub name: Slice[u8],
+    pub arguments: Slice[u8],
+    pub signature: Slice[u8] = "",
+    pub anthropic_caller: Slice[u8] = "", // native caller object
+    pub item_id: Slice[u8] = "",
+    pub stored: bool = false,
+    pub parse_options: Option[ParseOptions] = None,
+}
+
+impl Call {
+    // The projected JSON may be consumed by tracing and history, but a
+    // decoder must never interpret a rejected number as a nullable field.
+    fn checked_arguments(self) -> Result[Slice[u8],AiError] {
+        ensure(self.non_finite == None,AiError.ToolParameters);
+        return Ok(self.arguments);
+    }
+}
+
+@view
+pub struct ApprovalRequest {
+    pub approval_id: Slice[u8], pub tool_call_id: Slice[u8],
+    /// Present for a hosted MCP request. Effect prompts may omit its wire details.
+    pub mcp_request: Option[Slice[u8]] = None,
+}
+
+@view
+pub struct ApprovalResponse {
+    pub approval_id: Slice[u8], pub approved: bool, pub reason: Slice[u8] = "",
+}
+
+/// The predicate receives decoded arguments, the call ID and the preceding prompt.
+/// Retain the difference between an omitted setting and explicit false
+/// even after erasing the parameter type for registry inspection.
+pub enum ApprovalKind { Absent, Never, Always, Predicate }
+
+impl ApprovalKind {
+    pub fn guarded(self) -> bool { return self == ApprovalKind.Always || self == ApprovalKind.Predicate; }
+}
+
+pub enum Approval[linear A] {
+    Never, Always,
+    Check(fn(A, Slice[u8], Chat) -> bool),
+    When(fn(A, Slice[u8], Chat) -> Result[bool, AiError] can(Alloc, Block, Ffi)),
+}
+
+impl[linear A] Approval[A] {
+    fn evaluate(self,args: A,id: Slice[u8],prompt: Chat) -> Result[bool,AiError] can(Alloc,Block,Ffi) {
+        return match self {
+            Approval.Never => Ok(false),
+            Approval.Always => Ok(true),
+            Approval.Check(test) => Ok(test(args,id,prompt)),
+            Approval.When(test) => test(args,id,prompt),
+        };
+    }
+}
+
+interface ApprovalRule {
+    fn policy(self) -> ApprovalKind;
+    fn required(self, call: Call, prompt: Chat, decoder: ArgumentDecoder) -> Result[bool, AiError] can(Alloc, Block, Ffi);
+}
+
+// Keep argument ownership and native projection identical for predicates
+// and plain handlers. Neither callback may retain the decoded input.
+fn with_arguments[linear A,T,cap E](call: Call, kind: ToolKind,
+    visit: inout scoped fn(A) -> Result[T,AiError] can(E)) -> Result[T,AiError] can(Alloc,E) {
+    let input = try call.checked_arguments();
+    comptime if is_same_type::[A,JsonDoc]() {
+        if let ToolKind.OpenAI(tool) = kind {
+            let decoded = try tool.decode_local(call);
+            defer (move decoded).dispose();
+            return visit(decoded);
+        }
+        let args = try parse_tool_json(input);
+        defer (move args).dispose();
+        if let ToolKind.Anthropic(tool) = kind {
+            let decoded = try tool.decode_parameters(args);
+            defer (move decoded).dispose();
+            return visit(decoded);
+        }
+        return visit(args);
+    } else {
+        let args = try decode_args::[A](input,call.parse_options);
+        defer dispose_tool_value::[A](move args);
+        return visit(args);
+    }
+}
+
+impl[linear A] ApprovalRule for Approval[A] {
+    fn policy(self) -> ApprovalKind {
+        return match self {
+            Approval.Never => ApprovalKind.Never,
+            Approval.Always => ApprovalKind.Always,
+            _ => ApprovalKind.Predicate,
+        };
+    }
+
+    fn required(self, call: Call, prompt: Chat, decoder: ArgumentDecoder) -> Result[bool, AiError] can(Alloc, Block, Ffi) {
+        return with_arguments::[A,bool](call,decoder.kind(),|args| {
+            return self.evaluate(args,call.id,prompt);
+        });
+    }
+}
+
+pub enum FailureMode { Error, Return }
+pub enum FailureOrigin { Parameters, Handler, Result, Interrupted }
+
+@view
+pub struct ToolFile {
+    pub string_data: bool,
+    pub media_type: Slice[u8], pub file_name: Slice[u8], pub data: Slice[u8], pub inline: bool,
+    pub document_options: Slice[u8],
+}
+
+@view
+pub enum ModelOutputPart { Text(Slice[u8]), File(ToolFile) }
+
+@view
+pub struct ToolResult {
+    pub id: Slice[u8], pub name: Slice[u8], pub encoded_result: Slice[u8], pub json: bool,
+    pub provider_executed: bool = false, pub preliminary: bool = false, pub is_failure: bool = false, pub failure_origin: Option[FailureOrigin] = None,
+    pub model_output: Option[ModelOutput] = None,
+}
+
+impl ToolResult {
+    /// Decode a typed result while its event or history record is borrowed.
+    /// The caller owns the returned value.
+    pub fn decode[linear R](self, inout errors: ValidationErrors) -> Result[R, AiError] can(Alloc) {
+        return self.decode_policy::[R](ParseOptions.strict(),inout errors);
+    }
+
+    fn decode_policy[linear R](self, policy: ParseOptions, inout errors: ValidationErrors) -> Result[R,AiError] can(Alloc) {
+        ensure(self.json, AiError.InvalidToolResult);
+        comptime if is_same_type::[R,JsonDoc]() { return self.document(inout errors); }
+        else {
+            let doc = try self.document(inout errors);
+            defer (move doc).dispose();
+            return self.decode_node::[R](doc, doc.root(), policy, inout errors);
+        }
+    }
+
+    fn document(self, inout errors: ValidationErrors) -> Result[JsonDoc, AiError] can(Alloc) {
+        let doc = try parse(self.encoded_result) else |e| {
+            ensure(e != AiError.Allocation, e);
+            try errors.push("$", "syntax", "Invalid JSON") else |err| return Err(AiError.Allocation);
+            return Err(AiError.InvalidToolResult);
+        };
+        return Ok(move doc);
+    }
+
+    fn decode_node[linear R](self, doc: JsonDoc, node: u32, policy: ParseOptions, inout errors: ValidationErrors) -> Result[R, AiError] can(Alloc) {
+        comptime if is_same_type::[R,()]() {
+            if doc.kind(node) != JSON_NULL {
+                try errors.push("$","type","Expected null") else |err| return Err(AiError.Allocation);
+                return Err(AiError.InvalidToolResult);
+            }
+            return Ok(());
+        } else if is_instance_of::[R,DynamicValue]() {
+            return Ok(DynamicValue::[R.type_arg[0]].Json(try self.document(inout errors)));
+        } else if is_same_type::[R,JsonDoc]() {
+            // The failure union borrows the parsed root while trying each
+            // branch. A successful application value needs its own owner.
+            return self.document(inout errors);
+        } else if is_struct::[R]() && !is_same_type::[R, StrBuf]() && !R.has_attr("vector") {
+            let result = try decode_schema_value::[R](doc, node, policy, inout errors) else |e| return Err(match e {
+                SchemaErr.OutOfMemory => AiError.Allocation, _ => AiError.InvalidToolResult,
+            });
+            return Ok(move result);
+        } else {
+            let result = try json_read_value::[R](doc, node) else |e| {
+                ensure(e != JsonErr.OutOfMemory, AiError.Allocation);
+                try errors.push("$", "type", "Unexpected tool result type") else |err| return Err(AiError.Allocation);
+                return Err(AiError.InvalidToolResult);
+            };
+            return Ok(move result);
+        }
+    }
+}
+
+/// The wire schema permits exactly an empty JSON object.
+@derive(std.codec.schema.Schema, std.codec.json.Json)
+pub struct EmptyParams {}
+
+/// A decoded result owns any data taken from an event or from chat history.
+/// System failures and execution decisions remain distinct from the user
+/// failure type, even if all of them are represented by JSON objects.
+pub enum ResolvedToolResult[linear R, linear F] {
+    Success(R), Failure(F), Error(AiFailure), Denied(StrBuf), Interrupted(StrBuf),
+}
+
+impl[linear R, linear F] ResolvedToolResult[R, F] {
+    pub fn dispose(own self) can(Alloc) {
+        match move self {
+            ResolvedToolResult.Success(value) => dispose_tool_value::[R](move value),
+            ResolvedToolResult.Failure(value) => dispose_tool_value::[F](move value),
+            ResolvedToolResult.Error(failure) => (move failure).dispose(),
+            ResolvedToolResult.Denied(reason) => (move reason).dispose(),
+            ResolvedToolResult.Interrupted(reason) => (move reason).dispose(),
+        }
+    }
+}
+
+// A user-defined failure may have an unrelated _tag. Check the entire
+// envelope before selecting the AI error branch of the failure union.
+pub fn tool_error(doc: JsonDoc, node: u32) -> Option[FailureFields] {
+    if !slice_eq(doc.obj_get_str_slice(node, "_tag"), "AiError") { return None; }
+    return match AiFailure.validate(doc, node) { Ok(fields) => Some(fields), Err(_) => None };
+}
+
+impl ToolResult {
+    /// Resolve a checked success or the failure union in Effect order:
+    /// structured AI error, application failure, then execution decision.
+    pub fn resolve[linear R, linear F](self, inout errors: ValidationErrors)
+        -> Result[ResolvedToolResult[R, F], AiError] can(Alloc) {
+        return self.resolve_policy::[R,F](ParseOptions.strict(),inout errors);
+    }
+
+    fn resolve_policy[linear R,linear F](self, policy: ParseOptions, inout errors: ValidationErrors)
+        -> Result[ResolvedToolResult[R,F],AiError] can(Alloc) {
+        return self.resolve_with::[R, F](inout errors,
+            |inout issues| self.decode_policy::[R](policy,inout issues),
+            |doc, node, inout issues| self.decode_node::[F](doc, node, policy, inout issues));
+    }
+
+    fn resolve_with[linear R, linear F](self, inout errors: ValidationErrors,
+        success: scoped fn(inout ValidationErrors) -> Result[R, AiError] can(Alloc),
+        failure: scoped fn(JsonDoc, u32, inout ValidationErrors) -> Result[F, AiError] can(Alloc))
+        -> Result[ResolvedToolResult[R, F], AiError] can(Alloc) {
+        ensure(self.json, AiError.InvalidToolResult);
+        if !self.is_failure {
+            let value = try success(inout errors);
+            return Ok(ResolvedToolResult::[R, F].Success(move value));
+        }
+        let doc = try self.document(inout errors);
+        let node = doc.root();
+        if let Some(fields) = tool_error(doc, node) {
+            let error = try AiFailure.capture(move doc, fields);
+            return Ok(ResolvedToolResult::[R, F].Error(move error));
+        }
+        defer (move doc).dispose();
+        let before = errors.len();
+        match failure(doc, node, inout errors) {
+            Ok(value) => return Ok(ResolvedToolResult::[R, F].Failure(move value)),
+            Err(e) => { ensure(e == AiError.InvalidToolResult, e); }
+        }
+        let tag = doc.obj_get_str_slice(node, "type");
+        let reason = doc.obj_get_str(node, "reason") ?? return Err(AiError.InvalidToolResult);
+        let denied = slice_eq(tag, "execution-denied");
+        ensure(denied || slice_eq(tag, "execution-interrupted"), AiError.InvalidToolResult);
+        errors.truncate(before);
+        let message = try copy(reason);
+        if denied { return Ok(ResolvedToolResult::[R, F].Denied(move message)); }
+        return Ok(ResolvedToolResult::[R, F].Interrupted(move message));
+    }
+}
+
+// JsonDoc owns its DOM and implements disposal directly. Its internal
+// fields are never the JSON representation of an application payload.
+pub fn dispose_tool_value[linear T](own value: T) can(Alloc) {
+    comptime if is_same_type::[T,JsonDoc]() { (move value).dispose(); }
+    else if !is_instance_of::[T,SmallStr]() { json_dispose_value::[T](move value); }
+}
+
+pub fn encode_tool_result[linear R](result: R) -> Result[StrBuf, AiError] can(Alloc) {
+    comptime if is_same_type::[R,()]() {
+        return copy("null");
+    } else if is_instance_of::[R,DynamicValue]() {
+        return result.encode();
+    } else if is_same_type::[R,JsonDoc]() {
+        var bytes = StrBuf.new();
+        errdefer (move bytes).dispose();
+        try result.serialize(result.root(),inout bytes) else |e| return Err(match e {
+            JsonWriteError.Storage(_) => AiError.Allocation, _ => AiError.ToolResultEncoding,
+        });
+        return Ok(move bytes);
+    } else {
+        return match json_stringify::[R](result) {
+            Ok(s) => Ok(move s), Err(JsonWriteError.Storage(_)) => Err(AiError.Allocation), Err(_) => Err(AiError.ToolResultEncoding),
+        };
+    }
+}
+
+/// Omitted parameters mean a closed empty object. The initial result is void.
+pub fn make_tool(name: Slice[u8]) -> Tool[EmptyParams,()] {
+    return Tool::[EmptyParams,()] { name,..default };
+}
+
+/// One descriptor binds a provider declaration and a checked handler signature.
+@view
+pub struct Tool[linear A, linear R] {
+    pub name: Slice[u8], pub description: Option[Slice[u8]] = None,
+    pub failure_mode: FailureMode = FailureMode.Error,
+}
+
+impl[linear A, linear R] Tool[A, R] {
+    pub fn register(self, inout toolkit: Toolkit) -> Result[(), AiError] can(Alloc) {
+        return self.register_with(inout toolkit,None);
+    }
+
+    pub fn register_guarded(self, inout toolkit: Toolkit, rule: Approval[A]) -> Result[(), AiError] can(Alloc) {
+        return self.register_with(inout toolkit,Some(rule));
+    }
+
+    fn register_with(self, inout toolkit: Toolkit, approval: Option[Approval[A]]) -> Result[(),AiError] can(Alloc) {
+        try toolkit.add::[A](self.name,self.description,self.failure_mode,approval,false,None);
+        let _ = toolkit.tools.with_mut::[()](toolkit.tools.len() - 1usize,|inout tool| {
+            tool.schemas.success = Some(wire_schema::[R]);
+        });
+        return Ok(());
+    }
+
+    /// Decode before invoking the handler. Both arguments and result are scoped here.
+    pub fn invoke[cap E](self, request: Call,
+        handler: inout scoped fn(A) -> Result[R, AiError] can(E)) -> Result[StrBuf, AiError] can(Alloc, E) {
+        ensure(!request.provider_executed,AiError.InvalidToolCall);
+        ensure(slice_eq(request.name, self.name), AiError.UnknownTool);
+        let args = try decode_args::[A](try request.checked_arguments(),request.parse_options);
+        defer dispose_tool_value::[A](move args);
+        let result = try handler(args);
+        defer dispose_tool_value::[R](move result);
+        return checked_tool_result::[R](result);
+    }
+
+    /// Synchronously publish a typed progress result. No buffering, replay or
+    /// model output transformation takes place on this path.
+    pub fn preliminary[cap E](self, call: Call, inout output: ToolOutput, value: R, stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, Ffi, E) {
+        if let Some(e) = output.stopped { return Err(e); }
+        let status = self.send_progress(call, output, value, stop, visit);
+        if let Err(e) = status { output.stopped = Some(e); }
+        return status;
+    }
+
+    fn send_progress[cap E](self, call: Call, output: ToolOutput, value: R, stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, Ffi, E) {
+        ensure(!call.provider_executed,AiError.InvalidToolCall);
+        ensure(slice_eq(call.name, self.name), AiError.UnknownTool);
+        ensure(output.failure == None && output.encoded.is_empty(), AiError.InvalidToolResult);
+        let budget = Options { deadline: output.deadline, ..default };
+        let _ = try budget.timeout(stop);
+        let json = try checked_tool_result::[R](value);
+        defer (move json).dispose();
+        ensure(json.len() <= output.limit, AiError.Limit);
+        try visit(Event.ToolResult(ToolResult { id: call.id, name: call.name, encoded_result: json.as_slice(),
+            json: true, preliminary: true, ..default }));
+        let _ = try budget.timeout(stop);
+        return Ok(());
+    }
+
+    pub fn handle[cap E](self, call: Call, inout output: ToolOutput,
+        handler: inout scoped fn(A, inout ToolOutput) -> Result[R, AiError] can(E),
+        to_model_output: inout scoped fn(R, inout ToolOutput) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        ensure(!call.provider_executed,AiError.InvalidToolCall);
+        ensure(slice_eq(call.name, self.name), AiError.UnknownTool);
+        ensure(self.failure_mode == output.mode, AiError.ToolConfiguration);
+        let args = try decode_args::[A](try call.checked_arguments(),call.parse_options);
+        defer dispose_tool_value::[A](move args);
+        let result = try handler(args, inout output);
+        defer dispose_tool_value::[R](move result);
+        try output.set_encoded::[R](result);
+        if !output.mapped {
+            try to_model_output(result, inout output);
+        }
+        return Ok(());
+    }
+}
+
+fn decode_args[linear A](input: Slice[u8], options: Option[ParseOptions]) -> Result[A, AiError] can(Alloc) {
+    var errors = ValidationErrors.new();
+    defer (move errors).dispose();
+    return decode_checked::[A](input,options,inout errors);
+}
+
+fn decode_checked[linear A](input: Slice[u8],options: Option[ParseOptions],inout errors: ValidationErrors)
+    -> Result[A,AiError] can(Alloc) {
+    comptime if is_same_type::[A,JsonDoc]() { return parse_tool_json(input); }
+    else if is_instance_of::[A,DynamicValue]() { return Ok(DynamicValue::[A.type_arg[0]].Json(try parse_tool_json(input))); }
+    else {
+        let doc = try parse_tool_json(input);
+        defer (move doc).dispose();
+        comptime if is_same_type::[A,()]() {
+            ensure(doc.kind(doc.root()) == JSON_NULL, AiError.ToolParameters);
+            return Ok(());
+        } else {
+            // EmptyParams forbids every key even when ordinary fields allow excess properties.
+            let policy = if is_same_type::[A,EmptyParams]() { ParseOptions.strict() } else { options ?? ParseOptions.strict() };
+            let value = try decode_schema_value::[A](doc, doc.root(), policy, inout errors)
+                else |e| return Err(schema_error(e));
+            return Ok(move value);
+        }
+    }
+}
+
+// Jobs are copyable. Only a function pointer crosses the preflight
+// boundary. Reconstruct structural issues on rejected wire values without
+// rerunning application checks, transformations or approval predicates.
+fn rejected_parameters[linear A](call: Call) -> Result[StrBuf,AiError] can(Alloc) {
+    var issues = ValidationErrors.new();
+    defer (move issues).dispose();
+    var options = call.parse_options ?? ParseOptions.strict();
+    options.disable_checks = true;
+    options.report_input = false;
+    options.first_error = true;
+    match decode_checked::[A](call.arguments,Some(options),inout issues) {
+        Ok(value) => dispose_tool_value::[A](move value),
+        Err(e) => { ensure(e == AiError.ToolParameters,e); }
+    }
+    // If the wire schema admits null, structural checks on the history
+    // projection cannot explain the original rejection.
+    if issues.len() == 0usize {
+        if let Some(invalid) = call.non_finite { try native_issue(call,invalid,inout issues); }
+    }
+    return parameter_error(call.name,issues);
+}
+
+fn validate_args[linear A](input: Slice[u8], options: Option[ParseOptions]) -> Result[(), AiError] can(Alloc) {
+    let value = try decode_args::[A](input,options);
+    dispose_tool_value::[A](move value);
+    return Ok(());
+}
+
+// JsonDoc bounds nesting during parsing. Compare decoded keys, including
+// escaped spellings, and visit every occurrence of a repeated property.
+pub fn check_tool_keys(doc: JsonDoc, node: u32) -> Result[(), AiError] {
+    let kind = doc.kind(node);
+    if kind != JSON_OBJECT && kind != JSON_ARRAY { return Ok(()); }
+    var next = if kind == JSON_ARRAY { doc.array_first_child(node) } else { doc.obj_first_child(node) };
+    while let Some(child) = next {
+        next = doc.node_next_sibling(child);
+        if kind == JSON_OBJECT {
+            let key = doc.node_key_slice(child);
+            ensure(!slice_eq(key, "__proto__"), AiError.ToolParameters);
+            if slice_eq(key, "constructor") {
+                ensure(doc.obj_get(child, "prototype") == None, AiError.ToolParameters);
+            }
+        }
+        try check_tool_keys(doc, child);
+    }
+    return Ok(());
+}
+
+// At the call boundary, syntax and forbidden keys both follow the tool's
+// parameter validation policy. The standalone parser preserves the cause.
+pub fn parse_tool_json(input: Slice[u8]) -> Result[JsonDoc,AiError] can(Alloc) {
+    return match secure_json(input) {
+        Err(AiError.ForbiddenPrototype) => Err(AiError.ToolParameters),
+        other => move other,
+    };
+}
+
+pub fn dynamic_parameters(input: Slice[u8]) -> Result[JsonDoc, AiError] can(Alloc) {
+    let doc = try parse_tool_json(input);
+    errdefer (move doc).dispose();
+    ensure(doc.kind(doc.root()) == JSON_OBJECT, AiError.ToolParameters);
+    return Ok(move doc);
+}
+
+fn validate_dynamic(input: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+    let doc = try parse_tool_json(input);
+    (move doc).dispose();
+    return Ok(());
+}
+
+/// A provider-facing JSON Schema discovered at runtime. The handler is
+/// responsible for semantic validation of the decoded JSON value.
+@view
+pub struct DynamicTool {
+    pub name: Slice[u8], pub description: Option[Slice[u8]] = None, pub parameters: Slice[u8] = "",
+    pub failure_mode: FailureMode = FailureMode.Error,
+}
+
+fn dynamic_schema(raw: Slice[u8]) -> Result[StrBuf,AiError] can(Alloc) {
+    if raw.is_empty() { return copy("{}"); }
+    // Raw declarations keep their wire bytes. Validate one complete object
+    // without materializing a tree for every tool in the catalog.
+    var scan = JsonScanner.new(raw);
+    match scan.next_event() {
+        Ok(JsonEvent.ObjectStart) => {},
+        _ => return Err(AiError.UnsupportedSchema),
+    }
+    loop {
+        match scan.next_event() {
+            Ok(JsonEvent.Eof) => return copy(raw),
+            Err(_) => return Err(AiError.UnsupportedSchema),
+            _ => {}
+        }
+    }
+}
+
+impl DynamicTool {
+    pub fn register(self, inout toolkit: Toolkit) -> Result[(), AiError] can(Alloc) {
+        return toolkit.add_dynamic(self, None);
+    }
+
+    pub fn register_guarded(self, inout toolkit: Toolkit, rule: Approval[JsonDoc]) -> Result[(), AiError] can(Alloc) {
+        return toolkit.add_dynamic(self, Some(rule));
+    }
+}
+
+/// A provider declaration for custom adapters. Configuration is distinct from
+/// the arguments the model supplies on each call.
+@view
+pub struct ProviderTool {
+    pub id: Slice[u8], pub name: Slice[u8], pub provider_name: Slice[u8],
+    pub requires_handler: bool = false, pub args: Option[Slice[u8]] = None,
+}
+
+@view
+struct ProviderRegistration {
+    spec: ProviderTool, schema: fn(inout StrBuf) -> Result[(), AiError] can(Alloc),
+}
+
+fn configuration_schema[linear G](inout bytes: StrBuf) -> Result[(),AiError] can(Alloc) {
+    comptime if !is_same_type::[G,()]() {
+        let schema = try Toolkit.json_schema::[G]();
+        defer (move schema).dispose();
+        try bytes.push_slice(schema.as_slice()) else |e| return Err(AiError.Allocation);
+    }
+    return Ok(());
+}
+
+impl ProviderTool {
+    /// Build a borrowed provider contract from the application's typed
+    /// configuration. The registry copies its encoded arguments on install.
+    pub fn with_config[linear G,linear A,linear R,linear F,linear T,cap C](self,config: G,mode: Option[FailureMode],
+        use_tool: inout scoped fn(ToolContract[A,R,F]) -> Result[T,AiError] can(C)) -> Result[T,AiError] can(Alloc,C) {
+        ensure(self.args == None && (mode == None || self.requires_handler),AiError.ToolConfiguration);
+        var bytes = comptime if is_same_type::[G,()]() { try copy("{}") } else { try encode_tool_result::[G](config) };
+        defer (move bytes).dispose();
+        var doc = try parse(bytes.as_slice());
+        defer (move doc).dispose();
+        let root = doc.root();
+        ensure(doc.kind(root) == JSON_OBJECT && doc.obj_get(root,"failureMode") == None,AiError.ToolConfiguration);
+        if let Some(policy) = mode {
+            let text = if policy == FailureMode.Return { "return" } else { "error" };
+            let value = try doc.add_str(text) else |e| return Err(write_error(e));
+            ensure(try doc.obj_set(root,"failureMode",value) else |e| return Err(write_error(e)),AiError.ToolConfiguration);
+            bytes.clear();
+            try doc.serialize(root,inout bytes) else |e| return Err(write_error(e));
+        }
+        var configured = self;
+        configured.args = Some(bytes.as_slice());
+        return use_tool(try configured.contract::[G,A,R,F]());
+    }
+
+    /// G describes the encoded configuration. Use () when there is none.
+    pub fn contract[linear G,linear A,linear R,linear F](self) -> Result[ToolContract[A,R,F],AiError] can(Alloc) {
+        let invalid = AiError.ToolConfiguration;
+        ensure(slice_contains(self.id,".") && !self.name.is_empty() && !self.provider_name.is_empty(), invalid);
+        ensure(is_valid_utf8(self.id) && is_valid_utf8(self.name) && is_valid_utf8(self.provider_name), invalid);
+        var mode = FailureMode.Error;
+        if let Some(raw) = self.args {
+            let doc = try parse(raw) else |e| return Err(if e == AiError.Allocation { e } else { invalid });
+            defer (move doc).dispose();
+            if doc.obj_get(doc.root(),"failureMode") != None {
+                let key = doc.obj_get_str(doc.root(),"failureMode") ?? return Err(invalid);
+                ensure(self.requires_handler && (slice_eq(key,"error") || slice_eq(key,"return")), invalid);
+                if slice_eq(key,"return") { mode = FailureMode.Return; }
+            }
+            comptime if is_same_type::[G,()]() {
+                ensure(doc.kind(doc.root()) == JSON_OBJECT, invalid);
+                var next = doc.obj_first_child(doc.root());
+                while let Some(node) = next {
+                    ensure(slice_eq(doc.node_key_slice(node),"failureMode"),invalid);
+                    next = doc.node_next_sibling(node);
+                }
+            } else {
+                var issues = ValidationErrors.new();
+                defer (move issues).dispose();
+                let config = try decode_schema_value::[G](doc,doc.root(),ParseOptions { ..default },inout issues)
+                    else |e| return Err(if e == SchemaErr.OutOfMemory { AiError.Allocation } else { invalid });
+                dispose_tool_value::[G](move config);
+            }
+        } else { ensure(is_same_type::[G,()](),invalid); }
+        let registration = ProviderRegistration { spec: self, schema: configuration_schema::[G] };
+        return Ok(ToolContract::[A,R,F] { name: self.name,description: None,mode,execution: ToolExecution.Server,kind: ToolKind.Provider,
+            schema: None,mapper: None,provider: Some(registration),..default });
+    }
+}
+
+// One allocation keeps the provider name, encoded arguments and schema alive
+// across both registration and toolkit snapshots.
+linear struct ProviderData {
+    bytes: StrBuf, name_end: usize, schema_start: usize, requires_handler: bool,
+}
+
+fn release_provider(own provider: Option[ProviderData]) can(Alloc) {
+    if let Some(data) = move provider { (move data).dispose(); }
+}
+
+impl ProviderData {
+    fn new(input: ProviderRegistration) -> Result[ProviderData,AiError] can(Alloc) {
+        var bytes = try copy(input.spec.provider_name);
+        errdefer (move bytes).dispose();
+        let name_end = bytes.len();
+        try bytes.push_slice(input.spec.args ?? "") else |e| return Err(AiError.Allocation);
+        let schema_start = bytes.len();
+        try (input.schema)(inout bytes);
+        return Ok(ProviderData { bytes: move bytes,name_end,schema_start,requires_handler: input.spec.requires_handler });
+    }
+
+    fn snapshot(self) -> Result[ProviderData,AiError] can(Alloc) {
+        return Ok(ProviderData { bytes: try copy(self.bytes.as_slice()),name_end: self.name_end,
+            schema_start: self.schema_start,requires_handler: self.requires_handler });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let ProviderData { bytes,name_end: _,schema_start: _,requires_handler: _ } = move self;
+        (move bytes).dispose();
+    }
+}
+
+struct NameRange { start: usize, end: usize }
+struct Mapping { key: NameRange, value: NameRange }
+
+/// Forward and reverse keys keep independent insertion order. Reassigning
+/// either key only overwrites its value, just like the two maps in Effect.
+pub linear struct NameMapper {
+    bytes: StrBuf, custom: Vec[Mapping], provider: Vec[Mapping],
+}
+
+fn assign_name(inout entries: Vec[Mapping], bytes: Slice[u8], key: NameRange, value: NameRange)
+    -> Result[(),AiError] can(Alloc) {
+    for i in 0usize..entries.len() {
+        let old = entries.as_slice()[i].key;
+        if slice_eq(bytes[old.start..old.end],bytes[key.start..key.end]) {
+            let _ = entries.set(i,Mapping { key: old,value });
+            return Ok(());
+        }
+    }
+    try entries.push(Mapping { key,value }) else |e| return Err(AiError.Allocation);
+    return Ok(());
+}
+
+impl NameMapper {
+    fn empty() -> NameMapper {
+        return NameMapper { bytes: StrBuf.new(),custom: Vec::[Mapping].new(),provider: Vec::[Mapping].new() };
+    }
+
+    fn insert(inout self, name: Slice[u8], wire: Slice[u8]) -> Result[(),AiError] can(Alloc) {
+        let start = self.bytes.len();
+        try self.bytes.push_slice(name) else |e| return Err(AiError.Allocation);
+        let custom = NameRange { start,end: self.bytes.len() };
+        try self.bytes.push_slice(wire) else |e| return Err(AiError.Allocation);
+        let provider = NameRange { start: custom.end,end: self.bytes.len() };
+        try assign_name(inout self.custom,self.bytes.as_slice(),custom,provider);
+        return assign_name(inout self.provider,self.bytes.as_slice(),provider,custom);
+    }
+
+    pub fn from_tools(tools: Slice[ProviderTool]) -> Result[NameMapper,AiError] can(Alloc) {
+        var result = NameMapper.empty();
+        errdefer (move result).dispose();
+        for tool in tools { try result.insert(tool.name,tool.provider_name); }
+        return Ok(move result);
+    }
+
+    fn at(self, range: NameRange) -> Slice[u8] { return self.bytes.as_slice()[range.start..range.end]; }
+
+    pub fn for_names[cap E](self, visit: inout scoped fn(Slice[u8],Slice[u8]) -> Result[(),AiError] can(E))
+        -> Result[(),AiError] can(E) {
+        for entry in self.custom.as_slice() { try visit(self.at(entry.key),self.at(entry.value)); }
+        return Ok(());
+    }
+
+    pub fn for_provider_names[cap E](self, visit: inout scoped fn(Slice[u8],Slice[u8]) -> Result[(),AiError] can(E))
+        -> Result[(),AiError] can(E) {
+        for entry in self.provider.as_slice() { try visit(self.at(entry.key),self.at(entry.value)); }
+        return Ok(());
+    }
+
+    pub fn custom_name[T,cap E](self, raw: Slice[u8], visit: inout scoped fn(Slice[u8]) -> T can(E)) -> T can(E) {
+        for entry in self.provider.as_slice() { if slice_eq(raw,self.at(entry.key)) { return visit(self.at(entry.value)); } }
+        return visit(raw);
+    }
+
+    pub fn provider_name[T,cap E](self, name: Slice[u8], visit: inout scoped fn(Slice[u8]) -> T can(E)) -> T can(E) {
+        for entry in self.custom.as_slice() { if slice_eq(name,self.at(entry.key)) { return visit(self.at(entry.value)); } }
+        return visit(name);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let NameMapper { bytes,custom,provider } = move self;
+        (move bytes).dispose();
+        (move custom).dispose();
+        (move provider).dispose();
+    }
+}
+
+/// A copyable mapping for outstanding transfers. It never borrows a toolkit.
+pub struct NativeNames { names: [Option[MappedName]; 7] }
+
+impl NativeNames {
+    fn empty() -> NativeNames { return NativeNames { names: [None; 7] }; }
+
+    fn openai(self, name: Slice[u8]) -> Option[OpenAiTool] {
+        for item in self.names {
+            if let Some(MappedName.OpenAi(tool)) = item {
+                if slice_eq(name, tool.name()) { return Some(tool); }
+            }
+        }
+        return None;
+    }
+
+    fn custom_name(self, raw: Slice[u8]) -> Slice[u8] {
+        for item in self.names {
+            if let Some(tool) = item { if slice_eq(raw, tool.provider_name()) { return tool.name(); } }
+        }
+        return raw;
+    }
+
+    fn provider_name(self, name: Slice[u8]) -> Slice[u8] {
+        for item in self.names {
+            if let Some(tool) = item { if slice_eq(name, tool.name()) { return tool.provider_name(); } }
+        }
+        return name;
+    }
+}
+
+/// One discriminant for any registered tool, including provider tools
+/// whose parameter decoder has been replaced by a typed contract.
+pub enum ToolKind { User, Dynamic, Provider, Anthropic(AnthropicTool), OpenAI(OpenAiTool) }
+
+impl ToolKind {
+    pub fn markers(self) -> ToolMarkers {
+        return ToolMarkers { tool: true, dynamic: self == ToolKind.Dynamic,
+            provider: self != ToolKind.Dynamic && self != ToolKind.User };
+    }
+}
+
+pub enum ArgumentDecoder {
+    Custom(fn(Slice[u8], Option[ParseOptions]) -> Result[(), AiError] can(Alloc)),
+    Typed(fn(Slice[u8], Option[ParseOptions]) -> Result[(), AiError] can(Alloc)),
+    Dynamic,
+    Unknown,
+    DynamicTyped(fn(Slice[u8], Option[ParseOptions]) -> Result[(), AiError] can(Alloc)),
+    Provider(AnthropicTool),
+    OpenAi(OpenAiTool),
+    Adapted(AnthropicTool, fn(Slice[u8], Option[ParseOptions]) -> Result[(), AiError] can(Alloc)),
+}
+
+impl ArgumentDecoder {
+    fn kind(self) -> ToolKind {
+        return match self {
+            ArgumentDecoder.Typed(_) => ToolKind.User,
+            ArgumentDecoder.Custom(_) => ToolKind.Provider,
+            ArgumentDecoder.Dynamic | ArgumentDecoder.Unknown | ArgumentDecoder.DynamicTyped(_) => ToolKind.Dynamic,
+            ArgumentDecoder.OpenAi(tool) => ToolKind.OpenAI(tool),
+            ArgumentDecoder.Provider(tool) => ToolKind.Anthropic(tool),
+            ArgumentDecoder.Adapted(tool, _) => ToolKind.Anthropic(tool),
+        };
+    }
+
+    fn openai(self) -> Option[OpenAiTool] {
+        if let ArgumentDecoder.OpenAi(tool) = self { return Some(tool); }
+        return None;
+    }
+
+    fn mapped(self) -> Option[MappedName] {
+        if let Some(tool) = self.openai() { return Some(MappedName.OpenAi(tool)); }
+        if let ArgumentDecoder.Provider(tool) = self { return Some(MappedName.Native(tool.schema())); }
+        return Some((try self.provider()).mapped());
+    }
+
+    fn provider(self) -> Option[AnthropicTool] {
+        return match self { ArgumentDecoder.Provider(tool) => Some(tool), ArgumentDecoder.Adapted(tool, _) => Some(tool), _ => None };
+    }
+
+    fn unknown(self) -> bool {
+        if let ArgumentDecoder.Unknown = self { return true; }
+        return false;
+    }
+
+    fn raw_schema(self) -> bool {
+        if let ArgumentDecoder.Dynamic = self { return true; }
+        return false;
+    }
+
+    fn validate(self, call: Call) -> Result[(), AiError] can(Alloc) {
+        let input = try call.checked_arguments();
+        return match self {
+            ArgumentDecoder.OpenAi(tool) => {
+                let doc = try dynamic_parameters(input);
+                defer (move doc).dispose();
+                tool.validate_document(doc, call.id)
+            }
+            ArgumentDecoder.Typed(check) => check(input,call.parse_options),
+            ArgumentDecoder.Custom(check) => check(input,call.parse_options),
+            ArgumentDecoder.DynamicTyped(check) => check(input,call.parse_options),
+            ArgumentDecoder.Adapted(_, check) => check(input,call.parse_options),
+            ArgumentDecoder.Dynamic | ArgumentDecoder.Unknown => validate_dynamic(input),
+            ArgumentDecoder.Provider(tool) => {
+                let doc = try dynamic_parameters(input);
+                defer (move doc).dispose();
+                tool.validate_document(doc)
+            }
+        };
+    }
+}
+
+pub enum ToolExecution { Server, Client }
+
+pub struct ToolSettings {
+    pub strict: Option[bool] = None,
+    pub execution: ToolExecution,
+    pub defer_loading: Option[bool] = None,
+}
+
+/// Absent fields leave an earlier annotation unchanged. Hints are advisory
+/// metadata for applications and never bypass approval or authorize a call.
+@view
+pub struct ToolAnnotations {
+    pub defer_loading: Option[bool] = None,
+    pub tags: Option[Slice[u8]] = None, pub strict: Option[bool] = None,
+    pub title: Option[Slice[u8]] = None, pub meta: Option[Slice[u8]] = None,
+    pub read_only: Option[bool] = None, pub destructive: Option[bool] = None,
+    pub idempotent: Option[bool] = None, pub open_world: Option[bool] = None,
+}
+
+impl ToolAnnotations {
+    /// Named application tags have a separate namespace from MCP metadata.
+    pub fn get[linear V](self, key: Slice[u8]) -> Result[Option[V],AiError] can(Alloc) {
+        let bytes = self.tags ?? return Ok(None);
+        let doc = try parse(bytes);
+        defer (move doc).dispose();
+        ensure(doc.kind(doc.root()) == JSON_OBJECT,AiError.ToolConfiguration);
+        let node = doc.obj_get_last(doc.root(),key) ?? return Ok(None);
+        let value = try json_read_value::[V](doc,node) else |e| return Err(AiError.ToolConfiguration);
+        return Ok(Some(move value));
+    }
+
+    /// Resolve Context reference defaults independently of MCP policy.
+    pub fn is_read_only(self) -> bool { return self.read_only ?? false; }
+    pub fn is_destructive(self) -> bool { return self.destructive ?? true; }
+    pub fn is_idempotent(self) -> bool { return self.idempotent ?? false; }
+    pub fn is_open_world(self) -> bool { return self.open_world ?? true; }
+
+    /// The MCP descriptor default differs from Context.get(Destructive).
+    pub fn destructive_hint(self) -> bool { return self.destructive ?? !self.is_read_only(); }
+}
+
+fn merge_tags(base: StrBuf, patch: Slice[u8]) -> Result[StrBuf,AiError] can(Alloc) {
+    let extra = try parse(patch) else |e| return Err(if e == AiError.Allocation { e } else { AiError.ToolConfiguration });
+    defer (move extra).dispose();
+    ensure(extra.kind(extra.root()) == JSON_OBJECT,AiError.ToolConfiguration);
+    var doc = try parse(if base.is_empty() { "{}" } else { base.as_slice() });
+    defer (move doc).dispose();
+    let root = doc.root();
+    var child = extra.obj_first_child(extra.root());
+    var buf = StrBuf.new();
+    errdefer (move buf).dispose();
+    while let Some(node) = child {
+        buf.clear();
+        try extra.serialize(node,inout buf) else |e| return Err(AiError.Allocation);
+        let value = try doc.parse_node(buf.as_slice()) else |e| return Err(AiError.ToolConfiguration);
+        let attached = try doc.obj_set(root,extra.node_key_slice(node),value) else |e| return Err(AiError.Allocation);
+        ensure(attached,AiError.ToolConfiguration);
+        child = extra.node_next_sibling(node);
+    }
+    buf.clear();
+    try doc.serialize(root,inout buf) else |e| return Err(AiError.Allocation);
+    return Ok(move buf);
+}
+
+linear struct AnnotationSet {
+    tags: StrBuf,
+    title: StrBuf, has_title: bool, meta: StrBuf,
+    read_only: Option[bool], destructive: Option[bool], idempotent: Option[bool], open_world: Option[bool],
+}
+
+impl AnnotationSet {
+    fn new() -> AnnotationSet {
+        return AnnotationSet { tags: StrBuf.new(), title: StrBuf.new(), has_title: false, meta: StrBuf.new(),
+            read_only: None, destructive: None, idempotent: None, open_world: None };
+    }
+
+    fn view(self,own settings: ToolSettings) -> ToolAnnotations {
+        return ToolAnnotations {
+            defer_loading: settings.defer_loading, strict: settings.strict, tags: if self.tags.is_empty() { None } else { Some(self.tags.as_slice()) },
+            title: if self.has_title { Some(self.title.as_slice()) } else { None },
+            meta: if self.meta.is_empty() { None } else { Some(self.meta.as_slice()) },
+            read_only: self.read_only, destructive: self.destructive,
+            idempotent: self.idempotent, open_world: self.open_world };
+    }
+
+    fn update(inout self, value: ToolAnnotations) -> Result[(), AiError] can(Alloc) {
+        if let Some(title) = value.title { ensure(is_valid_utf8(title), AiError.ToolConfiguration); }
+        if let Some(meta) = value.meta {
+            let doc = try parse(meta) else |e| return Err(if e == AiError.Allocation { e } else { AiError.ToolConfiguration });
+            defer (move doc).dispose();
+            ensure(doc.kind(doc.root()) == JSON_OBJECT, AiError.ToolConfiguration);
+        }
+        let title = try copy(value.title ?? "");
+        errdefer (move title).dispose();
+        let meta = try copy(value.meta ?? "");
+        errdefer (move meta).dispose();
+        if let Some(tags) = value.tags {
+            let encoded = try merge_tags(self.tags,tags);
+            let old = replace(inout self.tags,move encoded);
+            (move old).dispose();
+        }
+        if value.title != None {
+            let old = replace(inout self.title, move title);
+            (move old).dispose();
+            self.has_title = true;
+        } else { (move title).dispose(); }
+        if value.meta != None {
+            let old = replace(inout self.meta, move meta);
+            (move old).dispose();
+        } else { (move meta).dispose(); }
+        if value.read_only != None { self.read_only = value.read_only; }
+        if value.destructive != None { self.destructive = value.destructive; }
+        if value.idempotent != None { self.idempotent = value.idempotent; }
+        if value.open_world != None { self.open_world = value.open_world; }
+        return Ok(());
+    }
+
+    fn dispose(own self) can(Alloc) {
+        let AnnotationSet { title, meta, tags, has_title: _, read_only: _, destructive: _, idempotent: _, open_world: _ } = move self;
+        (move title).dispose();
+        (move meta).dispose();
+        (move tags).dispose();
+    }
+}
+
+@view
+pub struct ToolContext[D, linear R] {
+    pub call: Call, pub stop: Cancellation, pub deadline: Option[Instant],
+    pub tool: ToolInfo,
+    /// Local Context tags are separate from caller services and JSON hints.
+    pub service_annotations: Option[D],
+    progress: Option[ProgressPort],
+    service: D, encode: fn(D, R) -> Result[StrBuf, AiError] can(Alloc),
+}
+
+fn check_update[linear R](item: ToolResult) -> Result[(), AiError] can(Alloc) {
+    var errors = ValidationErrors.new();
+    defer (move errors).dispose();
+    let value = try item.decode::[R](inout errors);
+    dispose_tool_value::[R](move value);
+    return Ok(());
+}
+
+fn plain_update[D, linear R](service: D, value: R) -> Result[StrBuf, AiError] can(Alloc) {
+    return checked_tool_result::[R](value);
+}
+
+// Check the wire value alone. A service codec need not provide its reverse
+// transform to encode a result.
+pub fn checked_tool_result[linear R](value: R) -> Result[StrBuf,AiError] can(Alloc) {
+    let bytes = try encode_tool_result::[R](value);
+    errdefer (move bytes).dispose();
+    let item = ToolResult { id: "",name: "",encoded_result: bytes.as_slice(),json: true,..default };
+    try check_update::[R](item) else |e| return Err(if e == AiError.InvalidToolResult { AiError.ToolResultEncoding } else { e });
+    return Ok(move bytes);
+}
+
+impl[D, linear R] ToolContext[D, R] {
+    /// Check the registered success schema even when the caller collects
+    /// only terminal results. Invalid progress permanently stops the call.
+    pub fn preliminary[linear T](self, inout output: ToolOutput, value: T)
+        -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        if let Some(e) = output.stopped { return Err(e); }
+        if let Err(e) = self.send_update::[T](output,value) {
+            let error = output.encoding_failure::[T](self.call.name,value,e);
+            output.stopped = Some(error);
+            return Err(error);
+        }
+        return Ok(());
+    }
+
+    fn send_update[linear T](self, output: ToolOutput, value: T)
+        -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        ensure(output.failure == None && output.encoded.is_empty(),AiError.InvalidToolResult);
+        let budget = Options { deadline: self.deadline, ..default };
+        let _ = try budget.timeout(self.stop);
+        comptime if is_same_type::[T, R]() {
+            return self.publish_value(output,value);
+        } else {
+            // A structurally compatible input still has to pass the registered
+            // success schema before the service sees it.
+            let raw = try encode_tool_result::[T](value);
+            defer (move raw).dispose();
+            let item = ToolResult { id: self.call.id, name: self.call.name, encoded_result: raw.as_slice(),
+                json: true, preliminary: true, ..default };
+            var errors = ValidationErrors.new();
+            defer (move errors).dispose();
+            let typed = try item.decode::[R](inout errors);
+            defer dispose_tool_value::[R](move typed);
+            return self.publish_value(output,typed);
+        }
+    }
+
+    fn publish_value(self, output: ToolOutput, value: R) -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        if let Some(port) = self.progress {
+            if let Some(_) = port.opening {
+                // A scoped collector supplies the encoder. Only the domain
+                // value and its position in the bounded stream cross here.
+                try port.retain::[R](value,output.limit);
+                return port.send(StrBuf.new(),self.deadline,self.stop);
+            }
+        }
+        let bytes = try (self.encode)(self.service,value);
+        if bytes.len() > output.limit { (move bytes).dispose(); return Err(AiError.Limit); }
+        if let Some(port) = self.progress {
+            try port.retain::[R](value,output.limit) else |e| { (move bytes).dispose(); return Err(e); };
+            return port.send(move bytes, self.deadline, self.stop);
+        }
+        (move bytes).dispose();
+        return Ok(());
+    }
+}
+
+pub enum ToolAnswer[linear R, linear F] { Success(R), Failure(F), Error(AiFailure), Invalid(StrBuf) }
+
+/// Bind an ordinary immutable service value once. Different tools in one
+/// toolkit can use different service, argument, success and failure types.
+pub struct Handler[C, linear A, linear R, linear F] {
+    pub service: C,
+    pub run: fn(C, A, ToolContext[C, R], inout ToolOutput) -> Result[ToolAnswer[R, F], AiError] can(Alloc, Block, Ffi),
+    pub to_model_output: Option[fn(R, inout ToolOutput) -> Result[(), AiError] can(Alloc)] = None,
+}
+
+interface BoundHandler {
+    fn validate_parameters(self, call: Call, decoder: ArgumentDecoder) -> Result[(), AiError] can(Alloc);
+    fn validate_result(self, result: ToolResult, inout errors: ValidationErrors) -> Result[(), AiError] can(Alloc);
+    fn execute(self, call: Call, info: ToolInfo, stop: Cancellation, progress: Option[ProgressPort],
+        inout output: ToolOutput) -> Result[(), AiError] can(Alloc, Block, Ffi);
+}
+
+struct PlainHandler[C, linear A, linear R, linear F] {
+    handler: Handler[C,A,R,F], annotations: Option[C],
+}
+
+impl[C, linear A, linear R, linear F] PlainHandler[C, A, R, F] {
+    fn invoke(self, args: A, ctx: ToolContext[C, R], inout output: ToolOutput) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        return self.handler.dispatch(args, ctx, inout output,
+            |value, inout target| target.set_encoded::[R](value),
+            |error, inout target| target.fail::[F](error));
+    }
+
+}
+
+impl[C, linear A, linear R, linear F] Handler[C, A, R, F] {
+    fn dispatch(self, args: A, ctx: ToolContext[C, R], inout output: ToolOutput,
+        success: scoped fn(R, inout ToolOutput) -> Result[(), AiError] can(Alloc),
+        failure_result: scoped fn(F, inout ToolOutput) -> Result[(), AiError] can(Alloc))
+        -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        let answer = try (self.run)(self.service, args, ctx, inout output);
+        return (move answer).finish(ctx.call.name,inout output,self.to_model_output,ctx.progress,success,failure_result);
+    }
+}
+
+impl[linear R,linear F] ToolAnswer[R,F] {
+    fn finish(own self, name: Slice[u8], inout output: ToolOutput,
+        mapping: Option[fn(R,inout ToolOutput) -> Result[(),AiError] can(Alloc)], progress: Option[ProgressPort],
+        success: scoped fn(R, inout ToolOutput) -> Result[(), AiError] can(Alloc),
+        failure_result: scoped fn(F, inout ToolOutput) -> Result[(), AiError] can(Alloc))
+        -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        match move self {
+            ToolAnswer.Invalid(issue) => {
+                defer (move issue).dispose();
+                if let Some(e) = output.stopped { return Err(e); }
+                return output.invalid_result(name,issue.as_slice());
+            }
+            ToolAnswer.Error(error) => {
+                defer (move error).dispose();
+                if let Some(e) = output.stopped { return Err(e); }
+                return output.fail_ai(error);
+            }
+            ToolAnswer.Failure(failure) => {
+                defer dispose_tool_value::[F](move failure);
+                if let Some(e) = output.stopped { return Err(e); }
+                if let Some(port) = progress {
+                    if let Some(_) = port.opening {
+                        if output.mode == FailureMode.Error { return output.reject::[F](failure); }
+                        ensure(output.encoded.is_empty(),AiError.InvalidToolResult);
+                        output.reset_parts();
+                        output.failure = Some(FailureOrigin.Handler);
+                        return port.retain::[F](failure,output.limit);
+                    }
+                }
+                try failure_result(failure, inout output) else |e|
+                    return Err(output.encoding_failure::[F](name,failure,e));
+                if let Some(port) = progress { try port.retain::[F](failure,output.limit); }
+                return Ok(());
+            }
+            ToolAnswer.Success(value) => {
+                defer dispose_tool_value::[R](move value);
+                if let Some(e) = output.stopped { return Err(e); }
+                if let Some(port) = progress {
+                    if let Some(_) = port.opening {
+                        ensure(output.encoded.is_empty(),AiError.InvalidToolResult);
+                        return port.retain::[R](value,output.limit);
+                    }
+                }
+                try success(value, inout output) else |e|
+                    return Err(output.encoding_failure::[R](name,value,e));
+                if !output.mapped {
+                    if let Some(mapper) = mapping { try mapper(value, inout output); }
+                }
+                if let Some(port) = progress { try port.retain::[R](value,output.limit); }
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn validate_plain_result[linear R,linear F](result: ToolResult,inout errors: ValidationErrors) -> Result[(),AiError] can(Alloc) {
+    let resolved = try result.resolve::[R,F](inout errors);
+    (move resolved).dispose();
+    return Ok(());
+}
+
+impl[C, linear A, linear R, linear F] BoundHandler for PlainHandler[C, A, R, F] {
+
+    fn validate_parameters(self, call: Call, decoder: ArgumentDecoder) -> Result[(), AiError] can(Alloc) {
+        return decoder.validate(call);
+    }
+
+    fn validate_result(self, result: ToolResult, inout errors: ValidationErrors) -> Result[(), AiError] can(Alloc) {
+        return validate_plain_result::[R,F](result,inout errors);
+    }
+
+    fn execute(self, call: Call, info: ToolInfo, stop: Cancellation, progress: Option[ProgressPort],
+        inout output: ToolOutput) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        let context = ToolContext::[C, R] { call, stop, deadline: output.deadline, tool: info, progress,
+            service_annotations: self.annotations, service: self.handler.service, encode: plain_update::[C, R] };
+        return with_arguments::[A,()](call,info.kind,|args| self.invoke(args,context,inout output));
+    }
+}
+
+impl[linear A, linear R] Tool[A, R] {
+    pub fn bind[C: Sync, linear F](self, inout kit: Toolkit, handler: Handler[C, A, R, F], approval: Option[Approval[A]])
+        -> Result[(), AiError] can(Alloc) {
+        try kit.add::[A](self.name, self.description, self.failure_mode, approval, false, None);
+        return kit.bind_last::[C, A, R, F](handler,None);
+    }
+}
+
+impl DynamicTool {
+    pub fn bind[C: Sync, linear R, linear F](self, inout kit: Toolkit, handler: Handler[C, JsonDoc, R, F], approval: Option[Approval[JsonDoc]])
+        -> Result[(), AiError] can(Alloc) {
+        try kit.add_dynamic(self, approval);
+        return kit.bind_last::[C, JsonDoc, R, F](handler,None);
+    }
+}
+
+impl AnthropicTool {
+    pub fn bind[C: Sync, linear R, linear F](self, inout kit: Toolkit, mode: FailureMode, handler: Handler[C, JsonDoc, R, F],
+        approval: Option[Approval[JsonDoc]]) -> Result[(), AiError] can(Alloc) {
+        try self.register(inout kit, mode, approval);
+        return kit.bind_last::[C, JsonDoc, R, F](handler,None);
+    }
+}
+
+impl Toolkit {
+    fn bind_last[C: Sync, linear A, linear R, linear F](inout self, handler: Handler[C, A, R, F], annotations: Option[C]) -> Result[(), AiError] can(Alloc) {
+        self.result_schemas::[R,F]();
+        return self.install::[PlainHandler[C, A, R, F]](PlainHandler::[C,A,R,F] { handler,annotations });
+    }
+
+    fn result_schemas[linear R,linear F](inout self) {
+        let _ = self.tools.with_mut::[()](self.tools.len() - 1usize,|inout tool| {
+            tool.schemas.success = Some(wire_schema::[R]);
+            tool.schemas.failure = Some(wire_schema::[F]);
+        });
+    }
+
+    // Take the new declaration back out until both callbacks are installed.
+    // Box allocation consumes the handler even if the allocation fails.
+    fn install[linear H: BoundHandler](inout self, own handler: H) -> Result[(), AiError] can(Alloc) {
+        let boxed = try box_dyn::[BoundHandler](move handler) else |e| {
+            if let Some(tool) = self.tools.pop() { (move tool).dispose(); }
+            return Err(AiError.Allocation);
+        };
+        errdefer (move boxed).dispose();
+        var tool = self.tools.pop() ?? return Err(AiError.ToolConfiguration);
+        errdefer (move tool).dispose();
+        if let Some(data) = tool.provider { ensure(data.requires_handler,AiError.ToolConfiguration); }
+        let storage = try share_service::[Box[dyn BoundHandler]](move boxed);
+        if let Some(old) = replace(inout tool.handler,Some(move storage)) { (move old).dispose(); }
+        try self.tools.push_or_dispose(move tool) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    fn install_guard[linear G: ApprovalRule](inout self, own guard: G) -> Result[(),AiError] can(Alloc) {
+        let boxed = try box_dyn::[ApprovalRule](move guard) else |e| {
+            if let Some(tool) = self.tools.pop() { (move tool).dispose(); }
+            return Err(AiError.Allocation);
+        };
+        errdefer (move boxed).dispose();
+        var tool = self.tools.pop() ?? return Err(AiError.ToolConfiguration);
+        errdefer (move tool).dispose();
+        let storage = try share_service::[Box[dyn ApprovalRule]](move boxed);
+        if let Some(old) = replace(inout tool.approval,Some(move storage)) { (move old).dispose(); }
+        try self.tools.push_or_dispose(move tool) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    pub fn annotate(inout self, name: Slice[u8], annotations: ToolAnnotations) -> Result[(), AiError] can(Alloc) {
+        let i = self.find(name) ?? return Err(AiError.UnknownTool);
+        return self.tools.with_mut::[Result[(), AiError]](i, |inout t| {
+            if let ToolKind.OpenAI(_) = t.decoder.kind() {
+                ensure(annotations.strict == None && annotations.defer_loading == None,AiError.ToolConfiguration);
+            }
+            try t.annotations.update(annotations);
+            if annotations.defer_loading != None { t.settings.defer_loading = annotations.defer_loading; }
+            if annotations.strict != None { t.settings.strict = annotations.strict; }
+            return Ok(());
+        }) ?? Err(AiError.UnknownTool);
+    }
+
+    pub fn annotated(self, name: Slice[u8], updates: Slice[ToolAnnotations]) -> Result[Toolkit,AiError] can(Alloc) {
+        var derived = try self.snapshot();
+        errdefer (move derived).dispose();
+        for update in updates { try derived.annotate(name,update); }
+        return Ok(move derived);
+    }
+
+    fn invoke(self, call: Call, stop: Cancellation, progress: Option[ProgressPort], inout output: ToolOutput) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        let i = self.find(call.name) ?? return Err(AiError.UnknownTool);
+        return self.tools.with::[Result[(), AiError]](i, |t| self.dispatch_bound(t,call,stop,progress,inout output))
+            ?? Err(AiError.UnknownTool);
+    }
+
+    fn dispatch_bound(self, tool: Declaration, call: Call, stop: Cancellation, progress: Option[ProgressPort],
+        inout output: ToolOutput) -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        if let Some(_) = self.failures { output.capture = true; }
+        let outcome = tool.invoke(call,stop,progress,inout output);
+        if let Some(reasons) = replace(inout output.rejected,None) {
+            // The progress queue may already be closed by cancellation.
+            try self.record_reasons(call,move reasons) else |e| {
+                output.stopped = Some(e);
+                return Err(e);
+            };
+            return outcome;
+        }
+        if let Err(AiError.ToolParameters) = outcome {
+            if output.failure == None && (output.capture || output.mode == FailureMode.Return) {
+                try output.set_failure(FailureOrigin.Parameters,try (tool.schemas.rejected)(call));
+                if output.mode == FailureMode.Return { return Ok(()); }
+            }
+        }
+        if output.capture {
+            if let Err(error) = outcome {
+                if output.mode == FailureMode.Return && error != AiError.ToolResultEncoding { return outcome; }
+                if output.failure == None { try output.describe_failure(call.name,error,"null",None); }
+                if let Some(origin) = output.failure {
+                    try self.record_failure(call,Some(origin),replace(inout output.encoded,StrBuf.new()));
+                }
+            }
+        }
+        return outcome;
+    }
+
+    /// Recheck a borrowed result using the schemas of its registered
+    /// handler. This never runs the handler, approval rule or output mapper.
+    pub fn validate_result(self, result: ToolResult, inout errors: ValidationErrors) -> Result[(), AiError] can(Alloc) {
+        let i = self.find(result.name) ?? return Err(AiError.UnknownTool);
+        return self.tools.with::[Result[(), AiError]](i, |t| {
+            if let Some(handler) = t.handler { return handler.with::[Result[(),AiError]](|service| service.validate_result(result, inout errors)); }
+            if let Some(check) = t.result_check { return check(result,inout errors); }
+            if let ArgumentDecoder.Provider(provider) = t.decoder { return provider.validate_result(result, inout errors); }
+            return Err(AiError.ToolConfiguration);
+        }) ?? Err(AiError.UnknownTool);
+    }
+
+    fn visit_update[cap E](self, call: Call, bytes: Slice[u8],
+        visit: inout scoped fn(ToolResult) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc,E) {
+        let item = ToolResult { id: call.id,name: call.name,encoded_result: bytes,
+            json: true,preliminary: true,..default };
+        return visit(item);
+    }
+
+    /// The caller authorizes this server invocation. Model-originated calls
+    /// go through the agent's selection and approval checks before invocation.
+    pub fn handle[cap E](self, call: Call, options: Options, stop: Cancellation,
+        visit: inout scoped fn(ToolResult) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, Block, Ffi, Panic, E) {
+        return self.handle_stream(call,options,stop,(),visit);
+    }
+
+    fn handle_stream[linear C: Sync,cap E](self, call: Call, options: Options, stop: Cancellation, originals: C,
+        visit: inout scoped fn(ToolResult) -> Result[(),AiError] can(E)) -> Result[(),AiError] can(Alloc,Block,Ffi,Panic,E) {
+        let slot = try self.direct_index(call,options,stop);
+        let stream = try StreamBatch.new(options,1usize);
+        defer (move stream).dispose();
+        let limit = options.max_event_bytes;
+        let deadline = options.deadline;
+        let input = try DirectCall.capture(call);
+        defer (move input).dispose();
+        // A stopped reader no longer receives the terminal update.
+        // Observe cleanup after the scoped worker has joined.
+        let defected = AtomicBool.new(false);
+        let result = stream.run(1usize,options,stop,|own index| {
+            stream.perform(index,|i,sibling,port| {
+                let request = input.view();
+                comptime if is_same_type::[C,()]() {
+                    return self.run_direct(slot,request,limit,deadline,sibling,port,defected);
+                } else {
+                    var typed = port;
+                    typed.originals = Some(originals.as_enqueue());
+                    return self.run_direct(slot,request,limit,deadline,sibling,typed,defected);
+                }
+            });
+        },|update| {
+            match update {
+                Update.Approval => return Err(AiError.InvalidApproval),
+                Update.Preliminary(_,bytes) => { return self.visit_update(call,bytes.as_slice(),visit); }
+                Update.Terminal(_,outcome) => {
+                    if let Ok(output) = outcome { return output.with_result(call, visit); }
+                    return Err(AiError.ToolFailed);
+                }
+            }
+        });
+        if result == Err(AiError.Cancelled) && defected.load(Ordering.Acquire) { return Err(AiError.ToolFailed); }
+        return result;
+    }
+
+    /// Annotate the caller's span, including failed lookups. Keep each
+    /// dispatch in its own span when recording arguments selectively.
+    pub fn trace_handle[cap E](self, call: Call, options: Options, stop: Cancellation, tracing: ToolTracing,
+        visit: inout scoped fn(ToolResult) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, Panic, Tracer, ActiveSpan, E) {
+        if let Some(span) = ActiveSpan.current() { let _ = tracing.add_to(span, call); }
+        return self.handle(call, options, stop, visit);
+    }
+
+    fn check_model_services(self,resolution: ToolResolution) -> Result[(),AiError] {
+        for i in 0usize..self.tools.len() {
+            try (self.tools.with::[Result[(),AiError]](i,|tool| {
+                if let Some(transform) = tool.parameters {
+                    return transform.with::[Result[(),AiError]](|service| service.check_model(resolution));
+                }
+                return Ok(());
+            }) ?? Err(AiError.ToolConfiguration));
+        }
+        return Ok(());
+    }
+
+    fn require_handlers(self, options: Options) -> Result[(), AiError] {
+        ensure(options.preliminary_buffer > 0usize, AiError.InvalidPreliminaryBuffer);
+        ensure(options.tool_concurrency > 0usize, AiError.InvalidRequest);
+        try options.validate_tools(self);
+        try self.check_model_services(ToolResolution.Automatic);
+        return self.for_tools(|info| {
+            if options.tools != Some(ToolChoice.Disabled) && options.offered(info.name) && info.requires_handler {
+                ensure(info.bound, AiError.ToolConfiguration);
+            }
+            return Ok(());
+        });
+    }
+}
+
+// Keep projections lazy. Registration and dispatch do not need to allocate
+// schemas for the result types, and snapshots can copy these functions.
+fn wire_schema[linear T]() -> Result[StrBuf,AiError] can(Alloc) {
+    return Toolkit.json_schema::[T]();
+}
+
+fn project_arguments[linear A](input: Slice[u8]) -> Result[StrBuf,AiError] can(Alloc) {
+    let args = try decode_args::[A](input,Some(ParseOptions { ..default }));
+    defer dispose_tool_value::[A](move args);
+    comptime if is_same_type::[A,()]() {
+        return copy("null");
+    } else if is_same_type::[A,JsonDoc]() || is_instance_of::[A,DynamicValue]() {
+        return copy(input);
+    } else {
+        var out = StrBuf.new();
+        errdefer (move out).dispose();
+        try json_emit_value::[A](args,inout out) else |e| return Err(write_error(e));
+        return Ok(move out);
+    }
+}
+
+struct WireSchemas {
+    rejected: fn(Call) -> Result[StrBuf,AiError] can(Alloc),
+    project: Option[fn(Slice[u8]) -> Result[StrBuf,AiError] can(Alloc)] = None,
+    empty_params: bool,
+    success: Option[fn() -> Result[StrBuf,AiError] can(Alloc)] = None,
+    failure: Option[fn() -> Result[StrBuf,AiError] can(Alloc)] = None,
+}
+
+@view
+pub struct ToolInfo {
+    schemas: WireSchemas,
+    inherited: Option[Slice[u8]],
+    pub provider_name: Option[Slice[u8]], pub requires_handler: bool,
+    pub args: Option[Slice[u8]], pub args_schema: Option[Slice[u8]],
+    pub id: Slice[u8], pub annotations: ToolAnnotations, pub bound: bool,
+    pub name: Slice[u8], pub description: Option[Slice[u8]], pub parameters: Slice[u8],
+    pub kind: ToolKind, pub raw_schema: bool, pub failure_mode: FailureMode, pub approval: ApprovalKind, pub settings: ToolSettings,
+}
+
+impl ToolInfo {
+    pub fn is_empty_params_record(self) -> bool { return self.schemas.empty_params; }
+
+    pub fn success_schema(self) -> Result[StrBuf,AiError] can(Alloc) {
+        let project = self.schemas.success ?? return Err(AiError.UnsupportedSchema);
+        return project();
+    }
+
+    pub fn failure_schema(self) -> Result[StrBuf,AiError] can(Alloc) {
+        let project = self.schemas.failure ?? return Err(AiError.UnsupportedSchema);
+        return project();
+    }
+
+    pub fn get_description(self) -> Option[Slice[u8]] {
+        if self.description != None { return self.description; }
+        return self.inherited;
+    }
+
+    pub fn is_client_executed(self) -> bool { return self.settings.execution == ToolExecution.Client; }
+}
+
+// Shared callbacks and ID sources may retain linear state. Derived registries
+// own their descriptor data, so configuring one cannot mutate another.
+fn share_service[linear T: Send + Sync](own value: T) -> Result[Arc[T],AiError] can(Alloc,T.dispose) {
+    let owned = try Arc::[T].new(move value) else |lost| {
+        let Unstored { item, reason: _ } = move lost;
+        (move item).dispose();
+        return Err(AiError.Allocation);
+    };
+    return Ok(move owned);
+}
+
+fn retain_service[linear T: Send + Sync](source: Option[Arc[T]]) -> Result[Option[Arc[T]],AiError] {
+    if let Some(value) = source {
+        let same = value.clone() ?? return Err(AiError.Allocation);
+        return Ok(Some(move same));
+    }
+    return Ok(None);
+}
+
+enum DescriptionSource { Absent, Declared, Inherited }
+
+linear struct Declaration {
+    parameters: Option[Arc[Box[dyn ParameterTransform]]],
+    schemas: WireSchemas,
+    id: StrBuf, annotations: AnnotationSet, handler: Option[Arc[Box[dyn BoundHandler]]],
+    name: StrBuf, description: StrBuf, source: DescriptionSource, schema: StrBuf,
+    decoder: ArgumentDecoder, projected: bool, provider: Option[ProviderData],
+    result_check: Option[fn(ToolResult,inout ValidationErrors) -> Result[(),AiError] can(Alloc)],
+    mode: FailureMode, approval: Option[Arc[Box[dyn ApprovalRule]]], settings: ToolSettings,
+}
+
+impl Declaration {
+    fn policy(self) -> ApprovalKind {
+        if let Some(rule) = self.approval { return rule.with::[ApprovalKind](|service| service.policy()); }
+        return ApprovalKind.Absent;
+    }
+
+    fn snapshot(self) -> Result[Declaration,AiError] can(Alloc) {
+        let id = try copy(self.id.as_slice());
+        errdefer (move id).dispose();
+        let name = try copy(self.name.as_slice());
+        errdefer (move name).dispose();
+        let description = try copy(self.description.as_slice());
+        errdefer (move description).dispose();
+        let schema = try copy(self.schema.as_slice());
+        errdefer (move schema).dispose();
+        var annotations = AnnotationSet.new();
+        errdefer (move annotations).dispose();
+        try self.with_info(|info| annotations.update(info.annotations));
+        let parameters = try retain_service::[Box[dyn ParameterTransform]](self.parameters);
+        errdefer { if let Some(t) = move parameters { (move t).dispose(); } }
+        let handler = try retain_service::[Box[dyn BoundHandler]](self.handler);
+        errdefer { if let Some(h) = move handler { (move h).dispose(); } }
+        let provider = match self.provider {
+            Some(data) => Some(try data.snapshot()), None => None,
+        };
+        errdefer release_provider(move provider);
+        let approval = try retain_service::[Box[dyn ApprovalRule]](self.approval);
+        return Ok(Declaration { parameters: move parameters, schemas: self.schemas, id: move id, name: move name, description: move description, source: self.source, schema: move schema,
+            decoder: self.decoder, projected: self.projected, result_check: self.result_check, provider: move provider, mode: self.mode, settings: self.settings, handler: move handler,
+            approval: move approval, annotations: move annotations });
+    }
+
+    fn direct(self, kit: Toolkit, call: Call, limit: usize, deadline: Option[Instant], stop: Cancellation, progress: ProgressPort, defected: AtomicBool)
+        -> Result[ToolOutput,AiError] can(Alloc,Block,Ffi) {
+        let budget = Options { deadline: deadline, ..default };
+        let _ = try budget.timeout(stop);
+        var output = try ToolOutput.new(limit,self.mode,deadline);
+        errdefer (move output).dispose();
+        let outcome = kit.dispatch_bound(self,call,stop,Some(progress),inout output);
+        if output.defected { defected.store(true,Ordering.Release); }
+        let _ = try budget.timeout(stop);
+        // The scoped collector completes the output after encoding it.
+        if let Some(_) = progress.opening {
+            if outcome == Ok(()) && output.stopped == None { return Ok(move output); }
+        }
+        try output.complete(call.name,self.decoder.openai(),outcome);
+        return Ok(move output);
+    }
+
+    fn invoke(self, call: Call, stop: Cancellation, progress: Option[ProgressPort], inout output: ToolOutput) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        ensure(self.settings.execution == ToolExecution.Server && output.mode == self.mode, AiError.ToolConfiguration);
+        return self.with_info(|info| {
+            if let Some(handler) = self.handler { return handler.with::[Result[(),AiError]](|service| service.execute(call, info, stop, progress, inout output)); }
+            return Err(AiError.ToolConfiguration);
+        });
+    }
+
+    fn with_info[cap E](self, visit: inout scoped fn(ToolInfo) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        let annotations = self.annotations.view(self.settings);
+        var info = ToolInfo { schemas: self.schemas, id: self.id.as_slice(), annotations: annotations,
+            provider_name: None, args: None, args_schema: None, requires_handler: self.settings.execution == ToolExecution.Server,
+            bound: match self.handler { Some(_) => true, None => false },
+            name: self.name.as_slice(),
+            description: if self.source == DescriptionSource.Declared { Some(self.description.as_slice()) } else { None },
+            inherited: if self.source == DescriptionSource.Inherited { Some(self.description.as_slice()) } else { None },
+            parameters: self.schema.as_slice(), kind: self.decoder.kind(), raw_schema: self.decoder.raw_schema(), failure_mode: self.mode,
+            approval: self.policy(), settings: self.settings };
+        if let Some(data) = self.provider {
+            let bytes = data.bytes.as_slice();
+            info.provider_name = Some(bytes[..data.name_end]);
+            if data.schema_start > data.name_end { info.args = Some(bytes[data.name_end..data.schema_start]); }
+            if bytes.len() > data.schema_start { info.args_schema = Some(bytes[data.schema_start..]); }
+            info.requires_handler = data.requires_handler;
+            return visit(info);
+        }
+        if let Some(native) = self.decoder.mapped() { info.provider_name = Some(native.provider_name()); }
+        return visit(info);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Declaration { parameters, schemas: _, id, annotations, handler, name, description, source: _, schema, decoder: _, projected: _, result_check: _, provider, mode: _, approval, settings: _ } = move self;
+        release_provider(move provider);
+        if let Some(t) = move parameters { (move t).dispose(); }
+        if let Some(bound) = move handler { (move bound).dispose(); }
+        (move id).dispose();
+        (move annotations).dispose();
+        if let Some(rule) = move approval { (move rule).dispose(); }
+        (move name).dispose();
+        (move description).dispose();
+        (move schema).dispose();
+    }
+}
+
+pub linear struct Toolkit {
+    tools: LinearVec[Declaration], ids: Option[Arc[Box[dyn IdGenerator]]],
+    failures: Option[Mutex[LinearVec[RejectedCall]]],
+}
+
+impl IdGenerator for Toolkit {
+    fn generate_id(self) -> Result[StrBuf, AiError] can(Alloc, Block, Ffi) {
+        if let Some(source) = self.ids {
+            let id = try source.with::[Result[StrBuf,AiError]](|generator| generator.generate_id());
+            errdefer (move id).dispose();
+            ensure(!id.failed(), AiError.Allocation);
+            ensure(!id.is_empty() && is_valid_utf8(id.as_slice()), AiError.InvalidRequest);
+            return Ok(move id);
+        }
+        return default_id();
+    }
+}
+
+impl Toolkit {
+    fn is_empty(self) -> bool { return self.tools.is_empty(); }
+
+    pub fn new() -> Toolkit { return Toolkit { tools: LinearVec::[Declaration].new(), ids: None, failures: None }; }
+
+    /// The toolkit owns the service until disposal or a later bind.
+    pub fn bind_ids[linear I: IdGenerator](inout self, own source: I) -> Result[(), AiError] can(Alloc) {
+        let owned = try share_service::[Box[dyn IdGenerator]](try box_dyn::[IdGenerator](move source) else |e| return Err(AiError.Allocation));
+        let previous = replace(inout self.ids, Some(move owned));
+        if let Some(old) = move previous { (move old).dispose(); }
+        return Ok(());
+    }
+
+    /// Keep the previous service alive until the scoped override ends.
+    pub fn with_ids[linear T, cap E](inout self, options: IdOptions,
+        run: inout scoped fn(Toolkit) -> Result[T,AiError] can(E)) -> Result[T,AiError] can(Alloc,E) {
+        let ids = try RandomIds.make(options);
+        let source = try box_dyn::[IdGenerator](move ids) else |e| return Err(AiError.Allocation);
+        let owned = try share_service::[Box[dyn IdGenerator]](move source);
+        let previous = replace(inout self.ids, Some(move owned));
+        let result = run(self);
+        if let Some(done) = replace(inout self.ids, move previous) { (move done).dispose(); }
+        return move result;
+    }
+
+    fn find(self, name: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.tools.len() {
+            if self.tools.with::[bool](i, |t| t.name.eq_slice(name)) ?? false { return Some(i); }
+        }
+        return None;
+    }
+
+    /// Owned JSON Schema for a tool wire type, before provider adaptation.
+    pub fn json_schema[linear A]() -> Result[StrBuf,AiError] can(Alloc) {
+        comptime if A.has_attr("schema","identifier") || A.has_attr("tool","json_schema") { return named_schema::[A](); }
+        else { return Toolkit.inline_schema::[A](); }
+    }
+
+    fn inline_schema[linear A]() -> Result[StrBuf,AiError] can(Alloc) {
+        var schema = StrBuf.new();
+        errdefer (move schema).dispose();
+        comptime if is_same_type::[A,()]() {
+            try schema.push_slice("{\"type\":\"null\"}") else |e| return Err(AiError.Allocation);
+        } else if is_same_type::[A,JsonDoc]() || is_instance_of::[A,DynamicValue]() {
+            try schema.push_slice("{}") else |e| return Err(AiError.Allocation);
+        } else if is_same_type::[A,EmptyParams]() {
+            try schema.push_slice("{\"type\":\"object\",\"additionalProperties\":false}") else |e| return Err(AiError.Allocation);
+        } else {
+            try json_schema_value::[A](inout schema) else |e| return Err(AiError.Allocation);
+        }
+        comptime if A.has_attr("tool","description") {
+            var doc = try parse(schema.as_slice());
+            defer (move doc).dispose();
+            let root = doc.root();
+            let text = try doc.add_str(A.attr_str("tool","description")) else |e| return Err(AiError.Allocation);
+            ensure(try doc.obj_set(root,"description",text) else |e| return Err(AiError.Allocation),AiError.UnsupportedSchema);
+            schema.clear();
+            try doc.serialize(root,inout schema) else |e| return Err(AiError.Allocation);
+        }
+        return Ok(move schema);
+    }
+
+    fn add[linear A](inout self, name: Slice[u8], description: Option[Slice[u8]], mode: FailureMode, approval: Option[Approval[A]], dynamic: bool, provider: Option[ProviderRegistration]) -> Result[(), AiError] can(Alloc) {
+        ensure(name.len() > 0usize && self.find(name) == None, AiError.ToolConfiguration);
+        let schema = try Toolkit.json_schema::[A]();
+        errdefer (move schema).dispose();
+        let decoder = if provider != None { ArgumentDecoder.Custom(validate_args::[A]) }
+            else if dynamic { ArgumentDecoder.DynamicTyped(validate_args::[A]) }
+            else { ArgumentDecoder.Typed(validate_args::[A]) };
+        try self.declare::[A](name, description, mode, move schema, decoder, approval, provider);
+        let _ = self.tools.with_mut::[()](self.tools.len()-1usize,|inout entry| {
+            entry.schemas.project = Some(project_arguments::[A]);
+        });
+        return Ok(());
+    }
+
+    fn add_dynamic(inout self, tool: DynamicTool, approval: Option[Approval[JsonDoc]]) -> Result[(), AiError] can(Alloc) {
+        ensure(!tool.name.is_empty() && self.find(tool.name) == None, AiError.ToolConfiguration);
+        let schema = try dynamic_schema(tool.parameters);
+        let decoder = if tool.parameters.is_empty() { ArgumentDecoder.Unknown } else { ArgumentDecoder.Dynamic };
+        return self.declare::[JsonDoc](tool.name, tool.description, tool.failure_mode, move schema, decoder, approval, None);
+    }
+
+    fn declare[linear A](inout self, name: Slice[u8], description: Option[Slice[u8]], mode: FailureMode, own schema: StrBuf,
+        decoder: ArgumentDecoder, approval: Option[Approval[A]], custom: Option[ProviderRegistration])
+        -> Result[(), AiError] can(Alloc) {
+        errdefer (move schema).dispose();
+        let label = try copy(name);
+        errdefer (move label).dispose();
+        let fallback: Option[Slice[u8]] = comptime if A.has_attr("tool","description") {
+            Some(A.attr_str("tool","description"))
+        } else { None };
+        let source = if description != None { DescriptionSource.Declared }
+            else if fallback != None { DescriptionSource.Inherited } else { DescriptionSource.Absent };
+        let desc = try copy(description ?? (fallback ?? ""));
+        errdefer (move desc).dispose();
+        var id = StrBuf.new();
+        errdefer (move id).dispose();
+        if let Some(input) = custom { id.append(input.spec.id); }
+        else if let Some(provider) = decoder.provider() { id.append(provider.id()); }
+        else if let Some(tool) = decoder.openai() { id.append(tool.id()); }
+        else { id.append("effect/ai/Tool/"); id.append(name); }
+        ensure(!id.failed(), AiError.Allocation);
+        let provider = match custom {
+            Some(input) => Some(try ProviderData.new(input)), None => None,
+        };
+        errdefer release_provider(move provider);
+        let guard = match approval {
+            Some(rule) => Some(try share_service::[Box[dyn ApprovalRule]](try box_dyn::[ApprovalRule](rule) else |e| return Err(AiError.Allocation))),
+            None => None,
+        };
+        let schemas = WireSchemas { rejected: rejected_parameters::[A],empty_params: is_same_type::[A,EmptyParams](), ..default };
+        let tool = Declaration { parameters: None, schemas, id: move id, annotations: AnnotationSet.new(), handler: None, name: move label, description: move desc, source, schema: move schema, decoder: decoder, projected: false, result_check: None, provider: move provider,
+            settings: ToolSettings { execution: ToolExecution.Server, ..default }, mode: mode, approval: move guard };
+        try self.tools.push_or_dispose(move tool) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    fn write_names(self, inout out: JsonWriter, field_name: Slice[u8]) -> Result[(),AiError] can(Alloc) {
+        out.begin_field_array(field_name);
+        try self.for_tools(|info| { out.elem_str(info.name); return Ok(()); });
+        out.end_array();
+        return Ok(());
+    }
+
+    /// The public toolkit summary contains names only, never service values.
+    pub fn export_json(self) -> Result[StrBuf,AiError] can(Alloc) {
+        var out = JsonWriter.new();
+        errdefer (move out).dispose();
+        out.begin_object();
+        out.field_str("_id","effect/ai/Toolkit");
+        try self.write_names(inout out,"tools");
+        out.end_object();
+        return Ok(try (move out).finish() else |e| return Err(AiError.Allocation));
+    }
+
+    pub fn names(self) -> Result[NameMapper,AiError] can(Alloc) {
+        var result = NameMapper.empty();
+        errdefer (move result).dispose();
+        try self.for_tools(|info| {
+            if let Some(wire) = info.provider_name {
+                if info.kind != ToolKind.Provider { ensure(self.find(wire) == None,AiError.ToolConfiguration); }
+                try result.insert(info.name,wire);
+            }
+            return Ok(());
+        });
+        return Ok(move result);
+    }
+
+    fn native_names(self) -> Result[NativeNames, AiError] {
+        var mapper = NativeNames.empty();
+        var used = 0usize;
+        for i in 0usize..self.tools.len() {
+            let provider = self.tools.with::[Option[MappedName]](i, |t| t.decoder.mapped()) ?? None;
+            if let Some(tool) = provider {
+                ensure(self.find(tool.provider_name()) == None, AiError.ToolConfiguration);
+                ensure(used < mapper.names.len(), AiError.ToolConfiguration);
+                mapper.names[used] = Some(tool);
+                used += 1usize;
+            }
+        }
+        return Ok(mapper);
+    }
+
+    pub fn configure(inout self, name: Slice[u8], settings: ToolSettings) -> Result[(), AiError] {
+        let i = self.find(name) ?? return Err(AiError.UnknownTool);
+        let valid = self.tools.with::[bool](i, |t| match t.decoder.kind() {
+            ToolKind.Provider => settings.execution == ToolExecution.Server,
+            ToolKind.Anthropic(_) => settings.execution == ToolExecution.Server,
+            ToolKind.OpenAI(_) => settings.strict == None && settings.defer_loading == None && settings.execution == ToolExecution.Server,
+            _ => true,
+        }) ?? false;
+        ensure(valid,AiError.ToolConfiguration);
+        let _ = self.tools.with_mut::[()](i, |inout t| { t.settings = settings; });
+        return Ok(());
+    }
+
+    /// Borrow one installed declaration, including its provider-facing schemas.
+    pub fn with_tool[cap E](self, name: Slice[u8], visit: inout scoped fn(ToolInfo) -> Result[(),AiError] can(E))
+        -> Result[(),AiError] can(E) {
+        let index = self.find(name) ?? return Err(AiError.UnknownTool);
+        return self.tools.with::[Result[(),AiError]](index, |t| t.with_info(visit)) ?? Err(AiError.UnknownTool);
+    }
+
+    pub fn for_tools[cap E](self, visit: inout scoped fn(ToolInfo) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        for i in 0usize..self.tools.len() {
+            let result = self.tools.with::[Result[(), AiError]](i, |t| t.with_info(visit));
+            try (result ?? Err(AiError.UnknownTool));
+        }
+        return Ok(());
+    }
+
+    /// Freeze a provider-facing schema for each typed function. Raw dynamic
+    /// schemas and built-in native declarations pass through unchanged. Parameters
+    /// are still decoded with the original codec, including on derived tools.
+    pub fn transform_schemas[cap E](self,
+        transform: inout scoped fn(Slice[u8], inout JsonDoc) -> Result[(),AiError] can(Alloc,E))
+        -> Result[Toolkit,AiError] can(Alloc,E) {
+        var result = try self.snapshot();
+        errdefer (move result).dispose();
+        for i in 0usize..result.tools.len() {
+            let status = result.tools.with_mut::[Result[(),AiError]](i, |inout item| {
+                if item.decoder.raw_schema() || item.decoder.mapped() != None { return Ok(()); }
+                let schema = try project(item.name.as_slice(),item.schema.as_slice(),transform);
+                let old = replace(inout item.schema,move schema);
+                (move old).dispose();
+                item.projected = true;
+                return Ok(());
+            });
+            try (status ?? Err(AiError.UnknownTool));
+        }
+        return Ok(move result);
+    }
+
+    /// Derive an independently configurable toolkit. A scoped diagnostic
+    /// collector belongs to one invocation and is never inherited.
+    pub fn snapshot(self) -> Result[Toolkit,AiError] can(Alloc) {
+        let ids = try retain_service::[Box[dyn IdGenerator]](self.ids);
+        var result = Toolkit { tools: LinearVec::[Declaration].new(), ids: move ids, failures: None };
+        errdefer (move result).dispose();
+        try result.tools.reserve(self.tools.len()) else |e| return Err(AiError.Allocation);
+        for i in 0usize..self.tools.len() {
+            let item = try (self.tools.with::[Result[Declaration,AiError]](i, |t| t.snapshot()) ?? Err(AiError.UnknownTool));
+            try result.tools.push_or_dispose(move item) else |e| return Err(AiError.Allocation);
+        }
+        return Ok(move result);
+    }
+
+    pub fn merged(self, other: Toolkit) -> Result[Toolkit,AiError] can(Alloc) {
+        var output = try self.snapshot();
+        errdefer (move output).dispose();
+        try output.merge(try other.snapshot());
+        return Ok(move output);
+    }
+
+    /// Later declarations replace earlier ones in place. Reserve before
+    /// mutating, then append only the non-overlapping suffix in source order.
+    pub fn merge(inout self, own other: Toolkit) -> Result[(), AiError] can(Alloc) {
+        var rest = move other;
+        defer (move rest).dispose();
+        try self.tools.reserve(rest.tools.len()) else |e| return Err(AiError.Allocation);
+        var i = rest.tools.len();
+        while i > 0usize {
+            i -= 1usize;
+            let position = rest.tools.with::[Option[usize]](i, |t| self.find(t.name.as_slice())) ?? None;
+            if let Some(index) = position {
+                let replacement = rest.tools.remove(i) ?? return Err(AiError.UnknownTool);
+                match self.tools.replace(index, move replacement) {
+                    Ok(old) => (move old).dispose(),
+                    Err(item) => { (move item).dispose(); return Err(AiError.UnknownTool); }
+                }
+            }
+        }
+        try self.tools.append(inout rest.tools) else |e| return Err(AiError.Allocation);
+        if let Some(ids) = replace(inout rest.ids, None) {
+            let previous = replace(inout self.ids, Some(move ids));
+            if let Some(old) = move previous { (move old).dispose(); }
+        }
+        return Ok(());
+    }
+
+    pub fn handle_dynamic[linear R, cap E](self, call: Call, inout output: ToolOutput,
+        handler: inout scoped fn(JsonDoc, inout ToolOutput) -> Result[R, AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        ensure(!call.provider_executed,AiError.InvalidToolCall);
+        let i = self.find(call.name) ?? return Err(AiError.UnknownTool);
+        ensure(self.tools.with::[bool](i, |t| (t.decoder.raw_schema() || t.decoder.unknown()) && t.mode == output.mode) ?? false, AiError.ToolConfiguration);
+        let args = try parse_tool_json(try call.checked_arguments());
+        defer (move args).dispose();
+        let result = try handler(args, inout output);
+        defer dispose_tool_value::[R](move result);
+        return output.set_encoded::[R](result);
+    }
+
+    fn client(self, name: Slice[u8]) -> bool {
+        let i = self.find(name) ?? return false;
+        return self.tools.with::[bool](i, |t| t.settings.execution == ToolExecution.Client) ?? false;
+    }
+
+    fn execution_policy(self,call: Call,limit: usize) -> Result[ToolPolicy,AiError] can(Alloc,Block) {
+        let policy = try self.policy(call) else |e| {
+            if e == AiError.ToolParameters {
+                if let Some(_) = self.failures {
+                    let i = self.find(call.name) ?? return Err(AiError.UnknownTool);
+                    let payload = try (self.tools.with::[Result[StrBuf,AiError]](i,|t| (t.schemas.rejected)(call)) ?? Err(AiError.UnknownTool));
+                    if payload.len() > limit { (move payload).dispose(); return Err(AiError.Limit); }
+                    try self.record_failure(call,Some(FailureOrigin.Parameters),move payload);
+                }
+            }
+            return Err(e);
+        };
+        return Ok(policy);
+    }
+
+    fn policy(self, call: Call) -> Result[ToolPolicy, AiError] can(Alloc) {
+        let i = self.find(call.name) ?? return Err(AiError.UnknownTool);
+        return self.tools.with::[Result[ToolPolicy, AiError]](i, |t| {
+            if let Err(e) = t.decoder.validate(call) {
+                ensure(e == AiError.ToolParameters && t.mode == FailureMode.Return, e);
+                return Ok(ToolPolicy { mode: t.mode, native: t.decoder.openai(), rejected: Some(t.schemas.rejected) });
+            }
+            return Ok(ToolPolicy { mode: t.mode, native: t.decoder.openai(), rejected: None });
+        }) ?? Err(AiError.UnknownTool);
+    }
+
+    // Keep an already valid wire value byte-for-byte. When extra keys
+    // are present, project through the encoded type without invoking the
+    // application's codec, predicate or handler.
+    fn project_call(self, call: Call) -> Result[StrBuf,AiError] can(Alloc) {
+        let i = self.find(call.name) ?? return Err(AiError.UnknownTool);
+        return self.tools.with::[Result[StrBuf,AiError]](i,|entry| {
+            let project = entry.schemas.project ?? return Err(AiError.InvalidToolCall);
+            return project(call.arguments);
+        }) ?? Err(AiError.UnknownTool);
+    }
+
+    fn has_guards(self) -> bool {
+        for i in 0usize..self.tools.len() {
+            if self.tools.with::[bool](i, |t| t.policy().guarded()) ?? false { return true; }
+        }
+        return false;
+    }
+
+    fn guarded(self, name: Slice[u8]) -> bool {
+        let i = self.find(name) ?? return false;
+        return self.tools.with::[bool](i, |t| t.policy().guarded()) ?? false;
+    }
+
+    /// Evaluate against the current history without dispatching. A false
+    /// answer is not a token authorizing a future call with different input.
+    pub fn needs_approval(self, call: Call, prompt: Chat) -> Result[bool, AiError] can(Alloc, Block, Ffi) {
+        let i = self.find(call.name) ?? return Err(AiError.UnknownTool);
+        return self.tools.with::[Result[bool, AiError]](i, |t| {
+            let policy = t.policy();
+            if policy != ApprovalKind.Predicate { return Ok(policy == ApprovalKind.Always); }
+            if let Some(rule) = t.approval {
+                if t.mode == FailureMode.Return || t.decoder.mapped() != None {
+                    if let Err(e) = t.decoder.validate(call) {
+                        ensure(e == AiError.ToolParameters && t.mode == FailureMode.Return, e);
+                        return Ok(false);
+                    }
+                }
+                return rule.with::[Result[bool,AiError]](|service| service.required(call, prompt, t.decoder));
+            }
+            return Ok(false);
+        }) ?? Err(AiError.UnknownTool);
+    }
+
+    pub fn validate(self, request: Call) -> Result[(), AiError] can(Alloc) {
+        let i = self.find(request.name) ?? return Err(AiError.UnknownTool);
+        return self.tools.with::[Result[(), AiError]](i, |t| {
+            if let Some(handler) = t.handler { return handler.with::[Result[(),AiError]](|service| service.validate_parameters(request, t.decoder)); }
+            return t.decoder.validate(request);
+        }) ?? Err(AiError.UnknownTool);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Toolkit { tools, ids, failures } = move self;
+        if let Some(log) = move failures { (move log).dispose(); }
+        if let Some(source) = move ids { (move source).dispose(); }
+        (move tools).dispose();
+    }
+}
+
+impl Toolkit {
+    fn openai_parameters(self, options: Options, strict: bool, inout entries: LinearStrMap[OpenAiParameters])
+        -> Result[(),AiError] can(Alloc) {
+        if options.tools == Some(ToolChoice.Disabled) { return Ok(()); }
+        for i in 0usize..self.tools.len() {
+            try (self.tools.with::[Result[(),AiError]](i,|entry| {
+                let name = entry.name.as_slice();
+                if !options.offered(name) || !(entry.settings.strict ?? strict) || entry.projected ||
+                    entry.decoder.raw_schema() || entry.decoder.unknown() || entry.decoder.openai() != None ||
+                    entry.decoder.provider() != None || (entry.schemas.empty_params && entry.parameters == None) { return Ok(()); }
+                return OpenAiParameters.install(inout entries,name,entry.schema.as_slice(),
+                    try retain_service::[Box[dyn ParameterTransform]](entry.parameters));
+            }) ?? Err(AiError.UnknownTool));
+        }
+        return Ok(());
+    }
+
+    // A multiplexed transfer may outlive its toolkit. Keep only the source
+    // schemas needed to reverse the strict transformation for completed calls.
+    fn claude_schemas(self, options: Options, strict: Option[bool], inout schemas: LinearStrMap[StrBuf])
+        -> Result[(), AiError] can(Alloc) {
+        let global = strict ?? return Ok(());
+        if options.tools == Some(ToolChoice.Disabled) { return Ok(()); }
+        for i in 0usize..self.tools.len() {
+            try (self.tools.with::[Result[(), AiError]](i, |entry| {
+                let name = entry.name.as_slice();
+                if !options.offered(name) || !(entry.settings.strict ?? global) || entry.projected ||
+                    entry.decoder.raw_schema() || entry.decoder.unknown() || entry.decoder.provider() != None { return Ok(()); }
+                let old = try schemas.insert(name, try copy(entry.schema.as_slice())) else |e| {
+                    let Unstored { item, reason: _ } = move e;
+                    (move item).dispose();
+                    return Err(AiError.Allocation);
+                };
+                if let Some(extra) = move old { (move extra).dispose(); return Err(AiError.ToolConfiguration); }
+                return Ok(());
+            }) ?? Err(AiError.UnknownTool));
+        }
+        return Ok(());
+    }
+}
+
+pub fn write_user_tools(inout out: JsonWriter, api: Protocol, kit: Toolkit, options: Options, strict: Option[bool])
+    -> Result[(), AiError] can(Alloc) {
+    if api == Protocol.Google && !kit.tools.is_empty() {
+        out.begin_object();
+        out.begin_field_array("functionDeclarations");
+    }
+    for i in 0usize..kit.tools.len() {
+        let result = kit.tools.with::[Result[(), AiError]](i, |tool| {
+            if !options.offered(tool.name.as_slice()) { return Ok(()); }
+            ensure(tool.decoder.kind() != ToolKind.Provider,AiError.Unsupported);
+            if let Some(native) = tool.decoder.openai() {
+                ensure(api == Protocol.OpenAI, AiError.Unsupported);
+                out.begin_object();
+                out.field_str("type", native.provider_name());
+                out.end_object();
+                return Ok(());
+            }
+            if let Some(provider) = tool.decoder.provider() {
+                ensure(api == Protocol.Anthropic, AiError.Unsupported);
+                return Ok(());
+            }
+            let enforce = (strict != None) && (tool.settings.strict ?? (strict ?? false));
+            var adapted = StrBuf.new();
+            defer (move adapted).dispose();
+            if api == Protocol.OpenAI && enforce && !tool.projected && tool.schemas.empty_params {
+                try adapted.push_slice("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")
+                    else |e| return Err(AiError.Allocation);
+            } else if api == Protocol.Anthropic && !tool.projected && !tool.decoder.raw_schema() && !tool.decoder.unknown() {
+                try claude_tool_schema(tool.name.as_slice(), tool.schema.as_slice(), enforce, tool.schemas.empty_params, inout adapted);
+            } else if !tool.projected && !tool.decoder.raw_schema() && !tool.decoder.unknown() {
+                let doc = try parse(tool.schema.as_slice());
+                defer (move doc).dispose();
+                if api == Protocol.OpenAI && !tool.schemas.empty_params {
+                    if let Some(fields) = doc.obj_get(doc.root(), "properties") {
+                        if doc.obj_len(fields) == 0usize { return Err(AiError.unsupported_tool_schema(tool.name.as_slice())); }
+                    }
+                }
+                if api == Protocol.OpenAI && enforce {
+                    let codec = try OpenAiStructuredOutput.make(tool.schema.as_slice()) else |e|
+                        return Err(if e == AiError.UnsupportedSchema { AiError.unsupported_tool_schema(tool.name.as_slice()) } else { e });
+                    defer (move codec).dispose();
+                    try adapted.push_slice(codec.json_schema()) else |e| return Err(AiError.Allocation);
+                } else { try adapt_schema(api, doc, doc.root(), None, enforce, false, inout adapted); }
+            }
+            out.begin_object();
+            if api.openai_compatible() {
+                out.field_str("type", "function");
+                if api == Protocol.ChatCompletions { out.begin_field_object("function"); }
+            }
+            if strict != None { out.field_bool("strict", enforce); }
+            if api == Protocol.Anthropic && tool.settings.defer_loading == Some(true) { out.field_bool("defer_loading", true); }
+            out.field_str("name", tool.name.as_slice());
+            if tool.source != DescriptionSource.Absent { out.field_str("description", tool.description.as_slice()); }
+            let key = match api {
+                Protocol.OpenAI | Protocol.ChatCompletions => "parameters", Protocol.Anthropic => "input_schema", Protocol.Google => "parametersJsonSchema",
+            };
+            out.field_raw(key, if tool.projected || tool.decoder.raw_schema() || tool.decoder.unknown() { tool.schema.as_slice() } else { adapted.as_slice() });
+            if api == Protocol.ChatCompletions { out.end_object(); }
+            out.end_object();
+            return Ok(());
+        }) ?? return Err(AiError.InvalidRequest);
+        try result;
+    }
+    if api == Protocol.Google && !kit.tools.is_empty() { out.end_array(); out.end_object(); }
+    return Ok(());
+}
+
+/// A handler can emit borrowed data from local storage. All parts are copied
+/// before the handler returns, and published only after the handler succeeds.
+pub linear struct ToolOutput {
+    content: Chat, limit: usize, encoded: StrBuf, mapped: bool, capture: bool, mode: FailureMode, failure: Option[FailureOrigin],
+    stopped: Option[AiError], deadline: Option[Instant], rejected: Option[LinearVec[RejectedCall]], defected: bool,
+}
+
+pub fn wait_error(e: WaitError) -> AiError {
+    return match e {
+        WaitError.System(code) => AiError.System(code),
+        WaitError.Timeout => AiError.Timeout,
+        _ => AiError.Cancelled,
+    };
+}
+
+/// Owned JSON values cross the queue. No borrowed handler data or callback
+/// escapes to the consuming task.
+@view
+pub struct Progress[linear T] {
+    queue: Enqueue[StrBuf, u8, u8, 1],
+    pub stop: Cancellation, pub deadline: Option[Instant],
+    limit: usize, failed: Option[AiError],
+}
+
+impl[linear T] Progress[T] {
+    pub fn preliminary(inout self, value: T) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        if let Some(e) = self.failed { return Err(e); }
+        let status = self.send(value);
+        if let Err(e) = status { self.failed = Some(e); }
+        return status;
+    }
+
+    fn send(self, value: T) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        let options = Options { deadline: self.deadline, ..default };
+        let _ = try options.timeout(self.stop);
+        let encoded = try checked_tool_result::[T](value);
+        if encoded.len() > self.limit { (move encoded).dispose(); return Err(AiError.Limit); }
+        try self.queue.offer(move encoded, self.deadline, self.stop) else |failure| {
+            let Unsent { reason, item } = move failure;
+            (move item).dispose();
+            return Err(wait_error(reason));
+        };
+        return Ok(());
+    }
+}
+
+linear struct BufferedResult[linear T] { result: Result[T,AiError], failed: Option[AiError] }
+
+impl[linear T] BufferedResult[T] {
+    pub fn dispose(own self) can(Alloc) {
+        let BufferedResult { result, failed: _ } = move self;
+        if let Ok(value) = move result { dispose_tool_value::[T](move value); }
+    }
+}
+
+impl[linear A, linear R: Send] Tool[A, R] {
+    /// Run one cooperative producer while the caller delivers ordered
+    /// preliminary results. The handler's ordinary return still goes through
+    /// the enclosing Tool.handle, including failure mode and final mapping.
+    pub fn buffered[linear H: Sync, cap E](self, call: Call, inout output: ToolOutput, capacity: usize,
+        stop: Cancellation, service: H,
+        handler: fn(H, inout Progress[R]) -> Result[R, AiError] can(Alloc, Block, Ffi),
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[R, AiError] can(Alloc, Block, Ffi, Panic, E) {
+        ensure(slice_eq(self.name, call.name), AiError.UnknownTool);
+        if let Some(e) = output.stopped { return Err(e); }
+        ensure(output.failure == None && output.encoded.is_empty(), AiError.InvalidToolResult);
+        ensure(capacity != 0usize, AiError.InvalidPreliminaryBuffer);
+        let deadline = output.deadline;
+        let limit = output.limit;
+        let options = Options { deadline: deadline, ..default };
+        let _ = try options.timeout(stop);
+        let queue = try AsyncQueue::[StrBuf,u8,u8,1].new(capacity, Overflow.Backpressure) else |e| return Err(AiError.System(e));
+        defer (move queue).dispose();
+        let pair = try concurrent::[BufferedResult[R],(),AiError](|sibling| {
+            var progress = Progress::[R] { queue: queue.as_enqueue(), stop: sibling, deadline: deadline, limit: limit, failed: None };
+            let answer = handler(service, inout progress);
+            let _ = queue.complete(Exit::[(),u8,u8,1].Success(()));
+            // Delay the terminal handler error until queued progress drains.
+            return Ok(BufferedResult::[R] { result: move answer, failed: progress.failed });
+        }, |sibling| {
+            loop {
+                let _ = try options.timeout(stop);
+                let value = try queue.take(deadline, stop) else |e| {
+                    match e {
+                        ReadError.Done => break,
+                        ReadError.Wait(reason) => return Err(wait_error(reason)),
+                        ReadError.Failed(_) => return Err(AiError.ToolFailed),
+                    }
+                };
+                defer (move value).dispose();
+                let _ = try options.timeout(stop);
+                try visit(Event.ToolResult(ToolResult { id: call.id, name: call.name,
+                    encoded_result: value.as_slice(), json: true, preliminary: true, ..default }));
+            }
+            return Ok(());
+        }) else |e| {
+            let failure = match e { TaskError.Failed(error) => error, TaskError.Wait(reason) => wait_error(reason) };
+            output.stopped = Some(failure);
+            return Err(failure);
+        };
+        let (reply, _) = move pair;
+        if let Some(e) = reply.failed {
+            (move reply).dispose();
+            output.stopped = Some(e);
+            return Err(e);
+        }
+        let BufferedResult { result, failed: _ } = move reply;
+        return move result;
+    }
+}
+
+pub struct ToolPolicy { mode: FailureMode, rejected: Option[fn(Call) -> Result[StrBuf,AiError] can(Alloc)], native: Option[OpenAiTool] }
+
+impl ToolPolicy {
+    fn mode(self) -> FailureMode { return self.mode; }
+    fn invalid(self) -> bool { return self.rejected != None; }
+    fn reject(self,call: Call,inout output: ToolOutput) -> Result[(),AiError] can(Alloc) {
+        let diagnostic = self.rejected ?? return Err(AiError.ToolConfiguration);
+        return output.set_failure(FailureOrigin.Parameters,try diagnostic(call));
+    }
+    fn native(self) -> Option[OpenAiTool] { return self.native; }
+}
+
+// A reusable contract holds no application service. Build one handler
+// factory and supply the request's service when installing it in a toolkit.
+@view
+pub struct ToolContract[linear A, linear R, linear F] {
+    name: Slice[u8], description: Option[Slice[u8]], mode: FailureMode,
+    execution: ToolExecution, kind: ToolKind, schema: Option[Slice[u8]], provider: Option[ProviderRegistration],
+    mapper: Option[fn(R, inout ToolOutput) -> Result[(), AiError] can(Alloc)],
+    // Ordered patches borrow the same source as the contract until registration.
+    pub annotations: Slice[ToolAnnotations] = [],
+}
+
+@view
+pub struct ToolRequest[D: Sync, linear A, linear R, linear F] {
+    pub contract: ToolContract[A, R, F], approval: Option[Approval[A]],
+    pub service_annotations: Option[D],
+    run: fn(D, A, ToolContext[D, R], inout ToolOutput) -> Result[ToolAnswer[R, F], AiError] can(Alloc, Block, Ffi),
+}
+
+impl[linear A, linear R] Tool[A, R] {
+    pub fn contract[linear F](self) -> ToolContract[A, R, F] {
+        return ToolContract::[A, R, F] { name: self.name, description: self.description, mode: self.failure_mode,
+            execution: ToolExecution.Server, kind: ToolKind.User, provider: None, schema: None, mapper: None, ..default };
+    }
+}
+
+impl DynamicTool {
+    pub fn contract[linear R, linear F](self) -> ToolContract[JsonDoc, R, F] {
+        return ToolContract::[JsonDoc, R, F] { name: self.name, description: self.description, mode: self.failure_mode,
+            execution: ToolExecution.Server, kind: ToolKind.Dynamic, provider: None, schema: Some(self.parameters), mapper: None, ..default };
+    }
+}
+
+impl AnthropicTool {
+    pub fn contract[linear R, linear F](self, mode: FailureMode) -> ToolContract[JsonDoc, R, F] {
+        return ToolContract::[JsonDoc, R, F] { name: self.name(), description: None, mode, execution: ToolExecution.Server, kind: ToolKind.Anthropic(self), provider: None,
+            schema: None, mapper: None, ..default };
+    }
+}
+
+impl[linear A, linear R, linear F] ToolContract[A, R, F] {
+    pub fn name(self) -> Slice[u8] { return self.name; }
+    pub fn failure_mode(self) -> FailureMode { return self.mode; }
+    pub fn kind(self) -> ToolKind { return self.kind; }
+
+    /// Inspect the same merged hints that a declaration or binding will own.
+    pub fn with_annotations[cap C](self,visit: inout scoped fn(ToolAnnotations) -> Result[(),AiError] can(C))
+        -> Result[(),AiError] can(Alloc,C) {
+        var set = AnnotationSet.new();
+        defer (move set).dispose();
+        var settings = ToolSettings { execution: self.execution,..default };
+        for patch in self.annotations {
+            try set.update(patch);
+            if patch.strict != None { settings.strict = patch.strict; }
+            if patch.defer_loading != None { settings.defer_loading = patch.defer_loading; }
+        }
+        return visit(set.view(settings));
+    }
+
+    pub fn requires_handler(self) -> bool {
+        if let Some(data) = self.provider { return data.spec.requires_handler; }
+        return self.execution == ToolExecution.Server;
+    }
+
+    /// Client declarations carry both result schemas but no server callback.
+    /// Provider-defined execution is fixed by the provider factory.
+    pub fn client(self) -> Result[ToolContract[A,R,F],AiError] {
+        ensure(self.kind == ToolKind.User || self.kind == ToolKind.Dynamic,AiError.ToolConfiguration);
+        var next = self;
+        next.execution = ToolExecution.Client;
+        return Ok(next);
+    }
+
+    /// The provider's factory configuration schema is independent of the
+    /// arguments the model supplies. Unit configuration has no wire schema.
+    pub fn args_schema(self) -> Result[Option[StrBuf],AiError] can(Alloc) {
+        let registration = self.provider ?? return Ok(None);
+        var schema = StrBuf.new();
+        errdefer (move schema).dispose();
+        try (registration.schema)(inout schema);
+        if schema.is_empty() { (move schema).dispose(); return Ok(None); }
+        return Ok(Some(move schema));
+    }
+
+    pub fn project_parameters[cap E](self,
+        transform: inout scoped fn(Slice[u8],inout JsonDoc) -> Result[(),AiError] can(Alloc,E))
+        -> Result[StrBuf,AiError] can(Alloc,E) {
+        let schema = try self.parameters_schema();
+        if let Some(raw) = self.schema {
+            if !raw.is_empty() { return Ok(move schema); }
+        }
+        defer (move schema).dispose();
+        return project(self.name,schema.as_slice(),transform);
+    }
+
+    /// Raw dynamic schemas bypass type derivation. Built-in native JSON
+    /// adapters have a protocol validator instead of a portable schema.
+    pub fn parameters_schema(self) -> Result[StrBuf,AiError] can(Alloc) {
+        comptime if is_same_type::[A,JsonDoc]() {
+            if let Some(raw) = self.schema { return dynamic_schema(raw); }
+            ensure(self.kind == ToolKind.User || self.kind == ToolKind.Provider,AiError.UnsupportedSchema);
+            return Toolkit.json_schema::[A]();
+        } else { return Toolkit.json_schema::[A](); }
+    }
+
+    pub fn success_schema(self) -> Result[StrBuf,AiError] can(Alloc) {
+        return Toolkit.json_schema::[R]();
+    }
+
+    /// The application failure schema excludes system errors and decisions.
+    pub fn failure_schema(self) -> Result[StrBuf,AiError] can(Alloc) {
+        return Toolkit.json_schema::[F]();
+    }
+
+    /// Decode the complete failure union independently of a call or
+    /// registry. The policy controls the application record branch only.
+    pub fn decode_failure(self, encoded: Slice[u8], options: ParseOptions, inout errors: ValidationErrors)
+        -> Result[ResolvedToolResult[R,F],AiError] can(Alloc) {
+        let item = ToolResult { id: "",name: self.name,json: true,is_failure: true,encoded_result: encoded,..default };
+        return item.resolve_policy::[R,F](options,inout errors);
+    }
+
+    /// A derived parameter codec replaces a discovered raw schema. A
+    /// provider-defined tool keeps its wire identity and native arguments.
+    pub fn set_parameters[linear P](self) -> ToolContract[P, R, F] {
+        return ToolContract::[P, R, F] { name: self.name, description: self.description, mode: self.mode,
+            execution: self.execution, kind: self.kind, provider: self.provider,
+            schema: if is_same_type::[P,JsonDoc]() && self.kind == ToolKind.Dynamic { Some("") } else { None },
+            mapper: self.mapper, annotations: self.annotations };
+    }
+
+    /// The old output mapper cannot be applied to a different success type.
+    pub fn set_success[linear S](self) -> ToolContract[A, S, F] {
+        return ToolContract::[A, S, F] { name: self.name, description: self.description, mode: self.mode,
+            execution: self.execution, kind: self.kind, provider: self.provider, schema: self.schema, mapper: None, annotations: self.annotations };
+    }
+
+    pub fn set_failure[linear E](self) -> ToolContract[A, R, E] {
+        return ToolContract::[A, R, E] { name: self.name, description: self.description, mode: self.mode,
+            execution: self.execution, kind: self.kind, provider: self.provider, schema: self.schema, mapper: self.mapper, annotations: self.annotations };
+    }
+
+    pub fn map_output(self, mapper: fn(R, inout ToolOutput) -> Result[(), AiError] can(Alloc)) -> ToolContract[A, R, F] {
+        var next = self;
+        next.mapper = Some(mapper);
+        return next;
+    }
+
+    pub fn require[D: Sync](self, run: fn(D, A, ToolContext[D, R], inout ToolOutput) -> Result[ToolAnswer[R, F], AiError] can(Alloc, Block, Ffi),
+        approval: Option[Approval[A]]) -> ToolRequest[D, A, R, F] {
+        return ToolRequest::[D, A, R, F] { contract: self, approval, run, service_annotations: None };
+    }
+
+    /// Declare a hosted tool or prepare a schema for manual dispatch.
+    pub fn declare(self, inout kit: Toolkit) -> Result[(), AiError] can(Alloc) {
+        return self.declare_with(inout kit,None);
+    }
+
+    fn declare_with(self, inout kit: Toolkit, approval: Option[Approval[A]]) -> Result[(),AiError] can(Alloc) {
+        if let Some(_) = approval { ensure(self.requires_handler(),AiError.ToolConfiguration); }
+        try self.register(inout kit,approval);
+        kit.result_schemas::[R,F]();
+        let _ = kit.tools.with_mut::[()](kit.tools.len() - 1usize,|inout tool| {
+            tool.settings.execution = self.execution;
+            tool.result_check = Some(validate_plain_result::[R,F]);
+        });
+        return Ok(());
+    }
+
+    fn register(self, inout kit: Toolkit, approval: Option[Approval[A]]) -> Result[(), AiError] can(Alloc) {
+        comptime if is_same_type::[A, JsonDoc]() {
+            if let ToolKind.Anthropic(provider) = self.kind { try provider.register(inout kit, self.mode, approval); }
+            else if self.kind == ToolKind.Dynamic {
+                let schema = self.schema ?? return Err(AiError.ToolConfiguration);
+                let dynamic = DynamicTool { name: self.name, description: self.description, failure_mode: self.mode, parameters: schema };
+                try kit.add_dynamic(dynamic, approval);
+            } else {
+                try kit.add::[A](self.name,self.description,self.mode,approval,false,self.provider);
+            }
+        } else {
+            if let ToolKind.Anthropic(provider) = self.kind {
+                try provider.check_declaration(kit);
+                let decoder = ArgumentDecoder.Adapted(provider, validate_args::[A]);
+                try kit.declare::[A](self.name, self.description, self.mode, StrBuf.new(), decoder, approval, None);
+            } else {
+                try kit.add::[A](self.name, self.description, self.mode, approval, self.kind == ToolKind.Dynamic, self.provider);
+            }
+        }
+        return self.apply_hints(inout kit,self.annotations);
+    }
+
+    fn apply_hints(self, inout kit: Toolkit, hints: Slice[ToolAnnotations]) -> Result[(), AiError] can(Alloc) {
+        // Merge one annotation set at a time, keeping the rightmost hint.
+        // Each entry replaces the entire value under that key.
+        for value in hints {
+            try kit.annotate(self.name, value) else |e| {
+                if let Some(t) = kit.tools.pop() { (move t).dispose(); }
+                return Err(e);
+            };
+        }
+        return Ok(());
+    }
+}
+
+impl[D: Sync, linear A, linear R, linear F] ToolRequest[D, A, R, F] {
+    pub fn needs_approval(self) -> Option[Approval[A]] { return self.approval; }
+
+    /// Change the predicate for a derived binding without mutating its source.
+    pub fn set_needs_approval(self, approval: Option[Approval[A]]) -> ToolRequest[D,A,R,F] {
+        var next = self;
+        next.approval = approval;
+        return next;
+    }
+
+    /// Keep a typed, local annotation context. Its service values may
+    /// contain functions and do not enter a prompt or a schema.
+    pub fn annotate_merge[K,V,const N: usize](self, own patch: Context[K,V,N]) -> Result[ToolRequest[D,A,R,F],AiError] {
+        static_assert(is_same_type::[D,Context[K,V,N]](),"Expected a Context of service tags");
+        var next = self;
+        let merged = match self.service_annotations {
+            Some(base) => try base.merge([patch]) else |e| return Err(AiError.ToolConfiguration),
+            None => patch,
+        };
+        next.service_annotations = Some(merged);
+        return Ok(next);
+    }
+
+    pub fn declare(self, inout kit: Toolkit) -> Result[(), AiError] can(Alloc) {
+        return self.contract.declare_with(inout kit, self.approval);
+    }
+}
+
+impl ToolOutput {
+    fn invalid_result(inout self,name: Slice[u8],issue: Slice[u8]) -> Result[(),AiError] can(Alloc) {
+        let strict = self.mode == FailureMode.Error;
+        ensure(!strict || self.capture,AiError.InvalidToolResult);
+        ensure(is_valid_utf8(issue),AiError.InvalidToolResult);
+        ensure(issue.len() <= self.limit,AiError.Limit);
+        var method = try copy(name);
+        defer (move method).dispose();
+        var message = try copy("Tool handler returned invalid result: ");
+        defer (move message).dispose();
+        try method.push_slice(".handle") else |e| return Err(AiError.Allocation);
+        try message.push_slice(issue) else |e| return Err(AiError.Allocation);
+        let detail = FailureContext { component: "Toolkit", operation: method.as_slice(), tool_name: name,
+            description: Some(message.as_slice()), ..default };
+        try self.set_failure(FailureOrigin.Result,try AiError.InvalidToolResult.export_json(detail));
+        ensure(!strict,AiError.InvalidToolResult);
+        return Ok(());
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let ToolOutput { content, encoded, rejected, defected: _, mode: _, limit: _, mapped: _, capture: _, failure: _, stopped: _, deadline: _ } = move self;
+        if let Some(value) = move rejected { (move value).dispose(); }
+        (move encoded).dispose();
+        (move content).dispose();
+    }
+}
+
+/// C defines the transformations. P, S and E are the provider's JSON types.
+/// The domain types come from the request and need no JSON representation.
+pub struct ToolCodec[C, D: Sync, linear P, linear S, linear E] { pub service: D }
+
+fn result_encoding_error(e: SchemaErr) -> AiError {
+    return if e == SchemaErr.OutOfMemory { AiError.Allocation } else { AiError.ToolResultEncoding };
+}
+
+fn transform_issue(e: SchemaErr, inout errors: ValidationErrors) -> AiError can(Alloc) {
+    if e == SchemaErr.OutOfMemory { return AiError.Allocation; }
+    if let Err(_) = errors.push("$", "transform", "Tool schema transformation failed") { return AiError.Allocation; }
+    return AiError.InvalidToolResult;
+}
+
+// Check derived constraints on the encoded side without invoking the reverse
+// service. Encoding and decoding need not have the same environment.
+fn checked_result[linear W](own wire: W) -> Result[StrBuf, AiError] can(Alloc) {
+    defer dispose_tool_value::[W](move wire);
+    return checked_tool_result::[W](wire);
+}
+
+impl[C, D: Sync, linear P, linear S, linear E] ToolCodec[C, D, P, S, E] {
+    pub fn encode_parameters[linear A](self, args: A) -> Result[StrBuf, AiError] can(Alloc) {
+        let wire: P = try C.encode_parameters(self.service, args) else |e| return Err(schema_error(e));
+        defer dispose_tool_value::[P](move wire);
+        let bytes = try encode_tool_result::[P](wire) else |e|
+            return Err(if e == AiError.Allocation { e } else { AiError.ToolParameters });
+        errdefer (move bytes).dispose();
+        try validate_args::[P](bytes.as_slice(),None);
+        return Ok(move bytes);
+    }
+
+    pub fn decode_parameters[linear A](self, call: Call) -> Result[A, AiError] can(Alloc) {
+        let wire = try decode_args::[P](try call.checked_arguments(),call.parse_options);
+        defer dispose_tool_value::[P](move wire);
+        let value: A = try C.decode_parameters(self.service, wire) else |e| return Err(schema_error(e));
+        return Ok(move value);
+    }
+
+    pub fn encode_success[linear R](self, value: R) -> Result[StrBuf, AiError] can(Alloc) {
+        let wire: S = try C.encode_success(self.service, value) else |e| return Err(result_encoding_error(e));
+        return checked_result::[S](move wire);
+    }
+
+    pub fn encode_error[linear F](self, error: F) -> Result[StrBuf, AiError] can(Alloc) {
+        let wire: E = try C.encode_error(self.service, error) else |e| return Err(result_encoding_error(e));
+        return checked_result::[E](move wire);
+    }
+
+    pub fn resolve[linear R, linear F](self, result: ToolResult, inout errors: ValidationErrors)
+        -> Result[ResolvedToolResult[R, F], AiError] can(Alloc) {
+        return self.resolve_policy::[R,F](result,ParseOptions.strict(),inout errors);
+    }
+
+    fn resolve_policy[linear R,linear F](self, result: ToolResult, policy: ParseOptions, inout errors: ValidationErrors)
+        -> Result[ResolvedToolResult[R,F],AiError] can(Alloc) {
+        return result.resolve_with::[R, F](inout errors, |inout issues| {
+            let wire = try result.decode_policy::[S](policy,inout issues);
+            defer dispose_tool_value::[S](move wire);
+            let value: R = try C.decode_success(self.service, wire) else |e| return Err(transform_issue(e, inout issues));
+            return Ok(move value);
+        }, |doc, node, inout issues| {
+            let wire = try result.decode_node::[E](doc, node, policy, inout issues);
+            defer dispose_tool_value::[E](move wire);
+            let value: F = try C.decode_error(self.service, wire) else |e| return Err(transform_issue(e, inout issues));
+            return Ok(move value);
+        });
+    }
+}
+
+fn parameter_transform[linear A,C,D: Sync,linear P,linear S,linear E](codec: ToolCodec[C,D,P,S,E])
+    -> Result[Arc[Box[dyn ParameterTransform]],AiError] can(Alloc) {
+    let service = ParameterCodec::[A,C,D,P,S,E] { codec };
+    let boxed = try box_dyn::[ParameterTransform](service) else |e| return Err(AiError.Allocation);
+    return share_service::[Box[dyn ParameterTransform]](move boxed);
+}
+
+impl Toolkit {
+    fn set_parameters(inout self,own transform: Arc[Box[dyn ParameterTransform]]) -> Result[(),AiError] can(Alloc) {
+        var entry = self.tools.pop() ?? { (move transform).dispose(); return Err(AiError.ToolConfiguration); };
+        if let Some(old) = replace(inout entry.parameters,Some(move transform)) { (move old).dispose(); }
+        try self.tools.push_or_dispose(move entry) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+}
+
+impl[linear A,linear R,linear F] ToolContract[A,R,F] {
+    /// Retain the parameter codec on a manual declaration without binding a
+    /// handler or requiring any services for results or approvals.
+    pub fn declare_codec[C,D: Sync,linear P,linear S,linear E](self,inout kit: Toolkit,codec: ToolCodec[C,D,P,S,E])
+        -> Result[(),AiError] can(Alloc) {
+        let parameters = try parameter_transform::[A,C,D,P,S,E](codec);
+        let wire = self.set_parameters::[P]().set_success::[S]().set_failure::[E]();
+        try wire.declare(inout kit) else |e| { (move parameters).dispose(); return Err(e); };
+        return kit.set_parameters(move parameters);
+    }
+}
+
+struct CodecApproval[C, D: Sync, linear P, linear S, linear E, linear A] {
+    codec: ToolCodec[C, D, P, S, E], rule: Approval[A], mode: FailureMode,
+}
+
+impl[C, D: Sync, linear P, linear S, linear E, linear A] ApprovalRule for CodecApproval[C, D, P, S, E, A] {
+    fn policy(self) -> ApprovalKind { return self.rule.policy(); }
+    fn required(self, call: Call, prompt: Chat, decoder: ArgumentDecoder) -> Result[bool, AiError] can(Alloc, Block, Ffi) {
+        let args = try self.codec.decode_parameters::[A](call) else |e| {
+            ensure(e == AiError.ToolParameters && self.mode == FailureMode.Return, e);
+            return Ok(false);
+        };
+        defer dispose_tool_value::[A](move args);
+        return self.rule.evaluate(args,call.id,prompt);
+    }
+}
+
+struct CodecHandler[C, D: Sync, linear P, linear S, linear E, linear A, linear R, linear F] {
+    handler: Handler[D, A, R, F], codec: ToolCodec[C, D, P, S, E], annotations: Option[D],
+}
+
+fn encode_update[C, D: Sync, linear P, linear S, linear E, linear R](service: D, value: R)
+    -> Result[StrBuf, AiError] can(Alloc) {
+    let codec = ToolCodec::[C, D, P, S, E] { service };
+    return codec.encode_success::[R](value);
+}
+
+impl[C, D: Sync, linear P, linear S, linear E, linear A, linear R, linear F]
+    BoundHandler for CodecHandler[C, D, P, S, E, A, R, F] {
+
+    fn validate_parameters(self, call: Call, decoder: ArgumentDecoder) -> Result[(), AiError] can(Alloc) {
+        let codec = self.codec;
+        let args = try codec.decode_parameters::[A](call);
+        dispose_tool_value::[A](move args);
+        return Ok(());
+    }
+
+    fn validate_result(self, result: ToolResult, inout errors: ValidationErrors) -> Result[(), AiError] can(Alloc) {
+        let codec = self.codec;
+        let resolved = try codec.resolve::[R, F](result, inout errors);
+        (move resolved).dispose();
+        return Ok(());
+    }
+
+    fn execute(self, call: Call, info: ToolInfo, stop: Cancellation, progress: Option[ProgressPort],
+        inout output: ToolOutput) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        let codec = self.codec;
+        let args = try codec.decode_parameters::[A](call);
+        defer dispose_tool_value::[A](move args);
+        let context = ToolContext::[D, R] { call, stop, deadline: output.deadline, tool: info, progress,
+            service_annotations: self.annotations, service: codec.service, encode: encode_update::[C, D, P, S, E, R] };
+        if let Some(port) = progress {
+            if let Some(opening) = port.opening {
+                let _ = opening.complete(Exit::[(),AiError,u8,1].Success(()));
+            }
+        }
+        return self.handler.dispatch(args, context, inout output, |value, inout target| {
+            return target.set_json(try codec.encode_success::[R](value));
+        }, |failure, inout target| {
+            if target.mode == FailureMode.Error { return target.reject::[F](failure); }
+            ensure(target.encoded.is_empty(), AiError.InvalidToolResult);
+            return target.set_failure(FailureOrigin.Handler, try codec.encode_error::[F](failure));
+        });
+    }
+}
+
+impl[D: Sync, linear A, linear R, linear F] ToolRequest[D, A, R, F] {
+    /// The provider sees P. Approval and execution see A. Only encoded S
+    /// and E cross the worker boundary or enter a portable conversation.
+    pub fn provide_codec[C, linear P, linear S, linear E](self, inout kit: Toolkit, codec: ToolCodec[C, D, P, S, E],
+        hints: Slice[ToolAnnotations]) -> Result[(), AiError] can(Alloc) {
+        return self.bind_codec::[C,P,S,E](inout kit,codec,codec.service,hints);
+    }
+
+    // The handler receives the application context overlaid with caller
+    // services. Approval and schema transformations see only the caller.
+    fn bind_codec[C,linear P,linear S,linear E](self, inout kit: Toolkit, codec: ToolCodec[C,D,P,S,E],
+        service: D, hints: Slice[ToolAnnotations]) -> Result[(),AiError] can(Alloc) {
+        ensure(self.contract.requires_handler(),AiError.ToolConfiguration);
+        comptime if is_instance_of::[C,ToolTransform]() { try C.check_handler(codec.service,self.contract.mode); }
+        return self.install_codec(inout kit,codec,service,hints);
+    }
+
+    fn install_codec[C,linear P,linear S,linear E](self,inout kit: Toolkit,codec: ToolCodec[C,D,P,S,E],
+        service: D,hints: Slice[ToolAnnotations]) -> Result[(),AiError] can(Alloc) {
+        let parameters = try parameter_transform::[A,C,D,P,S,E](codec);
+        let wire = self.wire_contract(codec);
+        try wire.register(inout kit, None) else |e| { (move parameters).dispose(); return Err(e); };
+        try kit.set_parameters(move parameters);
+        kit.result_schemas::[S,E]();
+        try self.contract.apply_hints(inout kit, hints);
+        if let Some(rule) = self.approval {
+            let guard = CodecApproval::[C, D, P, S, E, A] { codec, rule, mode: self.contract.mode };
+            try kit.install_guard::[CodecApproval[C,D,P,S,E,A]](guard);
+        }
+        let handler = Handler::[D, A, R, F] { service, run: self.run, to_model_output: self.contract.mapper };
+        let bound = CodecHandler::[C, D, P, S, E, A, R, F] { handler, codec, annotations: self.service_annotations };
+        return kit.install::[CodecHandler[C, D, P, S, E, A, R, F]](bound);
+    }
+}
+
+/// A preliminary value always belongs to the success schema. Only the
+/// terminal item can carry a returned failure or AI error.
+pub enum HandlerOutput[linear R,linear F] {
+    Preliminary(R), Final(R), Failure(HandlerError[F]),
+}
+
+impl[linear R,linear F] HandlerOutput[R,F] {
+    pub fn dispose(own self) can(Alloc) {
+        match move self {
+            HandlerOutput.Preliminary(value) => dispose_tool_value::[R](move value),
+            HandlerOutput.Final(value) => dispose_tool_value::[R](move value),
+            HandlerOutput.Failure(error) => (move error).dispose(),
+        }
+    }
+}
+
+impl[linear R,linear F] ResolvedToolResult[R,F] {
+    fn as_output(own self, preliminary: bool, item: ToolResult) -> Result[HandlerOutput[R,F],AiError] can(Alloc) {
+        match move self {
+            ResolvedToolResult.Success(value) => {
+                if preliminary { return Ok(HandlerOutput::[R,F].Preliminary(move value)); }
+                return Ok(HandlerOutput::[R,F].Final(move value));
+            }
+            ResolvedToolResult.Failure(value) => {
+                errdefer dispose_tool_value::[F](move value);
+                ensure(item.failure_origin == Some(FailureOrigin.Handler),AiError.InvalidToolResult);
+                return Ok(HandlerOutput::[R,F].Failure(HandlerError::[F].Failure(move value)));
+            }
+            ResolvedToolResult.Error(error) => {
+                let failure = try HandlerError::[F].envelope(move error,item.failure_origin,item.name);
+                return Ok(HandlerOutput::[R,F].Failure(move failure));
+            }
+            ResolvedToolResult.Denied(reason) => (move reason).dispose(),
+            ResolvedToolResult.Interrupted(reason) => (move reason).dispose(),
+        }
+        return Err(AiError.InvalidToolResult);
+    }
+}
+
+impl[C,D: Sync,linear P,linear S,linear E] ToolCodec[C,D,P,S,E] {
+    /// Keep the request's domain types and failure policy while resolving
+    /// the provider representation with the caller's decoding services.
+    pub fn output[linear A,linear R,linear F](self, request: ToolRequest[D,A,R,F], item: ToolResult,
+        inout errors: ValidationErrors) -> Result[HandlerOutput[R,F],AiError] can(Alloc) {
+        try item.check_output(request.contract.name,request.contract.mode);
+        let result = try self.resolve::[R,F](item,inout errors);
+        return (move result).as_output(item.preliminary,item);
+    }
+}
+
+impl ToolResult {
+    /// Decode events from direct dispatch of a plain request. Rejections
+    /// belong to ToolRunFailure and never enter this stream.
+    pub fn output[D: Sync,linear A,linear R,linear F](self, request: ToolRequest[D,A,R,F], inout errors: ValidationErrors)
+        -> Result[HandlerOutput[R,F],AiError] can(Alloc) {
+        try self.check_output(request.contract.name,request.contract.mode);
+        let result = try self.resolve::[R,F](inout errors);
+        return (move result).as_output(self.preliminary,self);
+    }
+
+    // Only direct handler events have this contract. Restored results may
+    // represent an approval decision or an interrupted generation instead.
+    fn check_output(self, name: Slice[u8], mode: FailureMode) -> Result[(),AiError] {
+        ensure(slice_eq(name,self.name),AiError.UnknownTool);
+        if self.is_failure {
+            ensure(mode == FailureMode.Return && !self.preliminary && self.model_output == None,AiError.InvalidToolResult);
+            ensure(self.failure_origin != None && self.failure_origin != Some(FailureOrigin.Interrupted),AiError.InvalidToolResult);
+        } else {
+            ensure(self.failure_origin == None && (!self.preliminary || self.model_output == None),AiError.InvalidToolResult);
+        }
+        return Ok(());
+    }
+
+    /// Plain declarations use the application's schema directly. Service
+    /// codecs instead decode with the corresponding ToolCodec.resolve.
+    pub fn resolve_request[D: Sync,linear A,linear R,linear F](self, request: ToolRequest[D,A,R,F], inout errors: ValidationErrors)
+        -> Result[ResolvedToolResult[R,F], AiError] can(Alloc) {
+        ensure(slice_eq(request.contract.name,self.name), AiError.UnknownTool);
+        return self.resolve::[R,F](inout errors);
+    }
+}
+
+impl Toolkit {
+    /// Instantiate the plain schema only when a request uses plain binding.
+    pub fn provide[D: Sync,linear A,linear R,linear F](inout self, request: ToolRequest[D,A,R,F], service: D,
+        hints: Slice[ToolAnnotations]) -> Result[(), AiError] can(Alloc) {
+        ensure(request.contract.requires_handler(),AiError.ToolConfiguration);
+        try request.contract.register(inout self,request.approval);
+        try request.contract.apply_hints(inout self, hints);
+        let handler = Handler::[D,A,R,F] { service, run: request.run, to_model_output: request.contract.mapper };
+        return self.bind_last::[D,A,R,F](handler,request.service_annotations);
+    }
+}
+
+
+// The handler and its approval rule each retain one reference to a single
+// application resource. Toolkit snapshots share the boxed callbacks.
+linear struct OwnedApproval[linear D: Send + Sync,linear A] {
+    service: Arc[D],
+    test: fn(D,A,Slice[u8],Chat) -> Result[bool,AiError] can(Alloc,Block,Ffi),
+}
+
+impl[linear D: Send + Sync,linear A] OwnedApproval[D,A] {
+    pub fn dispose(own self) can(Alloc,D.dispose) {
+        let OwnedApproval { service,test: _ } = move self;
+        (move service).dispose();
+    }
+}
+
+impl[linear D: Send + Sync,linear A] ApprovalRule for OwnedApproval[D,A] {
+    fn policy(self) -> ApprovalKind { return ApprovalKind.Predicate; }
+    fn required(self, call: Call, prompt: Chat, decoder: ArgumentDecoder) -> Result[bool,AiError] can(Alloc,Block,Ffi) {
+        return with_arguments::[A,bool](call,decoder.kind(),|args| {
+            return self.service.with::[Result[bool,AiError]](|service| (self.test)(service,args,call.id,prompt));
+        });
+    }
+}
+
+linear struct OwnedHandler[linear D: Send + Sync,linear A,linear R,linear F] {
+    service: Arc[D],
+    run: fn(D,A,ToolContext[(),R],inout ToolOutput) -> Result[ToolAnswer[R,F],AiError] can(Alloc,Block,Ffi),
+    mapper: Option[fn(R,inout ToolOutput) -> Result[(),AiError] can(Alloc)],
+}
+
+impl[linear D: Send + Sync,linear A,linear R,linear F] OwnedHandler[D,A,R,F] {
+    pub fn dispose(own self) can(Alloc,D.dispose) {
+        let OwnedHandler { service,run: _,mapper: _ } = move self;
+        (move service).dispose();
+    }
+}
+
+impl[linear D: Send + Sync,linear A,linear R,linear F] BoundHandler for OwnedHandler[D,A,R,F] {
+
+    fn validate_parameters(self, call: Call, decoder: ArgumentDecoder) -> Result[(),AiError] can(Alloc) {
+        return decoder.validate(call);
+    }
+
+    fn validate_result(self, result: ToolResult, inout errors: ValidationErrors) -> Result[(),AiError] can(Alloc) {
+        return validate_plain_result::[R,F](result,inout errors);
+    }
+
+    fn execute(self, call: Call, info: ToolInfo, stop: Cancellation, progress: Option[ProgressPort],
+        inout output: ToolOutput) -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        let ctx = ToolContext::[(),R] { call, stop, deadline: output.deadline, tool: info, progress,
+            service_annotations: None, service: (), encode: plain_update::[(),R] };
+        return with_arguments::[A,()](call,info.kind,|args| {
+            let answer = try self.service.with::[Result[ToolAnswer[R,F],AiError]](|service| {
+                return (self.run)(service,args,ctx,inout output);
+            });
+            return (move answer).finish(call.name,inout output,self.mapper,progress,
+                |value,inout target| target.set_encoded::[R](value),
+                |error,inout target| target.fail::[F](error));
+        });
+    }
+}
+
+impl[linear A,linear R,linear F] ToolContract[A,R,F] {
+    /// Transfer one application service into a plain tool. Its destructor
+    /// runs on failed installation or after the last toolkit is released.
+    pub fn bind_owned[linear D: Send + Sync](self, inout kit: Toolkit, own value: D,
+        run: fn(D,A,ToolContext[(),R],inout ToolOutput) -> Result[ToolAnswer[R,F],AiError] can(Alloc,Block,Ffi),
+        approval: Option[fn(D,A,Slice[u8],Chat) -> Result[bool,AiError] can(Alloc,Block,Ffi)])
+        -> Result[(),AiError] can(Alloc,D.dispose) {
+        let service = try share_service::[D](move value);
+        errdefer (move service).dispose();
+        ensure(self.requires_handler(),AiError.ToolConfiguration);
+        try self.register(inout kit,None);
+        kit.result_schemas::[R,F]();
+        if let Some(test) = approval {
+            let retained = service.clone() ?? {
+                if let Some(tool) = kit.tools.pop() { (move tool).dispose(); }
+                return Err(AiError.Allocation);
+            };
+            let guard = OwnedApproval::[D,A] { service: move retained,test };
+            try kit.install_guard::[OwnedApproval[D,A]](move guard);
+        }
+        let handler = OwnedHandler::[D,A,R,F] { service: move service,run,mapper: self.mapper };
+        return kit.install::[OwnedHandler[D,A,R,F]](move handler);
+    }
+}
+
+fn encode_execution(kind: Slice[u8], reason: StrBuf) -> Result[StrBuf,AiError] can(Alloc) {
+    var json = JsonWriter.new();
+    json.begin_object();
+    json.field_str("type",kind);
+    json.field_str("reason",reason.as_slice());
+    json.end_object();
+    return match (move json).finish() { Ok(buf) => Ok(move buf), Err(e) => Err(write_error(e)) };
+}
+
+/// Encode a stored result independently of a live handler. Only domain
+/// branches consult application codecs. Decisions always carry a reason.
+pub fn encode_resolved_tool_result[linear R,linear F](result: ResolvedToolResult[R,F]) -> Result[StrBuf,AiError] can(Alloc) {
+    return result.encode_with(|value| checked_tool_result::[R](value),
+        |failure| checked_tool_result::[F](failure));
+}
+
+impl[linear R,linear F] ResolvedToolResult[R,F] {
+    fn encode_with(self, success: scoped fn(R) -> Result[StrBuf,AiError] can(Alloc),
+        failure: scoped fn(F) -> Result[StrBuf,AiError] can(Alloc)) -> Result[StrBuf,AiError] can(Alloc) {
+        return match self {
+            ResolvedToolResult.Success(value) => success(value),
+            ResolvedToolResult.Failure(value) => failure(value),
+            ResolvedToolResult.Error(error) => error.export_json(),
+            ResolvedToolResult.Denied(reason) => encode_execution("execution-denied",reason),
+            ResolvedToolResult.Interrupted(reason) => encode_execution("execution-interrupted",reason),
+        };
+    }
+}
+
+impl[C,D: Sync,linear P,linear S,linear E] ToolCodec[C,D,P,S,E] {
+    pub fn encode_result[linear R,linear F](self, result: ResolvedToolResult[R,F]) -> Result[StrBuf,AiError] can(Alloc) {
+        return result.encode_with(|value| self.encode_success::[R](value),|failure| self.encode_error::[F](failure));
+    }
+}
+
+impl Toolkit {
+    /// Deliver both representations in one callback, including progress.
+    /// The registered codec only encodes. No reverse services are required.
+    pub fn handle_typed[D: Sync,linear A,linear R,linear F,cap E](self, request: ToolRequest[D,A,R,F], call: Call,
+        options: Options, stop: Cancellation,
+        visit: inout scoped fn(ToolResult,HandlerOutput[R,F]) -> Result[(),AiError] can(E))
+        -> Result[(),AiError] can(Alloc,Block,Ffi,Panic,E) {
+        ensure(slice_eq(request.contract.name(),call.name),AiError.UnknownTool);
+        try self.with_tool(call.name,|info| {
+            ensure(info.failure_mode == request.contract.failure_mode(),AiError.ToolConfiguration);
+            return Ok(());
+        });
+        return self.with_originals(call,options,stop,request.contract.failure_mode(),|item,own next| {
+            let value = try item.original::[R,F](move next);
+            defer (move value).dispose();
+            return visit(item,value);
+        });
+    }
+
+    fn with_originals[cap E](self,call: Call,options: Options,stop: Cancellation,mode: FailureMode,
+        visit: inout scoped fn(ToolResult,own Option[Original]) -> Result[(),AiError] can(E))
+        -> Result[(),AiError] can(Alloc,Block,Ffi,Panic,E) {
+        let originals = try AsyncQueue::[Original,u8,u8,1].new(usize.MAX,Overflow.Backpressure)
+            else |e| return Err(AiError.System(e));
+        defer (move originals).dispose();
+        return self.handle_stream(call,options,stop,originals,|item| {
+            try item.check_output(call.name,mode);
+            let next = try originals.poll() else |e| return Err(wait_error(e));
+            return visit(item,move next);
+        });
+    }
+}
+
+impl ToolResult {
+    // Domain values travel on a private channel in the same order as
+    // wire events. A system error has only its normalized wire envelope.
+    fn original[linear R,linear F](self, own payload: Option[Original]) -> Result[HandlerOutput[R,F],AiError] can(Alloc) {
+        if let Some(bytes) = move payload {
+            defer (move bytes).dispose();
+            if self.is_failure {
+                ensure(self.failure_origin == Some(FailureOrigin.Handler),AiError.InvalidToolResult);
+                let error = try bytes.restore::[F]();
+                return Ok(HandlerOutput::[R,F].Failure(HandlerError::[F].Failure(move error)));
+            }
+            let value = try bytes.restore::[R]();
+            if self.preliminary { return Ok(HandlerOutput::[R,F].Preliminary(move value)); }
+            return Ok(HandlerOutput::[R,F].Final(move value));
+        }
+        ensure(self.is_failure,AiError.InvalidToolResult);
+        let error = try AiFailure.from_json(self.encoded_result,self.encoded_result.len());
+        let failure = try HandlerError::[F].envelope(move error,self.failure_origin,self.name);
+        return Ok(HandlerOutput::[R,F].Failure(move failure));
+    }
+}

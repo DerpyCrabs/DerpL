@@ -1,0 +1,478 @@
+// A call owns its bytes until either the worker claims it or the caller
+// leaves. The resolver only copies stable numeric keys.
+import std.alloc.arc.{Arc};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec,Vec};
+import std.core.batch.{Batching};
+import std.core.fixed.{FixedVec};
+import std.core.effect.{Clock};
+import std.core.telemetry.{SpanContext,SpanId,SpanOptions,Tracer,TracerIface,ActiveSpan,NullTracer};
+import std.linux.effect.{SystemClock};
+import std.core.storage.{Unstored, MemErr};
+import models.{ModelContext, ModelConfig};
+import service_client.{EmbeddingLayer};
+import std.core.text.{slice_eq,is_valid_utf8};
+import std.linux.cache.{RequestResolver,RequestBatch,CacheError};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{Rejected,ENOMEM};
+import std.linux.reactor.{Cancellation,WaitError};
+import http_client.{Header};
+import embeddings.{merge_extra, EmbeddingEncoding,EmbeddingConfig,EmbeddingModel,EmbeddingTask,EmbeddingLimits,Embeddings};
+import embedding_dispatch.{EmbeddingReply,publish_embeddings};
+import errors.{AiError};
+import options.{Options};
+
+pub interface EmbeddingDimensions {
+    fn dimensions(self) -> Option[u32];
+}
+
+pub struct EmbeddingBatching {
+    pub delay_ns: u64 = 0u64,
+    pub batch_size: usize = usize.MAX,
+    pub concurrency: usize = 1usize,
+    pub batch_key: Option[fn(Options) -> u64] = None,
+}
+
+struct ModelKey { id: u64, group: u64, parent: Option[SpanId] }
+fn request_parent(key: ModelKey) -> Option[SpanId] { return key.parent; }
+fn same_settings(a: ModelKey,b: ModelKey) -> bool { return a.group == b.group; }
+
+struct HeaderEnds { name: usize, value: usize }
+
+pub linear struct EmbeddingSettings {
+    extra: StrBuf, has_extra: bool, model: StrBuf, has_model: bool, encoding: Option[EmbeddingEncoding],
+    limits: Option[EmbeddingLimits], dimensions: Option[u32], task: Option[EmbeddingTask],
+    has_user: bool, has_title: bool, user: StrBuf, title: StrBuf,
+}
+
+impl EmbeddingSettings {
+    pub fn model_name(self) -> Slice[u8] { return self.model.as_slice(); }
+
+    pub fn copy(config: EmbeddingConfig) -> Result[EmbeddingSettings,AiError] can(Alloc) {
+        let extra = try StrBuf.from_slice(config.extra ?? "") else |e| return Err(AiError.Allocation);
+        errdefer (move extra).dispose();
+        let user = try StrBuf.from_slice(config.user ?? "") else |e| return Err(AiError.Allocation);
+        errdefer (move user).dispose();
+        let model = try StrBuf.from_slice(config.model ?? "") else |e| return Err(AiError.Allocation);
+        errdefer (move model).dispose();
+        let title = try StrBuf.from_slice(config.title ?? "") else |e| return Err(AiError.Allocation);
+        return Ok(EmbeddingSettings { extra: move extra, has_extra: config.extra != None, model: move model, has_model: config.model != None, encoding: config.encoding,
+            limits: config.limits, dimensions: config.dimensions, task: config.task,
+            has_user: config.user != None, has_title: config.title != None, user: move user, title: move title });
+    }
+
+    fn same(self, other: EmbeddingSettings) -> bool {
+        return self.has_extra == other.has_extra && slice_eq(self.extra.as_slice(),other.extra.as_slice()) &&
+            self.encoding == other.encoding && self.has_model == other.has_model &&
+            slice_eq(self.model.as_slice(),other.model.as_slice()) && self.limits == other.limits && self.dimensions == other.dimensions && self.task == other.task &&
+            self.has_user == other.has_user && self.has_title == other.has_title &&
+            slice_eq(self.user.as_slice(),other.user.as_slice()) && slice_eq(self.title.as_slice(),other.title.as_slice());
+    }
+
+    pub fn merged[linear A,cap C](self, next: EmbeddingConfig, body: inout scoped fn(EmbeddingConfig) -> A can(C))
+        -> A can(C) {
+        let base = EmbeddingConfig { extra: if self.has_extra { Some(self.extra.as_slice()) } else { None },
+            encoding: self.encoding, model: if self.has_model { Some(self.model.as_slice()) } else { None },
+            limits: self.limits, dimensions: self.dimensions, task: self.task,
+            user: if self.has_user { Some(self.user.as_slice()) } else { None },
+            title: if self.has_title { Some(self.title.as_slice()) } else { None } };
+        return base.with_override::[A](next,body);
+    }
+
+    fn configured[linear A,cap C](self, next: EmbeddingConfig,
+        body: inout scoped fn(EmbeddingConfig) -> Result[A,AiError] can(C)) -> Result[A,AiError] can(Alloc,C) {
+        if self.has_extra {
+            if let Some(fields) = next.extra {
+                let merged = try merge_extra(self.extra.as_slice(),fields);
+                defer (move merged).dispose();
+                var config = next;
+                config.extra = Some(merged.as_slice());
+                return self.merged::[Result[A,AiError]](config,body);
+            }
+        }
+        return self.merged::[Result[A,AiError]](next,body);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let EmbeddingSettings { extra, has_extra: _, model, has_model: _, encoding: _, limits: _, dimensions: _, task: _, has_user: _, has_title: _, user, title } = move self;
+        (move extra).dispose();
+        (move model).dispose();
+        (move user).dispose();
+        (move title).dispose();
+    }
+}
+
+linear struct CallSettings {
+    config: EmbeddingSettings, buffered: bool, idle_ms: u64, limit: usize, partition: u64,
+    headers: StrBuf, ends: Vec[HeaderEnds], has_headers: bool,
+}
+
+impl CallSettings {
+    fn copy(options: Options, partition: u64) -> Result[CallSettings,AiError] can(Alloc) {
+        var headers = StrBuf.new();
+        errdefer (move headers).dispose();
+        var ends = Vec::[HeaderEnds].new();
+        errdefer (move ends).dispose();
+        if let Some(fields) = options.client_headers {
+            // A valid request header occupies at least five bytes of the 8192 byte block.
+            ensure(fields.len() <= 1638usize,AiError.Limit);
+            for h in fields {
+                try headers.push_slice(h.name) else |e| return Err(AiError.Allocation);
+                let name = headers.len();
+                try headers.push_slice(h.value) else |e| return Err(AiError.Allocation);
+                try ends.push(HeaderEnds { name, value: headers.len() }) else |e| return Err(AiError.Allocation);
+            }
+        }
+        let config = try EmbeddingSettings.copy(options.embedding ?? EmbeddingConfig { ..default });
+        return Ok(CallSettings { config: move config, buffered: options.buffered, idle_ms: options.idle_ms,
+            limit: options.max_response_bytes, partition, headers: move headers, ends: move ends,
+            has_headers: options.client_headers != None });
+    }
+
+    fn same(self, other: CallSettings) -> bool {
+        if self.partition != other.partition || self.buffered != other.buffered || self.idle_ms != other.idle_ms ||
+            self.limit != other.limit || self.ends.len() != other.ends.len() || self.has_headers != other.has_headers ||
+            !self.config.same(other.config) || !slice_eq(self.headers.as_slice(),other.headers.as_slice()) { return false; }
+        for i in 0usize..self.ends.len() {
+            if self.ends.as_slice()[i] != other.ends.as_slice()[i] { return false; }
+        }
+        return true;
+    }
+
+    fn execute(self, inputs: Slice[Slice[u8]], stop: Cancellation)
+        -> Result[Embeddings,AiError] can(EmbeddingModel,Alloc,Block,Ffi) {
+        return self.config.merged::[Result[Embeddings,AiError]](EmbeddingConfig { ..default },|config| {
+            let options = Options { embedding: Some(config), max_response_bytes: self.limit,
+                idle_ms: self.idle_ms, buffered: self.buffered, ..default };
+            if !self.has_headers { return EmbeddingModel.embed_many(inputs,options,stop); }
+            return self.with_headers(inputs,options,stop);
+        });
+    }
+
+    fn with_headers(self, inputs: Slice[Slice[u8]], options: Options, stop: Cancellation)
+        -> Result[Embeddings,AiError] can(EmbeddingModel,Alloc,Block,Ffi) {
+        let raw = self.headers.as_slice();
+        var fields = [Header { name: "", value: "" }; 1638];
+        var start = 0usize;
+        for i in 0usize..self.ends.len() {
+            let edge = self.ends.as_slice()[i];
+            fields[i] = Header { name: raw[start..edge.name], value: raw[edge.name..edge.value] };
+            start = edge.value;
+        }
+        var request = options;
+        request.client_headers = Some(fields[..self.ends.len()]);
+        return EmbeddingModel.embed_many(inputs,request,stop);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let CallSettings { config, buffered: _, idle_ms: _, limit: _, partition: _, headers, ends, has_headers: _ } = move self;
+        (move config).dispose();
+        (move headers).dispose();
+        (move ends).dispose();
+    }
+}
+
+linear struct ModelCall { key: ModelKey, input: StrBuf, settings: CallSettings }
+impl ModelCall {
+    pub fn dispose(own self) can(Alloc) {
+        let ModelCall { key: _,input,settings } = move self;
+        (move input).dispose();
+        (move settings).dispose();
+    }
+}
+
+linear struct PendingInputs { sequence: u64, calls: LinearVec[ModelCall] }
+impl PendingInputs {
+    fn submit(inout self,input: Slice[u8],options: Options,partition: u64,parent: Option[SpanId]) -> Result[ModelKey,AiError] can(Alloc) {
+        ensure(self.sequence != u64.MAX,AiError.Limit);
+        self.sequence += 1u64;
+        let settings = try CallSettings.copy(options,partition);
+        var key = ModelKey { id: self.sequence, group: self.sequence,parent };
+        for i in 0usize..self.calls.len() {
+            let group = self.calls.with::[u64](i,|call| {
+                return if settings.same(call.settings) { call.key.group } else { 0u64 };
+            }) ?? 0u64;
+            if group != 0u64 { key.group = group; break; }
+        }
+        let text = try StrBuf.from_slice(input) else |e| { (move settings).dispose(); return Err(AiError.Allocation); };
+        try self.calls.push_or_dispose(ModelCall { key, input: move text, settings: move settings })
+            else |e| return Err(AiError.Allocation);
+        return Ok(key);
+    }
+
+    fn take(inout self,key: ModelKey) -> Option[ModelCall] {
+        for i in 0usize..self.calls.len() {
+            if self.calls.with::[bool](i,|call| call.key == key) ?? false { return self.calls.swap_remove(i); }
+        }
+        return None;
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let PendingInputs { sequence: _, calls } = move self;
+        (move calls).dispose();
+    }
+}
+
+linear struct EmbeddingHost[linear M: EmbeddingModel + Send + Sync] {
+    model: M, pending: Mutex[PendingInputs], policy: EmbeddingBatching,
+}
+
+impl[linear M: EmbeddingModel + Send + Sync] EmbeddingHost[M] {
+    fn open(own model: M, policy: EmbeddingBatching) -> Result[Arc[EmbeddingHost[M]],i32] can(Alloc,M.dispose) {
+        let pending = try Mutex::[PendingInputs].new(PendingInputs { sequence: 0u64, calls: LinearVec::[ModelCall].new() })
+            else |failure| {
+                let Rejected { code,item } = move failure;
+                (move item).dispose();
+                (move model).dispose();
+                return Err(code);
+            };
+        return Ok(try Arc::[EmbeddingHost[M]].new(EmbeddingHost::[M] { model: move model,pending: move pending,policy })
+            else |failure| {
+                let Unstored { item,reason: _ } = move failure;
+                (move item).dispose();
+                return Err(ENOMEM);
+            });
+    }
+
+    fn take(self,key: ModelKey) -> Option[ModelCall] can(Block) {
+        return self.pending.with::[Option[ModelCall]](|inout table| table.take(key));
+    }
+
+    fn resolve[const N: usize](self, inout batch: RequestBatch[ModelKey,EmbeddingReply,AiError,N],
+        stop: Cancellation) -> Result[(),CacheError[AiError]] can(Alloc,Block,Ffi) {
+        var retained = LinearVec::[CallSettings].new();
+        defer (move retained).dispose();
+        var values = try LinearVec::[StrBuf].with_capacity(N)
+            else |e| return Err(CacheError::[AiError].Failed(AiError.Allocation));
+        errdefer (move values).dispose();
+        // Claim and transfer the inputs under the same lock as caller cleanup.
+        // A caller leaving after the claim must keep its position on the wire.
+        let live = try self.pending.with::[Result[FixedVec[usize,N],AiError]](|inout table| {
+            let slots = batch.claim_live();
+            for index in slots.as_slice() {
+                let call = table.take(batch.keys()[index]) ?? return Err(AiError.InvalidResponse);
+                let ModelCall { key: _,input,settings } = move call;
+                if values.len() == 0usize {
+                    try retained.push_or_dispose(move settings) else |e| {
+                        (move input).dispose();
+                        return Err(AiError.Allocation);
+                    };
+                } else { (move settings).dispose(); }
+                try values.push_or_dispose(move input) else |e| return Err(AiError.Allocation);
+            }
+            return Ok(slots);
+        }) else |e| return Err(CacheError::[AiError].Failed(e));
+        let count = values.len();
+        if count == 0usize { (move values).dispose(); return Ok(()); }
+        for i in count..N {
+            try values.push_or_dispose(StrBuf.new()) else |e| return Err(CacheError::[AiError].Failed(AiError.Allocation));
+        }
+        let texts = try (move values).into_array::[[StrBuf;N]]() else |items| {
+            (move items).dispose();
+            return Err(CacheError::[AiError].Failed(AiError.InvalidResponse));
+        };
+        defer { for text in move texts { (move text).dispose(); } }
+        var inputs: [Slice[u8];N] = ["";N];
+        for i in 0usize..count { inputs[i] = texts[i].as_slice(); }
+        let config = retained.pop() ?? return Err(CacheError::[AiError].Failed(AiError.InvalidResponse));
+        defer (move config).dispose();
+        with EmbeddingModel = self.model;
+        let rows = try config.execute(inputs[..count],stop) else |e| return Err(CacheError::[AiError].Failed(e));
+        return publish_embeddings::[ModelKey,N](inout batch,live.as_slice(),move rows,stop);
+    }
+
+    pub fn dispose(own self) can(Alloc,M.dispose) {
+        let EmbeddingHost { model,pending,policy: _ } = move self;
+        (move pending).dispose();
+        (move model).dispose();
+    }
+}
+
+fn request_failure(e: CacheError[AiError]) -> AiError {
+    return match e {
+        CacheError.Failed(error) => error,
+        CacheError.Wait(WaitError.Timeout) => AiError.Timeout,
+        CacheError.Wait(WaitError.WouldBlock) => AiError.Limit,
+        CacheError.Wait(WaitError.System(code)) => AiError.System(code),
+        CacheError.Wait(_) => AiError.Cancelled,
+    };
+}
+
+/// Scoped model with one shared resolver for singles. An explicit batch
+/// calls the backend directly, even when it contains exactly one string.
+pub linear struct EmbeddingService[linear M: EmbeddingModel + Send + Sync,const N: usize] {
+    host: Arc[EmbeddingHost[M]], resolver: Arc[RequestResolver[ModelKey,EmbeddingReply,AiError,N]],
+    defaults: EmbeddingSettings, dimensions: Option[u32],
+}
+
+impl[linear M: EmbeddingModel + Send + Sync,const N: usize] EmbeddingService[M,N] {
+    pub fn scoped[cap C](own model: M, defaults: EmbeddingConfig, policy: EmbeddingBatching,
+        body: inout scoped fn(EmbeddingService[M,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,M.dispose,C) {
+        return EmbeddingService::[M,N].hosted::[NullTracer](move model,defaults,policy,NullTracer.new(),false,body);
+    }
+
+    /// The worker borrows the tracer only until all requests have joined.
+    /// Each worker owns a fresh context. Caller spans are linked, never
+    /// installed as the parent of an unrelated caller's batch.
+    pub fn trace_scoped[linear T: TracerIface + Sync,cap C](own model: M,defaults: EmbeddingConfig,
+        policy: EmbeddingBatching,tracer: T,
+        body: inout scoped fn(EmbeddingService[M,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,M.dispose,C) {
+        return EmbeddingService::[M,N].hosted::[T](move model,defaults,policy,tracer,true,body);
+    }
+
+    fn hosted[linear T: TracerIface + Sync,cap C](own model: M,defaults: EmbeddingConfig,
+        policy: EmbeddingBatching,tracer: T,tracing: bool,
+        body: inout scoped fn(EmbeddingService[M,N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,M.dispose,C) {
+        let engine = try EmbeddingHost::[M].open(move model,policy);
+        defer (move engine).dispose();
+        let batching = Batching::[ModelKey] { delay_ns: policy.delay_ns,concurrency: policy.concurrency,
+            batch_size: policy.batch_size,group: Some(same_settings), ..default };
+        let empty = ModelKey { id: 0u64,group: 0u64,parent: None };
+        return RequestResolver::[ModelKey,EmbeddingReply,AiError,N].shared(empty,batching,
+            |inout batch,stop| {
+                return engine.with::[Result[(),CacheError[AiError]]](|host| {
+                    if !tracing { return host.resolve::[N](inout batch,stop); }
+                    with Clock = SystemClock {},Tracer = tracer,ActiveSpan = SpanContext.new();
+                    return batch.with_span("EmbeddingModel.resolver",SpanOptions { ..default },request_parent,
+                        |inout entries| host.resolve::[N](inout entries,stop));
+                });
+            },|resolver| {
+                let config = try EmbeddingSettings.copy(defaults) else |e| return Err(ENOMEM);
+                let layer = try EmbeddingService::[M,N].bind(engine,resolver,move config,defaults.dimensions)
+                    else |e| return Err(ENOMEM);
+                defer (move layer).dispose();
+                return body(layer);
+            });
+    }
+
+    fn bind(engine: Arc[EmbeddingHost[M]], dispatcher: Arc[RequestResolver[ModelKey,EmbeddingReply,AiError,N]],
+        own defaults: EmbeddingSettings, dimensions: Option[u32]) -> Result[EmbeddingService[M,N],AiError] can(Alloc,M.dispose) {
+        errdefer (move defaults).dispose();
+        let host = engine.clone() ?? return Err(AiError.Limit);
+        errdefer (move host).dispose();
+        let resolver = dispatcher.clone() ?? return Err(AiError.Limit);
+        return Ok(EmbeddingService::[M,N] { host: move host, resolver: move resolver, defaults: move defaults, dimensions });
+    }
+
+    pub fn with_config_override[linear A,cap C](self, next: EmbeddingConfig,
+        body: inout scoped fn(EmbeddingService[M,N]) -> Result[A,AiError] can(C))
+        -> Result[A,AiError] can(Alloc,Block,Ffi,M.dispose,C) {
+        let config = try self.defaults.configured::[EmbeddingSettings](next,|settings| EmbeddingSettings.copy(settings));
+        let layer = try EmbeddingService::[M,N].bind(self.host,self.resolver,move config,self.dimensions);
+        defer (move layer).dispose();
+        return body(layer);
+    }
+
+    pub fn provide[linear I,linear A](self,input: I,
+        run: fn(I) -> Result[A,AiError] can(Alloc,Block,Ffi,EmbeddingModel,EmbeddingDimensions))
+        -> Result[A,AiError] can(Alloc,Block,Ffi) {
+        with EmbeddingModel = self, EmbeddingDimensions = self;
+        return run(input);
+    }
+
+    /// Includes both queued singles and callers waiting for provider replies.
+    pub fn outstanding(self) -> usize can(Block) {
+        return self.resolver.with::[usize](|resolver| resolver.outstanding());
+    }
+
+    /// Seal the groups admitted so far. Replies still belong to their callers.
+    pub fn flush(self) -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        return self.resolver.with::[Result[(),AiError]](|resolver| {
+            try resolver.flush() else |e| return Err(request_failure(CacheError::[AiError].Wait(e)));
+            return Ok(());
+        });
+    }
+
+    /// Direct resolver submission shares admission, grouping and ownership
+    /// with embed, without adding an intermediate embed span.
+    pub fn resolve(self,input: Slice[u8],options: Options,stop: Cancellation,parent: Option[SpanId])
+        -> Result[Embeddings,AiError] can(Alloc,Block,Ffi) {
+        return self.defaults.configured::[Embeddings](options.embedding ?? EmbeddingConfig { ..default },|config| {
+            var request = options;
+            request.embedding = Some(config);
+            return self.request(input,request,stop,parent);
+        });
+    }
+
+    pub fn trace_embed(self,input: Slice[u8],options: Options,stop: Cancellation)
+        -> Result[Embeddings,AiError] can(Alloc,Block,Ffi,Clock,Tracer,ActiveSpan) {
+        let span = SpanOptions { ..default };
+        return span.scoped_span::[Embeddings,AiError]("EmbeddingModel.embed",|id| self.resolve(input,options,stop,Some(id)));
+    }
+
+    pub fn trace_embed_many(self,inputs: Slice[Slice[u8]],options: Options,stop: Cancellation)
+        -> Result[Embeddings,AiError] can(Alloc,Block,Ffi,Clock,Tracer,ActiveSpan) {
+        let span = SpanOptions { ..default };
+        with EmbeddingModel = self;
+        return span.scoped_span::[Embeddings,AiError]("EmbeddingModel.embedMany",|id| EmbeddingModel.embed_many(inputs,options,stop));
+    }
+
+    fn request(self,input: Slice[u8],options: Options,stop: Cancellation,parent: Option[SpanId])
+        -> Result[Embeddings,AiError] can(Alloc,Block,Ffi) {
+        ensure(is_valid_utf8(input),AiError.InvalidRequest);
+        let _ = try options.timeout(stop);
+        return self.host.with::[Result[Embeddings,AiError]](|host| {
+            let group = if let Some(f) = host.policy.batch_key { f(options) } else { 0u64 };
+            let key = try host.pending.with::[Result[ModelKey,AiError]](|inout state| state.submit(input,options,group,parent));
+            defer { if let Some(orphan) = host.take(key) { (move orphan).dispose(); } }
+            return self.resolver.with::[Result[Embeddings,AiError]](|resolver| {
+                return try resolver.request::[Result[Embeddings,AiError]](key,options.deadline,stop,|reply| reply.owned_row())
+                    else |e| return Err(request_failure(e));
+            });
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi,M.dispose) {
+        let EmbeddingService { host,resolver,defaults,dimensions: _ } = move self;
+        (move resolver).dispose();
+        (move defaults).dispose();
+        (move host).dispose();
+    }
+}
+
+impl[linear M: EmbeddingModel + Send + Sync,const N: usize] EmbeddingDimensions for EmbeddingService[M,N] {
+    fn dimensions(self) -> Option[u32] { return self.dimensions; }
+}
+
+impl[linear M: EmbeddingModel + Send + Sync,const N: usize] EmbeddingModel for EmbeddingService[M,N] {
+    fn embed(self,input: Slice[u8],options: Options,stop: Cancellation)
+        -> Result[Embeddings,AiError] can(Alloc,Block,Ffi) {
+        return self.resolve(input,options,stop,None);
+    }
+
+    fn embed_many(self,inputs: Slice[Slice[u8]],options: Options,stop: Cancellation)
+        -> Result[Embeddings,AiError] can(Alloc,Block,Ffi) {
+        let _ = try options.timeout(stop);
+        if inputs.is_empty() { return Embeddings.from_vectors([],None); }
+        return self.defaults.configured::[Embeddings](options.embedding ?? EmbeddingConfig { ..default },|config| {
+            var request = options;
+            request.embedding = Some(config);
+            return self.host.with::[Result[Embeddings,AiError]](|host| {
+                with EmbeddingModel = host.model;
+                return EmbeddingModel.embed_many(inputs,request,stop);
+            });
+        });
+    }
+}
+
+impl ModelContext for EmbeddingLayer {
+    fn config(self) -> ModelConfig { return ModelConfig { ..default }; }
+    fn provider_name(self, inout target: StrBuf) -> Result[(), MemErr] can(Alloc) { return target.push_slice(self.provider()); }
+    fn model_name(self, inout target: StrBuf) -> Result[(), MemErr] can(Alloc) { return target.push_slice(self.name()); }
+}
+
+impl EmbeddingLayer {
+    /// Bind identity and dimensions from the recipe, independently of any
+    /// model or width selected for a single outgoing request.
+    pub fn provide[const N: usize, linear I](self, policy: EmbeddingBatching, input: I,
+        run: fn(I) -> Result[(),i32] can(Alloc,Block,Ffi,Panic,EmbeddingModel,EmbeddingDimensions,ModelContext))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic) {
+        return self.scoped::[N](policy, |service| {
+            with EmbeddingModel = service, EmbeddingDimensions = service, ModelContext = self;
+            return run(input);
+        });
+    }
+}

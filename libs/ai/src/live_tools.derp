@@ -1,0 +1,372 @@
+// The caller owns decoding, history and event delivery. At most one pull
+// overlaps the handlers. Every producer signals the same readiness queue.
+import std.alloc.arc.{Arc};
+import std.alloc.vec.{Vec, LinearVec};
+import std.core.storage.{Unstored, replace};
+import std.core.stream.{Overflow};
+import std.core.time.{Instant};
+import std.core.retry.{Attempt, PartialStream};
+import std.linux.posix.{Rejected};
+import std.linux.mutex.{Mutex};
+import std.linux.queue.{AsyncQueue, ReadError};
+import std.linux.thread.{ThreadPool, PoolView};
+import std.linux.reactor.{CancelToken, Cancellation};
+import decoder.{ResponseReader};
+import models.{LanguageModel};
+import transport.{StreamSource, incremental_fallback};
+import history.{Chat, Message, Generation, ResponseBuilder};
+import errors.{AiError};
+import events.{Event, Summary};
+import content.{ToolChoice};
+import options.{Options};
+import toolkit.{Call, ToolOutput, Toolkit, wait_error};
+import tool_stream.{ProgressPort, Update};
+import plans.{drive, deliver};
+import agent.{RoundMode};
+import telemetry.{ToolTracing};
+import std.core.effect.{Clock};
+import std.core.telemetry.{TraceSnapshot, ActiveSpan, Tracer};
+
+const INPUT: usize = usize.MAX;
+
+enum Work {
+    Read,
+    Invoke(usize, Chat, Arc[AsyncQueue[Update,u8,u8,1]]),
+}
+
+impl Work {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        if let Work.Invoke(_,call,queue) = move self {
+            (move call).dispose();
+            (move queue).dispose();
+        }
+    }
+}
+
+fn submit(inout pool: PoolView[Work,64], own work: Work) -> Result[(),AiError] can(Alloc,Block,Ffi) {
+    try pool.submit_unbounded(move work) else |rejected| {
+        let Rejected { item,code } = move rejected;
+        (move item).dispose();
+        return Err(AiError.System(code));
+    };
+    return Ok(());
+}
+
+pub linear struct StreamResults {
+    pub results: Chat, pub rejected: Option[AiError],
+}
+
+impl StreamResults {
+    pub fn dispose(own self) can(Alloc) {
+        let StreamResults { results, rejected: _ } = move self;
+        (move results).dispose();
+    }
+}
+
+linear struct Calls {
+    items: Vec[Message], queues: LinearVec[Arc[AsyncQueue[Update,u8,u8,1]]],
+    admitted: usize, active: usize, eligible: usize,
+}
+
+impl Calls {
+    fn new() -> Calls {
+        return Calls { items: Vec::[Message].new(), queues: LinearVec::[Arc[AsyncQueue[Update,u8,u8,1]]].new(),
+            admitted: 0usize, active: 0usize, eligible: 0usize };
+    }
+
+    fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Calls { items,queues,admitted: _,active: _,eligible: _ } = move self;
+        (move items).dispose();
+        (move queues).dispose();
+    }
+
+    fn admit(inout self, inout pool: PoolView[Work,64], builder: ResponseBuilder,
+        options: Options, stop: Cancellation, shared: Shared) -> Result[(),AiError] can(Alloc,Block,Ffi) {
+        while self.admitted < self.eligible && self.active < options.tool_concurrency && !shared.failed.load(Ordering.Acquire) {
+            let _ = try options.timeout(stop);
+            let index = self.admitted;
+            let entry = self.items.as_slice()[index];
+            let updates = try AsyncQueue::[Update,u8,u8,1].new(options.preliminary_buffer,Overflow.Backpressure)
+                else |e| return Err(AiError.System(e));
+            let queue = try Arc::[AsyncQueue[Update,u8,u8,1]].new(move updates) else |rejected| {
+                let Unstored { item, reason: _ } = move rejected;
+                (move item).dispose();
+                return Err(AiError.Allocation);
+            };
+            let job = {
+                errdefer (move queue).dispose();
+                let sender = queue.clone() ?? return Err(AiError.Limit);
+                errdefer (move sender).dispose();
+                var input = try Chat.new("");
+                errdefer (move input).dispose();
+                try builder.with_call(entry,|call| input.call(call));
+                Work.Invoke(index,move input,move sender)
+            };
+            try self.queues.push_or_dispose(move queue) else |e| {
+                (move job).dispose();
+                return Err(AiError.Allocation);
+            };
+            try submit(inout pool,move job);
+            self.admitted += 1usize;
+            self.active += 1usize;
+        }
+        return Ok(());
+    }
+
+    fn update[cap E](inout self, index: usize, prompt: Chat, kit: Toolkit, options: Options,
+        inout builder: ResponseBuilder, inout staged: StreamResults, finished: bool,
+        visit: inout scoped fn(Event) -> Result[(),AiError] can(E)) -> Result[(),AiError] can(Alloc,Block,Ffi,E) {
+        let next = self.queues.at[index].with::[Result[Update,ReadError[u8,u8,1]]](|queue| queue.try_take());
+        let update = try move next else |e| return Err(AiError.ToolFailed);
+        defer (move update).dispose();
+        let message = self.items.as_slice()[index];
+        if let Update.Preliminary(_,bytes) = update {
+            return builder.with_call(message,|call|
+                kit.visit_update(call,bytes.as_slice(),|value| visit(Event.ToolResult(value))));
+        }
+        self.active -= 1usize;
+        if let Update.Approval = update {
+            let id = try kit.generate_id();
+            defer (move id).dispose();
+            ensure(id.len() <= options.max_event_bytes,AiError.Limit);
+            ensure(!prompt.has_approval_id(id.as_slice()),AiError.InvalidApproval);
+            return builder.approve_message(message,id.as_slice(),visit);
+        }
+        if let Update.Terminal(_,outcome) = update {
+            if let Err(e) = outcome { return Err(e); }
+            if let Ok(output) = outcome {
+                let last = finished && self.active == 0usize && self.admitted == self.items.len();
+                var rejected: Option[AiError] = None;
+                try builder.with_call(message,|call| output.publish(call,inout staged.results,|event| {
+                    try visit(event) else |e| {
+                        if !last { return Err(e); }
+                        rejected = Some(e);
+                    };
+                    return Ok(());
+                }));
+                staged.rejected = rejected;
+                return Ok(());
+            }
+        }
+        return Err(AiError.ToolFailed);
+    }
+}
+
+linear struct Shared {
+    ready: AsyncQueue[usize,u8,u8,1], stop: CancelToken, failed: AtomicBool,
+}
+
+impl Shared {
+    fn new() -> Result[Shared,AiError] can(Alloc,Block,Ffi) {
+        let ready = try AsyncQueue::[usize,u8,u8,1].new(usize.MAX,Overflow.Backpressure)
+            else |e| return Err(AiError.System(e));
+        errdefer (move ready).dispose();
+        let stop = try CancelToken.new() else |e| return Err(AiError.System(e));
+        return Ok(Shared { ready: move ready,stop: move stop,failed: AtomicBool.new(false) });
+    }
+
+    fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Shared { ready,stop,failed: _ } = move self;
+        (move ready).dispose();
+        let _ = (move stop).close();
+    }
+
+    fn perform[cap F](self, own job: Work, reader: Mutex[ResponseReader], prompt: Chat, kit: Toolkit,
+        limit: usize, idle: u64, deadline: Option[Instant],
+        invoke: scoped fn(Call,Cancellation,ProgressPort,inout ToolOutput) -> Result[(),AiError] can(F))
+        can(Alloc,Block,Ffi,F) {
+        let token = self.stop.watch();
+        match move job {
+            Work.Read => {
+                let options = Options { max_event_bytes: limit, idle_ms: idle, deadline, ..default };
+                reader.with::[()](|inout input| input.pull(options,token));
+                if let Err(_) = self.ready.try_offer(INPUT) { let _ = self.ready.shutdown(); }
+            }
+            Work.Invoke(index,call,sender) => {
+                defer (move sender).dispose();
+                defer (move call).dispose();
+                if self.failed.load(Ordering.Acquire) || token.check() != Ok(()) { return; }
+                self.run(index,call,sender,prompt,kit,token,limit,deadline,invoke);
+            }
+        }
+    }
+
+    fn run[cap F](self,index: usize,call: Chat,sender: Arc[AsyncQueue[Update,u8,u8,1]],
+        prompt: Chat,kit: Toolkit,token: Cancellation,limit: usize,deadline: Option[Instant],
+        invoke: scoped fn(Call,Cancellation,ProgressPort,inout ToolOutput) -> Result[(),AiError] can(F))
+        can(Alloc,Block,Ffi,F) {
+        sender.with::[()](|updates| {
+            ProgressPort.live(index,updates,self.ready,token,|port| {
+                let outcome = call.invoke_stream(prompt,kit,token,limit,deadline,
+                    |request,inout output| invoke(request,token,port,inout output));
+                return match move outcome {
+                    Err(e) => {
+                        self.failed.store(true,Ordering.Release);
+                        Update.Terminal(index,Err(e))
+                    }
+                    Ok(value) => match move value {
+                        Some(result) => Update.Terminal(index,Ok(move result)),
+                        None => Update.Approval,
+                    },
+                };
+            });
+        });
+    }
+
+    fn consume[cap E](self, reader: Mutex[ResponseReader], inout pool: PoolView[Work,64],
+        prompt: Chat, kit: Toolkit, options: Options, stop: Cancellation, inout source: StreamSource,
+        inout builder: ResponseBuilder, inout staged: StreamResults, inout emitted: bool,
+        visit: inout scoped fn(Event) -> Result[(),AiError] can(E))
+        -> Result[Summary,AiError] can(Alloc,Block,Ffi,E) {
+        var calls = Calls.new();
+        defer (move calls).dispose();
+        errdefer { let _ = self.stop.cancel(); }
+        var finished: Option[Summary] = None;
+        var reading = false;
+        var pulled = false;
+        var batch_start = 0usize;
+        loop {
+            let _ = try options.timeout(stop);
+            if let Some(done) = finished {
+                if calls.active == 0usize && calls.admitted == calls.items.len() { return Ok(done); }
+            } else if !reading {
+                let read = !pulled && reader.with::[bool](|inout input| input.needs_read());
+                if read && calls.active > 0usize {
+                    try submit(inout pool,Work.Read);
+                    reading = true;
+                } else {
+                    if read { reader.with::[()](|inout input| input.pull(options,stop)); }
+                    pulled = false;
+                    // Partial TCP reads and empty SSE heartbeats do not
+                    // advance the one-chunk window.
+                    let before = batch_start;
+                    var moved = false;
+                    finished = try reader.with::[Result[Option[Summary],AiError]](|inout input| {
+                        let result = try input.step(kit,true,prompt.portable_results() != None,options,false,stop,inout source,|event| {
+                            if let Event.ToolCall(call) = event {
+                                ensure(options.tools != Some(ToolChoice.Disabled),AiError.ToolFailed);
+                                ensure(options.offered(call.name) && kit.find(call.name) != None,AiError.UnknownTool);
+                            }
+                            try builder.push(event);
+                            if let Event.Finished(_) = event { return Ok(()); }
+                            if let Event.ResponseMetadata(_) = event {} else { emitted = true; }
+                            moved = true;
+                            if let Event.ToolCall(call) = event {
+                                if !call.provider_executed && !kit.client(call.name) {
+                                    try calls.items.push(builder.last_message())
+                                        else |e| return Err(AiError.Allocation);
+                                }
+                            }
+                            try visit(event) else |e| { emitted = true; return Err(e); };
+                            return Ok(());
+                        });
+                        moved = input.advances(moved);
+                        return Ok(result);
+                    });
+                    if let Some(done) = finished {
+                        try builder.end(done);
+                        if !done.complete() {
+                            let _ = self.stop.cancel();
+                            return Ok(done);
+                        }
+                        calls.eligible = calls.items.len();
+                    } else if moved {
+                        calls.eligible = before;
+                        batch_start = calls.items.len();
+                    }
+                    // Give already active handlers a turn between events in
+                    // a replay or HTTP buffer, even when no pull is needed.
+                    let pending = calls.active > 0usize && self.ready.stats().size > 0usize;
+                    try calls.admit(inout pool,builder,options,stop,self);
+                    if !pending { continue; }
+                }
+            }
+            let index = try self.ready.take(options.deadline,stop) else |e| {
+                if let ReadError.Wait(reason) = e { return Err(wait_error(reason)); }
+                return Err(AiError.ToolFailed);
+            };
+            let _ = try options.timeout(stop);
+            if index == INPUT { reading = false; pulled = true; continue; }
+            try calls.update(index,prompt,kit,options,inout builder,inout staged,finished != None,visit);
+            try calls.admit(inout pool,builder,options,stop,self);
+        }
+    }
+}
+
+fn receive_live[cap E](chat: Chat, kit: Toolkit, options: Options, stop: Cancellation, attempt: Attempt,
+    inout source: StreamSource, inout builder: ResponseBuilder, inout staged: StreamResults, inout emitted: bool,
+    tracing: Option[ToolTracing],
+    visit: inout scoped fn(Event) -> Result[(),AiError] can(E))
+    -> Result[Summary,AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,Clock,Tracer,ActiveSpan,E) {
+    let input = try ResponseReader.open(chat,kit,options.for_operation(false,true),"",stop,attempt,inout source);
+    let reader = try Mutex::[ResponseReader].new(move input) else |rejected| {
+        let Rejected { item,code } = move rejected;
+        (move item).release();
+        return Err(AiError.System(code));
+    };
+    defer { let value = (move reader).into_inner(); (move value).release(); }
+    let shared = try Shared.new();
+    defer (move shared).dispose();
+    let limit = options.max_event_bytes;
+    let idle = options.idle_ms;
+    let deadline = options.deadline;
+    var status: Result[Summary,AiError] = Err(AiError.Incomplete);
+    let parent = TraceSnapshot.capture();
+    try ThreadPool::[Work,64].scoped(1usize,1usize,|own work| {
+        shared.perform(move work,reader,chat,kit,limit,idle,deadline,|call,token,port,inout output| {
+            if let Some(config) = tracing {
+                let local = parent.context();
+                with ActiveSpan = local;
+                return kit.invoke_traced(call,token,config,Some(port),inout output);
+            }
+            return kit.invoke(call,token,Some(port),inout output);
+        });
+    },|inout pool| {
+        status = shared.consume(reader,inout pool,chat,kit,options,stop,inout source,inout builder,inout staged,inout emitted,visit);
+        return Ok(());
+    }) else |e| return Err(AiError.System(e));
+    return status;
+}
+
+pub fn live_turn[cap E](chat: Chat, kit: Toolkit, options: Options, stop: Cancellation, inout builder: ResponseBuilder,
+    inout staged: StreamResults, inout source: StreamSource,
+    tracing: Option[ToolTracing],
+    visit: inout scoped fn(Event) -> Result[(),AiError] can(E))
+    -> Result[(),AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,Clock,Tracer,ActiveSpan,E) {
+    ensure(!chat.awaiting_approval(),AiError.ApprovalRequired);
+    return drive::[()](options,stop,PartialStream.Stop,|attempt,inout exposure| {
+        var emitted = false;
+        let result = receive_live(chat,kit,options,stop,attempt,inout source,inout builder,inout staged,inout emitted,
+            tracing,|event| deliver(inout exposure,event,visit));
+        if let Err(e) = result {
+            ensure(incremental_fallback(source,emitted,e),e);
+            let retry = options.retry_full();
+            let _ = try receive_live(chat,kit,retry,stop,attempt,inout source,inout builder,inout staged,inout emitted,
+                tracing,|event| deliver(inout exposure,event,visit));
+        }
+        return Ok(());
+    },|event| {});
+}
+
+impl Chat {
+    fn read_live[cap E](inout self, mode: RoundMode, kit: Toolkit, options: Options, stop: Cancellation,
+        inout staged: Option[StreamResults],
+        tracing: Option[ToolTracing],
+        visit: inout scoped fn(Event) -> Result[(),AiError] can(E))
+        -> Result[Generation,AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,Clock,Tracer,ActiveSpan,E) {
+        var batch = StreamResults { results: try Chat.new(""), rejected: None };
+        var builder = try ResponseBuilder.new() else |e| { (move batch).dispose(); return Err(e); };
+        var source = StreamSource.empty();
+        try live_turn(self,kit,options,stop,inout builder,inout batch,inout source,tracing,visit) else |e| {
+            if mode == RoundMode.Chat && e != AiError.Allocation {
+                try (move builder).interrupted(inout self,kit,Some(move batch),source,options);
+            } else { (move builder).dispose(); (move batch).dispose(); }
+            return Err(e);
+        };
+        errdefer (move batch).dispose();
+        var answer = try (move builder).finish();
+        answer.mark_prompt(self,source,options.openai_store,false);
+        if let Some(old) = replace(inout staged,Some(move batch)) { (move old).dispose(); }
+        return Ok(move answer);
+    }
+}

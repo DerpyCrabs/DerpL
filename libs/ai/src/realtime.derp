@@ -1,0 +1,658 @@
+import std.core.effect.{Clock};
+import std.core.telemetry.{ActiveSpan, Tracer};
+import std.alloc.str.{StrBuf};
+import std.alloc.map.{StrMap};
+import std.alloc.vec.{Vec, LinearVec};
+import std.codec.base64.{base64_encode};
+import std.core.text.{slice_starts_with, slice_eq};
+import std.core.time.{Instant, Duration};
+import std.codec.json_dom.{JsonDoc, JsonWriter};
+import std.linux.reactor.{Cancellation};
+import std.linux.time.{monotonic, deadline_after_ms};
+import http_client.{Request, Header, WebSocket, WebSocketMessage, UpgradeError};
+import std.core.retry.{Schedule};
+
+import errors.{AiError, provider_failure, transport, write_error, parse, copy};
+import options.{Protocol, Options};
+import values.{string, optional_text, field};
+import clients.{Provider};
+import plans.{PolicyState, RetryWindow, wait_until};
+import std.linux.channel_pull.{Puller, with_pull};
+import std.core.channel.{Frame};
+import audio_model.{LiveDefaults};
+import audio_capture.{AudioFailure, capture_error, next_audio};
+import live_source.{LiveSource, CustomSession, with_session};
+import transcription_schema.{TranscriptionSchema};
+import transcription.{
+    ServerVad, audio_time, audio_field, TranscriptionModel,
+};
+
+impl Provider {
+    fn open_live_at(self, url: Slice[u8], config: RealtimeConfig, options: Options, stop: Cancellation)
+        -> Result[LiveTranscription, AiError] can(Alloc, Block, Ffi) {
+        ensure(self.api == Protocol.OpenAI, AiError.Unsupported);
+        let live = config.realtime ?? LiveDefaults { ..default };
+        let init = try config.session(config.model ?? self.model.as_slice(),live,options.max_event_bytes);
+        defer (move init).dispose();
+        let _ = try options.timeout(stop);
+        ensure(init.len() <= options.max_event_bytes, AiError.Limit);
+        let fields = try self.direct_headers(options, Request { method: "GET", url, ..default });
+        defer (move fields).dispose();
+        let timeout = try options.timeout(stop);
+        let headers = [
+            Header { name: "OpenAI-Organization", value: self.organization.as_slice() },
+            Header { name: "OpenAI-Project", value: self.project.as_slice() },
+        ];
+        let start = if self.organization.is_empty() { 1usize } else { 0usize };
+        let end = if self.project.is_empty() { 1usize } else { 2usize };
+        let req = Request { method: "GET", url: url, timeout_ms: timeout,
+            header_block: fields.encoded(), extra_headers: Some(headers[start..end]), bearer: if self.key.is_empty() { None } else { Some(self.key.as_slice()) }, ..default };
+        var socket = try self.pool.open_websocket(req, options.max_event_bytes, stop) else |e| return Err(match e {
+            UpgradeError.Http(failure) => transport(failure), UpgradeError.Rejected(status) => AiError.from_status(self.api, status),
+        });
+        errdefer (move socket).dispose();
+        try socket.send(init.as_slice(), false, stop, try socket_deadline(options.deadline, options.idle_ms))
+            else |e| return Err(transport(e));
+        let session = OpenAiSession { socket: move socket, turns: LinearVec::[AudioTurn].new(), pending_limit: config.max_pending,
+            remaining: options.max_response_bytes, frame_limit: options.max_event_bytes, deadline: options.deadline,
+            idle_ms: options.idle_ms, flush_ms: live.flush_ms, commit: ClosingCommit.Unsent,
+            cleared: false, failed: false, outgoing: StrBuf.new() };
+        return Ok(LiveTranscription { backend: Session.OpenAi(move session) });
+    }
+
+}
+
+pub enum AudioEncoding { Pcm16, Mulaw, Alaw }
+pub struct AudioFormat { pub encoding: AudioEncoding, pub sample_rate: u32, pub channels: u32 }
+pub enum NoiseReduction { Off, NearField, FarField }
+pub enum Eagerness { Auto, Low, Medium, High }
+pub enum TurnDetection { Server(ServerVad), Semantic(Option[Eagerness]) }
+
+@view
+pub struct RealtimeConfig {
+    pub format: AudioFormat, pub model: Option[Slice[u8]] = None,
+    pub language: Option[Slice[u8]] = None, pub prompt: Option[Slice[u8]] = None,
+    pub realtime: Option[LiveDefaults] = None,
+    pub max_pending: usize = 64usize,
+}
+
+@view
+pub struct SegmentUpdate {
+    pub id: Slice[u8], pub text: Slice[u8], pub final: bool,
+    pub start: Option[Duration], pub end: Option[Duration],
+}
+
+impl AudioFormat {
+    fn validate(self) -> Result[(), AiError] {
+        let rate = if self.encoding == AudioEncoding.Pcm16 { 24000u32 } else { 8000u32 };
+        ensure(self.channels == 1u32 && self.sample_rate == rate, AiError.InvalidRequest);
+        return Ok(());
+    }
+}
+
+impl RealtimeConfig {
+    fn session(self, model: Slice[u8],live: LiveDefaults,limit: usize) -> Result[StrBuf, AiError] can(Alloc) {
+        let encoding = self.format.encoding;
+        ensure(self.max_pending > 0usize && !slice_starts_with(model, "gpt-live-transcribe"), AiError.InvalidRequest);
+        try self.format.validate();
+        if let Some(TurnDetection.Server(vad)) = live.detection { try vad.validate(); }
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.field_str("type", "session.update");
+        out.begin_field_object("session");
+        out.field_str("type", "transcription");
+        out.begin_field_object("audio");
+        out.begin_field_object("input");
+        out.begin_field_object("format");
+        match encoding {
+            AudioEncoding.Pcm16 => { out.field_str("type", "audio/pcm"); out.field_u32("rate", 24000u32); }
+            AudioEncoding.Mulaw => out.field_str("type", "audio/pcmu"),
+            AudioEncoding.Alaw => out.field_str("type", "audio/pcma"),
+        }
+        out.end_object();
+        out.begin_field_object("transcription");
+        out.field_str("model", model);
+        if let Some(lang) = self.language { out.field_str("language", lang); }
+        if let Some(prompt) = self.prompt { out.field_str("prompt", prompt); }
+        out.end_object();
+        if let Some(noise) = live.noise {
+            if noise == NoiseReduction.Off { out.field_null("noise_reduction"); }
+            else {
+                out.begin_field_object("noise_reduction");
+                out.field_str("type", if noise == NoiseReduction.NearField { "near_field" } else { "far_field" });
+                out.end_object();
+            }
+        }
+        out.begin_field_object("turn_detection");
+        match live.detection ?? TurnDetection.Server(ServerVad { ..default }) {
+            TurnDetection.Server(vad) => {
+                out.field_str("type", "server_vad");
+                if let Some(prefix) = vad.prefix_padding_ms { out.field_i64("prefix_padding_ms", prefix); }
+                if let Some(silence) = vad.silence_duration_ms { out.field_i64("silence_duration_ms", silence); }
+                if let Some(threshold) = vad.threshold { out.field_f64("threshold", threshold); }
+            }
+            TurnDetection.Semantic(level) => {
+                out.field_str("type", "semantic_vad");
+                if let Some(v) = level {
+                    out.field_str("eagerness", match v {
+                        Eagerness.Auto => "auto", Eagerness.Low => "low", Eagerness.Medium => "medium", Eagerness.High => "high",
+                    });
+                }
+            }
+        }
+        out.end_object();
+        out.end_object();
+        out.end_object();
+        if let Some(count) = live.logprobs {
+            out.begin_field_array("include");
+            let field = "item.input_audio_transcription.logprobs";
+            if count > limit / (field.len() + 2usize) { (move out).dispose(); return Err(AiError.Limit); }
+            for i in 0usize..count { out.elem_str(field); }
+            out.end_array();
+        }
+        out.end_object();
+        out.end_object();
+        return match (move out).finish() { Ok(buf) => Ok(move buf), Err(e) => Err(write_error(e)) };
+    }
+}
+
+pub fn socket_deadline(absolute: Option[Instant], ms: u64) -> Result[Option[Instant], AiError] can(Ffi) {
+    if ms == 0u64 { return Ok(absolute); }
+    let next = try deadline_after_ms(ms) else |e| return Err(AiError.System(e));
+    if let Some(t) = absolute { if t.before(next) { return Ok(absolute); } }
+    return Ok(Some(next));
+}
+
+linear struct AudioTurn {
+    id: StrBuf, text: StrBuf, start: Option[Duration], end: Option[Duration],
+    open: bool, pending: bool,
+}
+impl AudioTurn {
+    pub fn dispose(own self) can(Alloc) {
+        let AudioTurn { id, text, start: _, end: _, open: _, pending: _ } = move self;
+        (move id).dispose();
+        (move text).dispose();
+    }
+}
+
+enum ClosingCommit { Unsent, Sent, Committed, Empty }
+
+linear struct OpenAiSession {
+    socket: WebSocket, turns: LinearVec[AudioTurn], pending_limit: usize, remaining: usize,
+    frame_limit: usize, deadline: Option[Instant], idle_ms: u64, flush_ms: u64,
+    commit: ClosingCommit, cleared: bool, failed: bool, outgoing: StrBuf,
+}
+
+impl OpenAiSession {
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let OpenAiSession { socket, turns, outgoing, pending_limit: _, remaining: _, frame_limit: _,
+            deadline: _, idle_ms: _, flush_ms: _, commit: _, cleared: _, failed: _ } = move self;
+        (move socket).dispose();
+        (move turns).dispose();
+        (move outgoing).dispose();
+    }
+
+    pub fn append(inout self, bytes: Slice[u8], stop: Cancellation) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        ensure(!self.failed, AiError.Incomplete);
+        ensure(bytes.len() <= self.frame_limit, AiError.Limit);
+        self.outgoing.clear();
+        self.outgoing.append("{\"type\":\"input_audio_buffer.append\",\"audio\":\"");
+        try base64_encode(bytes, inout self.outgoing) else |e| return Err(AiError.Allocation);
+        self.outgoing.append("\"}");
+        ensure(!self.outgoing.failed(), AiError.Allocation);
+        let due = try socket_deadline(self.deadline, self.idle_ms);
+        try self.socket.send(self.outgoing.as_slice(), false, stop, due) else |e| {
+            self.failed = true;
+            return Err(transport(e));
+        };
+        return Ok(());
+    }
+
+    fn turn(inout self, id: Slice[u8]) -> Result[usize, AiError] can(Alloc) {
+        for i in 0usize..self.turns.len() {
+            if self.turns.with::[bool](i, |entry| entry.id.eq_slice(id)) ?? false { return Ok(i); }
+        }
+        let index = self.turns.len();
+        ensure(index < self.pending_limit, AiError.Limit);
+        let entry = AudioTurn { id: try copy(id), text: StrBuf.new(), start: None, end: None, open: false, pending: false };
+        try self.turns.push_or_dispose(move entry) else |e| return Err(AiError.Allocation);
+        return Ok(index);
+    }
+
+    fn settled(self) -> bool {
+        if self.commit != ClosingCommit.Empty && !(self.commit == ClosingCommit.Committed && self.cleared) { return false; }
+        for i in 0usize..self.turns.len() {
+            if self.turns.with::[bool](i, |entry| entry.pending || entry.open) ?? true { return false; }
+        }
+        return true;
+    }
+
+    fn event[cap E](inout self, doc: JsonDoc, visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        let root = doc.root();
+        let kind = try string(doc, root, "type");
+        if slice_eq(kind, "input_audio_buffer.cleared") { self.cleared = true; return Ok(()); }
+        if slice_eq(kind, "error") || slice_eq(kind, "conversation.item.input_audio_transcription.failed") {
+            let error = try field(doc, root, "error");
+            let tag = doc.obj_get_str_slice(error, "event_id");
+            if slice_eq(kind, "error") && self.commit != ClosingCommit.Unsent && slice_eq(tag, "effect_flush_commit")
+                && slice_eq(doc.obj_get_str_slice(error, "code"), "input_audio_buffer_commit_empty") {
+                self.commit = ClosingCommit.Empty;
+                return Ok(());
+            }
+            if slice_eq(kind, "error") && self.commit == ClosingCommit.Empty && slice_eq(tag, "effect_flush_clear") { return Ok(()); }
+            return Err(provider_failure(Protocol.OpenAI, doc, root));
+        }
+        let start = slice_eq(kind, "input_audio_buffer.speech_started");
+        let end = slice_eq(kind, "input_audio_buffer.speech_stopped");
+        let commit = slice_eq(kind, "input_audio_buffer.committed");
+        let delta = slice_eq(kind, "conversation.item.input_audio_transcription.delta");
+        let final = slice_eq(kind, "conversation.item.input_audio_transcription.completed");
+        if !(start || end || commit || delta || final) { return Ok(()); }
+        let id = try string(doc, root, "item_id");
+        let index = try self.turn(id);
+        if commit && self.commit == ClosingCommit.Sent {
+            self.commit = ClosingCommit.Committed;
+            for i in 0usize..self.turns.len() {
+                let _ = self.turns.with_mut::[()](i, |inout entry| { entry.open = false; });
+            }
+        }
+        let outcome = self.turns.with_mut::[Result[(), AiError]](index, |inout entry| {
+            if start || end {
+                let ms = (try audio_field(doc, root, if start { "audio_start_ms" } else { "audio_end_ms" })) ?? return Err(AiError.InvalidResponse);
+                let t = try audio_time(ms * 1000000.0f64);
+                if start { entry.start = Some(t); entry.open = true; }
+                else { entry.end = Some(t); }
+            } else if commit {
+                entry.open = false;
+                entry.pending = true;
+            } else {
+                if final { entry.text.clear(); }
+                let text = if final { try string(doc, root, "transcript") } else { (try optional_text(doc, root, "delta")) ?? "" };
+                try entry.text.push_slice(text) else |e| return Err(AiError.Allocation);
+                entry.pending = !final;
+                try visit(SegmentUpdate { id: entry.id.as_slice(), text: entry.text.as_slice(), start: entry.start, end: entry.end, final: final });
+            }
+            return Ok(());
+        }) ?? return Err(AiError.InvalidResponse);
+        try outcome;
+        if final {
+            let finished = self.turns.swap_remove(index) ?? return Err(AiError.InvalidResponse);
+            (move finished).dispose();
+        }
+        return Ok(());
+    }
+
+    /// Drive one server event. False means no complete frame is available.
+    pub fn next[cap E](inout self, wait: bool, stop: Cancellation,
+        visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(E))
+        -> Result[bool, AiError] can(Alloc, Block, Ffi, E) {
+        ensure(!self.failed, AiError.Incomplete);
+        self.failed = true;
+        let due = if self.commit == ClosingCommit.Unsent { try socket_deadline(self.deadline, self.idle_ms) } else { self.deadline };
+        let event = try self.socket.receive(wait, stop, due) else |e| return Err(transport(e));
+        match event {
+            WebSocketMessage.Pending => { self.failed = false; return Ok(false); }
+            WebSocketMessage.Close(_) => return Err(AiError.Incomplete),
+            _ => {}
+        }
+        let bytes = self.socket.payload();
+        ensure(bytes.len() <= self.remaining, AiError.Limit);
+        self.remaining -= bytes.len();
+        let doc = try parse(bytes) else |e| {
+            if e != AiError.InvalidResponse { return Err(e); }
+            self.failed = false;
+            return Ok(true);
+        };
+        defer (move doc).dispose();
+        if TranscriptionSchema.RealtimeTranscriptionServerEvent.accepts(doc, doc.root()) {
+            try self.event(doc, visit);
+        }
+        self.failed = false;
+        return Ok(true);
+    }
+
+    fn drain[cap E](inout self, stop: Cancellation,
+        visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, E) {
+        ensure(!self.failed, AiError.Incomplete);
+        ensure(self.flush_ms != 0u64, AiError.Timeout);
+        let due = try socket_deadline(self.deadline, self.flush_ms);
+        self.deadline = due;
+        self.commit = ClosingCommit.Sent;
+        self.cleared = false;
+        try self.socket.send("{\"type\":\"input_audio_buffer.commit\",\"event_id\":\"effect_flush_commit\"}", false, stop, due)
+            else |e| return Err(transport(e));
+        try self.socket.send("{\"type\":\"input_audio_buffer.clear\",\"event_id\":\"effect_flush_clear\"}", false, stop, due)
+            else |e| return Err(transport(e));
+        while !self.settled() { let _ = try self.next(true, stop, visit); }
+        let _ = self.socket.send_close(1000u16, "", stop, due);
+        return Ok(());
+    }
+}
+
+enum Session { OpenAi(OpenAiSession), Custom(CustomSession) }
+
+pub linear struct LiveTranscription { backend: Session }
+
+impl LiveTranscription {
+    pub fn make[linear S: LiveSource + Send](own source: S, config: RealtimeConfig, options: Options)
+        -> Result[LiveTranscription, AiError] can(Alloc) {
+        let flush = match config.realtime { Some(live) => Some(live.flush_ms), None => None };
+        let session = try CustomSession.new::[S](move source, options, flush);
+        return Ok(LiveTranscription { backend: Session.Custom(move session) });
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let LiveTranscription { backend } = move self;
+        match move backend {
+            Session.OpenAi(session) => (move session).dispose(),
+            Session.Custom(session) => (move session).dispose(),
+        }
+    }
+
+    fn replay_size(self) -> usize {
+        return match self.backend {
+            Session.OpenAi(session) => if session.frame_limit > 64usize { ((session.frame_limit - 64usize) / 4usize) * 3usize } else { 0usize },
+            Session.Custom(_) => usize.MAX,
+        };
+    }
+
+    pub fn append(inout self, bytes: Slice[u8], stop: Cancellation) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        return match inout self.backend {
+            Session.OpenAi(session) => session.append(bytes, stop),
+            Session.Custom(session) => session.append(bytes, stop),
+        };
+    }
+
+    pub fn next[cap E](inout self, wait: bool, stop: Cancellation,
+        visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(E))
+        -> Result[bool, AiError] can(Alloc, Block, Ffi, E) {
+        return match inout self.backend {
+            Session.OpenAi(session) => session.next(wait, stop, visit),
+            Session.Custom(session) => session.next(wait, stop, visit),
+        };
+    }
+
+    /// Flush once and release the session on every exit.
+    pub fn finish[cap E](own self, stop: Cancellation,
+        visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, E) {
+        var live = move self;
+        defer (move live).dispose();
+        return live.drain(stop, visit);
+    }
+
+    fn drain[cap E](inout self, stop: Cancellation,
+        visit: inout scoped fn(SegmentUpdate) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, E) {
+        return match inout self.backend {
+            Session.OpenAi(session) => session.drain(stop, visit),
+            Session.Custom(session) => session.drain(stop, visit),
+        };
+    }
+}
+
+pub enum AudioOverflow { Sliding, Error }
+
+@view
+pub enum LiveEvent { Update(SegmentUpdate), AudioDiscarded(Duration) }
+
+// Retain a fixed number of frames. A split sample can span source chunks,
+// but a new session never begins in the middle of a sample.
+linear struct AudioReplay {
+    chunks: Vec[usize], first_chunk: usize, ring: Vec[u8], head: usize, len: usize, width: usize, rate: u64,
+    first_frame: u64, offset: Duration, overflow: AudioOverflow,
+    ids: StrMap[u64], next_id: u64, progressed: bool, ended: bool, aborted: bool,
+}
+
+impl AudioReplay {
+    fn new(format: AudioFormat, duration: Duration, overflow: AudioOverflow) -> Result[AudioReplay, AiError] can(Alloc) {
+        let sample = if format.encoding == AudioEncoding.Pcm16 { 2usize } else { 1usize };
+        let width = checked_mul(sample, format.channels as usize) ?? return Err(AiError.InvalidRequest);
+        let rate = format.sample_rate as u64;
+        ensure(width > 0usize && rate > 0u64, AiError.InvalidRequest);
+        let whole = checked_mul(duration.as_secs(), rate) ?? return Err(AiError.InvalidRequest);
+        let fraction = (duration.as_ns() % 1000000000u64) * rate / 1000000000u64;
+        let frames = checked_add(whole, fraction) ?? return Err(AiError.InvalidRequest);
+        ensure(frames <= (usize.MAX / width) as u64, AiError.InvalidRequest);
+        // Even a zero-frame sliding window keeps an unfinished frame. Rounding
+        // overflow up to a frame then removes exactly the complete frames.
+        let capacity = if frames == 0u64 && overflow == AudioOverflow.Sliding { width - 1usize }
+            else { (frames as usize) * width };
+        let ring = try Vec::[u8].filled(capacity, 0u8) else |e| return Err(AiError.Allocation);
+        return Ok(AudioReplay { chunks: Vec::[usize].new(), first_chunk: 0usize, ring: move ring, head: 0usize, len: 0usize, width: width, rate: rate,
+            first_frame: 0u64, offset: Duration.from_ns(0u64), overflow: overflow, ids: StrMap::[u64].new(),
+            next_id: 0u64, progressed: false, ended: false, aborted: false });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let AudioReplay { chunks, first_chunk: _, ring, head: _, len: _, width: _, rate: _, first_frame: _, offset: _, overflow: _,
+            ids, next_id: _, progressed: _, ended: _, aborted: _ } = move self;
+        (move chunks).dispose();
+        (move ring).dispose();
+        (move ids).dispose();
+    }
+
+    fn time(self, frames: u64) -> Result[Duration, AiError] {
+        let secs = checked_mul(frames / self.rate, 1000000000u64) ?? return Err(AiError.Limit);
+        let ns = ((frames % self.rate) * 1000000000u64 + self.rate / 2u64) / self.rate;
+        return Ok(Duration.from_ns(checked_add(secs, ns) ?? return Err(AiError.Limit)));
+    }
+
+    fn drop(inout self, count: usize) -> Result[(), AiError] {
+        self.first_frame = checked_add(self.first_frame, (count / self.width) as u64) ?? return Err(AiError.Limit);
+        let n = min(count, self.len);
+        var left = n;
+        while left > 0usize {
+            let size = self.chunks.get(self.first_chunk) ?? return Err(AiError.Incomplete);
+            if left < size {
+                let _ = self.chunks.set(self.first_chunk, size - left);
+                break;
+            }
+            left -= size;
+            self.first_chunk += 1usize;
+        }
+        // Keep only a bounded prefix of consumed chunk sizes.
+        let remaining = self.chunks.len() - self.first_chunk;
+        if self.first_chunk >= remaining {
+            for i in 0usize..remaining {
+                let size = self.chunks.as_slice()[self.first_chunk + i];
+                let _ = self.chunks.set(i, size);
+            }
+            self.chunks.truncate(remaining);
+            self.first_chunk = 0usize;
+        }
+        if n > 0usize { self.head = (self.head + n) % self.ring.len(); }
+        self.len -= n;
+        return Ok(());
+    }
+
+    fn push(inout self, bytes: Slice[u8]) -> Result[Option[Duration], AiError] can(Alloc) {
+        let free = self.ring.len() - self.len;
+        var skip = 0usize;
+        var discarded: Option[Duration] = None;
+        if bytes.len() > free {
+            ensure(self.overflow == AudioOverflow.Sliding, AiError.Limit);
+            let extra = bytes.len() - free;
+            let frames = 1usize + (extra - 1usize) / self.width;
+            let lost = checked_mul(frames, self.width) ?? return Err(AiError.Limit);
+            skip = lost - min(lost, self.len);
+            try self.drop(lost);
+            discarded = Some(try self.time((lost / self.width) as u64));
+        }
+        let data = bytes[skip..];
+        if data.is_empty() { return Ok(discarded); }
+        let start = (self.head + self.len) % self.ring.len();
+        try self.chunks.push(data.len()) else |e| return Err(AiError.Allocation);
+        let first = min(self.ring.len() - start, data.len());
+        let target = self.ring.as_mut_slice();
+        for i in 0usize..first { target[start + i] = data[i]; }
+        for i in first..data.len() { target[i - first] = data[i]; }
+        self.len += data.len();
+        return Ok(discarded);
+    }
+
+    fn replay(self, inout live: LiveTranscription, stop: Cancellation) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        if self.len == 0usize { return Ok(()); }
+        let chunk = live.replay_size();
+        ensure(chunk > 0usize, AiError.Limit);
+        var pos = self.head;
+        let ring = self.ring.as_slice();
+        for size in self.chunks.as_slice()[self.first_chunk..] {
+            var left = size;
+            while left > 0usize {
+                let n = min(chunk, left);
+                if n <= ring.len() - pos { try live.append(ring[pos..pos + n], stop); }
+                else {
+                    var joined = try copy(ring[pos..]);
+                    defer (move joined).dispose();
+                    try joined.push_slice(ring[..n - (ring.len() - pos)]) else |e| return Err(AiError.Allocation);
+                    try live.append(joined.as_slice(), stop);
+                }
+                left -= n;
+                pos = (pos + n) % ring.len();
+            }
+        }
+        return Ok(());
+    }
+
+    fn publish[cap E](inout self, id: u64, text: Slice[u8], final: bool, start: Option[Duration], end: Option[Duration],
+        visit: inout scoped fn(LiveEvent) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, E) {
+        var label = StrBuf.new();
+        defer (move label).dispose();
+        try label.push_u64(id) else |e| return Err(AiError.Allocation);
+        try visit(LiveEvent.Update(SegmentUpdate { id: label.as_slice(), text: text, final: final, start: start, end: end }))
+            else |e| { self.aborted = true; return Err(e); };
+        return Ok(());
+    }
+
+    fn shift(self, local: Option[Duration]) -> Result[Option[Duration], AiError] {
+        let value = local ?? return Ok(None);
+        let ns = checked_add(value.as_ns(), self.offset.as_ns()) ?? return Err(AiError.Limit);
+        return Ok(Some(Duration.from_ns(ns)));
+    }
+
+    fn update[cap E](inout self, part: SegmentUpdate, visit: inout scoped fn(LiveEvent) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        if !self.ended { self.progressed = true; }
+        let prior = self.ids.get(part.id);
+        let id = prior ?? self.next_id;
+        if prior == None {
+            self.next_id = checked_add(self.next_id, 1u64) ?? return Err(AiError.Limit);
+            if !part.final { let _ = try self.ids.insert(part.id, id) else |e| return Err(AiError.Allocation); }
+        }
+        if part.final {
+            let _ = self.ids.remove(part.id);
+            try self.drop(self.len - self.len % self.width);
+        }
+        return self.publish(id, part.text, part.final, try self.shift(part.start), try self.shift(part.end), visit);
+    }
+
+    fn restart[cap E](inout self, visit: inout scoped fn(LiveEvent) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, E) {
+        self.progressed = false;
+        self.offset = try self.time(self.first_frame);
+        if self.ids.is_empty() { return Ok(()); }
+        var prior = Vec::[u64].new();
+        defer (move prior).dispose();
+        try prior.reserve(self.ids.len()) else |e| return Err(AiError.Allocation);
+        self.ids.for_each(|key, id| { let _ = prior.push(id); });
+        prior.sort_by(|a, b| a < b);
+        self.ids.clear();
+        for id in prior.as_slice() { try self.publish(id, "", true, None, None, visit); }
+        return Ok(());
+    }
+
+    fn capture[X: Send, cap V](inout self, input: Puller[StrBuf, (), X], stop: Cancellation,
+        until: Option[Instant], retrying: bool, visit: inout scoped fn(LiveEvent) -> Result[(), AiError] can(V))
+        -> Result[Option[StrBuf], AudioFailure[X]] can(Alloc, Block, Ffi, V) {
+        errdefer { self.aborted = true; }
+        let data = (try next_audio(input, stop, until, retrying, inout self.ended)) ?? return Ok(None);
+        errdefer (move data).dispose();
+        let lost = try self.push(data.as_slice()) else |e| return Err(AudioFailure::[X].Model(e));
+        if let Some(duration) = lost {
+            try visit(LiveEvent.AudioDiscarded(duration)) else |e| return Err(AudioFailure::[X].Model(e));
+        }
+        return Ok(Some(move data));
+    }
+
+    fn outage[X: Send, cap V](inout self, input: Puller[StrBuf, (), X], stop: Cancellation, wake: Instant,
+        visit: inout scoped fn(LiveEvent) -> Result[(), AiError] can(V)) -> Result[(), AudioFailure[X]] can(Alloc, Block, Ffi, V) {
+        while !self.ended {
+            let next = try self.capture(input, stop, Some(wake), true, visit);
+            if let Some(bytes) = move next { (move bytes).dispose(); }
+            else { break; }
+        }
+        if self.ended { try wait_until(wake, stop) else |e| return Err(AudioFailure::[X].Model(e)); }
+        return Ok(());
+    }
+
+    fn run[X: Send, cap V](inout self, config: RealtimeConfig, options: Options, stop: Cancellation,
+        input: Puller[StrBuf, (), X], visit: inout scoped fn(LiveEvent) -> Result[(), AiError] can(V))
+        -> Result[(), AudioFailure[X]] can(Alloc, Block, Ffi, TranscriptionModel, Clock, Tracer, ActiveSpan, V) {
+        try self.restart(visit) else |e| return Err(AudioFailure::[X].Model(e));
+        return with_session::[X](config, options, stop, |inout live| {
+            try self.replay(inout live, stop) else |e| return Err(AudioFailure::[X].Model(e));
+            while !self.ended {
+                let _ = try options.timeout(stop) else |e| return Err(AudioFailure::[X].Model(e));
+                let until = try socket_deadline(options.deadline, 10u64) else |e| return Err(AudioFailure::[X].Model(e));
+                let data = try self.capture(input, stop, until, true, visit);
+                if let Some(bytes) = move data {
+                    defer (move bytes).dispose();
+                    try live.append(bytes.as_slice(), stop) else |e| return Err(AudioFailure::[X].Model(e));
+                } else if self.ended { break; }
+                for i in 0usize..32usize {
+                    let ready = try live.next(false, stop, |part| self.update(part, visit))
+                        else |e| return Err(AudioFailure::[X].Model(e));
+                    if !ready { break; }
+                }
+            }
+            try live.drain(stop, |part| self.update(part, visit)) else |e| return Err(AudioFailure::[X].Model(e));
+            return Ok(());
+        });
+    }
+}
+
+pub fn transcribe_live_buffered[const N: usize, S: Sync, X: Send, cap V](config: RealtimeConfig, options: Options,
+    max_duration: Duration, overflow: AudioOverflow, schedule: Schedule[N], stop: Cancellation, initial: S,
+    audio: sync scoped fn(inout S, Cancellation) -> Frame[StrBuf, (), X] can(Alloc, Block, Ffi),
+    visit: inout scoped fn(LiveEvent) -> Result[(), AiError] can(V))
+    -> Result[(), AudioFailure[X]] can(Alloc, Block, Ffi, Panic, TranscriptionModel, Clock, Tracer, ActiveSpan, V) {
+    let _ = try options.timeout(stop) else |e| return Err(AudioFailure::[X].Model(e));
+    var replay = try AudioReplay.new(config.format, max_duration, overflow) else |e| return Err(AudioFailure::[X].Model(e));
+    defer (move replay).dispose();
+    return try with_pull::[StrBuf, (), X, S, Result[(), AudioFailure[X]]](None, initial, audio, |input| {
+        return drive_capture::[N,X](inout replay, input, config, options, schedule, stop, visit);
+    }) else |e| return Err(AudioFailure::[X].Model(capture_error(e)));
+}
+
+fn drive_capture[const N: usize, X: Send, cap V](inout replay: AudioReplay, input: Puller[StrBuf, (), X],
+    config: RealtimeConfig, options: Options, schedule: Schedule[N], stop: Cancellation,
+    visit: inout scoped fn(LiveEvent) -> Result[(), AiError] can(V))
+    -> Result[(), AudioFailure[X]] can(Alloc, Block, Ffi, TranscriptionModel, Clock, Tracer, ActiveSpan, V) {
+    let start = try monotonic() else |e| return Err(AudioFailure::[X].Model(AiError.System(e)));
+    var policy = PolicyState::[N].new(schedule, start.as_ns(), None);
+    loop {
+        match replay.run(config, options, stop, input, visit) {
+            Ok(_) => return Ok(()),
+            Err(AudioFailure.Source(e)) => return Err(AudioFailure::[X].Source(e)),
+            Err(AudioFailure.Model(e)) => {
+                let failure = AudioFailure::[X].Model(e);
+                if replay.aborted || e == AiError.Cancelled { return Err(failure); }
+                if replay.progressed {
+                    let now = try monotonic() else |code| return Err(AudioFailure::[X].Model(AiError.System(code)));
+                    policy = PolicyState::[N].new(schedule, now.as_ns(), None);
+                }
+                let window = try policy.retry_window(e, false, options, stop) else |err| return Err(AudioFailure::[X].Model(err));
+                match window {
+                    RetryWindow.Stop => return Err(failure),
+                    RetryWindow.Immediate => {},
+                    RetryWindow.After(wake) => try replay.outage(input, stop, wake, visit),
+                }
+                let ready = try policy.retry_ready(options, stop) else |err| return Err(AudioFailure::[X].Model(err));
+                if !ready { return Err(failure); }
+            }
+        }
+    }
+}

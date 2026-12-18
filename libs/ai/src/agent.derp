@@ -1,0 +1,622 @@
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec, LinearVec};
+import std.core.text.{slice_eq, is_valid_utf8};
+import std.core.time.{Instant};
+import std.codec.json_dom.{JsonWriter};
+import tool_stream.{ProgressPort, StreamBatch, Update};
+import std.linux.reactor.{Cancellation};
+import std.linux.task.{parallel_map, TaskError};
+import std.core.effect.{Clock};
+import std.core.telemetry.{SpanKind, SpanOptions, Tracer, ActiveSpan, TraceSnapshot};
+
+import errors.{AiError, write_error, copy};
+import options.{Options};
+import history.{Message, Chat, Generation};
+import content.{Content, ToolChoice};
+import events.{Usage, Event};
+import toolkit.{
+    Call, ApprovalRequest, ApprovalResponse, FailureOrigin, ToolResult, Toolkit, ToolOutput, wait_error,
+    ToolPolicy,
+};
+import messages.{Role, Origin};
+import models.{LanguageModel};
+import telemetry.{ToolTracing};
+import generation.{Collection, collect};
+import live_tools.{StreamResults};
+import std.core.telemetry.{NullTracer, SpanContext};
+import std.linux.effect.{SystemClock};
+
+pub struct ToolJob { message: Message, policy: ToolPolicy }
+
+// An agent enforces a strict completion budget. A chat commits the final
+// round at the step boundary, including every resolved tool result.
+pub enum RoundMode { Agent, Chat, Detached }
+
+pub struct Agent {
+    pub max_turns: u32,
+    pub max_calls: usize,
+}
+
+fn run_job[cap F](response: Chat, job: ToolJob, sibling: Cancellation, limit: usize, deadline: Option[Instant],
+    handle: scoped fn(Call, inout ToolOutput) -> Result[(), AiError] can(F))
+    -> Result[ToolOutput,AiError] can(Alloc,Block,Ffi,F) {
+    let budget = Options { deadline: deadline, ..default };
+    let _ = try budget.timeout(sibling);
+    var output = try ToolOutput.new(limit, job.policy.mode(), deadline);
+    errdefer (move output).dispose();
+    let outcome = response.with_call(job.message, |call| {
+        if job.policy.invalid() { return job.policy.reject(call,inout output); }
+        return handle(call,inout output);
+    });
+    let _ = try budget.timeout(sibling);
+    let m = job.message;
+    try output.complete(response.call_name(m), job.policy.native(), outcome);
+    return Ok(move output);
+}
+
+fn tool_workers(jobs: Vec[ToolJob], options: Options, stop: Cancellation, concurrency: usize,
+    work: sync scoped fn(ToolJob,Cancellation) -> Result[ToolOutput,AiError] can(Alloc,Block,Ffi,LockLevel <= 65535))
+    -> Result[LinearVec[ToolOutput], AiError] can(Alloc, Block, Ffi, Panic) {
+    let _ = try options.timeout(stop);
+    let results = parallel_map::[ToolJob, ToolOutput, AiError](jobs.as_slice(), concurrency, options.deadline, stop, work);
+    return match move results {
+        Ok(v) => Ok(move v),
+        Err(TaskError.Failed(e)) => Err(e),
+        Err(TaskError.Wait(e)) => Err(wait_error(e)),
+    };
+}
+
+impl Toolkit {
+    // Fresh calls merge by completion. A collected turn still stages the
+    // resulting messages until the entire operation succeeds.
+    fn merge_jobs[cap F](self, response: Chat, jobs: Vec[ToolJob], options: Options, stop: Cancellation,
+        progress: bool, notify: inout scoped fn(Update) -> Result[(),AiError] can(F))
+        -> Result[LinearVec[ToolOutput],AiError] can(Alloc,Block,Ffi,Panic,F) {
+        if jobs.is_empty() || (!progress && (jobs.len() == 1usize || options.tool_concurrency == 1usize)) {
+            return Ok(LinearVec::[ToolOutput].new());
+        }
+        var config = options;
+        if !progress { config.preliminary_buffer = usize.MAX; }
+        let stream = try StreamBatch.new(config,jobs.len());
+        defer (move stream).dispose();
+        let limit = options.max_event_bytes;
+        let deadline = options.deadline;
+        try stream.run(jobs.len(),options,stop,|own item| {
+            stream.perform(item,|i,sibling,port| run_job(response,jobs.as_slice()[i],sibling,limit,deadline,
+                |call,inout output| self.invoke(call,sibling,if progress { Some(port) } else { None },inout output)));
+        },notify);
+        return Ok(LinearVec::[ToolOutput].new());
+    }
+
+    // Previously approved calls contribute one terminal result per approval, in input order.
+    fn execute_jobs(self, response: Chat, jobs: Vec[ToolJob], options: Options, stop: Cancellation)
+        -> Result[LinearVec[ToolOutput],AiError] can(Alloc,Block,Ffi,Panic) {
+        if jobs.len() < 2usize || options.tool_concurrency == 1usize {
+            return Ok(LinearVec::[ToolOutput].new());
+        }
+        let limit = options.max_event_bytes;
+        let deadline = options.deadline;
+        return tool_workers(jobs, options, stop, options.tool_concurrency, |job, sibling|
+            run_job(response,job,sibling,limit,deadline,|call,inout output| self.invoke(call,sibling,None,inout output)));
+    }
+}
+
+impl Agent {
+    /// Stage a whole turn. Only validated calls from a fully received response can
+    /// execute. The visitor reports per-turn usage and may abort on any event.
+    pub fn run[cap E](self, inout chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        handle: inout scoped fn(Call) -> Result[StrBuf, AiError] can(E),
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Usage, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+        return self.run_parts(inout chat, kit, options, stop, |call, inout output| {
+            let result = try handle(call);
+            defer (move result).dispose();
+            return output.push(Content.Text(result.as_slice()));
+        }, visit);
+    }
+
+    pub fn run_parts[cap E](self, inout chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        handle: inout scoped fn(Call, inout ToolOutput) -> Result[(), AiError] can(E),
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Usage, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+        return self.rounds(RoundMode.Agent, inout chat, kit, options, stop,
+            |inout prompt,current,inout staged,emit| collect(Collection.Agent,prompt,kit,current,"",stop,emit),handle, |response, jobs, approved, notify| Ok(LinearVec::[ToolOutput].new()), visit);
+    }
+
+    /// The caller shares an immutable, Sync service with the workers. Tool
+    /// handlers receive parent and sibling cancellation and the request deadline.
+    /// No worker calls the visitor or mutates Chat.
+    pub fn run_parallel[linear H: Sync, cap E](self, inout chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        concurrency: usize, service: H,
+        handle: fn(H, Call, Cancellation, Option[Instant], inout ToolOutput) -> Result[(), AiError] can(Alloc, Ffi, Block),
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Usage, AiError] can(Alloc, Block, Ffi, Panic, LanguageModel, E) {
+        ensure(concurrency > 0usize, AiError.InvalidRequest);
+        let limit = options.max_event_bytes;
+        let deadline = options.deadline;
+        return self.rounds(RoundMode.Agent, inout chat, kit, options, stop,
+            |inout prompt,current,inout staged,emit| collect(Collection.Agent,prompt,kit,current,"",stop,emit),|call, inout output| Err(AiError.ToolFailed),
+            |response, jobs, approved, notify| tool_workers(jobs, options, stop, concurrency, |job,sibling|
+                run_job(response,job,sibling,limit,deadline,|call,inout output|
+                    handle(service,call,sibling,deadline,inout output))), visit);
+    }
+
+    fn dispatch[cap E](self, calls: Chat, kit: Toolkit, inout chat: Chat, options: Options, stop: Cancellation,
+        sequential: inout scoped fn(Call, inout ToolOutput) -> Result[(), AiError] can(E),
+        execute: inout scoped fn(Chat, Vec[ToolJob],
+            (inout scoped fn(Update) -> Result[(),AiError] can(E))) -> Result[LinearVec[ToolOutput], AiError] can(E),
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, E) {
+        // Validate the entire batch before executing any side effects. Carry
+        // just the per-call policy to workers, never the borrowed guard service.
+        var jobs = Vec::[ToolJob].new();
+        defer (move jobs).dispose();
+        try calls.prepare_jobs(kit,options.max_event_bytes,inout jobs);
+        // The stream visitor runs on the caller. Deliver a completed call
+        // without waiting for unrelated handlers or retaining its output.
+        var published = 0usize;
+        let outputs: LinearVec[ToolOutput] = try execute(calls, jobs, |update| {
+            match update {
+                Update.Approval => return Err(AiError.InvalidApproval),
+                Update.Preliminary(index,bytes) => {
+                    let job = jobs.as_slice()[index];
+                    return calls.with_call(job.message,|call|
+                        kit.visit_update(call,bytes.as_slice(),|item| visit(Event.ToolResult(item))));
+                }
+                Update.Terminal(index,outcome) => {
+                    let job = jobs.as_slice()[index];
+                    if let Ok(output) = outcome {
+                        try calls.with_call(job.message,|call| output.publish(call,inout chat,visit));
+                        published += 1usize;
+                        return Ok(());
+                    }
+                    return Err(AiError.ToolFailed);
+                }
+            }
+        });
+        defer (move outputs).dispose();
+        if published > 0usize {
+            ensure(published == jobs.len() && outputs.is_empty(),AiError.ToolFailed);
+            return Ok(());
+        }
+        for index in 0usize..jobs.len() {
+            let job = jobs.as_slice()[index];
+            try calls.with_call(job.message, |call| {
+                let _ = try options.timeout(stop);
+                if outputs.is_empty() {
+                    var output = try ToolOutput.new(options.max_event_bytes, job.policy.mode(), options.deadline);
+                    defer (move output).dispose();
+                    let outcome = if job.policy.invalid() { job.policy.reject(call,inout output) }
+                        else { sequential(call, inout output) };
+                    let _ = try options.timeout(stop);
+                    try output.complete(call.name, job.policy.native(), outcome);
+                    try output.publish(call, inout chat, visit);
+                } else {
+                    let published: Option[Result[(), AiError]] = outputs.with(index, |out| out.publish(call, inout chat, visit));
+                    try (published ?? Err(AiError.ToolFailed));
+                }
+                return Ok(());
+            });
+        }
+        return Ok(());
+    }
+
+    fn interrupted[cap E](response: Generation, staged: Option[StreamResults], kit: Toolkit, inout chat: Chat, options: Options, stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(Alloc, Block, Ffi, E) {
+        var reason = StrBuf.new();
+        defer (move reason).dispose();
+        reason.append("Tool call execution was interrupted because the response finished with reason \"");
+        reason.append(response.summary.finish.reason());
+        reason.append("\"");
+        ensure(!reason.failed(), AiError.Allocation);
+        var json = JsonWriter.new();
+        json.begin_object();
+        json.field_str("type", "execution-interrupted");
+        json.field_str("reason", reason.as_slice());
+        json.end_object();
+        let data = try (move json).finish() else |e| return Err(write_error(e));
+        defer (move data).dispose();
+        ensure(data.len() <= options.max_event_bytes, AiError.Limit);
+        return response.for_calls(|call| {
+            if kit.client(call.name) { return Ok(()); }
+            if let Some(batch) = staged {
+                if batch.results.has_result(call.id) { return Ok(()); }
+            }
+            let _ = try options.timeout(stop);
+            try chat.append(Role.Interrupted, call.id, call.name, data.as_slice(), "");
+            return visit(Event.ToolResult(ToolResult { id: call.id, name: call.name, encoded_result: data.as_slice(),
+                json: true, is_failure: true, failure_origin: Some(FailureOrigin.Interrupted), ..default }));
+        });
+    }
+
+    fn rounds[cap E](self, mode: RoundMode, inout chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        read: inout scoped fn(inout Chat,Options,inout Option[StreamResults],
+            (inout scoped fn(Event) -> Result[(),AiError] can(E))) -> Result[Generation,AiError] can(E),
+        sequential: inout scoped fn(Call, inout ToolOutput) -> Result[(), AiError] can(E),
+        execute: inout scoped fn(Chat, Vec[ToolJob], bool,
+            (inout scoped fn(Update) -> Result[(),AiError] can(E))) -> Result[LinearVec[ToolOutput], AiError] can(E),
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Usage, AiError] can(Alloc, Block, Ffi, LanguageModel, E) {
+        var usage = Usage { has_input: true, has_output: true, ..default };
+        let strict = mode == RoundMode.Agent;
+        var remaining = self.max_calls;
+        ensure(self.max_turns > 0u32, AiError.TurnLimit);
+        var current = options;
+        try chat.for_client_calls(kit, |call| Err(AiError.Incomplete));
+        if strict && (current.tools == Some(ToolChoice.Required) || current.named_tool != None) && (chat.awaiting_approval() || chat.client_answered(kit)) {
+            current.named_tool = None;
+            current.tools = Some(ToolChoice.Auto);
+        }
+        try current.validate_tools(kit);
+        if chat.awaiting_approval() {
+            remaining -= try self.resume(inout chat, kit, current, stop, sequential,
+                |calls,jobs,notify| execute(calls,jobs,true,notify),visit);
+        }
+        for turn in 0u32..self.max_turns {
+            if strict && turn > 0u32 && (current.tools == Some(ToolChoice.Required) || current.named_tool != None) {
+                current.named_tool = None;
+                current.tools = Some(ToolChoice.Auto);
+            }
+            let last = turn + 1u32 == self.max_turns;
+            var staged: Option[StreamResults] = None;
+            defer { if let Some(batch) = move staged { (move batch).dispose(); } }
+            var limited = current;
+            limited.max_tool_calls = min(remaining,current.max_tool_calls);
+            // A strict agent reserves its last turn for the final answer.
+            let response = if strict && last { try collect(Collection.Agent,chat,kit,limited,"",stop,visit) }
+                else { try read(inout chat,limited,inout staged,visit) };
+            defer (move response).dispose();
+            let summary = response.summary;
+            try usage.add(summary.usage);
+            ensure(summary.calls <= remaining, AiError.Limit);
+            remaining -= summary.calls;
+            let again = try self.resolve(response, mode, last, inout chat, kit, current, stop, staged, sequential,
+                |calls,jobs,notify| execute(calls,jobs,false,notify),visit);
+            if !again { return Ok(usage); }
+        }
+        return Err(AiError.TurnLimit);
+    }
+}
+
+impl Agent {
+    pub fn run_bound[cap E](self, inout chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(), AiError] can(E)) -> Result[Usage, AiError] can(Alloc, Block, Ffi, Panic, LanguageModel, E) {
+        try kit.require_handlers(options);
+        return self.bound_rounds(RoundMode.Agent,inout chat,kit,options,stop,visit);
+    }
+
+    fn bound_rounds[cap E](self,mode: RoundMode,inout chat: Chat,kit: Toolkit,options: Options,stop: Cancellation,
+        visit: inout scoped fn(Event) -> Result[(),AiError] can(E)) -> Result[Usage,AiError] can(Alloc,Block,Ffi,Panic,LanguageModel,E) {
+        return self.rounds(mode, inout chat, kit, options, stop,
+            |inout prompt,current,inout staged,emit| {
+                with Clock = SystemClock {}, Tracer = NullTracer.new(), ActiveSpan = SpanContext.new();
+                return prompt.read_live(mode,kit,current,stop,inout staged,None,emit);
+            },
+            |call, inout output| kit.invoke(call, stop, None, inout output),
+            |response, jobs, approved, notify| {
+                if approved { return kit.execute_jobs(response,jobs,options,stop); }
+                return kit.merge_jobs(response,jobs,options,stop,true,notify);
+            }, visit);
+    }
+
+    /// Isolate the attributes of each invoked server handler in a child
+    /// span. Approval denials and client-side calls never open a tool span.
+    pub fn trace_bound[cap E](self, inout chat: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        tracing: ToolTracing, visit: inout scoped fn(Event) -> Result[(), AiError] can(E))
+        -> Result[Usage, AiError] can(Alloc, Block, Ffi, Panic, LanguageModel, Clock, Tracer, ActiveSpan, E) {
+        try kit.require_handlers(options);
+        return self.rounds(RoundMode.Agent, inout chat, kit, options, stop,
+            |inout prompt,current,inout staged,emit| prompt.read_live(RoundMode.Agent,kit,current,stop,inout staged,Some(tracing),emit),
+            |call, inout output| kit.invoke_traced(call,stop,tracing,None,inout output),
+            |response, jobs, approved, notify| {
+                if jobs.is_empty() { return Ok(LinearVec::[ToolOutput].new()); }
+                let parent = TraceSnapshot.capture();
+                let limit = options.max_event_bytes;
+                let deadline = options.deadline;
+                if approved {
+                    return tool_workers(jobs,options,stop,options.tool_concurrency,|job,sibling| {
+                        let local = parent.context();
+                        with ActiveSpan = local;
+                        return run_job(response,job,sibling,limit,deadline,|call,inout output|
+                            kit.invoke_traced(call,sibling,tracing,None,inout output));
+                    });
+                }
+                let stream = try StreamBatch.new(options,jobs.len());
+                defer (move stream).dispose();
+                try stream.run(jobs.len(),options,stop,|own item| {
+                    let local = parent.context();
+                    with ActiveSpan = local;
+                    stream.perform(item,|i,sibling,port| run_job(response,jobs.as_slice()[i],sibling,limit,deadline,
+                        |call,inout output| kit.invoke_traced(call,sibling,tracing,Some(port),inout output)));
+                },notify);
+                return Ok(LinearVec::[ToolOutput].new());
+            },visit);
+    }
+}
+
+impl Toolkit {
+    fn invoke_traced(self, call: Call, stop: Cancellation, tracing: ToolTracing, progress: Option[ProgressPort], inout output: ToolOutput)
+        -> Result[(), AiError] can(Alloc, Block, Ffi, Clock, Tracer, ActiveSpan) {
+        let config = SpanOptions { kind: Some(SpanKind.Internal), ..default };
+        return config.scoped_span::[(), AiError]("Toolkit.handle", |span| {
+            let _ = tracing.add_to(span, call);
+            return self.invoke(call, stop, progress, inout output);
+        });
+    }
+}
+
+impl Chat {
+    fn has_approval_id(self, id: Slice[u8]) -> bool {
+        for item in self.items.as_slice() {
+            if item.role().request() && slice_eq(id, item.id(self.bytes.as_slice())) { return true; }
+        }
+        return false;
+    }
+
+    fn remote_request(self, id: Slice[u8]) -> bool {
+        for item in self.items.as_slice() {
+            if item.role() == Role.McpApproval && slice_eq(id, item.id(self.bytes.as_slice())) { return true; }
+        }
+        return false;
+    }
+
+    // Some streams contain both the proposal and its completed execution.
+    fn mcp_completed(self, start: usize, end: usize, request: Message) -> bool {
+        let bytes = self.bytes.as_slice();
+        for m in self.items.as_slice()[start..end] {
+            if m.role() == Role.OpenAIHosted && !m.signature(bytes).is_empty() && slice_eq(m.id(bytes), request.name(bytes)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn needs_decisions(self, start: usize, end: usize) -> bool {
+        let bytes = self.bytes.as_slice();
+        for r in self.items.as_slice()[start..end] {
+            if r.role() == Role.Approval { return true; }
+            if r.role() != Role.McpApproval || self.mcp_completed(start, end, r) { continue; }
+            var answered = false;
+            for m in self.items.as_slice()[end..] {
+                if (m.role() == Role.Approved || m.role() == Role.Denied) && slice_eq(m.id(bytes), r.id(bytes)) { answered = true; break; }
+            }
+            if !answered { return true; }
+        }
+        return false;
+    }
+
+    fn has_requests(self) -> bool { return self.needs_decisions(0usize, self.len()); }
+
+    fn request_approval(inout self, request: ApprovalRequest) -> Result[(), AiError] can(Alloc) {
+        ensure(!request.approval_id.is_empty() && !request.tool_call_id.is_empty(), AiError.InvalidApproval);
+        let b = self.bytes.as_slice();
+        var found: Option[Role] = None;
+        for m in self.items.as_slice() {
+            if (m.role() == Role.Call || m.mcp_call(b)) && slice_eq(m.id(b), request.tool_call_id) {
+                ensure(m.origin() != Origin.Provider,AiError.InvalidApproval);
+                found = Some(if m.role() == Role.Call { Role.Approval } else { Role.McpApproval });
+            }
+            if m.role().request() {
+                ensure(!slice_eq(m.id(b), request.approval_id) &&
+                    !slice_eq(m.name(b), request.tool_call_id), AiError.InvalidApproval);
+            }
+        }
+        let role = found ?? return Err(AiError.InvalidApproval);
+        ensure(request.mcp_request == None || role == Role.McpApproval, AiError.InvalidApproval);
+        return self.append(role, request.approval_id, request.tool_call_id, request.mcp_request ?? "", "");
+    }
+
+    // Only called on a single generated turn or on a prepared group of calls.
+    fn ready(self, m: Message) -> bool {
+        if m.role() != Role.Call || m.origin() == Origin.Provider { return false; }
+        let b = self.bytes.as_slice();
+        for r in self.items.as_slice() {
+            if r.role() == Role.Approval && slice_eq(m.id(b), r.name(b)) { return false; }
+        }
+        return true;
+    }
+
+    fn with_call[cap E](self, m: Message, use_call: inout scoped fn(Call) -> Result[(), AiError] can(E)) -> Result[(), AiError] can(E) {
+        let b = self.bytes.as_slice();
+        return use_call(Call { non_finite: m.non_finite(),id: m.id(b), name: m.name(b), provider_executed: m.origin() == Origin.Provider,
+            arguments: m.text(b), anthropic_caller: m.link(b), signature: if m.origin() == Origin.Plain { m.signature(b) } else { "" },
+            item_id: if m.origin() == Origin.Plain { "" } else { m.signature(b) }, stored: m.origin() == Origin.Stored, ..default });
+    }
+
+    fn each_ready[cap E](self, visit: inout scoped fn(Call) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        for m in self.items.as_slice() {
+            if self.ready(m) { try self.with_call(m, visit); }
+        }
+        return Ok(());
+    }
+
+    pub fn awaiting_approval(self) -> bool { return self.pending; }
+
+    /// Visit every unresolved call in the suspended turn, including decisions
+    /// already recorded but not yet dispatched by the agent.
+    pub fn for_approvals[cap E](self,
+        visit: inout scoped fn(ApprovalRequest, Call, Option[ApprovalResponse]) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(E) {
+        if !self.pending { return Ok(()); }
+        let turn = self.last_turn() ?? return Err(AiError.InvalidApproval);
+        let b = self.bytes.as_slice();
+        let items = self.items.as_slice();
+        for r in items[turn.first()..turn.limit()] {
+            if !r.role().request() { continue; }
+            let remote = r.role() == Role.McpApproval;
+            if remote && self.mcp_completed(turn.first(), turn.limit(), r) { continue; }
+            let id = r.id(b);
+            let key = r.name(b);
+            var decision: Option[ApprovalResponse] = None;
+            for m in items[turn.limit()..] {
+                if (m.role() == Role.Approved || m.role() == Role.Denied) && slice_eq(id, m.id(b)) {
+                    decision = Some(ApprovalResponse { approval_id: id, approved: m.role() == Role.Approved,
+                        reason: m.text(b) });
+                }
+            }
+            for m in items[turn.first()..turn.limit()] {
+                if remote && m.mcp_call(b) && slice_eq(key, m.id(b)) {
+                    try visit(ApprovalRequest { approval_id: id, tool_call_id: key, mcp_request: Some(r.text(b)) },
+                        Call { id: key, name: "OpenAiMcp", arguments: m.text(b), ..default }, decision);
+                } else if !remote && m.role() == Role.Call && slice_eq(key, m.id(b)) {
+                    try visit(ApprovalRequest { approval_id: id, tool_call_id: key, ..default },
+                        Call { id: key, name: m.name(b), arguments: m.text(b), anthropic_caller: m.link(b),
+                            signature: if m.origin() == Origin.Plain { m.signature(b) } else { "" },
+                            item_id: if m.origin() == Origin.Plain { "" } else { m.signature(b) }, stored: m.origin() == Origin.Stored, ..default }, decision);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    pub fn respond(inout self, answer: ApprovalResponse) -> Result[(), AiError] can(Alloc) {
+        ensure(self.pending && !answer.approval_id.is_empty() && is_valid_utf8(answer.reason), AiError.InvalidApproval);
+        let turn = self.last_turn() ?? return Err(AiError.InvalidApproval);
+        let b = self.bytes.as_slice();
+        var key: Option[Message] = None;
+        for m in self.items.as_slice()[turn.first()..] {
+            if !m.role().approval() || !slice_eq(answer.approval_id, m.id(b)) { continue; }
+            ensure(m.role().request() && key == None, AiError.InvalidApproval);
+            key = Some(m);
+        }
+        let m = key ?? return Err(AiError.InvalidApproval);
+        let remote = m.role() == Role.McpApproval;
+        ensure(!remote || !self.mcp_completed(turn.first(), turn.limit(), m), AiError.InvalidApproval);
+        let call_id = try copy(m.name(b));
+        defer (move call_id).dispose();
+        try self.append(if answer.approved { Role.Approved } else { Role.Denied },
+            answer.approval_id, call_id.as_slice(), answer.reason, "");
+        if remote { self.pending = self.needs_decisions(turn.first(), turn.limit()); }
+        return Ok(());
+    }
+}
+
+impl Chat {
+    fn call_name(self, m: Message) -> Slice[u8] { return m.name(self.bytes.as_slice()); }
+    fn call_id(self, m: Message) -> Slice[u8] { return m.id(self.bytes.as_slice()); }
+
+    fn prepare_jobs(self, kit: Toolkit,limit: usize,inout jobs: Vec[ToolJob]) -> Result[(), AiError] can(Alloc,Block) {
+        for m in self.items.as_slice() {
+            if !self.ready(m) { continue; }
+            try self.with_call(m, |call| {
+                if kit.client(call.name) { return Ok(()); }
+                let policy = try kit.execution_policy(call,limit);
+                try jobs.push(ToolJob { message: m, policy: policy }) else |e| return Err(AiError.Allocation);
+                return Ok(());
+            });
+        }
+        return Ok(());
+    }
+}
+
+impl Chat {
+    // Each admitted worker owns one copied call. Guard evaluation shares
+    // the same concurrency permit as execution and sees the original prompt.
+    fn invoke_stream[cap F](self, prompt: Chat, kit: Toolkit, stop: Cancellation, limit: usize, deadline: Option[Instant],
+        handle: scoped fn(Call, inout ToolOutput) -> Result[(), AiError] can(F))
+        -> Result[Option[ToolOutput], AiError] can(Alloc,Block,Ffi,F) {
+        let message = self.items.as_slice()[0usize];
+        var job: Option[ToolJob] = None;
+        try self.with_call(message,|call| {
+            let policy = try kit.execution_policy(call,limit);
+            if !policy.invalid() && kit.guarded(call.name) && try kit.needs_approval(call,prompt) { return Ok(()); }
+            job = Some(ToolJob { message,policy });
+            return Ok(());
+        });
+        let ready = job ?? return Ok(None);
+        let output = try run_job(self,ready,stop,limit,deadline,handle);
+        return Ok(Some(move output));
+    }
+}
+
+// A collected call holds one permit from its predicate through its terminal
+// result. Workers only borrow the original prompt. The owner appends results
+// after all workers join, so a failed batch cannot leave a partial decision.
+linear struct Resolution {
+    rank: usize, output: Option[ToolOutput],
+}
+
+impl Resolution {
+    pub fn dispose(own self) can(Alloc) {
+        let Resolution { rank: _, output } = move self;
+        if let Some(value) = move output { (move value).dispose(); }
+    }
+}
+
+fn resolve_job(parts: Chat, prompt: Chat, kit: Toolkit, job: ToolJob, stop: Cancellation,
+    limit: usize, deadline: Option[Instant], sequence: AtomicUsize)
+    -> Result[Resolution,AiError] can(Alloc,Block,Ffi) {
+    var approval = false;
+    try parts.with_call(job.message, |call| {
+        if !job.policy.invalid() && kit.guarded(call.name) { approval = try kit.needs_approval(call,prompt); }
+        return Ok(());
+    });
+    let output = if approval { None } else {
+        Some(try run_job(parts,job,stop,limit,deadline,|call,inout value| kit.invoke(call,stop,None,inout value)))
+    };
+    return Ok(Resolution { rank: sequence.fetch_add(1usize,Ordering.AcqRel), output: move output });
+}
+
+impl Generation {
+    fn resolve_guards(inout self, prompt: Chat, kit: Toolkit, options: Options, stop: Cancellation,
+        inout offsets: Vec[usize]) -> Result[Option[StreamResults],AiError] can(Alloc,Block,Ffi,Panic) {
+        if !self.summary.complete() || self.summary.calls == 0usize || !kit.has_guards() { return Ok(None); }
+        let _ = try options.timeout(stop);
+        var jobs = Vec::[ToolJob].new();
+        defer (move jobs).dispose();
+        try self.parts.prepare_jobs(kit,options.max_event_bytes,inout jobs);
+        if jobs.is_empty() { return Ok(None); }
+        let sequence = AtomicUsize.new(0usize);
+        let limit = options.max_event_bytes;
+        let deadline = options.deadline;
+        let outcomes = try resolve_jobs(self.parts,prompt,kit,jobs,options.tool_concurrency,stop,limit,deadline,sequence);
+        defer (move outcomes).dispose();
+        var order = try Vec::[usize].filled(jobs.len(),0usize) else |e| return Err(AiError.Allocation);
+        defer (move order).dispose();
+        for index in 0usize..jobs.len() {
+            let rank = outcomes.at[index].rank;
+            ensure(order.set(rank,index),AiError.InvalidResponse);
+        }
+        var results = try Chat.new("");
+        errdefer (move results).dispose();
+        for index in order.as_slice() {
+            let _ = try options.timeout(stop);
+            let message = jobs.as_slice()[index].message;
+            if let Some(output) = outcomes.at[index].output {
+                try self.parts.with_call(message, |call| output.publish(call,inout results,|event| Ok(())));
+            } else {
+                let id = try kit.generate_id();
+                defer (move id).dispose();
+                ensure(id.len() <= limit,AiError.Limit);
+                ensure(!prompt.has_approval_id(id.as_slice()),AiError.InvalidApproval);
+                let key = try copy(self.parts.call_id(message));
+                defer (move key).dispose();
+                try self.parts.request_approval(ApprovalRequest { approval_id: id.as_slice(),tool_call_id: key.as_slice(),..default });
+                try offsets.push(results.len()) else |e| return Err(AiError.Allocation);
+            }
+        }
+        return Ok(Some(StreamResults { results: move results,rejected: None }));
+    }
+}
+
+fn resolve_jobs(parts: Chat, prompt: Chat, kit: Toolkit, jobs: Vec[ToolJob], width: usize,
+    stop: Cancellation, limit: usize, deadline: Option[Instant], sequence: AtomicUsize)
+    -> Result[LinearVec[Resolution],AiError] can(Alloc,Block,Ffi,Panic) {
+    if jobs.len() == 1usize || width == 1usize {
+        var outcomes = LinearVec::[Resolution].new();
+        errdefer (move outcomes).dispose();
+        for job in jobs.as_slice() {
+            let result = try resolve_job(parts,prompt,kit,job,stop,limit,deadline,sequence);
+            try outcomes.push_or_dispose(move result) else |e| return Err(AiError.Allocation);
+        }
+        return Ok(move outcomes);
+    }
+    let results = parallel_map::[ToolJob,Resolution,AiError](jobs.as_slice(),width,deadline,stop,|job,sibling|
+        resolve_job(parts,prompt,kit,job,sibling,limit,deadline,sequence));
+    return match move results {
+        Ok(v) => Ok(move v),
+        Err(TaskError.Failed(error)) => Err(error),
+        Err(TaskError.Wait(reason)) => Err(wait_error(reason)),
+    };
+}

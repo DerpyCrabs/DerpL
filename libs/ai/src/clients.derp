@@ -1,0 +1,835 @@
+import span_transform.{SpanTransformer};
+import std.alloc.str.{StrBuf};
+import std.core.storage.{replace, Unstored};
+import std.core.stream.{Pull};
+import std.alloc.map.{StrMap};
+import std.alloc.vec.{Vec};
+import std.core.text.{slice_starts_with, slice_eq, slice_contains, is_valid_utf8, slice_eq_ascii_ci};
+import std.core.time.{Duration};
+import std.codec.json.{json_dispose_value};
+import std.codec.json_dom.{JsonDoc, JSON_OBJECT, JSON_ARRAY};
+import std.codec.schema.{ValidationErrors, SchemaErr, ParseOptions};
+import std.linux.reactor.{Cancellation};
+import http_client.{HttpPool, StreamingResponse, Request, HttpFailure, HttpClientErr, WebSocket, UpgradeError};
+import std.protocol.http1.{next_header, find_header, valid_header_name, valid_header_value};
+import std.linux.config.{LayeredConfig, ConfigError};
+import std.protocol.sse.{EventDecoder, DecodeError, Retry};
+import std.linux.time.{monotonic};
+import plans.{wait_until};
+import std.alloc.arc.{Arc};
+
+import errors.{ClientHttpError, OpenAiDiagnostic, NetworkReason, AiErrorReason, ProviderMetadata, ProviderError, AiError, write_error, parse, copy, transport};
+import options.{Protocol, Options};
+import events.{HttpResponseDetails, capture_headers};
+import values.{string, field};
+import transport.{ResponseScope, read_chunk, OpenAiSocket};
+import shapes.{Shape};
+import openai_schema.{OpenAiSchema, one_of};
+
+/// A reusable HTTP dependency. The executor receives the final authenticated
+/// request and may delegate to the shared pool, change the route or fail.
+pub linear struct ClientHttp {
+    home: Arc[HttpPool],
+    execute: fn(HttpPool, Request, Cancellation, inout HttpFailure) -> Result[StreamingResponse, HttpClientErr] can(Alloc, Block, Ffi),
+}
+
+fn network(pool: HttpPool, request: Request, stop: Cancellation, inout cause: HttpFailure)
+    -> Result[StreamingResponse, HttpClientErr] can(Alloc, Block, Ffi) {
+    return pool.stream(request, stop, inout cause);
+}
+
+fn release_response(pool: HttpPool, own stream: StreamingResponse) can(Alloc, Block, Ffi) {
+    pool.recycle(move stream);
+}
+
+impl ClientHttp {
+    pub fn new() -> Result[ClientHttp, AiError] can(Alloc, Block, Ffi) {
+        let pool = try HttpPool.new() else |e| return Err(transport(e));
+        return ClientHttp.make(move pool, network);
+    }
+
+    pub fn make(own pool: HttpPool,
+        execute: fn(HttpPool, Request, Cancellation, inout HttpFailure) -> Result[StreamingResponse, HttpClientErr] can(Alloc, Block, Ffi))
+        -> Result[ClientHttp, AiError] can(Alloc, Block, Ffi) {
+        let home = try Arc::[HttpPool].new(move pool) else |rejected| {
+            let Unstored { item, reason: _ } = move rejected;
+            (move item).dispose();
+            return Err(AiError.Allocation);
+        };
+        return Ok(ClientHttp { home: move home, execute });
+    }
+
+    fn retain(self) -> Result[ClientHttp, AiError] can(Alloc) {
+        let home = self.home.clone() ?? return Err(AiError.Limit);
+        return Ok(ClientHttp { home: move home, execute: self.execute });
+    }
+
+    fn stream(self, request: Request, stop: Cancellation)
+        -> Result[StreamingResponse, ClientHttpError] can(Alloc, Block, Ffi) {
+        let send = self.execute;
+        var cause = HttpFailure.new();
+        let response = try self.home.with::[Result[StreamingResponse, HttpClientErr]](|pool| send(pool, request, stop, inout cause))
+            else |error| return Err(ClientHttpError.new(error, cause));
+        return Ok(move response);
+    }
+
+    fn open_websocket(self, request: Request, limit: usize, stop: Cancellation)
+        -> Result[WebSocket, UpgradeError] can(Alloc, Block, Ffi) {
+        return self.home.with::[Result[WebSocket, UpgradeError]](|pool| pool.open_websocket(request, limit, stop));
+    }
+
+    fn recycle(self, own response: StreamingResponse) can(Alloc, Block, Ffi) {
+        self.home.apply::[StreamingResponse, ()](move response, release_response);
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let ClientHttp { home, execute: _ } = move self;
+        (move home).dispose();
+    }
+}
+
+pub linear struct Provider {
+    span_transformer: Option[SpanTransformer],
+    base_size: usize, api: Protocol, url: StrBuf, model: StrBuf, key: StrBuf, pool: ClientHttp, socket: Option[Arc[OpenAiSocket]],
+    organization: StrBuf, project: StrBuf, tracker: ResponseScope, buffered_url: StrBuf, version: StrBuf,
+    transform: Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)],
+}
+
+@view
+pub struct ClientRequest {
+    pub api: Protocol, pub model: Slice[u8], pub buffered: bool, pub content_length: usize,
+    pub method: Slice[u8], pub url: Slice[u8], pub media: Slice[u8], pub body: Slice[u8],
+}
+
+@view
+pub struct RequestContext {
+    pub diagnostic: Option[OpenAiDiagnostic] = None,
+    pub model: Option[Slice[u8]] = None,
+    pub transform: Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)] = None,
+}
+
+struct Middleware {
+    call: fn(Request, Cancellation,
+        (scoped fn(Request, Cancellation) -> Result[StreamingResponse, ClientHttpError] can(Alloc, Block, Ffi)))
+        -> Result[StreamingResponse, ClientHttpError] can(Alloc, Block, Ffi),
+}
+
+/// Request changes are local to one dispatch. Only trusted HTTP middleware
+/// gets the fully authenticated request and the owned response.
+pub linear struct ClientHeaders {
+    block: StrBuf, replacement: StrBuf, json: bool, middleware: Vec[Middleware],
+}
+
+impl ClientHeaders {
+    /// Wrap the previous executor. A wrapper that consumes a response must
+    /// dispose it before returning an error or another response.
+    pub fn wrap(inout self, call: fn(Request, Cancellation,
+        (scoped fn(Request, Cancellation) -> Result[StreamingResponse, ClientHttpError] can(Alloc, Block, Ffi)))
+        -> Result[StreamingResponse, ClientHttpError] can(Alloc, Block, Ffi)) -> Result[(), AiError] can(Alloc) {
+        try self.middleware.push(Middleware { call }) else |e| return Err(AiError.Allocation);
+        return Ok(());
+    }
+
+    fn send(self, http: ClientHttp, request: Request, stop: Cancellation)
+        -> Result[StreamingResponse, ClientHttpError] can(Alloc, Block, Ffi) {
+        return self.invoke(self.middleware.len(), http, request, stop);
+    }
+
+    fn invoke(self, depth: usize, http: ClientHttp, request: Request, stop: Cancellation)
+        -> Result[StreamingResponse, ClientHttpError] can(Alloc, Block, Ffi) {
+        if depth == 0usize { return http.stream(request, stop); }
+        let wrapper = self.middleware.get(depth - 1usize) ?? return Err(ClientHttpError.new(HttpClientErr.Configure, HttpFailure.new()));
+        let run = wrapper.call;
+        return run(request, stop, |req, token|
+            self.invoke(depth - 1usize, http, req, token));
+    }
+
+    /// Replace the JSON body atomically. The next hook observes these bytes.
+    pub fn set_json(inout self, doc: JsonDoc) -> Result[(), AiError] can(Alloc) {
+        ensure(self.json, AiError.Unsupported);
+        var body = StrBuf.new();
+        errdefer (move body).dispose();
+        try doc.serialize(doc.root(), inout body) else |e| return Err(write_error(e));
+        let old = replace(inout self.replacement, move body);
+        (move old).dispose();
+        return Ok(());
+    }
+
+    fn replacement_body(self) -> Option[Slice[u8]] {
+        if self.replacement.is_empty() { return None; }
+        return Some(self.replacement.as_slice());
+    }
+
+    fn apply_body(inout self, inout body: StrBuf) can(Alloc) {
+        if self.replacement.is_empty() { return; }
+        let patched = replace(inout self.replacement, StrBuf.new());
+        let old = replace(inout body, move patched);
+        (move old).dispose();
+    }
+
+    fn wrapped(self) -> bool { return self.middleware.len() != 0usize; }
+
+    fn encoded(self) -> Slice[u8] { return self.block.as_slice(); }
+
+    pub fn header(self, name: Slice[u8]) -> Option[Slice[u8]] { return find_header(self.block.as_slice(), name); }
+
+    fn write_header(inout block: StrBuf, name: Slice[u8], value: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        ensure(valid_header_name(name) && valid_header_value(value), AiError.InvalidRequest);
+        for reserved in ["Accept", "Content-Type", "Content-Length", "Host", "Transfer-Encoding", "Connection", "Upgrade",
+            "Authorization", "Proxy-Authorization", "x-api-key", "x-goog-api-key", "OpenAI-Organization", "OpenAI-Project",
+            "anthropic-version", "anthropic-beta"] { ensure(!slice_eq_ascii_ci(name, reserved), AiError.InvalidRequest); }
+        ensure(name.len() <= 8192usize && value.len() <= 8192usize && name.len() + value.len() + 4usize <= 8192usize - block.len(), AiError.Limit);
+        block.append(name);
+        block.append(": ");
+        block.append(value);
+        block.append("\r\n");
+        ensure(!block.failed(), AiError.Allocation);
+        return Ok(());
+    }
+
+    pub fn append(inout self, name: Slice[u8], value: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        ensure(self.header(name) == None, AiError.InvalidRequest);
+        return ClientHeaders.write_header(inout self.block, name, value);
+    }
+
+    /// Set a custom header, replacing an earlier hook's value atomically.
+    pub fn set(inout self, name: Slice[u8], value: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+        var rest = self.block.as_slice();
+        while !rest.is_empty() {
+            let field = try next_header(rest) else |e| return Err(AiError.InvalidRequest);
+            if slice_eq_ascii_ci(field.name, name) {
+                let offset = self.block.len() - rest.len();
+                var block = try copy(self.block.as_slice()[..offset]);
+                errdefer (move block).dispose();
+                try ClientHeaders.write_header(inout block, name, value);
+                let tail = rest[field.consumed..];
+                ensure(tail.len() <= 8192usize - block.len(), AiError.Limit);
+                try block.push_slice(tail) else |e| return Err(AiError.Allocation);
+                let old = replace(inout self.block, move block);
+                (move old).dispose();
+                return Ok(());
+            }
+            rest = rest[field.consumed..];
+        }
+        return ClientHeaders.write_header(inout self.block, name, value);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let ClientHeaders { block, replacement, json: _, middleware } = move self;
+        (move middleware).dispose();
+        (move replacement).dispose();
+        (move block).dispose();
+    }
+}
+
+@view
+pub struct ClientConfig {
+    pub transform: Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)] = None,
+    pub span_transformer: Option[SpanTransformer] = None,
+    pub api_url: Option[Slice[u8]] = None,
+    pub api_key: Slice[u8] = "",
+    pub organization: Slice[u8] = "",
+    pub project: Slice[u8] = "",
+    pub api_version: Option[Slice[u8]] = None,
+}
+
+pub fn check_google_model(model: Slice[u8]) -> Result[(), AiError] {
+    for b in model {
+        ensure((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.', AiError.InvalidRequest);
+    }
+    ensure(!slice_eq(model, ".") && !slice_eq(model, ".."), AiError.InvalidRequest);
+    return Ok(());
+}
+
+impl ClientConfig {
+    fn base(self, api: Protocol) -> Result[Slice[u8], AiError] {
+        let base = self.api_url ?? match api {
+            Protocol.OpenAI | Protocol.ChatCompletions => "https://api.openai.com/v1",
+            Protocol.Anthropic => "https://api.anthropic.com",
+            Protocol.Google => "https://generativelanguage.googleapis.com",
+        };
+        ensure((slice_starts_with(base, "https://") || slice_starts_with(base, "http://"))
+            && !slice_contains(base, "?") && !slice_contains(base, "#"), AiError.InvalidRequest);
+        var end = base.len();
+        while end != 0usize && base[end - 1usize] == '/' { end -= 1usize; }
+        ensure(end > (if slice_starts_with(base, "https:") { 8usize } else { 7usize }), AiError.InvalidRequest);
+        return Ok(base[..end]);
+    }
+
+    fn endpoint(self, api: Protocol, model: Slice[u8], buffered: bool) -> Result[StrBuf, AiError] can(Alloc) {
+        var out = try copy(try self.base(api));
+        errdefer (move out).dispose();
+        match api {
+            Protocol.OpenAI => out.append("/responses"),
+            Protocol.ChatCompletions => out.append("/chat/completions"),
+            Protocol.Anthropic => out.append(if buffered { "/v1/messages?beta=true" } else { "/v1/messages" }),
+            Protocol.Google => {
+                try check_google_model(model);
+                out.append("/v1beta/models/");
+                out.append(model);
+                out.append(if buffered { ":generateContent" } else { ":streamGenerateContent?alt=sse" });
+            }
+        }
+        ensure(!out.failed(), AiError.Allocation);
+        return Ok(move out);
+    }
+}
+
+impl Provider {
+    /// Build a text model client from a service base URL. Explicit operation
+    /// URLs (including embeddings and audio) use Provider.new.
+    pub fn client(api: Protocol, model: Slice[u8], config: ClientConfig)
+        -> Result[Provider, AiError] can(Alloc, Block, Ffi) {
+        ensure(!model.is_empty(), AiError.InvalidRequest);
+        let http = try ClientHttp.new();
+        defer (move http).dispose();
+        return Provider.connect(api, model, config, http);
+    }
+
+    // Only the low-level service may omit a model. Its provider is private
+    // and cannot be registered as a LanguageModel.
+    fn connect(api: Protocol, model: Slice[u8], config: ClientConfig, http: ClientHttp)
+        -> Result[Provider, AiError] can(Alloc, Block, Ffi) {
+        ensure(is_valid_utf8(model) && valid_header_value(config.api_key), AiError.InvalidRequest);
+        ensure(api == Protocol.Anthropic || config.api_version == None, AiError.Unsupported);
+        let dynamic_path = api == Protocol.Google && model.is_empty();
+        let stream = if dynamic_path { try copy(try config.base(api)) } else { try config.endpoint(api, model, false) };
+        defer (move stream).dispose();
+        var provider = try Provider.acquire(api, stream.as_slice(), model, config.api_key, http);
+        errdefer (move provider).dispose();
+        provider.base_size = (try config.base(api)).len();
+        provider.span_transformer = config.span_transformer;
+        provider.transform = config.transform;
+        if !dynamic_path && !api.openai_compatible() {
+            let url = try config.endpoint(api, model, true);
+            let old = replace(inout provider.buffered_url, move url);
+            (move old).dispose();
+        }
+        if let Some(version) = config.api_version {
+            ensure(!version.is_empty() && valid_header_value(version), AiError.InvalidRequest);
+            try provider.version.push_slice(version) else |e| return Err(AiError.Allocation);
+        }
+        if !config.organization.is_empty() || !config.project.is_empty() {
+            try provider.set_openai_scope(config.organization, config.project);
+        }
+        return Ok(move provider);
+    }
+
+    // A socket layer owns its connection independently of the HTTP service.
+    // Preserve the service identity so an existing model can use this layer
+    // without accidentally adopting a different client's credentials.
+    fn socket_layer(self) -> Result[Provider, AiError] can(Alloc, Block, Ffi) {
+        ensure(self.api == Protocol.OpenAI && self.base_size != 0usize, AiError.Unsupported);
+        let config = ClientConfig {
+            api_url: Some(self.url.as_slice()[..self.base_size]), api_key: self.key.as_slice(),
+            organization: self.organization.as_slice(), project: self.project.as_slice(),
+            transform: self.transform, span_transformer: self.span_transformer, ..default
+        };
+        var layer = try Provider.connect(self.api, "", config, self.pool);
+        errdefer (move layer).dispose();
+        layer.tracker = self.tracker;
+        try layer.enable_websocket();
+        return Ok(move layer);
+    }
+
+    fn has_socket(self) -> bool { return self.socket != None; }
+
+    fn same_service(self, other: Provider) -> bool {
+        return self.tracker.key().same(other.tracker.key());
+    }
+
+    pub fn set_transform(inout self, transform: Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)])
+        -> Result[(), AiError] {
+        try self.clear_response_ids();
+        self.transform = transform;
+        return Ok(());
+    }
+
+    pub fn client_transform(self) -> Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)] {
+        return self.transform;
+    }
+
+    /// The scoped operation gets a separate response history. Restore both
+    /// the transform and the caller's tracker even on an early failure.
+    pub fn with_client_transform[linear T, cap E](inout self,
+        transform: fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi),
+        run: inout scoped fn(Provider) -> Result[T, AiError] can(E)) -> Result[T, AiError] can(E) {
+        let saved = self.transform;
+        let tracker = self.tracker;
+        ensure(self.socket == None, AiError.Unsupported);
+        try self.set_transform(Some(transform));
+        defer { self.transform = saved; self.tracker = tracker; }
+        return run(self);
+    }
+
+    fn endpoint(self, buffered: bool) -> Slice[u8] {
+        if buffered && !self.buffered_url.is_empty() { return self.buffered_url.as_slice(); }
+        return self.url.as_slice();
+    }
+
+    fn api_version(self) -> Slice[u8] {
+        if self.version.is_empty() { return "2023-06-01"; }
+        return self.version.as_slice();
+    }
+
+    // WebSocket upgrades and multiplexed uploads have their own executors.
+    fn direct_headers(self, options: Options, request: Request) -> Result[ClientHeaders, AiError] can(Alloc, Block, Ffi) {
+        let fields = try self.request_headers(options, request, RequestContext { ..default });
+        errdefer (move fields).dispose();
+        ensure(!fields.wrapped(), AiError.Unsupported);
+        return Ok(move fields);
+    }
+
+    fn request_headers(self, options: Options, request: Request, context: RequestContext)
+        -> Result[ClientHeaders, AiError] can(Alloc, Block, Ffi) {
+        var fields = ClientHeaders { block: StrBuf.new(), replacement: StrBuf.new(),
+            json: slice_eq(request.media, "application/json"), middleware: Vec::[Middleware].new() };
+        errdefer (move fields).dispose();
+        var info = ClientRequest { api: self.api, model: context.model ?? self.model.as_slice(), buffered: options.buffered,
+            method: request.method, url: request.url, media: request.media, body: request.body, content_length: request.body.len() };
+        if let Some(patch) = self.transform { try patch(info, inout fields); }
+        if let Some(patch) = context.transform {
+            // Keep the first result alive while the scoped hook can write a second one.
+            let prior = replace(inout fields.replacement, StrBuf.new());
+            errdefer (move prior).dispose();
+            if !prior.is_empty() { info.body = prior.as_slice(); info.content_length = prior.len(); }
+            try patch(info, inout fields);
+            if fields.replacement.is_empty() {
+                let empty = replace(inout fields.replacement, move prior);
+                (move empty).dispose();
+            } else { (move prior).dispose(); }
+        }
+        if let Some(extra) = options.client_headers {
+            for header in extra { try fields.append(header.name, header.value); }
+        }
+        return Ok(move fields);
+    }
+}
+
+pub fn buffered_body(inout stream: StreamingResponse, options: Options, stop: Cancellation) -> Result[StrBuf, AiError] can(Alloc, Block, Ffi) {
+    var response = StrBuf.new();
+    errdefer (move response).dispose();
+    loop {
+        let ms = try options.timeout(stop);
+        let n = try read_chunk(inout stream, stop, ms);
+        if n == 0usize { break; }
+        ensure(n <= options.max_response_bytes - response.len(), AiError.Limit);
+        try response.push_slice(stream.chunk()) else |e| return Err(AiError.Allocation);
+    }
+    return Ok(move response);
+}
+
+@view
+pub struct ClientMessage { pub payload: Slice[u8], pub anthropic_beta: Slice[u8] = "" }
+
+pub enum FrameAction { Continue, Stop, Ignore }
+
+// The low-level transport exposes provider envelopes. Do not convert an
+// in-band failure into a transport error or discard future OpenAI event kinds.
+pub fn client_frame(api: Protocol, inout doc: JsonDoc, buffered: bool) -> Result[FrameAction, AiError] can(Alloc) {
+    let root = doc.root();
+    let bad = AiError.InvalidResponse;
+    ensure(doc.kind(root) == JSON_OBJECT, bad);
+    if api == Protocol.Google {
+        ensure(try Shape.GoogleGenerateContentResponse.check(inout doc, root, true), bad);
+        if buffered { return Ok(FrameAction.Stop); }
+        if let Some(candidates) = doc.obj_get(root, "candidates") {
+            var cursor = doc.array_first_child(candidates);
+            while let Some(node) = cursor {
+                if doc.obj_get(node, "finishReason") != None { return Ok(FrameAction.Stop); }
+                cursor = doc.node_next_sibling(node);
+            }
+        }
+        return Ok(FrameAction.Continue);
+    }
+    if api == Protocol.ChatCompletions {
+        ensure(doc.kind(try field(doc, root, "choices")) == JSON_ARRAY, bad);
+        return Ok(if buffered { FrameAction.Stop } else { FrameAction.Continue });
+    }
+    if buffered {
+        if api == Protocol.OpenAI {
+            try OpenAiSchema.Response.decode(inout doc, root);
+        }
+        else { ensure(try Shape.BetaMessage.check(inout doc, root, true), bad); }
+        return Ok(FrameAction.Stop);
+    }
+    let kind = try string(doc, root, "type");
+    if api == Protocol.OpenAI {
+        let terminal = one_of(kind, ["response.completed", "response.incomplete", "response.failed"]);
+        try OpenAiSchema.ResponseStreamEvent.decode(inout doc, root);
+        return Ok(if terminal { FrameAction.Stop } else { FrameAction.Continue });
+    }
+    if slice_eq(kind, "ping") { return Ok(FrameAction.Ignore); }
+    let stop = slice_eq(kind, "message_stop");
+    ensure(try Shape.MessageStreamEvent.check(inout doc, root, true), bad);
+    return Ok(if stop { FrameAction.Stop } else { FrameAction.Continue });
+}
+
+impl Provider {
+    fn payload(self, message: ClientMessage, buffered: bool) -> Result[JsonDoc, AiError] can(Alloc) {
+        let bad = AiError.InvalidRequest;
+        ensure(self.api == Protocol.Anthropic || message.anthropic_beta.is_empty(), AiError.Unsupported);
+        ensure(valid_header_value(message.anthropic_beta), bad);
+        var doc = try parse(message.payload) else |e| return Err(if e == AiError.Allocation { e } else { bad });
+        errdefer (move doc).dispose();
+        let root = doc.root();
+        ensure(doc.kind(root) == JSON_OBJECT, bad);
+        if self.api == Protocol.OpenAI { ensure(OpenAiSchema.CreateResponse.accepts(doc, root), bad); }
+        var keys = StrMap::[bool].new();
+        defer (move keys).dispose();
+        var current = doc.obj_first_child(root);
+        while let Some(node) = current {
+            current = doc.node_next_sibling(node);
+            let existing = try keys.insert(doc.node_key_slice(node), true) else |e| return Err(AiError.Allocation);
+            ensure(existing == None, bad);
+        }
+        if self.model.is_empty() {
+            if self.api != Protocol.OpenAI { ensure(!doc.obj_get_str_slice(root, "model").is_empty(), bad); }
+        } else if doc.obj_get(root, "model") == None {
+            let model = try doc.add_str(self.model.as_slice()) else |e| return Err(write_error(e));
+            ensure(try doc.obj_set(root, "model", model) else |e| return Err(write_error(e)), bad);
+        } else { ensure(self.model.eq_slice(doc.obj_get_str_slice(root, "model")), bad); }
+        if !buffered && self.socket != None {
+            ensure(doc.obj_get(root, "stream") == None && doc.obj_get(root, "type") == None, bad);
+        } else if !buffered && self.api != Protocol.Google {
+            let yes = try doc.add_bool(true) else |e| return Err(AiError.Allocation);
+            ensure(try doc.obj_set(root, "stream", yes) else |e| return Err(write_error(e)), bad);
+        } else if doc.obj_get(root, "stream") != None {
+            ensure(self.api != Protocol.Google && doc.obj_get_bool(root, "stream") == Some(false), bad);
+        }
+        return Ok(move doc);
+    }
+
+    // Service clients share a pool across operation paths. Provider.new
+    // already has the full operation URL, including any query string.
+    fn post_decisions(self, payload: Slice[u8], options: Options, stop: Cancellation, context: RequestContext) -> Result[StrBuf, AiError] can(Alloc, Block, Ffi) {
+        return self.post_operation("/decisions", payload, "application/json", options, stop, context);
+    }
+
+    fn post_operation(self, path: Slice[u8], payload: Slice[u8], media: Slice[u8], options: Options, stop: Cancellation,
+        context: RequestContext) -> Result[StrBuf, AiError] can(Alloc, Block, Ffi) {
+        ensure(self.api == Protocol.OpenAI, AiError.Unsupported);
+        var request = options;
+        request.buffered = true;
+        var url = try copy(if self.base_size == 0usize { self.url.as_slice() } else { self.url.as_slice()[..self.base_size] });
+        defer (move url).dispose();
+        if self.base_size != 0usize { try url.push_slice(path) else |e| return Err(AiError.Allocation); }
+        var response = try self.send_http(url.as_slice(), "POST", payload, media, request, stop, "", context, false);
+        defer self.pool.recycle(move response);
+        return buffered_body(inout response, request, stop);
+    }
+
+    /// The caller supplies the wire model and questions. Return the decoded
+    /// answer array and optional usage without settling or rounding answers.
+    pub fn create_decisions(self, payload: Slice[u8], options: Options, stop: Cancellation) -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi) {
+        let _ = try options.timeout(stop);
+        let request = try parse(payload) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+        defer (move request).dispose();
+        ensure(OpenAiSchema.CreateDecisionsRequest.accepts(request, request.root()), AiError.InvalidRequest);
+        var route = RequestContext { ..default };
+        if self.model.is_empty() { route.model = request.obj_get_str(request.root(),"model"); }
+        return self.post_json_operation("/decisions",payload,OpenAiSchema.CreateDecisionsResponse,options,stop,route);
+    }
+
+    fn post_json_operation(self, path: Slice[u8], payload: Slice[u8], schema: OpenAiSchema,
+        options: Options, stop: Cancellation, context: RequestContext)
+        -> Result[JsonDoc,AiError] can(Alloc,Block,Ffi) {
+        let data = try self.post_operation(path,payload,"application/json",options,stop,context);
+        defer (move data).dispose();
+        var doc = try parse(data.as_slice()) else |e| return Err(if let Some(hook) = context.diagnostic { hook.invalid(e) } else { e });
+        errdefer (move doc).dispose();
+        let root = doc.root();
+        try schema.decode(inout doc, root) else |e| return Err(if let Some(hook) = context.diagnostic { hook.invalid(e) } else { e });
+        let _ = try options.timeout(stop);
+        return Ok(move doc);
+    }
+
+    /// One visit for a buffered body or one per decoded SSE event. Both
+    /// views expire on return. A failed visit aborts the current chunk.
+    pub fn exchange[cap E](self, message: ClientMessage, options: Options, stop: Cancellation,
+        visit: inout scoped fn(HttpResponseDetails, JsonDoc) -> Result[(), AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, E) {
+        let _ = try options.timeout(stop);
+        let data = try self.payload(message, options.buffered);
+        defer (move data).dispose();
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        try data.serialize(data.root(), inout body) else |e| return Err(write_error(e));
+        if !options.buffered && self.socket != None {
+            var turn = try self.socket_turn(options, stop, RequestContext { ..default });
+            defer (move turn).dispose();
+            try turn.send(body.as_slice(), options, stop);
+            let details = HttpResponseDetails { status: 200u16, headers: "", ..default };
+            loop {
+                let frame = try turn.receive(options, stop, None);
+                defer (move frame).dispose();
+                let _ = try options.timeout(stop);
+                try visit(details, frame);
+                let _ = try options.timeout(stop);
+                if turn.finished() { return Ok(()); }
+            }
+        }
+        var stream = try self.post(body.as_slice(), "application/json", options, stop, message.anthropic_beta);
+        defer self.pool.recycle(move stream);
+        return self.visit_http(inout stream, options, stop, self.api == Protocol.OpenAI, |event, bytes| {
+            var doc = try parse(bytes);
+            defer (move doc).dispose();
+            let action = try client_frame(self.api, inout doc, options.buffered);
+            let _ = try options.timeout(stop);
+            if action != FrameAction.Ignore { try visit(event.http, doc); }
+            return Ok(action);
+        });
+    }
+}
+
+/// A supplied key is required. An absent key keeps the provider's default.
+@view
+pub struct ClientKeys {
+    pub transform: Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)] = None,
+    pub api_url: Option[Slice[u8]] = None, pub api_key: Option[Slice[u8]] = None,
+    pub api_version: Option[Slice[u8]] = None, pub organization: Option[Slice[u8]] = None,
+    pub project: Option[Slice[u8]] = None,
+}
+
+pub enum ClientField { Url, Key, Version, Organization, Project }
+pub enum ClientSetupError { Read(ClientField, ConfigError), Invalid(AiError) }
+
+fn read_option(config: LayeredConfig, name: Option[Slice[u8]], key: ClientField) -> Result[StrBuf, ClientSetupError] can(Alloc) {
+    let k = name ?? return Ok(StrBuf.new());
+    return Ok(try config.require_str(k) else |e| return Err(ClientSetupError.Read(key, e)));
+}
+
+/// Encoded body and media type for endpoints that accept arbitrary bytes.
+@view
+pub struct ServiceBody {
+    pub method: Slice[u8], pub path: Slice[u8], pub payload: Slice[u8] = "",
+    pub media: Slice[u8] = "", pub anthropic_beta: Slice[u8] = "",
+    pub receive_4xx: bool = false,
+}
+
+@view
+pub enum ServiceRequest {
+    Raw(ServiceBody),
+    Get(Slice[u8]), Delete(Slice[u8]), Post(Slice[u8], Slice[u8]), Put(Slice[u8], Slice[u8]), Patch(Slice[u8], Slice[u8]),
+}
+
+@view
+pub struct ServiceEvent {
+    pub http: HttpResponseDetails, pub name: Slice[u8], pub last_id: Option[Slice[u8]],
+}
+
+impl Provider {
+    /// Copy service coordinates at acquisition. Later changes to the
+    /// configuration store do not affect the provider.
+    pub fn configured(api: Protocol, name: Slice[u8], config: LayeredConfig, keys: ClientKeys)
+        -> Result[Provider, ClientSetupError] can(Alloc, Block, Ffi) {
+        ensure(!name.is_empty(), ClientSetupError.Invalid(AiError.InvalidRequest));
+        let http = try ClientHttp.new() else |e| return Err(ClientSetupError.Invalid(e));
+        defer (move http).dispose();
+        return Provider.resolve(api, name, config, keys, http);
+    }
+
+    fn resolve(api: Protocol, name: Slice[u8], config: LayeredConfig, keys: ClientKeys, http: ClientHttp)
+        -> Result[Provider, ClientSetupError] can(Alloc, Block, Ffi) {
+        let url = try read_option(config, keys.api_url, ClientField.Url);
+        defer (move url).dispose();
+        let credential = try read_option(config, keys.api_key, ClientField.Key);
+        defer (move credential).dispose();
+        let version = try read_option(config, keys.api_version, ClientField.Version);
+        defer (move version).dispose();
+        let organization = try read_option(config, keys.organization, ClientField.Organization);
+        defer (move organization).dispose();
+        let project = try read_option(config, keys.project, ClientField.Project);
+        defer (move project).dispose();
+        let resolved = ClientConfig {
+            transform: keys.transform,
+            api_url: if keys.api_url != None { Some(url.as_slice()) } else { None },
+            api_version: if keys.api_version != None { Some(version.as_slice()) } else { None },
+            api_key: credential.as_slice(), organization: organization.as_slice(), project: project.as_slice(), ..default
+        };
+        return Ok(try Provider.connect(api, name, resolved, http) else |e| return Err(ClientSetupError.Invalid(e)));
+    }
+
+    /// Access another endpoint on the configured service with the client's
+    /// authentication and header policies. The visitor borrows the decoded
+    /// value until it returns. Returning false closes a successful stream.
+    pub fn service_request[linear T, cap E](self, message: ServiceRequest, options: Options, stop: Cancellation,
+        inout issues: ValidationErrors, visit: inout scoped fn(ServiceEvent, T) -> Result[bool, AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, E) {
+        var response = try self.dispatch(message, options, stop, RequestContext { ..default });
+        defer self.pool.recycle(move response);
+        return self.visit_http(inout response, options, stop, true, |event, bytes| {
+            let value = try T.decode_with_options(bytes, ParseOptions { ..default }, inout issues) else |e| return Err(match e {
+                SchemaErr.OutOfMemory => AiError.Allocation, _ => AiError.InvalidResponse,
+            });
+            defer json_dispose_value::[T](move value);
+            let _ = try options.timeout(stop);
+            return Ok(if try visit(event, value) { FrameAction.Continue } else { FrameAction.Stop });
+        });
+    }
+
+    fn dispatch(self, message: ServiceRequest, options: Options, stop: Cancellation, context: RequestContext)
+        -> Result[StreamingResponse, AiError] can(Alloc, Block, Ffi) {
+        let _ = try options.timeout(stop);
+        ensure(self.base_size != 0usize, AiError.Unsupported);
+        var media: Slice[u8] = "application/json";
+        var betas: Slice[u8] = "";
+        var receive_4xx = false;
+        let (method, path, payload) = match message {
+            ServiceRequest.Raw(body) => {
+                ensure(one_of(body.method, ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]),
+                    AiError.InvalidRequest);
+                ensure(body.payload.is_empty() || (!slice_eq(body.method, "GET") && !slice_eq(body.method, "HEAD")),
+                    AiError.InvalidRequest);
+                ensure(valid_header_value(body.media) && valid_header_value(body.anthropic_beta), AiError.InvalidRequest);
+                ensure(body.anthropic_beta.is_empty() || self.api == Protocol.Anthropic, AiError.Unsupported);
+                media = body.media;
+                betas = body.anthropic_beta;
+                receive_4xx = body.receive_4xx;
+                (body.method, body.path, body.payload)
+            }
+            ServiceRequest.Get(p) => { media = ""; ("GET", p, "") },
+            ServiceRequest.Delete(p) => { media = ""; ("DELETE", p, "") },
+            ServiceRequest.Post(p, value) => ("POST", p, value),
+            ServiceRequest.Put(p, value) => ("PUT", p, value),
+            ServiceRequest.Patch(p, value) => ("PATCH", p, value),
+        };
+        ensure(slice_starts_with(path, "/") && !slice_starts_with(path, "//"), AiError.InvalidRequest);
+        for b in path { ensure(b > 32u8 && b < 127u8 && b != '#' && b != '\\', AiError.InvalidRequest); }
+        var url = try copy(self.url.as_slice()[..self.base_size]);
+        defer (move url).dispose();
+        try url.push_slice(path) else |e| return Err(AiError.Allocation);
+        if slice_eq(media, "application/json") {
+            let doc = try parse(payload) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+            (move doc).dispose();
+        }
+        return self.send_http(url.as_slice(), method, payload, media, options, stop, betas, context, receive_4xx);
+    }
+
+    fn visit_http[cap E](self, inout stream: StreamingResponse, options: Options, stop: Cancellation, allow_eof: bool,
+        visit: inout scoped fn(ServiceEvent, Slice[u8]) -> Result[FrameAction, AiError] can(E))
+        -> Result[(), AiError] can(Alloc, Block, Ffi, E) {
+        var headers = StrBuf.new();
+        defer (move headers).dispose();
+        let truncated = try capture_headers(inout headers, stream.headers());
+        let details = HttpResponseDetails { status: stream.status, headers: headers.as_slice(), truncated: truncated };
+        if options.buffered {
+            let response = try buffered_body(inout stream, options, stop);
+            defer (move response).dispose();
+            let event = ServiceEvent { http: details, name: "", last_id: None };
+            let _ = try visit(event, response.as_slice());
+            let _ = try options.timeout(stop);
+            return Ok(());
+        }
+        var reader = EventReader.new(self.api, options);
+        defer (move reader).dispose();
+        while try reader.next(inout stream, options, stop, allow_eof) {
+            let event = ServiceEvent { http: details, name: reader.event_name(), last_id: reader.last_id() };
+            let action = try visit(event, reader.payload());
+            let _ = try options.timeout(stop);
+            if action == FrameAction.Stop { break; }
+        }
+        return Ok(());
+    }
+}
+
+// A single chunk may contain many complete frames. Keep the unconsumed
+// offset alongside the decoder so that a pull never reads the next frame.
+pub linear struct EventReader {
+    api: Protocol, decoder: EventDecoder, offset: usize, remaining: usize,
+    retry_id: StrBuf, has_retry_id: bool,
+}
+
+impl EventReader {
+    fn new(api: Protocol, options: Options) -> EventReader {
+        return EventReader { api, decoder: EventDecoder.new(options.max_event_bytes), offset: 0usize,
+            retry_id: StrBuf.new(), has_retry_id: false,
+            remaining: options.max_response_bytes };
+    }
+
+    fn event_name(self) -> Slice[u8] { return self.decoder.event_name(); }
+    fn last_id(self) -> Option[Slice[u8]] { return self.decoder.last_id(); }
+
+    fn payload(self) -> Slice[u8] { return self.decoder.payload(); }
+
+    fn retry_id(self) -> Option[Slice[u8]] {
+        return if self.has_retry_id { Some(self.retry_id.as_slice()) } else { None };
+    }
+
+    // Both SDKs drain the events parsed from a received chunk before
+    // handling its last retry line. Google resumes the same HTTP response.
+    fn apply_retry(inout self, options: Options, stop: Cancellation) -> Result[(), AiError] can(Alloc, Block, Ffi) {
+        let hint = self.decoder.take_retry() ?? return Ok(());
+        if self.api == Protocol.Google {
+            defer (move hint).dispose();
+            let delay = Duration.from_ms(hint.delay_ms) ?? return Err(AiError.Limit);
+            if hint.delay_ms > 0u64 {
+                let now = try monotonic() else |e| return Err(AiError.System(e));
+                let wake = now.after(delay) ?? return Err(AiError.Timeout);
+                if let Some(deadline) = options.deadline { ensure(wake.before(deadline), AiError.Timeout); }
+                try wait_until(wake, stop);
+            }
+            let previous = replace(inout self.decoder, EventDecoder.new(options.max_event_bytes));
+            (move previous).dispose();
+            return Ok(());
+        }
+        let Retry { delay_ms, last_event_id } = move hint;
+        if let Some(id) = move last_event_id {
+            let old = replace(inout self.retry_id, move id);
+            (move old).dispose();
+            self.has_retry_id = true;
+        }
+        let delay = Duration.from_ms(delay_ms) ?? return Err(AiError.Limit);
+        return Err(AiError.Provider(ProviderError { api: self.api, status: None,
+            reason: AiErrorReason.Network(NetworkReason.Transport), metadata: ProviderMetadata.new(), retry_after: Some(delay) }));
+    }
+
+    fn next(inout self, inout stream: StreamingResponse, options: Options, stop: Cancellation, allow_eof: bool)
+        -> Result[bool, AiError] can(Alloc, Block, Ffi) {
+        loop {
+            let _ = try options.timeout(stop);
+            if self.offset == stream.chunk().len() {
+                if !self.api.openai_compatible() { try self.apply_retry(options, stop); }
+                let n = try read_chunk(inout stream, stop, try options.timeout(stop));
+                if n == 0usize {
+                    ensure(allow_eof, AiError.Incomplete);
+                    return Ok(false);
+                }
+                ensure(n <= self.remaining, AiError.Limit);
+                self.remaining -= n;
+                self.offset = 0usize;
+            }
+            let state = try self.decoder.pull(stream.chunk(), inout self.offset, false) else |e| return Err(match e {
+                DecodeError.Limit => if self.api == Protocol.OpenAI { AiError.InvalidResponse } else { AiError.Limit },
+                DecodeError.Invalid => AiError.InvalidResponse,
+                DecodeError.Allocation => AiError.Allocation,
+            });
+            if self.api.openai_compatible() { try self.apply_retry(options, stop); }
+            if let Pull.Item(_) = state {
+                return Ok(!(self.api.openai_compatible() && slice_eq(self.decoder.payload(), "[DONE]")));
+            }
+        }
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let EventReader { decoder, retry_id, has_retry_id: _, api: _, offset: _, remaining: _ } = move self;
+        (move retry_id).dispose();
+        (move decoder).dispose();
+    }
+}
+
+impl Provider {
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Provider { span_transformer: _, base_size: _, api: _, url, model, key, pool, organization, project, tracker: _, buffered_url, version, transform: _, socket } = move self;
+        if let Some(home) = move socket { (move home).dispose(); }
+        (move buffered_url).dispose();
+        (move version).dispose();
+        (move organization).dispose();
+        (move project).dispose();
+        (move url).dispose();
+        (move model).dispose();
+        (move key).dispose();
+        (move pool).dispose();
+    }
+}

@@ -1,0 +1,425 @@
+import std.alloc.str.{StrBuf};
+import std.alloc.map.{StrMap};
+import std.codec.base64.{base64_decode, Base64Error};
+import std.core.text.{slice_eq, slice_starts_with, parse_u64};
+import std.codec.json_dom.{JsonWriter, JSON_OBJECT, JSON_ARRAY, JSON_NULL, JSON_STR};
+
+import errors.{AiError, write_error, parse};
+import history.{Completed, Chat};
+import content.{
+    DocumentData, document_media, document_options, Reasoning, google_execution, image_status, valid_media,
+};
+import events.{Finish, Summary, Usage};
+import messages.{Role, Origin, PromptCache};
+import decoder.{openai_hosted};
+import mcp.{mcp_params, mcp_failed, mcp_result};
+import toolkit.{check_tool_keys};
+import values.{string, optional_text, field};
+import provider_events.{ClaudeHosted};
+
+pub fn validate_json_part(role: Role, id: Slice[u8], name: Slice[u8], data: Slice[u8], signature: Slice[u8])
+    -> Result[(), AiError] can(Alloc) {
+    let body = try parse(data);
+    defer (move body).dispose();
+    let item = body.root();
+    if role == Role.Call {
+        ensure(!id.is_empty() && !name.is_empty(),AiError.InvalidRequest);
+        try check_tool_keys(body,item) else |e| return Err(AiError.InvalidRequest);
+        return Ok(());
+    }
+    let mcp = role == Role.OpenAIHosted && slice_eq(name, "mcp_call");
+    ensure(body.kind(item) == JSON_OBJECT || (mcp && signature.is_empty()), AiError.InvalidRequest);
+    if role.source() {
+        ensure((signature.is_empty() && (id.is_empty() || role == Role.OpenAISource) && name.is_empty()) ||
+            (role == Role.AnthropicSource && document_media(id) && (signature.is_empty() || slice_eq(signature, "fetch"))), AiError.InvalidRequest);
+    } else { ensure(!id.is_empty() && !name.is_empty(), AiError.InvalidRequest); }
+    let failed = slice_eq(signature, "failure");
+    let is_result = slice_eq(signature, "result") || failed;
+    if role.hosted() { ensure(signature.is_empty() || is_result, AiError.InvalidRequest); }
+    if role == Role.GoogleHosted {
+        ensure(slice_eq(name, "GoogleCodeExecution") && !failed, AiError.InvalidRequest);
+        try google_execution(body, item, !is_result, |value| Ok(())) else |e| return Err(AiError.InvalidRequest);
+    }
+    if role == Role.AnthropicHosted {
+        let _ = try ClaudeHosted.checked(body, id, name, is_result, failed) else |e| return Err(AiError.InvalidRequest);
+    }
+    if role == Role.OpenAIHosted {
+        ensure(openai_hosted(name) || slice_eq(name, "web_search_preview_call"), AiError.InvalidRequest);
+        if mcp {
+            if is_result {
+                ensure(mcp_failed(body, item) == failed, AiError.InvalidRequest);
+                // Check the argument value against its paired call in validate_hosted.
+            } else { try check_tool_keys(body, item) else |e| return Err(AiError.InvalidRequest); }
+        } else if slice_eq(name, "image_generation_call") {
+            if !is_result { ensure(body.obj_len(item) == 0usize, AiError.InvalidRequest); return Ok(()); }
+            let status = (try optional_text(body, item, "status")) ?? "completed";
+            ensure(image_status(status) && failed != slice_eq(status, "completed"), AiError.InvalidRequest);
+            let image = body.obj_get(item, "result") ?? return Err(AiError.InvalidRequest);
+            ensure(body.kind(image) == JSON_NULL || body.kind(image) == JSON_STR, AiError.InvalidRequest);
+            ensure(body.obj_len(item) == (if failed { 2usize } else { 1usize }), AiError.InvalidRequest);
+        } else if is_result {
+            let status = try string(body, item, "status");
+            ensure(!status.is_empty() && failed != slice_eq(status, "completed"), AiError.InvalidRequest);
+            if slice_eq(name, "code_interpreter_call") || slice_eq(name, "file_search_call") {
+                let key = if slice_eq(name, "code_interpreter_call") { "outputs" } else { "results" };
+                let result = body.obj_get(item, key) ?? return Err(AiError.InvalidRequest);
+                ensure(body.kind(result) == JSON_ARRAY || body.kind(result) == JSON_NULL, AiError.InvalidRequest);
+                if slice_eq(name, "file_search_call") {
+                    let queries = body.obj_get(item, "queries") ?? return Err(AiError.InvalidRequest);
+                    ensure(body.kind(queries) == JSON_ARRAY, AiError.InvalidRequest);
+                    var next = body.array_first_child(queries);
+                    while let Some(q) = next {
+                        next = body.node_next_sibling(q);
+                        ensure(body.kind(q) == JSON_STR, AiError.InvalidRequest);
+                    }
+                }
+            }
+        } else if slice_eq(name, "code_interpreter_call") {
+            let code = body.obj_get(item, "code") ?? return Err(AiError.InvalidRequest);
+            ensure(body.obj_get_str(item, "container_id") != None && (body.kind(code) == JSON_STR || body.kind(code) == JSON_NULL), AiError.InvalidRequest);
+        }
+    }
+    return Ok(());
+}
+
+pub fn validate_inline(media: Slice[u8], data: Slice[u8]) -> Result[(), AiError] can(Alloc) {
+    ensure(valid_media(media) && !data.is_empty(), AiError.InvalidRequest);
+    var raw = StrBuf.new();
+    defer (move raw).dispose();
+    try base64_decode(data, inout raw) else |e| return Err(match e {
+        Base64Error.OutOfMemory => AiError.Allocation, Base64Error.InvalidBase64 => AiError.InvalidRequest,
+    });
+    return Ok(());
+}
+
+enum HostedState { Call(usize), Proposal(usize), Complete }
+
+struct HostedRange { provider: Role, count: usize, pending: usize }
+
+impl Chat {
+    pub fn response_count(self) -> usize { return self.turns.len(); }
+
+    pub fn response(self, index: usize) -> Option[Summary] {
+        if index >= self.turns.len() { return None; }
+        return Some(self.turns.as_slice()[index].summary());
+    }
+
+    /// The snapshot contains prompt data, signed reasoning, hosted results and
+    /// usage. Transport configuration and tool handlers are never serialized.
+    pub fn export_json(self) -> Result[StrBuf, AiError] can(Alloc) {
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.field_u32("version", 4u32);
+        out.field_str("system", self.system.as_slice());
+        out.begin_field_array("items");
+        let bytes = self.bytes.as_slice();
+        for i in 0usize..self.len() {
+            let m = self.items.as_slice()[i];
+            out.begin_object();
+            if m.origin() == Origin.Provider { (move out).dispose(); return Err(AiError.Unsupported); }
+            self.extras.save(i, inout out);
+            let message_id = self.labels.get(i);
+            if !message_id.is_empty() { out.field_str("message_id",message_id); }
+            let label = if m.mapped() { match m.role() {
+                Role.Encoded => "mapped-result",
+                Role.DenialResult => "mapped-denial-result",
+                Role.HandlerFailure => "mapped-handler-failure",
+                Role.ParameterFailure => "mapped-parameter-failure",
+                Role.ResultFailure => "mapped-result-failure",
+                Role.Interrupted => "mapped-interrupted",
+                _ => { (move out).dispose(); return Err(AiError.InvalidRequest); }
+            } } else { m.role().label() };
+            out.field_str("role",label);
+            if m.cache() != PromptCache.Absent { out.field_str("cache", m.cache().label()); }
+            if !m.id(bytes).is_empty() { out.field_str("id", m.id(bytes)); }
+            if !m.name(bytes).is_empty() {
+                out.field_str(if m.role() == Role.Assistant { "refusal" } else { "name" }, m.name(bytes));
+            }
+            out.field_str("data", m.text(bytes));
+            if m.origin() == Origin.Stored { out.field_bool("stored", true); }
+            if !m.link(bytes).is_empty() {
+                let key = if m.role() == Role.Call { "anthropic_caller" } else if m.role() == Role.AnthropicHosted { "anthropic_server" }
+                    else if m.signature(bytes).is_empty() { "approval_request_id" } else { "item_id" };
+                out.field_str(key, m.link(bytes));
+            }
+            if !m.signature(bytes).is_empty() {
+                let key = if m.role().hosted() { "kind" } else if m.role() == Role.Metadata { "anthropic_fallback" }
+                    else if m.role() == Role.Call && m.origin() != Origin.Plain { "item_id" } else { "signature" };
+                out.field_str(key, m.signature(bytes));
+            }
+            out.end_object();
+        }
+        out.end_array();
+        out.begin_field_array("responses");
+        for turn in self.turns.as_slice() { turn.write(self.details, inout out); }
+        out.end_array();
+        out.end_object();
+        return match (move out).finish() { Ok(buf) => Ok(move buf), Err(e) => Err(write_error(e)) };
+    }
+
+    // Keep completed IDs in the map so that a second pair cannot reuse one.
+    fn hosted_range(self, start: usize, end: usize) -> Result[HostedRange, AiError] can(Alloc) {
+        let bytes = self.bytes.as_slice();
+        let items = self.items.as_slice();
+        var seen = StrMap::[HostedState].new();
+        defer (move seen).dispose();
+        var pending = 0usize;
+        var completed = 0usize;
+        var last_google_call = end;
+        var provider = Role.OpenAIHosted;
+        for i in start..end {
+            let item = items[i];
+            let approval = item.role() == Role.McpApproval;
+            if !item.role().hosted() && !approval { continue; }
+            if seen.is_empty() { provider = item.role(); }
+            ensure(provider == (if approval { Role.OpenAIHosted } else { item.role() }), AiError.InvalidRequest);
+            let call = !approval && item.signature(bytes).is_empty();
+            // The same SSE response can contain proposal, approval, then a second
+            // call/result with the proposal's generated ID. Only that ID may recur.
+            let key = if approval { item.name(bytes) } else { item.id(bytes) };
+            let state = if call { HostedState.Call(i) } else if approval { HostedState.Proposal(i) } else { HostedState.Complete };
+            let prev = try seen.insert(key, state) else |e| return Err(AiError.Allocation);
+            if call {
+                if provider == Role.GoogleHosted { last_google_call = i; }
+                if let Some(prior) = prev {
+                    let proposal = match prior { HostedState.Proposal(at) => items[at], _ => return Err(AiError.InvalidRequest) };
+                    ensure(item.mcp_call(bytes) && (item.link(bytes).is_empty() || slice_eq(item.link(bytes), proposal.id(bytes))), AiError.InvalidApproval);
+                }
+                pending += 1usize;
+            } else {
+                // Responses can send a search result without item.added.
+                // Imported items can also have independent stored references.
+                if prev == None && provider == Role.OpenAIHosted && !approval {
+                    let name = item.name(bytes);
+                    var standalone = slice_eq(name, "file_search_call") || slice_eq(name, "web_search_preview_call");
+                    let options = self.extras.part(i, 0usize);
+                    if !options.is_empty() && slice_eq(name, "web_search_call") {
+                        let doc = try parse(options);
+                        defer (move doc).dispose();
+                        if let Some(oa) = doc.obj_get(doc.root(), "openai") {
+                            standalone = !doc.obj_get_str_slice(oa, "itemId").is_empty();
+                        }
+                    }
+                    ensure(standalone, item.unmatched(bytes));
+                    completed += 1usize;
+                    continue;
+                }
+                let original = match prev {
+                    Some(HostedState.Call(index)) => {
+                        // Google replay drops IDs, so a result must follow its most recent call.
+                        ensure(provider != Role.GoogleHosted || index == last_google_call, AiError.InvalidRequest);
+                        items[index]
+                    }
+                    _ => return Err(AiError.InvalidRequest),
+                };
+                if approval {
+                    ensure(original.mcp_call(bytes) && (original.link(bytes).is_empty() ||
+                        slice_eq(original.link(bytes), item.id(bytes))), AiError.InvalidApproval);
+                }
+                else { ensure(original.role() == item.role() && slice_eq(original.name(bytes), item.name(bytes)), AiError.InvalidRequest); }
+                if original.mcp_call(bytes) && (!approval || !item.text(bytes).is_empty()) {
+                    let result = try parse(item.text(bytes));
+                    defer (move result).dispose();
+                    let root = result.root();
+                    if approval {
+                        let id = try string(result, root, "id");
+                        let decision = (try optional_text(result, root, "approval_request_id")) ?? id;
+                        ensure(!id.is_empty() && slice_eq(decision, item.id(bytes)) &&
+                            slice_eq(try string(result, root, "type"), "mcp_approval_request"), AiError.InvalidApproval);
+                        let canonical = try mcp_result(result, root);
+                        defer (move canonical).dispose();
+                        ensure(canonical.eq_slice(item.text(bytes)), AiError.InvalidApproval);
+                    } else { ensure(slice_eq(try string(result, root, "type"), "mcp_call"), AiError.InvalidRequest); }
+                    // A stored MCP result may only carry its item ID, name and
+                    // output. Inline replay still requires the original arguments.
+                    if !approval && !item.link(bytes).is_empty() && result.obj_get(root, "arguments") == None {
+                        ensure(item.origin() == Origin.Plain && result.obj_get_str(root, "name") != None &&
+                            original.link(bytes).is_empty(), AiError.InvalidRequest);
+                    } else {
+                        let params = try mcp_params(result, result.root()) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+                        let request = try parse(original.text(bytes)) else |e| { (move params).dispose(); return Err(e); };
+                        defer (move params).dispose();
+                        defer (move request).dispose();
+                        var normalized = StrBuf.new();
+                        defer (move normalized).dispose();
+                        try request.serialize(request.root(), inout normalized) else |e| return Err(write_error(e));
+                        ensure(params.eq_slice(normalized.as_slice()), AiError.InvalidRequest);
+                    }
+                }
+                if item.role() == Role.AnthropicHosted && !slice_eq(original.link(bytes), item.link(bytes)) { return Err(AiError.InvalidRequest); }
+                if item.role() == Role.AnthropicHosted && item.link(bytes).is_empty() {
+                    let request = try parse(original.text(bytes));
+                    defer (move request).dispose();
+                    let tool = try ClaudeHosted.from_wire(try string(request, request.root(), "name"));
+                    let result = try parse(item.text(bytes));
+                    defer (move result).dispose();
+                    ensure(slice_eq(try string(result, result.root(), "type"), tool.result()), AiError.InvalidRequest);
+                }
+                pending -= 1usize;
+                completed += 1usize;
+            }
+        }
+        // Responses counts completed items, including an approval proposal.
+        // Claude and Gemini count calls as soon as the provider starts them.
+        let count = if provider == Role.OpenAIHosted { completed } else { seen.len() };
+        return Ok(HostedRange { provider,count,pending });
+    }
+
+    fn validate_hosted(self, start: usize, end: usize, summary: Summary) -> Result[(), AiError] can(Alloc) {
+        let range = try self.hosted_range(start,end);
+        ensure(range.count == summary.hosted_calls, AiError.InvalidRequest);
+        ensure(range.pending == 0usize || range.provider == Role.GoogleHosted || !summary.finish.complete() ||
+            (range.provider == Role.AnthropicHosted && (summary.finish == Finish.Pause || summary.finish == Finish.Tools)), AiError.InvalidRequest);
+        return Ok(());
+    }
+
+    // Portable messages carry neither a finish reason nor usage. Preserve
+    // unanswered provider calls without asserting successful completion.
+    fn inferred_turn(self, start: usize, end: usize, calls: usize, finish: Finish) -> Result[Completed,AiError] can(Alloc) {
+        let range = try self.hosted_range(start,end);
+        return Ok(Completed.imported(start,end,Summary {
+            has_finish: true, calls, hosted_calls: range.count, usage: Usage { ..default },
+            finish: if range.pending == 0usize { finish } else { Finish.Unknown },
+        }));
+    }
+
+    pub fn from_json(snapshot: Slice[u8], max_bytes: usize) -> Result[Chat, AiError] can(Alloc) {
+        ensure(snapshot.len() <= max_bytes, AiError.Limit);
+        let doc = try parse(snapshot);
+        defer (move doc).dispose();
+        let root = doc.root();
+        ensure(doc.obj_get_u64(root, "version") == Some(4u64), AiError.InvalidRequest);
+        let items = try field(doc, root, "items");
+        let responses = try field(doc, root, "responses");
+        ensure(doc.kind(items) == JSON_ARRAY && doc.kind(responses) == JSON_ARRAY, AiError.InvalidRequest);
+        var chat = try Chat.new(try string(doc, root, "system"));
+        errdefer (move chat).dispose();
+        var child = doc.array_first_child(items);
+        var multipart = false;
+        while let Some(n) = child {
+            child = doc.node_next_sibling(n);
+            if let Some(label) = try optional_text(doc,n,"message_id") {
+                try chat.labels.add(chat.len(),chat.len() + 1usize,label);
+            }
+            let label = try string(doc,n,"role");
+            let mapped = slice_starts_with(label,"mapped-");
+            let role = if slice_eq(label,"mapped-result") { Role.Encoded }
+                else if mapped {
+                    let failure = try Role.from_label(label[7usize..]);
+                    ensure(failure.failure() != None || failure == Role.DenialResult,AiError.InvalidRequest);
+                    failure
+                } else { try Role.from_label(label) };
+            let cache = if doc.obj_get(n, "cache") == None { PromptCache.Absent }
+                else { try PromptCache.from_label(doc.obj_get_str_slice(n, "cache")) };
+            ensure(cache == PromptCache.Absent || role == Role.User || role == Role.System || role == Role.Assistant ||
+                role == Role.AnthropicHosted || role == Role.Call || role.result() || role.part(), AiError.InvalidRequest);
+            let id = doc.obj_get_str_slice(n, "id");
+            let name = if role == Role.Assistant { (try optional_text(doc, n, "refusal")) ?? "" } else { doc.obj_get_str_slice(n, "name") };
+            let data = try string(doc, n, "data");
+            if doc.obj_get(n,"message_options") != None || doc.obj_get(n,"part_options") != None {
+                let allowed = !role.source() && role != Role.Metadata;
+                ensure(allowed && (!role.part() || doc.obj_get(n,"message_options") == None), AiError.InvalidRequest);
+                let kind = if role == Role.FileUrl || role == Role.StringFile || role == Role.InlineFile || role == Role.GoogleFile { "file" }
+                    else if role == Role.Assistant || role == Role.Text { "text" }
+                    else if role == Role.Call { "tool-call" }
+                    else if role.result() { "tool-result" } else { "" };
+                var count = if role.empty_message() || role == Role.System || role == Role.User { 0usize } else { 1usize };
+                if role == Role.OpenAIReasoning {
+                    let summaries = try parse(data);
+                    defer (move summaries).dispose();
+                    count = max(1usize,summaries.array_len(summaries.root()));
+                }
+                try chat.extras.restore(chat.len(), doc, n, kind, count);
+            }
+            let stored = if doc.obj_get(n, "stored") == None { false }
+                else { doc.obj_get_bool(n, "stored") ?? return Err(AiError.InvalidRequest) };
+            let item_id = (try optional_text(doc, n, "item_id")) ?? "";
+            let suffix = if role == Role.Metadata { (try optional_text(doc, n, "anthropic_fallback")) ?? "" }
+                else { doc.obj_get_str_slice(n, if role.hosted() { "kind" } else { "signature" }) };
+            let mcp = role == Role.OpenAIHosted && slice_eq(name, "mcp_call");
+            let approval = (try optional_text(doc, n, "approval_request_id")) ?? "";
+            let server = (try optional_text(doc, n, "anthropic_server")) ?? "";
+            let caller = (try optional_text(doc, n, "anthropic_caller")) ?? "";
+            ensure(server.is_empty() || (role == Role.AnthropicHosted &&
+                (suffix.is_empty() || slice_eq(suffix, "result") || slice_eq(suffix, "failure"))), AiError.InvalidRequest);
+            ensure(caller.is_empty() || role == Role.Call, AiError.InvalidRequest);
+            ensure(approval.is_empty() || (mcp && suffix.is_empty()), AiError.InvalidRequest);
+            ensure(item_id.is_empty() || (role == Role.Call && suffix.is_empty()) || (mcp && !suffix.is_empty()), AiError.InvalidRequest);
+            ensure(!stored || !item_id.is_empty() || role == Role.OpenAIReasoning || (role == Role.OpenAIHosted && !suffix.is_empty())
+                || (role == Role.Assistant && !id.is_empty() && !slice_eq(id, "0") && suffix.is_empty()), AiError.InvalidRequest);
+            let origin = if stored { Origin.Stored } else if !mcp && !item_id.is_empty() { Origin.OpenAI } else { Origin.Plain };
+            let signature = if !mcp && !item_id.is_empty() { item_id } else { suffix };
+            ensure(!role.part() || multipart, AiError.InvalidRequest);
+            multipart = role.part() || mapped || ((role == Role.User || role == Role.Result) && data.len() == 0usize);
+            match role {
+                Role.EmptyUser | Role.EmptyAssistant | Role.EmptyTool => {
+                    ensure(data.is_empty() && id.is_empty() && name.is_empty() && signature.is_empty(),AiError.InvalidRequest);
+                }
+                Role.System => { ensure(chat.system.is_empty() && id.is_empty() && name.is_empty() && signature.is_empty(), AiError.InvalidRequest); }
+                Role.Metadata => { ensure(data.is_empty() || parse_u64(data) != None, AiError.InvalidRequest); }
+                Role.FileUrl | Role.InlineFile | Role.StringFile => {
+                    if !signature.is_empty() {
+                        let options = try document_options(id, signature);
+                        (move options).dispose();
+                    }
+                    if role == Role.FileUrl {
+                        try chat.attachment(id, name, DocumentData.Url(data), signature);
+                        chat.breakpoint(chat.len() - 1usize, cache);
+                        continue;
+                    }
+                    if role == Role.StringFile {
+                        try chat.string_file(id,name,data,signature);
+                        chat.breakpoint(chat.len() - 1usize,cache);
+                        continue;
+                    }
+                    try validate_inline(id, data);
+                }
+                Role.GoogleFile => try validate_inline(id, data),
+                Role.ChatReasoning => { ensure(slice_eq(name, "reasoning_content") || slice_eq(name, "reasoning"), AiError.InvalidRequest); }
+                Role.OpenAIReasoning => { try chat.reasoning(Reasoning.OpenAI(id, data, signature, stored)); continue; }
+                Role.AnthropicThinking => { ensure(signature.len() != 0usize, AiError.InvalidRequest); }
+                Role.Approval | Role.McpApproval | Role.Approved | Role.Denied => {
+                    ensure(!id.is_empty() && !name.is_empty() && signature.is_empty(), AiError.InvalidApproval);
+                    ensure(role != Role.Approval || data.is_empty(), AiError.InvalidApproval);
+                }
+                Role.Encoded | Role.ParameterFailure | Role.HandlerFailure | Role.ResultFailure | Role.Interrupted => {
+                    ensure(!id.is_empty() && !name.is_empty() && signature.is_empty(), AiError.InvalidRequest);
+                    let value = try parse(data) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+                    (move value).dispose();
+                }
+                Role.Result | Role.DenialResult => { ensure(id.len() > 0usize && name.len() > 0usize, AiError.InvalidRequest); }
+                Role.Call | Role.GoogleHosted | Role.AnthropicHosted | Role.OpenAIHosted |
+                    Role.OpenAISource | Role.GoogleSource | Role.AnthropicSource => {
+                    if server.is_empty() { try validate_json_part(role, id, name, data, signature); }
+                }
+                _ => {}
+            }
+            let link = if !server.is_empty() { server } else if !caller.is_empty() { caller }
+                else if mcp && !suffix.is_empty() { item_id } else { approval };
+            try chat.record_link(role, id, name, data, signature, origin, link);
+            if mapped { chat.mark_output(); }
+            chat.breakpoint(chat.len() - 1usize, cache);
+        }
+        var previous = 0usize;
+        child = doc.array_first_child(responses);
+        while let Some(n) = child {
+            child = doc.node_next_sibling(n);
+            let turn = try Completed.read(doc, n, inout chat.details);
+            ensure(turn.first() >= previous && turn.limit() <= chat.len(), AiError.InvalidRequest);
+            for item in chat.items.as_slice()[previous..turn.first()] { ensure(!item.role().hosted(), AiError.InvalidRequest); }
+            try chat.validate_hosted(turn.first(), turn.limit(), turn.summary()) else |e| {
+                if let AiError.UnmatchedTool(_, _) = e { return Err(AiError.InvalidRequest); }
+                return Err(e);
+            };
+            for item in chat.items.as_slice()[turn.first()..turn.limit()] {
+                ensure(!item.role().user() && item.role() != Role.EmptyTool && item.role() != Role.System && !item.role().result() && !item.role().part() &&
+                    item.role() != Role.Approved && item.role() != Role.Denied, AiError.InvalidRequest);
+            }
+            previous = turn.limit();
+            try chat.turns.push(turn) else |e| return Err(AiError.Allocation);
+        }
+        for item in chat.items.as_slice()[previous..] { ensure(!item.role().hosted(), AiError.InvalidRequest); }
+        try chat.restore_approvals(false);
+        return Ok(move chat);
+    }
+}

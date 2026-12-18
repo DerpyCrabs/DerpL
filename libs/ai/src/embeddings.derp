@@ -1,0 +1,658 @@
+import std.alloc.str.{StrBuf};
+import std.core.storage.{replace, MemErr};
+import std.alloc.vec.{Vec};
+import std.core.text.{is_valid_utf8, slice_eq};
+import std.core.float.{is_finite};
+import std.codec.json_dom.{JsonDoc, JsonWriter, JSON_OBJECT, JSON_ARRAY, JSON_NULL};
+import std.linux.reactor.{Cancellation};
+
+import errors.{AiError, provider_failure, write_error, parse};
+import options.{Protocol, Options};
+import events.{Usage};
+import values.{field, copy_field};
+import clients.{Provider};
+
+pub enum EmbeddingTask { Query, Document, Similarity, Classification, Clustering, Answering, FactVerification, CodeQuery }
+
+/// Request limits are per provider call. The output value bound applies to
+/// the entire logical operation, including all of its physical requests.
+pub struct EmbeddingLimits {
+    pub max_rows: Option[usize] = None,
+    pub max_input_bytes: usize = usize.MAX,
+    pub max_batch_bytes: usize = usize.MAX,
+    pub max_input_tokens: usize = 8192usize,
+    pub max_batch_tokens: usize = 300000usize,
+    pub max_values: usize = 16777216usize,
+}
+
+impl EmbeddingLimits {
+    fn validate(self) -> Result[(), AiError] {
+        ensure(self.max_rows != Some(0usize) && self.max_input_bytes > 0usize && self.max_batch_bytes > 0usize &&
+            self.max_input_tokens > 0usize && self.max_batch_tokens > 0usize && self.max_values > 0usize, AiError.InvalidRequest);
+        return Ok(());
+    }
+
+    fn rows(self, api: Protocol) -> usize {
+        return self.max_rows ?? if api == Protocol.Google { 100usize } else { 2048usize };
+    }
+}
+
+pub enum EmbeddingFailure {
+    Count(usize, usize), // expected, actual
+    Index(usize), // invalid or missing index at this wire position
+    IndexValue(i64), // signed index supplied by the schema-checked OpenAI client
+    Duplicate(usize), // duplicated input index
+    Width(usize, usize), // expected, actual
+    Vector(usize), // missing, non-numeric or empty vector
+    Usage,
+}
+
+impl EmbeddingFailure {
+    pub fn message(self) -> Slice[u8] {
+        return match self {
+            EmbeddingFailure.Count(_, _) => "Provider returned an unexpected number of embeddings",
+            EmbeddingFailure.Index(_) | EmbeddingFailure.IndexValue(_) => "Provider returned an invalid embedding index",
+            EmbeddingFailure.Duplicate(_) => "Provider returned a duplicate embedding index",
+            EmbeddingFailure.Width(_, _) => "Provider returned an unexpected vector width",
+            EmbeddingFailure.Vector(_) => "Provider returned an invalid embedding vector",
+            EmbeddingFailure.Usage => "Provider returned invalid embedding usage",
+        };
+    }
+
+    pub fn is_retryable(self) -> bool { return true; }
+
+    fn describe(self, inout text: StrBuf) -> Result[(), MemErr] can(Alloc) {
+        match self {
+            EmbeddingFailure.Count(expected, actual) => {
+                try text.push_slice("Provider returned ");
+                try text.push_u64(actual as u64);
+                try text.push_slice(" embeddings but expected ");
+                return text.push_u64(expected as u64);
+            }
+            EmbeddingFailure.IndexValue(value) => {
+                try text.push_slice("Provider returned invalid embedding index: ");
+                return text.push_i64(value);
+            }
+            EmbeddingFailure.Duplicate(index) => {
+                try text.push_slice("Provider returned duplicate embedding index: ");
+                return text.push_u64(index as u64);
+            }
+            EmbeddingFailure.Vector(index) => {
+                try text.push_slice("Provider returned non-vector embedding at index ");
+                return text.push_u64(index as u64);
+            }
+            _ => return text.push_slice(self.message()),
+        }
+    }
+}
+
+pub enum OpenAiEmbeddingName { Ada002, Small3, Large3 }
+
+impl OpenAiEmbeddingName {
+    pub fn name(self) -> Slice[u8] {
+        return match self {
+            OpenAiEmbeddingName.Ada002 => "text-embedding-ada-002",
+            OpenAiEmbeddingName.Small3 => "text-embedding-3-small",
+            OpenAiEmbeddingName.Large3 => "text-embedding-3-large",
+        };
+    }
+}
+
+// The client layer owns the typed fields and positional inputs. OpenAI
+// accepts additional JSON properties, merged shallowly by property name.
+fn extra_fields(raw: Slice[u8]) -> Result[JsonDoc, AiError] can(Alloc) {
+    let doc = try parse(raw) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+    errdefer (move doc).dispose();
+    let root = doc.root();
+    ensure(doc.kind(root) == JSON_OBJECT, AiError.InvalidRequest);
+    var next = doc.obj_first_child(root);
+    while let Some(node) = next {
+        let key = doc.node_key_slice(node);
+        ensure(doc.obj_get(root, key) == Some(node), AiError.InvalidRequest);
+        for reserved in ["model", "input", "encoding_format", "dimensions", "user"] {
+            ensure(!slice_eq(key, reserved), AiError.InvalidRequest);
+        }
+        next = doc.node_next_sibling(node);
+    }
+    return Ok(move doc);
+}
+
+fn emit_extra(inout out: JsonWriter, doc: JsonDoc, overrides: JsonDoc, skip_overridden: bool)
+    -> Result[(), AiError] can(Alloc) {
+    var next = doc.obj_first_child(doc.root());
+    while let Some(node) = next {
+        let key = doc.node_key_slice(node);
+        if !skip_overridden || overrides.obj_get(overrides.root(), key) == None {
+            try copy_field(inout out, key, doc, node);
+        }
+        next = doc.node_next_sibling(node);
+    }
+    return Ok(());
+}
+
+pub fn merge_extra(base: Slice[u8], changes: Slice[u8]) -> Result[StrBuf, AiError] can(Alloc) {
+    let first = try extra_fields(base);
+    defer (move first).dispose();
+    let second = try extra_fields(changes);
+    defer (move second).dispose();
+    var out = JsonWriter.new();
+    out.begin_object();
+    try emit_extra(inout out, first, second, true) else |e| { (move out).dispose(); return Err(e); };
+    try emit_extra(inout out, second, second, false) else |e| { (move out).dispose(); return Err(e); };
+    out.end_object();
+    return Ok(try (move out).finish() else |e| return Err(write_error(e)));
+}
+
+pub enum EmbeddingEncoding { Float, Base64 }
+
+@view
+pub struct EmbeddingConfig {
+    pub model: Option[Slice[u8]] = None,
+    pub encoding: Option[EmbeddingEncoding] = None,
+    pub extra: Option[Slice[u8]] = None,
+    pub limits: Option[EmbeddingLimits] = None,
+    pub dimensions: Option[u32] = None,
+    pub user: Option[Slice[u8]] = None,
+    pub task: Option[EmbeddingTask] = None,
+    pub title: Option[Slice[u8]] = None,
+}
+
+impl EmbeddingConfig {
+    /// A provided field takes precedence over this configuration. Unspecified
+    /// fields inherit the outer binding. The resulting strings are borrowed.
+    pub fn with_override[linear T, cap E](self, next: EmbeddingConfig,
+        run: inout scoped fn(EmbeddingConfig) -> T can(E)) -> T can(E) {
+        return run(EmbeddingConfig {
+            model: if next.model == None { self.model } else { next.model },
+            extra: if next.extra == None { self.extra } else { next.extra },
+            encoding: if next.encoding == None { self.encoding } else { next.encoding },
+            dimensions: if next.dimensions == None { self.dimensions } else { next.dimensions },
+            title: if next.title == None { self.title } else { next.title },
+            task: if next.task == None { self.task } else { next.task },
+            user: if next.user == None { self.user } else { next.user },
+            limits: if next.limits == None { self.limits } else { next.limits },
+        });
+    }
+
+    fn validate(self, api: Protocol) -> Result[(), AiError] {
+        // These overrides belong to a client-backed OpenAI layer.
+        ensure(self.model == None && self.encoding == None && self.extra == None, AiError.Unsupported);
+        if let Some(limits) = self.limits { try limits.validate(); }
+        ensure(api != Protocol.Anthropic, AiError.Unsupported);
+        ensure(self.dimensions != Some(0u32), AiError.InvalidRequest);
+        if api == Protocol.Google {
+            ensure(self.user == None, AiError.Unsupported);
+            if let Some(title) = self.title {
+                ensure(self.task == Some(EmbeddingTask.Document) && title.len() > 0usize && is_valid_utf8(title), AiError.InvalidRequest);
+            }
+        } else {
+            ensure(self.task == None && self.title == None, AiError.Unsupported);
+            if let Some(user) = self.user { ensure(user.len() > 0usize && is_valid_utf8(user), AiError.InvalidRequest); }
+        }
+        return Ok(());
+    }
+}
+
+pub interface EmbeddingModel {
+    fn embed(self, input: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi);
+    fn embed_many(self, inputs: Slice[Slice[u8]], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi);
+}
+
+/// Native providers keep exact integer totals, including partial chunk
+/// accounting. Custom providers can report any finite token value.
+pub enum EmbeddingUsage { Native(Usage), Reported(Option[f64]) }
+
+impl EmbeddingUsage {
+    pub fn input_tokens(self) -> Option[f64] {
+        return match self {
+            EmbeddingUsage.Reported(value) => value,
+            EmbeddingUsage.Native(u) => if u.has_input { Some(u.input as f64) } else { None },
+        };
+    }
+
+    fn native(self) -> Result[Usage, AiError] {
+        return match self {
+            EmbeddingUsage.Native(value) => Ok(value),
+            _ => Err(AiError.Embedding(EmbeddingFailure.Usage)),
+        };
+    }
+}
+
+/// Dense responses have no row index allocation. Custom vectors may
+/// have different lengths or be empty, requiring cumulative offsets.
+pub linear struct Embeddings {
+    pub usage: EmbeddingUsage, dimensions: usize, data: Vec[f64], offsets: Vec[usize],
+}
+
+impl Embeddings {
+    fn dense(own data: Vec[f64], dimensions: usize, usage: Usage) -> Embeddings {
+        return Embeddings { usage: EmbeddingUsage.Native(usage), dimensions, data: move data,
+            offsets: Vec::[usize].new() };
+    }
+
+    pub fn from_vectors(rows: Slice[Slice[f64]], input_tokens: Option[f64]) -> Result[Embeddings, AiError] can(Alloc) {
+        if let Some(value) = input_tokens { ensure(is_finite(value), AiError.Embedding(EmbeddingFailure.Usage)); }
+        let first = if rows.len() == 0usize { 0usize } else { rows[0].len() };
+        var uniform = first > 0usize;
+        var count = 0usize;
+        for row in rows {
+            if row.len() != first { uniform = false; }
+            count = checked_add(count, row.len()) ?? return Err(AiError.Limit);
+        }
+        var offsets = Vec::[usize].new();
+        errdefer (move offsets).dispose();
+        var data = Vec::[f64].new();
+        errdefer (move data).dispose();
+        try data.reserve(count) else |e| return Err(AiError.Allocation);
+        if !uniform { try offsets.reserve(rows.len()) else |e| return Err(AiError.Allocation); }
+        for i in 0usize..rows.len() {
+            for number in rows[i] { ensure(is_finite(number), AiError.Embedding(EmbeddingFailure.Vector(i))); }
+            try data.extend_from_slice(rows[i]) else |e| return Err(AiError.Allocation);
+            if !uniform { try offsets.push(data.len()) else |e| return Err(AiError.Allocation); }
+        }
+        return Ok(Embeddings { usage: EmbeddingUsage.Reported(input_tokens),
+            dimensions: if uniform { first } else { 0usize }, data: move data, offsets: move offsets });
+    }
+
+    pub fn dimensions(self) -> usize { return self.dimensions; }
+
+    pub fn len(self) -> usize {
+        return if self.dimensions == 0usize { self.offsets.len() } else { self.data.len() / self.dimensions };
+    }
+
+    pub fn row(self, index: usize) -> Option[Slice[f64]] {
+        if index >= self.len() { return None; }
+        if self.dimensions == 0usize {
+            let ends = self.offsets.as_slice();
+            let start = if index == 0usize { 0usize } else { ends[index - 1usize] };
+            return Some(self.data.as_slice()[start..ends[index]]);
+        }
+        let start = index * self.dimensions;
+        return Some(self.data.as_slice()[start..start + self.dimensions]);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Embeddings { usage: _, dimensions: _, data, offsets } = move self;
+        (move data).dispose();
+        (move offsets).dispose();
+    }
+}
+
+// Preflight guarantees the first input fits the budget.
+fn embedding_end[T](rows: Slice[Slice[T]], start: usize, max_rows: usize, budget: usize) -> usize {
+    var remaining = budget;
+    let bound = start + min(max_rows, rows.len() - start);
+    for i in start..bound {
+        if rows[i].len() > remaining { return i; }
+        remaining -= rows[i].len();
+    }
+    return bound;
+}
+
+pub fn encode_batch(api: Protocol, model: Slice[u8], texts: Slice[Slice[u8]], tokens: Slice[Slice[u32]], config: EmbeddingConfig)
+    -> Result[StrBuf, AiError] can(Alloc) {
+    var out = JsonWriter.new();
+    out.begin_object();
+    if api.openai_compatible() {
+        if let Some(raw) = config.extra {
+            let fields = try extra_fields(raw) else |e| { (move out).dispose(); return Err(e); };
+            defer (move fields).dispose();
+            try emit_extra(inout out, fields, fields, false) else |e| { (move out).dispose(); return Err(e); };
+        }
+        out.field_str("model", model);
+        if let Some(format) = config.encoding {
+            out.field_str("encoding_format", if format == EmbeddingEncoding.Float { "float" } else { "base64" });
+        } else if config.model == None { out.field_str("encoding_format", "float"); }
+        if let Some(n) = config.dimensions { out.field_u32("dimensions", n); }
+        if let Some(user) = config.user { out.field_str("user", user); }
+        out.begin_field_array("input");
+        for text in texts { out.elem_str(text); }
+        for row in tokens {
+            out.begin_array();
+            for id in row { out.elem_u32(id); }
+            out.end_array();
+        }
+    } else {
+        out.begin_field_array("requests");
+        for text in texts {
+            out.begin_object();
+            out.field_str("model", model);
+            if let Some(n) = config.dimensions { out.field_u32("outputDimensionality", n); }
+            if let Some(title) = config.title { out.field_str("title", title); }
+            if let Some(task) = config.task {
+                out.field_str("taskType", match task {
+                    EmbeddingTask.Query => "RETRIEVAL_QUERY", EmbeddingTask.Document => "RETRIEVAL_DOCUMENT",
+                    EmbeddingTask.Similarity => "SEMANTIC_SIMILARITY", EmbeddingTask.Classification => "CLASSIFICATION",
+                    EmbeddingTask.Clustering => "CLUSTERING", EmbeddingTask.Answering => "QUESTION_ANSWERING",
+                    EmbeddingTask.FactVerification => "FACT_VERIFICATION", EmbeddingTask.CodeQuery => "CODE_RETRIEVAL_QUERY",
+                });
+            }
+            out.begin_field_object("content");
+            out.begin_field_array("parts");
+            out.begin_object();
+            out.field_str("text", text);
+            out.end_object();
+            out.end_array();
+            out.end_object();
+            out.end_object();
+        }
+    }
+    out.end_array();
+    out.end_object();
+    return match (move out).finish() { Ok(v) => Ok(move v), Err(e) => Err(write_error(e)) };
+}
+
+pub fn decode_embeddings(api: Protocol, bytes: Slice[u8], count: usize) -> Result[Embeddings, AiError] can(Alloc) {
+    return decode_embedding_chunk(api, bytes, count, 0usize, usize.MAX);
+}
+
+fn decode_embedding_chunk(api: Protocol, bytes: Slice[u8], count: usize, width: usize, max_values: usize)
+    -> Result[Embeddings, AiError] can(Alloc) {
+    ensure(api != Protocol.Anthropic && count != 0usize, AiError.InvalidRequest);
+    let doc = try parse(bytes);
+    defer (move doc).dispose();
+    if let Some(error) = doc.obj_get(doc.root(), "error") {
+        if doc.kind(error) != JSON_NULL { return Err(provider_failure(api, doc, doc.root())); }
+    }
+    let google = api == Protocol.Google;
+    let list = try field(doc, doc.root(), if google { "embeddings" } else { "data" });
+    ensure(doc.kind(list) == JSON_ARRAY, AiError.InvalidResponse);
+    let actual = doc.array_len(list);
+    ensure(actual == count, AiError.Embedding(EmbeddingFailure.Count(count, actual)));
+    let key = if google { "values" } else { "embedding" };
+    var child = doc.array_first_child(list) ?? return Err(AiError.InvalidResponse);
+    let invalid = AiError.Embedding(EmbeddingFailure.Vector(0usize));
+    let first = doc.obj_get(child, key) ?? return Err(invalid);
+    ensure(doc.kind(first) == JSON_ARRAY, invalid);
+    let dimensions = doc.array_len(first);
+    ensure(dimensions > 0usize, invalid);
+    ensure(width == 0usize || width == dimensions, AiError.Embedding(EmbeddingFailure.Width(width, dimensions)));
+    let total = checked_mul(count, dimensions) ?? return Err(AiError.Limit);
+    ensure(total <= max_values, AiError.Limit);
+    // Each number needs at least one source byte. Reject amplified output
+    // allocations when the first row is long and subsequent rows are missing.
+    ensure(total <= bytes.len(), AiError.InvalidResponse);
+    var data = try Vec::[f64].filled(total, 0.0f64) else |e| return Err(AiError.Allocation);
+    errdefer (move data).dispose();
+    var seen = try Vec::[bool].filled(if google { 0usize } else { count }, false) else |e| return Err(AiError.Allocation);
+    defer (move seen).dispose();
+    for i in 0usize..count {
+        if i > 0usize { child = doc.node_next_sibling(child) ?? return Err(AiError.InvalidResponse); }
+        var index = i;
+        if !google {
+            let bad_index = AiError.Embedding(EmbeddingFailure.Index(i));
+            let raw = doc.obj_get_u64(child, "index") ?? return Err(bad_index);
+            ensure(raw < count as u64, bad_index);
+            index = raw as usize;
+            ensure(!seen.as_slice()[index], AiError.Embedding(EmbeddingFailure.Duplicate(index)));
+            let _ = seen.set(index, true);
+        }
+        let bad_vector = AiError.Embedding(EmbeddingFailure.Vector(i));
+        let values = doc.obj_get(child, key) ?? return Err(bad_vector);
+        ensure(doc.kind(values) == JSON_ARRAY && doc.array_len(values) > 0usize, bad_vector);
+        ensure(doc.array_len(values) == dimensions, AiError.Embedding(EmbeddingFailure.Width(dimensions, doc.array_len(values))));
+        var element = doc.array_first_child(values);
+        for j in 0usize..dimensions {
+            let node = element ?? return Err(AiError.InvalidResponse);
+            let value = doc.as_f64(node) ?? return Err(bad_vector);
+            ensure(is_finite(value), bad_vector);
+            let _ = data.set(index * dimensions + j, value);
+            element = doc.node_next_sibling(node);
+        }
+    }
+    var usage = Usage { ..default };
+    if let Some(u) = doc.obj_get(doc.root(), "usage") {
+        ensure(doc.kind(u) == JSON_OBJECT, AiError.Embedding(EmbeddingFailure.Usage));
+        for key_name in ["prompt_tokens", "total_tokens"] {
+            if doc.obj_get(u, key_name) != None {
+                ensure(doc.obj_get_u64(u, key_name) != None, AiError.Embedding(EmbeddingFailure.Usage));
+            }
+        }
+        usage.openai(doc, u, true);
+    }
+    return Ok(Embeddings.dense(move data, dimensions, usage));
+}
+
+impl EmbeddingModel for Provider {
+    fn embed(self, input: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi) {
+        with EmbeddingModel = self;
+        return EmbeddingModel.embed_many([input],options,stop);
+    }
+
+    fn embed_many(self, inputs: Slice[Slice[u8]], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi) {
+        return self.embedding_batch(inputs, [], options, stop);
+    }
+}
+
+impl Provider {
+    /// Pre-tokenized input is specific to the OpenAI embeddings endpoint.
+    pub fn embed_tokens(self, inputs: Slice[Slice[u32]], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi) {
+        ensure(self.api.openai_compatible(), AiError.Unsupported);
+        return self.embedding_batch([], inputs, options, stop);
+    }
+
+    fn embedding_chunk(self, texts: Slice[Slice[u8]], tokens: Slice[Slice[u32]], width: usize,
+        max_values: usize, config: EmbeddingConfig, options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi) {
+        let _ = try options.timeout(stop);
+        let body = try encode_batch(self.api, self.model.as_slice(), texts, tokens, config);
+        defer (move body).dispose();
+        let response = try self.post_buffered(body.as_slice(), "application/json", options, stop);
+        defer (move response).dispose();
+        let batch = try decode_embedding_chunk(self.api, response.as_slice(), texts.len() + tokens.len(), width, max_values);
+        errdefer (move batch).dispose();
+        let _ = try options.timeout(stop);
+        return Ok(move batch);
+    }
+
+    fn embedding_batch(self, texts: Slice[Slice[u8]], tokens: Slice[Slice[u32]], options: Options, stop: Cancellation)
+        -> Result[Embeddings, AiError] can(Alloc, Block, Ffi) {
+        let count = texts.len() + tokens.len();
+        let _ = try options.timeout(stop);
+        if count == 0usize {
+            return Ok(Embeddings.dense(Vec::[f64].new(), 0usize, Usage { ..default }));
+        }
+        let config = options.embedding ?? EmbeddingConfig { ..default };
+        try config.validate(self.api);
+        let limits = config.limits ?? EmbeddingLimits { ..default };
+        let requested = (config.dimensions ?? 0u32) as usize;
+        ensure(max(requested, 1usize) <= limits.max_values / count, AiError.Limit);
+        for text in texts {
+            ensure(text.len() > 0usize && is_valid_utf8(text), AiError.InvalidRequest);
+            ensure(text.len() <= min(limits.max_input_bytes, limits.max_batch_bytes), AiError.Limit);
+        }
+        for ids in tokens {
+            ensure(ids.len() > 0usize, AiError.InvalidRequest);
+            ensure(ids.len() <= min(limits.max_input_tokens, limits.max_batch_tokens), AiError.Limit);
+        }
+        let max_rows = limits.rows(self.api);
+        var start = 0usize;
+        var batch = Embeddings.dense(Vec::[f64].new(), requested, Usage { ..default });
+        errdefer (move batch).dispose();
+        while start < count {
+            let end = if texts.len() != 0usize { embedding_end::[u8](texts, start, max_rows, limits.max_batch_bytes) }
+                else { embedding_end::[u32](tokens, start, max_rows, limits.max_batch_tokens) };
+            let chunk = if texts.len() != 0usize {
+                try self.embedding_chunk(texts[start..end], [], batch.dimensions, limits.max_values, config, options, stop)
+            } else {
+                try self.embedding_chunk([], tokens[start..end], batch.dimensions, limits.max_values, config, options, stop)
+            };
+            if start == 0usize {
+                let unused = replace::[Embeddings](inout batch, move chunk);
+                (move unused).dispose();
+                ensure(batch.dimensions <= limits.max_values / count, AiError.Limit);
+                try batch.data.reserve((count - end) * batch.dimensions) else |e| return Err(AiError.Allocation);
+            } else {
+                defer (move chunk).dispose();
+                var total = try batch.usage.native();
+                try total.add(try chunk.usage.native());
+                batch.usage = EmbeddingUsage.Native(total);
+                try batch.data.extend_from_slice(chunk.data.as_slice()) else |e| return Err(AiError.Allocation);
+            }
+            start = end;
+        }
+        let _ = try options.timeout(stop);
+        return Ok(move batch);
+    }
+}
+
+// The portable model schema has neither wire indices nor a fixed width.
+// Missing usage fields are omitted. An explicit null is invalid.
+impl EmbeddingUsage {
+    pub fn decode(doc: JsonDoc, node: u32) -> Result[EmbeddingUsage, AiError] {
+        let invalid = AiError.Embedding(EmbeddingFailure.Usage);
+        ensure(doc.kind(node) == JSON_OBJECT, invalid);
+        let tokens = doc.obj_get(node, "inputTokens") ?? return Ok(EmbeddingUsage.Reported(None));
+        let n = doc.as_f64(tokens) ?? return Err(invalid);
+        ensure(is_finite(n), invalid);
+        return Ok(EmbeddingUsage.Reported(Some(n)));
+    }
+
+    fn fields(self, inout out: JsonWriter) -> Result[(), AiError] can(Alloc) {
+        if let Some(tokens) = self.input_tokens() {
+            ensure(is_finite(tokens), AiError.Embedding(EmbeddingFailure.Usage));
+            out.field_f64("inputTokens", tokens);
+        }
+        return Ok(());
+    }
+
+    pub fn encode(self) -> Result[StrBuf, AiError] can(Alloc) {
+        var out = JsonWriter.new();
+        out.begin_object();
+        try self.fields(inout out) else |e| { (move out).dispose(); return Err(e); };
+        out.end_object();
+        return match (move out).finish() { Ok(v) => Ok(move v), Err(e) => Err(write_error(e)) };
+    }
+}
+
+fn append_vector(doc: JsonDoc, node: u32, key: Slice[u8], index: usize, inout values: Vec[f64])
+    -> Result[(), AiError] can(Alloc) {
+    let invalid = AiError.Embedding(EmbeddingFailure.Vector(index));
+    ensure(doc.kind(node) == JSON_OBJECT, invalid);
+    let list = doc.obj_get(node, key) ?? return Err(invalid);
+    ensure(doc.kind(list) == JSON_ARRAY, invalid);
+    try values.reserve(doc.array_len(list)) else |e| return Err(AiError.Allocation);
+    var next = doc.array_first_child(list);
+    while let Some(item) = next {
+        let number = doc.as_f64(item) ?? return Err(invalid);
+        ensure(is_finite(number), invalid);
+        try values.push(number) else |e| return Err(AiError.Allocation);
+        next = doc.node_next_sibling(item);
+    }
+    return Ok(());
+}
+
+fn write_vector(inout out: JsonWriter, values: Slice[f64]) can(Alloc) {
+    out.begin_object();
+    out.begin_field_array("vector");
+    for value in values { out.elem_f64(value); }
+    out.end_array();
+    out.end_object();
+}
+
+impl Embeddings {
+    pub fn decode_row(doc: JsonDoc, node: u32) -> Result[Vec[f64], AiError] can(Alloc) {
+        var row = Vec::[f64].new();
+        errdefer (move row).dispose();
+        try append_vector(doc, node, "vector", 0usize, inout row);
+        return Ok(move row);
+    }
+
+    pub fn decode(doc: JsonDoc, node: u32) -> Result[Embeddings, AiError] can(Alloc) {
+        ensure(doc.kind(node) == JSON_OBJECT, AiError.InvalidResponse);
+        let usage = try EmbeddingUsage.decode(doc, try field(doc, node, "usage"));
+        let list = try field(doc, node, "embeddings");
+        ensure(doc.kind(list) == JSON_ARRAY, AiError.InvalidResponse);
+        return Embeddings.read_rows(doc, list, usage, "vector", []);
+    }
+
+    /// The client has validated the wire schema. Validate the permutation
+    /// before allocating any row payload and preserve independent widths.
+    pub fn from_openai(doc: JsonDoc, count: usize) -> Result[Embeddings, AiError] can(Alloc) {
+        let list = try field(doc, doc.root(), "data");
+        let size = doc.array_len(list);
+        ensure(size == count, AiError.Embedding(EmbeddingFailure.Count(count, size)));
+        var order = try Vec::[u32].filled(size, u32.MAX) else |e| return Err(AiError.Allocation);
+        defer (move order).dispose();
+        var next = doc.array_first_child(list);
+        var i = 0usize;
+        while let Some(item) = next {
+            let bad = AiError.Embedding(EmbeddingFailure.Index(i));
+            let raw = doc.obj_get_f64(item, "index") ?? return Err(bad);
+            ensure(raw >= -9007199254740991.0f64 && raw <= 9007199254740991.0f64 && (raw as i64) as f64 == raw, bad);
+            ensure(raw >= 0.0f64 && raw < size as f64, AiError.Embedding(EmbeddingFailure.IndexValue(raw as i64)));
+            let index = raw as usize;
+            ensure(order.as_slice()[index] == u32.MAX, AiError.Embedding(EmbeddingFailure.Duplicate(index)));
+            // Check each wire entry before inspecting the next index. A string
+            // vector is schema-valid but cannot be returned by EmbeddingModel.
+            let invalid = AiError.Embedding(EmbeddingFailure.Vector(index));
+            ensure(doc.kind(doc.obj_get(item, "embedding") ?? return Err(invalid)) == JSON_ARRAY, invalid);
+            let _ = order.set(index, item);
+            next = doc.node_next_sibling(item);
+            i += 1usize;
+        }
+        let tokens = if let Some(usage) = doc.obj_get(doc.root(), "usage") {
+            doc.obj_get_f64(usage, "prompt_tokens")
+        } else { None };
+        return Embeddings.read_rows(doc, list, EmbeddingUsage.Reported(tokens), "embedding", order.as_slice());
+    }
+
+    fn read_rows(doc: JsonDoc, list: u32, usage: EmbeddingUsage, key: Slice[u8], order: Slice[u32])
+        -> Result[Embeddings, AiError] can(Alloc) {
+        var values = Vec::[f64].new();
+        errdefer (move values).dispose();
+        var offsets = Vec::[usize].new();
+        errdefer (move offsets).dispose();
+        var next = doc.array_first_child(list);
+        var width = 0usize;
+        var index = 0usize;
+        while let Some(item) = next {
+            let start = values.len();
+            let row = if order.is_empty() { item } else { order[index] };
+            try append_vector(doc, row, key, index, inout values);
+            let size = values.len() - start;
+            if index == 0usize { width = size; }
+            if width == 0usize || size != width {
+                if offsets.is_empty() {
+                    try offsets.reserve(doc.array_len(list)) else |e| return Err(AiError.Allocation);
+                    for i in 0usize..index {
+                        try offsets.push((i + 1usize) * width) else |e| return Err(AiError.Allocation);
+                    }
+                }
+                width = 0usize;
+                try offsets.push(values.len()) else |e| return Err(AiError.Allocation);
+            }
+            index += 1usize;
+            next = doc.node_next_sibling(item);
+        }
+        return Ok(Embeddings { usage, dimensions: width, data: move values, offsets: move offsets });
+    }
+
+    pub fn encode_row(self, index: usize) -> Result[StrBuf, AiError] can(Alloc) {
+        let row = self.row(index) ?? return Err(AiError.Embedding(EmbeddingFailure.Index(index)));
+        var out = JsonWriter.new();
+        write_vector(inout out, row);
+        return match (move out).finish() { Ok(v) => Ok(move v), Err(e) => Err(write_error(e)) };
+    }
+
+    pub fn encode(self) -> Result[StrBuf, AiError] can(Alloc) {
+        var out = JsonWriter.new();
+        out.begin_object();
+        out.begin_field_array("embeddings");
+        for i in 0usize..self.len() {
+            let row = self.row(i) ?? { (move out).dispose(); return Err(AiError.InvalidResponse); };
+            write_vector(inout out, row);
+        }
+        out.end_array();
+        out.begin_field_object("usage");
+        try self.usage.fields(inout out) else |e| { (move out).dispose(); return Err(e); };
+        out.end_object();
+        out.end_object();
+        return match (move out).finish() { Ok(v) => Ok(move v), Err(e) => Err(write_error(e)) };
+    }
+}

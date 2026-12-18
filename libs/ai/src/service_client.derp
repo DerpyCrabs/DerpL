@@ -1,0 +1,681 @@
+import std.alloc.arc.{Arc};
+import std.core.retry.{Attempt};
+import models.{ModelContext, LanguageModel, ModelLayer, ModelConfig, provider_id};
+import transport.{Stream, ResponseScope, SocketTurn, read_chunk};
+import shapes.{Shape};
+import history.{Chat};
+import toolkit.{Toolkit};
+import plans.{StreamPolicy};
+import std.alloc.str.{StrBuf};
+import std.core.storage.{Unstored, replace, MemErr};
+import decisions.{DecisionModel};
+import std.core.time.{Instant};
+import std.core.text.{slice_eq};
+import std.codec.json_dom.{JsonDoc};
+import std.codec.schema.{ValidationErrors, SchemaErr, ParseOptions};
+import std.linux.config.{LayeredConfig};
+import std.linux.reactor.{Cancellation, OwnedCancellation};
+import http_client.{StreamingResponse};
+
+import clients.{
+    Provider, ClientHttp, ClientConfig, check_google_model, ClientKeys, ClientSetupError, ClientMessage, ClientRequest, ClientHeaders,
+    RequestContext, ServiceRequest, ServiceEvent, EventReader, FrameAction, client_frame, buffered_body,
+};
+import errors.{AiFailure, OpenAiDiagnostic, OpenAiOperation, AiError, copy, parse, write_error, retain_fields};
+import events.{HttpResponseDetails, capture_headers};
+import options.{Protocol, Options};
+import std.linux.posix.{ENOMEM};
+import embeddings.{EmbeddingConfig, Embeddings, encode_batch};
+import custom_embeddings.{Embedder};
+import embedding_service.{EmbeddingService, EmbeddingBatching, EmbeddingSettings};
+import openai_schema.{OpenAiSchema, one_of};
+import transcription.{Recording, transcription_form};
+import transcription_schema.{TranscriptionSchema};
+
+/// A service owns one authenticated base URL. Each native message supplies
+/// its own model. OpenAI also exposes buffered JSON operations.
+pub interface ClientService {
+    fn protocol(self) -> Protocol;
+    fn for_model(self, captured: ServiceClient) -> Result[ServiceClient, AiError] can(Alloc);
+    fn client_transform(self) -> Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)];
+    fn decision_layer(self, name: Slice[u8]) -> Result[OpenAiDecisionModel, AiError] can(Alloc);
+    fn embedding_layer(self, name: Slice[u8], defaults: EmbeddingConfig)
+        -> Result[EmbeddingLayer, AiError] can(Alloc);
+    fn model_layer(self, name: Slice[u8], defaults: ModelConfig)
+        -> Result[ModelLayer[ServiceModel, ServiceModel], AiError] can(Alloc);
+    fn open(self, message: ClientMessage, options: Options, stop: Cancellation)
+        -> Result[ClientResponse, AiError] can(Alloc, Block, Ffi);
+    fn request(self, message: ServiceRequest, options: Options, stop: Cancellation)
+        -> Result[ClientResponse, AiError] can(Alloc, Block, Ffi);
+    fn create_response(self, payload: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi);
+    fn create_embedding(self, payload: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi);
+    fn create_decisions(self, payload: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi);
+    fn create_transcription(self, audio: Recording, payload: Slice[u8], max_audio_bytes: usize, options: Options, stop: Cancellation)
+        -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi);
+}
+
+/// The model owns a client lease and an arbitrary OpenAI wire identifier.
+/// It has no conversation tracker. Repeated provisions share the HTTP pool.
+pub linear struct OpenAiDecisionModel {
+    client: ServiceClient, id: StrBuf,
+}
+
+impl OpenAiDecisionModel {
+    pub fn provider(self) -> Slice[u8] { return provider_id(Protocol.OpenAI); }
+    pub fn name(self) -> Slice[u8] { return self.id.as_slice(); }
+
+    pub fn provide[linear I, linear A](self, input: I,
+        run: fn(I) -> A can(Alloc, Block, Ffi, Panic, DecisionModel, ModelContext)) -> A can(Alloc, Block, Ffi, Panic) {
+        with DecisionModel = self, ModelContext = self;
+        return run(input);
+    }
+
+    fn send_questions(self, payload: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[StrBuf, AiError] can(Alloc, Block, Ffi) {
+        var route = self.client.context(true);
+        route.model = Some(self.name());
+        return self.client.home.with::[Result[StrBuf, AiError]](|p| p.post_decisions(payload, options, stop, route));
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let OpenAiDecisionModel { client, id } = move self;
+        (move id).dispose();
+        (move client).dispose();
+    }
+}
+
+impl ModelContext for OpenAiDecisionModel {
+    fn config(self) -> ModelConfig { return ModelConfig { ..default }; }
+    fn provider_name(self, inout target: StrBuf) -> Result[(),MemErr] can(Alloc) { return target.push_slice(self.provider()); }
+    fn model_name(self, inout target: StrBuf) -> Result[(),MemErr] can(Alloc) { return target.push_slice(self.name()); }
+}
+
+/// HTTP builds have independent response trackers. WebSocket builds share
+/// the layer's connection and its connection-scoped response identity.
+pub linear struct ServiceModel {
+    client: ServiceClient, name: StrBuf, tracker: ResponseScope,
+}
+
+impl ServiceModel {
+    fn bind(client: ServiceClient, name: Slice[u8]) -> Result[ServiceModel, AiError] can(Alloc) {
+        let tracker = try ResponseScope.new();
+        let id = try copy(name);
+        errdefer (move id).dispose();
+        let home = client.home.clone() ?? return Err(AiError.Limit);
+        let shared = ServiceClient { home: move home, observer: None, scoped_transform: None };
+        return Ok(ServiceModel { client: move shared, name: move id, tracker });
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let ServiceModel { client, name, tracker: _ } = move self;
+        (move name).dispose();
+        (move client).dispose();
+    }
+}
+
+fn acquire_model(binding: ServiceModel) -> Result[ServiceModel, AiError] can(Alloc, Block, Ffi) {
+    return ServiceModel.bind(binding.client, binding.name.as_slice());
+}
+
+impl LanguageModel for ServiceModel {
+    fn open(self, chat: Chat, kit: Toolkit, options: Options, schema: Slice[u8], stop: Cancellation, attempt: Attempt)
+        -> Result[Stream, AiError] can(Alloc, Block, Ffi) {
+        var route = self.client.context(options.buffered);
+        route.model = Some(self.name.as_slice());
+        return self.client.home.with::[Result[Stream, AiError]](|p| {
+            if !options.buffered && p.has_socket() { return p.socket_request(chat, kit, options, schema, stop, route); }
+            return p.start_http(chat, kit, options, schema, stop, route, self.tracker);
+        });
+    }
+
+    fn retries(self, index: usize, start_ns: u64) -> Result[Option[StreamPolicy], AiError] can(Alloc) { return Ok(None); }
+
+    fn release(self, own stream: Stream) can(Alloc, Block, Ffi) {
+        self.client.home.apply::[Stream, ()](move stream, release_model_stream);
+    }
+}
+
+fn release_model_stream(provider: Provider, own stream: Stream) can(Alloc, Block, Ffi) {
+    provider.release(move stream);
+}
+
+pub linear struct ServiceClient {
+    home: Arc[Provider],
+    observer: Option[fn(AiFailure) can(Alloc, Block, Ffi)],
+    scoped_transform: Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)],
+}
+
+impl ServiceClient {
+    // These methods accept already encoded request fields. Only the server
+    // response is decoded through the operation schema.
+    fn native_json(self,path: Slice[u8],payload: Slice[u8],schema: OpenAiSchema,options: Options,stop: Cancellation)
+        -> Result[JsonDoc,AiError] can(Alloc,Block,Ffi) {
+        let _ = try options.timeout(stop);
+        let request = try parse(payload) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+        defer (move request).dispose();
+        var context = self.context(true);
+        context.model = request.obj_get_str(request.root(),"model");
+        context.diagnostic = self.diagnostic(match schema {
+            OpenAiSchema.Response => OpenAiOperation.Response,
+            OpenAiSchema.CreateEmbeddingResponse => OpenAiOperation.Embedding,
+            OpenAiSchema.CreateDecisionsResponse => OpenAiOperation.Decisions,
+            _ => return Err(AiError.Unsupported),
+        });
+        return self.home.with::[Result[JsonDoc,AiError]](|p|
+            p.post_json_operation(path,payload,schema,options,stop,context));
+    }
+
+    fn retain(self) -> Result[ServiceClient, AiError] can(Alloc) {
+        let home = self.home.clone() ?? return Err(AiError.Limit);
+        return Ok(ServiceClient { home: move home, observer: self.observer, scoped_transform: self.scoped_transform });
+    }
+
+    fn share(own provider: Provider) -> Result[ServiceClient, AiError] can(Alloc, Block, Ffi) {
+        let home = try Arc::[Provider].new(move provider) else |rejected| {
+            let Unstored { item, reason: _ } = move rejected;
+            (move item).dispose();
+            return Err(AiError.Allocation);
+        };
+        return Ok(ServiceClient { home: move home, observer: None, scoped_transform: None });
+    }
+
+    pub fn make(api: Protocol, config: ClientConfig, http: ClientHttp) -> Result[ServiceClient, AiError] can(Alloc, Block, Ffi) {
+        return ServiceClient.share(try Provider.connect(api, "", config, http));
+    }
+
+    pub fn configured(api: Protocol, config: LayeredConfig, keys: ClientKeys, http: ClientHttp)
+        -> Result[ServiceClient, ClientSetupError] can(Alloc, Block, Ffi) {
+        let provider = try Provider.resolve(api, "", config, keys, http);
+        return Ok(try ServiceClient.share(move provider) else |e| return Err(ClientSetupError.Invalid(e)));
+    }
+
+    pub fn layer[linear R, cap E](api: Protocol, config: ClientConfig, http: ClientHttp,
+        run: inout scoped fn(ServiceClient) -> R can(E)) -> Result[R, AiError] can(Alloc, Block, Ffi, E) {
+        let client = try ServiceClient.make(api, config, http);
+        defer (move client).dispose();
+        return Ok(run(client));
+    }
+
+    pub fn layer_config[linear R, cap E](api: Protocol, config: LayeredConfig, keys: ClientKeys, http: ClientHttp,
+        run: inout scoped fn(ServiceClient) -> R can(E)) -> Result[R, ClientSetupError] can(Alloc, Block, Ffi, E) {
+        let client = try ServiceClient.configured(api, config, keys, http);
+        defer (move client).dispose();
+        return Ok(run(client));
+    }
+
+    /// Own a separate Responses socket and keep the original HTTP pool.
+    /// The layer can outlive the client and can be shared by multiple models.
+    pub fn websocket_layer(self) -> Result[ServiceClient, AiError] can(Alloc, Block, Ffi) {
+        let provider = try self.home.with::[Result[Provider, AiError]](|p| p.socket_layer());
+        var client = try ServiceClient.share(move provider);
+        client.scoped_transform = self.scoped_transform;
+        client.observer = self.observer;
+        return Ok(move client);
+    }
+
+    pub fn with_websocket_mode[linear R, cap E](self,
+        run: inout scoped fn(ServiceClient) -> R can(E)) -> Result[R, AiError] can(Alloc, Block, Ffi, E) {
+        let client = try self.websocket_layer();
+        defer (move client).dispose();
+        return Ok(run(client));
+    }
+
+    /// Rebind just this scope. Concurrent readers retain their original
+    /// configuration. The constructor hook always runs before this hook.
+    pub fn with_client_transform[linear R, cap E](self,
+        transform: fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi),
+        run: inout scoped fn(ServiceClient) -> R can(E)) -> Result[R, AiError] can(Alloc, Block, Ffi, E) {
+        let home = self.home.clone() ?? return Err(AiError.Limit);
+        let scoped = ServiceClient { home: move home, observer: self.observer, scoped_transform: Some(transform) };
+        defer (move scoped).dispose();
+        return Ok(run(scoped));
+    }
+
+    /// Sensitive provider diagnostics are borrowed during the callback.
+    /// Streams opened in this scope retain the observer until disposal.
+    pub fn with_openai_diagnostics[linear R, cap E](self, observe: fn(AiFailure) can(Alloc, Block, Ffi),
+        run: inout scoped fn(ServiceClient) -> R can(E)) -> Result[R, AiError] can(Alloc, Block, Ffi, E) {
+        ensure(self.protocol() == Protocol.OpenAI, AiError.Unsupported);
+        var scoped = try self.retain();
+        defer (move scoped).dispose();
+        scoped.observer = Some(observe);
+        return Ok(run(scoped));
+    }
+
+    fn diagnostic(self, operation: OpenAiOperation) -> Option[OpenAiDiagnostic] {
+        let observe = try self.observer;
+        return Some(OpenAiDiagnostic { observe, operation });
+    }
+
+    fn context(self, buffered: bool) -> RequestContext {
+        // Anthropic and Google apply per-call configuration in the
+        // generated client. Their SSE entry points use the base client.
+        let scoped = buffered || self.protocol().openai_compatible();
+        return RequestContext { transform: if scoped { self.scoped_transform } else { None }, ..default };
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let ServiceClient { home, observer: _, scoped_transform: _ } = move self;
+        (move home).dispose();
+    }
+}
+
+impl ClientService for ServiceClient {
+    fn for_model(self, captured: ServiceClient) -> Result[ServiceClient, AiError] can(Alloc) {
+        ensure(self.protocol() == captured.protocol(), AiError.Unsupported);
+        if self.home.with::[bool](|p| p.has_socket()) {
+            ensure(self.home.with::[bool](|p| captured.home.with::[bool](|q| p.same_service(q))), AiError.Unsupported);
+            return self.retain();
+        }
+        let home = captured.home.clone() ?? return Err(AiError.Limit);
+        return Ok(ServiceClient { home: move home, observer: self.observer, scoped_transform: self.scoped_transform });
+    }
+
+    fn client_transform(self) -> Option[fn(ClientRequest, inout ClientHeaders) -> Result[(), AiError] can(Alloc, Block, Ffi)] {
+        return self.scoped_transform;
+    }
+
+    fn decision_layer(self, name: Slice[u8]) -> Result[OpenAiDecisionModel, AiError] can(Alloc) {
+        ensure(self.protocol() == Protocol.OpenAI, AiError.Unsupported);
+        let id = try copy(name);
+        errdefer (move id).dispose();
+        let client = try self.retain();
+        return Ok(OpenAiDecisionModel { client: move client, id: move id });
+    }
+
+    fn embedding_layer(self, name: Slice[u8], defaults: EmbeddingConfig)
+        -> Result[EmbeddingLayer, AiError] can(Alloc) {
+        ensure(self.protocol() == Protocol.OpenAI, AiError.Unsupported);
+        ensure(defaults.model == None && defaults.task == None && defaults.title == None && defaults.limits == None,
+            AiError.Unsupported);
+        var config = defaults;
+        config.model = Some(name);
+        let settings = try EmbeddingSettings.copy(config);
+        errdefer (move settings).dispose();
+        let client = try self.retain();
+        return Ok(EmbeddingLayer { settings: move settings, client: move client });
+    }
+
+    fn model_layer(self, name: Slice[u8], defaults: ModelConfig)
+        -> Result[ModelLayer[ServiceModel, ServiceModel], AiError] can(Alloc) {
+        let api = self.protocol();
+        if api == Protocol.Google { try check_google_model(name); }
+        return ModelLayer::[ServiceModel, ServiceModel].capture_requirements(provider_id(api), name, defaults,
+            || ServiceModel.bind(self, name), acquire_model);
+    }
+
+    fn protocol(self) -> Protocol { return self.home.with::[Protocol](|p| p.protocol()); }
+
+    fn open(self, message: ClientMessage, options: Options, stop: Cancellation)
+        -> Result[ClientResponse, AiError] can(Alloc, Block, Ffi) {
+        let _ = try options.timeout(stop);
+        let context = self.context(options.buffered);
+        return self.home.with::[Result[ClientResponse, AiError]](|p| {
+            let doc = try p.payload(message, options.buffered);
+            defer (move doc).dispose();
+            var route = context;
+            route.model = Some(doc.obj_get_str_slice(doc.root(), "model"));
+            route.diagnostic = self.diagnostic(if options.buffered { OpenAiOperation.Response } else { OpenAiOperation.Stream });
+            var body = StrBuf.new();
+            errdefer (move body).dispose();
+            try doc.serialize(doc.root(), inout body) else |e| return Err(write_error(e));
+            if !options.buffered && p.has_socket() {
+                let headers = try p.socket_headers(options, route);
+                return ClientResponse.new(self, ClientStream.Pending(move body, move headers), true, options, stop);
+            }
+            let stream = try p.send_message(body.as_slice(), options, stop, message.anthropic_beta, route);
+            (move body).dispose();
+            return ClientResponse.new(self, ClientStream.Http(move stream), true, options, stop);
+        });
+    }
+
+    fn request(self, message: ServiceRequest, options: Options, stop: Cancellation)
+        -> Result[ClientResponse, AiError] can(Alloc, Block, Ffi) {
+        // OpenAI exposes its base client directly. Only the operation helpers
+        // resolve the scoped OpenAI transform.
+        let context = if self.protocol().openai_compatible() { RequestContext { ..default } } else { self.context(options.buffered) };
+        let stream = try self.home.with::[Result[StreamingResponse, AiError]](|p| p.dispatch(message, options, stop, context));
+        return ClientResponse.new(self, ClientStream.Http(move stream), false, options, stop);
+    }
+
+    fn create_decisions(self, payload: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi) {
+        ensure(self.protocol() == Protocol.OpenAI, AiError.Unsupported);
+        return self.native_json("/decisions",payload,OpenAiSchema.CreateDecisionsResponse,options,stop);
+    }
+
+    fn create_response(self, payload: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi) {
+        ensure(self.protocol() == Protocol.OpenAI, AiError.Unsupported);
+        return self.native_json("/responses",payload,OpenAiSchema.Response,options,stop);
+    }
+
+    fn create_embedding(self, payload: Slice[u8], options: Options, stop: Cancellation)
+        -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi) {
+        ensure(self.protocol() == Protocol.OpenAI, AiError.Unsupported);
+        return self.native_json("/embeddings",payload,OpenAiSchema.CreateEmbeddingResponse,options,stop);
+    }
+
+    fn create_transcription(self, audio: Recording, payload: Slice[u8], max_audio_bytes: usize, options: Options, stop: Cancellation)
+        -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi) {
+        ensure(self.protocol() == Protocol.OpenAI, AiError.Unsupported);
+        let _ = try options.timeout(stop);
+        let fields = try parse(payload) else |e| return Err(if e == AiError.Allocation { e } else { AiError.InvalidRequest });
+        defer (move fields).dispose();
+        let body = try transcription_form(audio,fields,max_audio_bytes);
+        defer (move body).dispose();
+        var context = self.context(true);
+        context.model = fields.obj_get_str(fields.root(),"model");
+        context.diagnostic = self.diagnostic(OpenAiOperation.Transcription);
+        let data = try self.home.with::[Result[StrBuf, AiError]](|p|
+            p.post_operation("/audio/transcriptions", body.body(), body.content_type(), options, stop, context));
+        defer (move data).dispose();
+        var doc = try parse(data.as_slice());
+        errdefer (move doc).dispose();
+        try transcription_response(inout doc);
+        let _ = try options.timeout(stop);
+        return Ok(move doc);
+    }
+}
+
+// Opening a socket response prepares owned request bytes. Only the first
+// pull acquires the shared slot. A terminal pull releases it immediately.
+enum ClientStream {
+    Http(StreamingResponse), Pending(StrBuf, StrBuf), Socket(SocketTurn), Closed,
+}
+
+impl ClientStream {
+    fn dispose(own self) can(Alloc, Block, Ffi) {
+        match move self {
+            ClientStream.Http(stream) => (move stream).dispose(),
+            ClientStream.Pending(body, fields) => { (move body).dispose(); (move fields).dispose(); }
+            ClientStream.Socket(turn) => (move turn).dispose(),
+            ClientStream.Closed => {}
+        }
+    }
+}
+
+enum Decoder { Raw, Native, Generated(Shape), Binary }
+
+struct ResponseLimits {
+    deadline: Option[Instant], idle_ms: u64, remaining: usize, event_limit: usize, buffered: bool,
+}
+
+impl ResponseLimits {
+    fn settings(self) -> Options {
+        return Options { idle_ms: self.idle_ms, deadline: self.deadline, buffered: self.buffered,
+            max_response_bytes: self.remaining, max_event_bytes: self.event_limit, ..default };
+    }
+}
+
+/// Keep the response, pool, redacted headers, deadline and cancellation
+/// subscription independent of the lifetimes of the client and request.
+pub linear struct ClientResponse {
+    home: Arc[Provider], stream: ClientStream, reader: EventReader, stop: OwnedCancellation,
+    api: Protocol, headers: StrBuf, truncated: bool, decoder: Decoder, finished: bool,
+    limits: ResponseLimits, diagnostic: Option[OpenAiDiagnostic],
+}
+
+impl ClientResponse {
+    fn new(client: ServiceClient, own stream: ClientStream, native: bool, options: Options, stop: Cancellation)
+        -> Result[ClientResponse, AiError] can(Alloc, Block, Ffi) {
+        errdefer (move stream).dispose();
+        let home = client.home.clone() ?? return Err(AiError.Limit);
+        errdefer (move home).dispose();
+        let api = client.protocol();
+        var headers = StrBuf.new();
+        errdefer (move headers).dispose();
+        let truncated = match stream { ClientStream.Http(http) => try capture_headers(inout headers, http.headers()), _ => false };
+        let _ = try options.timeout(stop);
+        let watch = try stop.duplicate() else |e| return Err(AiError.System(e));
+        return Ok(ClientResponse {
+            home: move home, stream: move stream, reader: EventReader.new(api, options), stop: move watch,
+            api, headers: move headers, truncated, decoder: if native { Decoder.Native } else { Decoder.Raw }, finished: false,
+            diagnostic: if native { client.diagnostic(if options.buffered { OpenAiOperation.Response } else { OpenAiOperation.Stream }) } else { None },
+            limits: ResponseLimits { idle_ms: options.idle_ms, deadline: options.deadline, remaining: options.max_response_bytes,
+                event_limit: options.max_event_bytes, buffered: options.buffered },
+        });
+    }
+
+    pub fn http(self) -> HttpResponseDetails {
+        let status = match self.stream { ClientStream.Http(http) => http.status, _ => 200u16 };
+        return HttpResponseDetails { status, headers: self.headers.as_slice(), truncated: self.truncated };
+    }
+
+    pub fn event(self) -> ServiceEvent {
+        if self.limits.buffered || !self.is_http() { return ServiceEvent { http: self.http(), name: "", last_id: None }; }
+        return ServiceEvent { http: self.http(), name: self.reader.event_name(), last_id: self.reader.last_id() };
+    }
+
+    /// Last event ID at the retry directive, even if a later event in
+    /// that chunk updated the ordinary event ID before the failure.
+    pub fn retry_id(self) -> Option[Slice[u8]] { return self.reader.retry_id(); }
+
+    fn is_http(self) -> bool { return match self.stream { ClientStream.Http(_) => true, _ => false }; }
+
+    fn pull_socket(inout self, options: Options) -> Result[JsonDoc, AiError] can(Alloc, Block, Ffi) {
+        let stop = self.stop.watch();
+        let current = replace(inout self.stream, ClientStream.Closed);
+        var turn = match move current {
+            ClientStream.Socket(active) => move active,
+            ClientStream.Pending(body, fields) => {
+                defer (move body).dispose();
+                defer (move fields).dispose();
+                var opened = try self.home.with::[Result[SocketTurn, AiError]](|p|
+                    p.acquire_turn(options, stop, fields.as_slice()));
+                errdefer (move opened).dispose();
+                try opened.send(body.as_slice(), options, stop);
+                move opened
+            }
+            other => { (move other).dispose(); return Err(AiError.Incomplete); }
+        };
+        errdefer (move turn).dispose();
+        let doc = try turn.receive(options, stop, self.diagnostic);
+        errdefer (move doc).dispose();
+        let _ = try options.timeout(stop);
+        self.finished = turn.finished();
+        if self.finished { (move turn).dispose(); }
+        else {
+            let closed = replace(inout self.stream, ClientStream.Socket(move turn));
+            (move closed).dispose();
+        }
+        return Ok(move doc);
+    }
+
+    fn operation(inout self, shape: Option[Shape]) {
+        self.decoder = if let Some(schema) = shape { Decoder.Generated(schema) } else { Decoder.Binary };
+    }
+
+    /// Read one transport chunk. An empty response produces no chunks.
+    /// Once byte reading starts, the same response cannot be decoded as JSON.
+    pub fn pull_bytes(inout self) -> Result[Option[StrBuf], AiError] can(Alloc, Block, Ffi) {
+        if self.finished { return Ok(None); }
+        ensure(self.limits.buffered && (self.decoder == Decoder.Raw || self.decoder == Decoder.Binary), AiError.Unsupported);
+        self.finished = true;
+        self.decoder = Decoder.Binary;
+        let limits = self.limits;
+        let options = limits.settings();
+        let stop = self.stop.watch();
+        if let ClientStream.Http(http) = inout self.stream {
+            let count = try read_chunk(inout http, stop, try options.timeout(stop));
+            if count == 0usize { return Ok(None); }
+            ensure(count <= self.limits.remaining, AiError.Limit);
+            self.limits.remaining -= count;
+            let bytes = try copy(http.chunk());
+            self.finished = false;
+            return Ok(Some(move bytes));
+        }
+        return Err(AiError.Incomplete);
+    }
+
+    /// Collect all remaining response bytes, including an empty body.
+    pub fn bytes(inout self) -> Result[StrBuf, AiError] can(Alloc, Block, Ffi) {
+        ensure(!self.finished && self.limits.buffered && (self.decoder == Decoder.Raw || self.decoder == Decoder.Binary), AiError.Unsupported);
+        self.finished = true;
+        let limits = self.limits;
+        let options = limits.settings();
+        let stop = self.stop.watch();
+        if let ClientStream.Http(http) = inout self.stream { return buffered_body(inout http, options, stop); }
+        return Err(AiError.Incomplete);
+    }
+
+    /// SSE data is text. The caller chooses its codec and can inspect the
+    /// corresponding event name and last ID through event() until the next pull.
+    pub fn pull_data(inout self) -> Result[Option[StrBuf], AiError] can(Alloc, Block, Ffi) {
+        if self.finished { return Ok(None); }
+        ensure(!self.limits.buffered && self.decoder == Decoder.Raw, AiError.Unsupported);
+        self.finished = true;
+        let limits = self.limits;
+        let options = limits.settings();
+        let stop = self.stop.watch();
+        if let ClientStream.Http(http) = inout self.stream {
+            if !try self.reader.next(inout http, options, stop, true) { return Ok(None); }
+            let _ = try options.timeout(stop);
+            let data = try copy(self.reader.payload());
+            self.finished = false;
+            return Ok(Some(move data));
+        }
+        return Err(AiError.Incomplete);
+    }
+
+    /// Each document is owned by the caller. A failed pull is terminal.
+    pub fn pull(inout self) -> Result[Option[JsonDoc], AiError] can(Alloc, Block, Ffi) {
+        let result = self.read_document();
+        if let Err(e) = result { if let Some(hook) = self.diagnostic { let _ = hook.invalid(e); } }
+        return move result;
+    }
+
+    fn read_document(inout self) -> Result[Option[JsonDoc], AiError] can(Alloc, Block, Ffi) {
+        if self.finished { return Ok(None); }
+        ensure(self.decoder != Decoder.Binary, AiError.Unsupported);
+        self.finished = true;
+        let limits = self.limits;
+        let options = limits.settings();
+        if !self.is_http() { return Ok(Some(try self.pull_socket(options))); }
+        let stop = self.stop.watch();
+        if let ClientStream.Http(http) = inout self.stream {
+            loop {
+                var doc = if self.limits.buffered {
+                    let bytes = try buffered_body(inout http, options, stop);
+                    defer (move bytes).dispose();
+                    try parse(bytes.as_slice())
+                } else {
+                    if !try self.reader.next(inout http, options, stop, true) { return Ok(None); }
+                    try parse(self.reader.payload())
+                };
+                errdefer (move doc).dispose();
+                if let Decoder.Generated(shape) = self.decoder {
+                    let root = doc.root();
+                    ensure(try shape.check(inout doc, root, true), AiError.InvalidResponse);
+                }
+                let action = if self.decoder == Decoder.Native { try client_frame(self.api, inout doc, self.limits.buffered) }
+                    else if self.limits.buffered { FrameAction.Stop } else { FrameAction.Continue };
+                let _ = try options.timeout(stop);
+                if action == FrameAction.Ignore { (move doc).dispose(); continue; }
+                self.finished = action == FrameAction.Stop;
+                return Ok(Some(move doc));
+            }
+        }
+        return Err(AiError.Incomplete);
+    }
+
+    pub fn pull_as[linear T](inout self, inout issues: ValidationErrors) -> Result[Option[T], AiError] can(Alloc, Block, Ffi) {
+        let doc = (try self.pull()) ?? return Ok(None);
+        defer (move doc).dispose();
+        let value = try T.decode_node_with_options(doc, doc.root(), ParseOptions { ..default }, inout issues) else |e| {
+            self.finished = true;
+            if !self.is_http() {
+                let current = replace(inout self.stream, ClientStream.Closed);
+                (move current).dispose();
+            }
+            return Err(if e == SchemaErr.OutOfMemory { AiError.Allocation } else { AiError.InvalidResponse });
+        };
+        return Ok(Some(move value));
+    }
+
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let ClientResponse { home, stream, reader, stop, headers, api: _, truncated: _, decoder: _,
+            finished: _, limits: _, diagnostic: _ } = move self;
+        let _ = (move stop).close();
+        (move headers).dispose();
+        (move reader).dispose();
+        match move stream {
+            ClientStream.Http(http) => home.apply::[StreamingResponse, ()](move http, recycle_response),
+            other => (move other).dispose(),
+        }
+        (move home).dispose();
+    }
+}
+
+fn recycle_response(provider: Provider, own stream: StreamingResponse) can(Alloc, Block, Ffi) {
+    provider.recycle(move stream);
+}
+
+fn transcription_response(inout doc: JsonDoc) -> Result[(), AiError] can(Alloc) {
+    let n = doc.root();
+    ensure(TranscriptionSchema.CreateTranscriptionResponse.accepts(doc, n), AiError.InvalidResponse);
+    for name in ["languages", "segments", "words", "logprobs"] {
+        let list = doc.obj_get(n, name) ?? continue;
+        var cursor = doc.array_first_child(list);
+        while let Some(row) = cursor {
+            cursor = doc.node_next_sibling(row);
+            try retain_fields(inout doc, row, |key| {
+                if slice_eq(name, "languages") { return slice_eq(key, "code"); }
+                if slice_eq(name, "words") { return one_of(key, ["word", "start", "end"]); }
+                if slice_eq(name, "logprobs") { return one_of(key, ["token", "logprob", "bytes"]); }
+                return one_of(key, ["id", "start", "end", "text", "speaker", "avg_logprob", "compression_ratio", "no_speech_prob"]);
+            });
+        }
+    }
+    if let Some(usage) = doc.obj_get(n, "usage") {
+        let duration = slice_eq(doc.obj_get_str_slice(usage, "type"), "duration");
+        try retain_fields(inout doc, usage, |key| if duration { one_of(key, ["type", "seconds"]) }
+            else { one_of(key, ["type", "input_tokens", "output_tokens", "total_tokens"]) });
+    }
+    return retain_fields(inout doc, n, |key| one_of(key,
+        ["text", "language", "languages", "duration", "segments", "words", "logprobs", "usage"]));
+}
+
+/// Reusable client binding. Only the authenticated connection pool and
+/// defaults survive provision. Each invocation has its own pending window.
+pub linear struct EmbeddingLayer {
+    client: ServiceClient,
+    settings: EmbeddingSettings,
+}
+
+impl EmbeddingLayer {
+    pub fn provider(self) -> Slice[u8] { return "openai"; }
+    pub fn name(self) -> Slice[u8] { return self.settings.model_name(); }
+
+    pub fn scoped[const N: usize, cap C](self, policy: EmbeddingBatching,
+        body: inout scoped fn(EmbeddingService[Embedder[ServiceClient],N]) -> Result[(),i32] can(C))
+        -> Result[(),i32] can(Alloc,Block,Ffi,Panic,C) {
+        return self.settings.merged::[Result[(),i32]](EmbeddingConfig { ..default }, |config| {
+            let client = try self.client.retain() else |e| return Err(ENOMEM);
+            let backend = Embedder::[ServiceClient].make(move client, infer_embeddings);
+            return EmbeddingService::[Embedder[ServiceClient],N].scoped(move backend,config,policy,body);
+        });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let EmbeddingLayer { client, settings } = move self;
+        (move settings).dispose();
+        (move client).dispose();
+    }
+}
+
+fn infer_embeddings(client: ServiceClient, texts: Slice[Slice[u8]], options: Options, stop: Cancellation)
+    -> Result[Embeddings,AiError] can(Alloc,Block,Ffi) {
+    let config = options.embedding ?? return Err(AiError.InvalidRequest);
+    ensure(config.title == None && config.task == None && config.limits == None, AiError.Unsupported);
+    let name = config.model ?? return Err(AiError.InvalidRequest);
+    let body = try encode_batch(Protocol.OpenAI, name, texts, [], config);
+    defer (move body).dispose();
+    with ClientService = client;
+    let response = try ClientService.create_embedding(body.as_slice(), options, stop);
+    defer (move response).dispose();
+    return Embeddings.from_openai(response, texts.len());
+}
