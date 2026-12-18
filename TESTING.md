@@ -1,0 +1,292 @@
+# Testing DerpL projects
+
+Build the SDK with `compiler/build.sh`. Keep both executables in the same
+`bin` directory. Start with a file or a package.
+
+```sh
+bin/derp test tests/pass/property.derp
+bin/derp test libs/testing --sanitize
+bin/derp test tests/pass/property.derp --engine native,miri --seed 717 --json
+bin/derp test --tag sdk --list
+bin/derp test --exact 'pass:allocator.derp::allocator' --repeat 3
+bin/derp test --tag fail -j 4
+bin/derp test --failed
+```
+
+## Verifying the SDK
+
+Run `python3 tests/matrix.py --sdk-only` from the repository root for the
+standalone checks. Run `python3 tests/matrix.py` to include the sibling
+projects and reference binaries from the parent directory.
+The matrix bootstraps a compiler in a temporary directory. It records each
+command's exit status, duration and log name in `target/matrix/report.json`.
+The report is updated as each command finishes.
+
+The SDK jobs may skip tests that require `DERP_TEST_PG`. The database check
+starts a private PostgreSQL server on a Unix socket and requires those cases
+to pass in both native and interpreted runs. For a focused run, use
+`bash tests/database/check.sh`. The cluster is removed on exit.
+
+The graphics checks run a private Wayland compositor and Xwayland. The
+matrix requires a working Vulkan driver and can use Mesa Lavapipe. The
+native FFI checks use a test broker for seat requests and an in-memory GBM
+backend. They do not switch the active terminal or reconfigure a monitor.
+
+The SDK index links each public declaration to test entry points. The final
+check matches the suite path and test name against passing results, including
+tests imported by a package. A reference can be inside a conditional or a
+callback. To measure which branches ran, use `tools/coverage.py`.
+
+## Declarations
+
+An `@test` declaration is a concrete standalone function with no arguments, no unbound services, and a return type of `()` or `Result[(), E]` with a non-linear error. Test entries may request ordinary capabilities. A test succeeds on normal unit return or `Ok(())`. A returned `Err` fails and reports the error type and scalar or variant details. The harness never follows pointers in diagnostic values. Inside an `@test`, `test_skip("requires DERP_TEST_PG"); return;` records a skipped test. Supply a string literal of 1–1024 bytes without NUL. The caller still returns normally, so deferred cleanup runs. An error, trap, leak or abnormal exit takes precedence over a requested skip.
+
+Use `--exact NAME` to select one whole name or `--filter TEXT` for substring matching. Both output modes run each native test in a fresh child process with `DERP_TEST_NAME` set. On Linux an unjoined direct child or a live descendant at teardown fails the test. The supervisor reaps already exited detached grandchildren without charging them to the test. Miri creates new guest memory for each test. A trap cannot suppress later results. The native and Miri JSON records use `status: "skip"` with the reason in `error` for skipped cases. A summary includes `skipped` only when nonzero. An all-skipped run has no passes and exits successfully. A selection containing no tests at all fails unless listing.
+
+### Named examples
+
+A parameterized function carries `@test` and one or more `@case` attributes. Each case becomes a private zero-argument entry with the usual test contract. The first argument is a nonempty label containing only ASCII letters, digits and underscores. Each parameter requires one positional scalar or string literal. The compiler checks the resulting call and rejects duplicate entry names.
+
+```derp
+@test
+@case("zero", 0, true)
+@case("negative", -1, false)
+fn is_zero(x: i32, expected: bool) {
+    assert_eq(x == 0, expected);
+}
+```
+
+The example registers `is_zero__zero` and `is_zero__negative`. Use `--exact is_zero__negative` to run only the second input.
+
+### Generated inputs and replay
+
+`std.core.property.Cases` takes a `seed`, positive `count` and `shrink_limit` in additional predicate calls. `run.check_u64(low, high, |n| ...)` and `std.alloc.property.check_bytes(run, min_len, max_len, inout sample, |raw| ...)` visit inclusive range boundaries first, then sample deterministically with SplitMix64. The supplied `Vec[u8]` is cleared on success and retains the reduced byte input on falsification. Return `false` on a counterexample and keep the predicate deterministic. A panic or trap aborts the case before shrinking. The integer search moves toward the lower bound. Byte shrinking removes chunks and clears bits, keeping only changes that preserve failure. The reported input need not be a global minimum.
+
+```derp
+import std.core.property.{Counterexample};
+import std.linux.property.{generated_bytes};
+
+@test
+fn codec() -> Result[(),Counterexample] can(Alloc,Ffi,Block) {
+    return generated_bytes(100usize,0usize,4096usize,256usize,|raw| roundtrip(raw));
+}
+```
+
+For hosted tests, `generated_bytes(count, min_len, max_len, shrink_limit, predicate)` reads the runner's `DERP_TEST_SEED` through `Test.seed()` and writes the reduced input to `counterexample.bin` with `Test.artifact`. A returned `Counterexample` records the seed, zero-based index, original and reduced values or lengths, reason and probe count. Rerun with the same `--seed` and `--exact` or call `std.linux.property.replay_bytes(path, |raw| roundtrip(raw))` on that file. File replay runs one predicate call without generating more inputs. Pure tests pass an explicit seed and can run under Miri.
+
+### Virtual time
+
+`std.core.test_time.VirtualTime::[N].new(start, wall)` combines a fixed clock with a bounded timer heap. Schedule or reschedule a `Target` after a `Duration` using `driver.schedule(target, delay)`, or remove it with `driver.cancel(target)`. `driver.advance_to(limit)` steps to the next deadline at or before the limit and returns `Ok(Some(id))`. The caller can reschedule between steps, including tied deadlines, which use registration order. Continue with the same limit until `Ok(None)` reaches the requested time. Reversed time and overflow return errors without moving either clock. For a clock-dependent evaluation bind a fresh snapshot with `let clock = driver.clock(); with Clock = clock { ... }`. See `tests/pass/property.derp` for executable examples.
+
+## Project suites
+
+A directory with a `tests.toml` runs its plan. Otherwise a directory with
+`derp.toml` uses the ordinary package test entry. To run every member of
+a workspace, use `derp test DIR --workspace`. A directory without either
+manifest discovers `tests/*.derp`. An explicit source file or package manifest
+selects a single target. An explicit `--plan PATH` sets the working directory
+to the plan's parent. In a plan, `entry` names a file or package manifest.
+Use a package manifest to bypass any nested plan.
+
+```toml
+[tests.parser]
+entry = "tests/parser.derp"
+tags = ["unit"]
+sanitize = true
+engines = ["native", "miri"]
+
+[tests.errors]
+include = "tests/fail/*.derp"
+kind = "compile-fail"
+tags = ["negative"]
+
+[tests.board]
+command = ["bash", "scripts/boot.sh", "x86_64"]
+timeout_ms = 90000
+resource = "kvm"
+manual = true
+tags = ["boot"]
+```
+
+* Use exactly one of `entry`, `include` and `command`. An include expands
+  one star per path component in sorted order. A match produces
+  `group:relative/path` starting with the first wildcard component.
+  A trailing `derp.toml` contributes only its parent. Use `exclude` with
+  exact paths such as `["tests/fail/special.derp"]` to configure a matched
+  file separately. Empty globs and unmatched or duplicate exclusions fail.
+* `--list` lists jobs without launching them. Choose suites with one
+  `--tag`, `--filter TEXT` (substring of name or path), or `--exact NAME`.
+  Append `::CASE` to a suite selector to apply the same match to case names.
+  An empty execution fails. Direct test files accept a case selector alone.
+  A suite with `manual = true` requires a matching tag, an exact name or
+  a rerun with `--failed`. A substring alone keeps remote hosts idle. Use
+  `--tag sdk` for the SDK, `--tag verify` for proofs, or `--tag contracts`
+  for a small end-to-end runner check.
+* A job runs natively unless `engines` or `--engine` selects Miri.
+  `native,miri` requires matching names, order, outcomes and skip reasons.
+  The two reports share a timeout. Sanitizers apply to native builds.
+  A paired job stores the interpreter's report under `miri/`.
+* `flags` supplies additional compiler arguments. `prefix` wraps the
+  executable with an argument vector, e.g. `["dbus-run-session", "--"]`.
+  `env` takes an array of `"NAME=value"` strings. Commands are literal argv,
+  with `"$DERP"` recognized in the executable position. A command returning
+  zero succeeds. Set `report = "test"` to require native schema 1 JSON lines
+  as well. Project plans and commands execute trusted code.
+* `-j N` bounds concurrent jobs. Equal nonempty `resource` names serialize
+  jobs within one invocation. A resource name does not lock another runner
+  or reserve a machine outside the process. A job has a 300,000 ms default
+  timeout and a combined 64 MiB output budget. `--repeat N` repeats each
+  selected job serially with the same seed. Each attempt has a new directory.
+* The runner exports absolute `DERP`, `DERPC`, `DERP_STD_DIR`,
+  `DERP_TEST_TMP`, `DERP_TEST_ARTIFACTS` and decimal `DERP_TEST_SEED`. Use `--seed` for
+  generated inputs. Miri's separate `--schedule-seed` selects a thread
+  schedule for a direct interpreter run.
+* `--json` on a plan emits one schema 1 `job` per completed attempt,
+  followed by a `summary`. Job counts include repetitions. `skipped_tests`
+  counts skipped cases. `tests` records case names and `results` contains
+  their original rows, including failures and skips when the report is
+  valid. Invalid, duplicate or incomplete reports fail without publishing
+  partial results.
+  A direct case run emits `test` or `miri` rows followed by its case summary.
+  Always check the process exit code.
+* Inspect `target/test-results/run-*/<index>-<attempt>/result.json`.
+  Completed failures and external commands retain captured output logs.
+  A timeout kills the process group and discards partial output. Write
+  incremental diagnostics to the artifact directory to preserve them.
+  The runner removes its temporary tree even on timeout.
+  `--failed` intersects selection with job names from the most recent
+  execution in this project. Listing leaves that history intact.
+* Compiler suites also support `kind` values `check`, `compile-fail`,
+  `miri-fail`, `verify`, `verify-fail`, `bootstrap` and `auto`.
+  The last mode builds object-only examples when their source lacks
+  `@test`. A compile failure fixture's first line lists required diagnostics,
+  e.g. `// expect-error: DL2002@7:9 instantiation@11:0, DL2001@8:4`.
+  Every occurrence needs its own match, in any order. Zero represents a
+  missing coordinate. See [the SDK plan](tests.toml) for executable examples.
+
+### Hosted system tests
+
+`std.linux.test` builds on `std.linux.proc.Command` with explicit ownership.
+Use a fresh `Test.temp_dir()` for a workspace. `TempDir.join(name)` returns
+an owned path for a single child. Close the directory after its workers.
+`close()` removes files and directories recursively and unlinks symlinks.
+In a native test, `DERP_TEST_TMP` provides the parent when available.
+The fallback is `/tmp`.
+
+```derp
+import std.linux.proc.{Command, ExitStatus};
+import std.linux.test.{Test, Failure};
+
+@test
+fn readiness() -> Result[(), Failure] can(Alloc, Block, Ffi) {
+    var cmd = try Command.new("/bin/sh") else |e| return Err(Failure.Process(e));
+    defer (move cmd).dispose();
+    for arg in ["-c", "echo ready; exec sleep 15"] {
+        try cmd.arg(arg) else |e| return Err(Failure.Process(e));
+    }
+    var worker = try Test.spawn(cmd, None, "peer");
+    let ready = Test.step("startup", || worker.wait_output("ready", 3000));
+    if let Err(e) = ready {
+        let _ = (move worker).close();
+        return Err(e);
+    }
+    let sent = worker.signal(9);
+    let exited = (move worker).expect(ExitStatus.Signaled(9, false), 3000);
+    try sent;
+    return exited;
+}
+```
+
+* `Test.run(cmd, cwd, label, ms)` expects exit zero. `Test.spawn` returns a
+  linear `Worker` in a new process group. `cwd` is optional and affects only
+  the worker. `signal` targets the group. `wait(ms)` retains ownership even
+  after exit or timeout. Consume the worker with `expect(status, ms)` or
+  `close()`. The latter terminates a live group and reaps its leader.
+* `wait_marker(path, ms)` checks for a nonempty regular file.
+  `wait_output(bytes, ms)` searches either stream. Both detect premature exit.
+  Waits drain pipes while active and retain the last 64 KiB of each stream.
+  A noisy process may block on its pipes between waits. Closing saves these
+  tails as `<label>.stdout` and `<label>.stderr`. Use a unique label per worker.
+* `Test.until(ms, || ...)` probes immediately, then retries `Ok(false)` with
+  a monotonic deadline. It returns on `Ok(true)` or the first error. Bound
+  blocking work inside each probe. `Test.seed()` reads `DERP_TEST_SEED` as a
+  decimal u64 and defaults to zero when absent.
+* `Test.artifact(name, bytes)` replaces a single file. `Test.step(name, body)`
+  records start and finish around a fallible action and propagates errors.
+  `Test.trace(name, data)` appends a UTF-8 annotation. These events go to
+  `events.jsonl` with monotonic timestamps and durations in milliseconds.
+  Files live under `$DERP_TEST_ARTIFACTS/$DERP_TEST_NAME`. Standalone defaults
+  are `target/test-results` and no case subdirectory when the name is absent.
+
+The [recovery suite](tests/database/recovery.derp) builds ASan worker
+executables and exercises SQLite and private PostgreSQL through independent
+processes. It checks signals, leases, replay and lock state. Run from the
+repository root with PostgreSQL tools (`initdb`, `postgres`, `psql`) on PATH.
+
+```sh
+export PATH="$PWD/target/pg/usr/bin:$PATH"
+bin/derp test tests/database/recovery.derp -I libs/testing --filter outbox_
+bin/derp test tests/database/recovery.derp -I libs/testing --exact workflow_queue
+```
+
+### Integration fixtures
+
+Add the `testing` SDK package as a test dependency, or use `-I libs/testing` from the SDK checkout. The package uses the host's Linux facilities and no external linkage. Run `bin/derp test libs/testing --sanitize` or `bin/derp miri --test libs/testing`.
+
+```derp
+import testing.{Format,Side};
+import std.linux.test.{Failure};
+
+@test
+fn compare_catalogs() -> Result[(),Failure] can(Alloc,Ffi,Block) {
+    return Format.Json.differential(|side,inout out| {
+        let binary = if side == Side.Reference { "reference" } else { "candidate" };
+        return request_catalog(binary,inout out);
+    });
+}
+```
+
+The project's `request_catalog` runs each implementation and appends the same observation to a fresh buffer. Errors from either invocation fail the test. The project validates and removes volatile fields before comparison. On mismatch the harness writes both observations to the test's artifact directory as `reference` and `candidate`. Only compare data suitable for inclusion in the report.
+
+- `Format.Text.expect(actual, expected)` compares bytes, including terminal newlines. Mismatches identify the first differing line and byte column, starting at one. Both excerpts are escaped.
+- `Format.Json.expect(actual, expected)` compares decoded values and ignores whitespace and object key order. It preserves array order and exact numeric tokens and rejects duplicate object members. The first difference includes its path, expected value and actual value. `compare(actual, expected, inout detail)` returns the diagnostic through the supplied buffer.
+- `Format.Text.snapshot(actual, path)` and `Format.Json.snapshot(actual, path)` load an existing reference file. Failed reads and comparisons fail the check. Snapshot execution never creates or updates the reference.
+- `HttpMock.open()` binds an ephemeral IPv4 loopback listener. Start a client against `mock.address`. Each `mock.reply(ms, status, media, body, |req| ...)` checks one request and sends a response with an explicit content length and closes the connection. The callback borrows the method, target, headers and decoded body for up to 8 MiB of payload. A single monotonic deadline bounds accept, input and response writes. Join the client and check `(move mock).close()` to detect unexpected queued connections.
+- `Postgres.start()` requires `initdb` and `postgres` in PATH. It initializes a temporary cluster and supervises the foreground server until it reports readiness. The server accepts connections only on a private Unix socket. Call `pg.apply(inout cmd)` on each child command and connect to database `postgres`. This sets the private host, port, user and database and unsets inherited service and host-address settings. Check `(move pg).close()` after finishing the workload, including when the workload fails. It requests fast shutdown, waits for exit and removes the private cluster.
+- `Command.unset_env(key)` removes one inherited variable in the child process. Calls to `env` and `unset_env` are applied in declaration order across command launch modes.
+
+## Machines and devices
+
+Use an explicit manual target for each machine, with a resource name for
+the device or shared lab host. Give the command a bounded deadline and
+verify the expected guest output before returning success. The SDK's
+`bin/derp test --tag qemu` runs freestanding x86-64 and AArch64 guests. It
+requires the matching Rust targets, Clang, LLD and both QEMU system emulators.
+The guest scripts retain the linked ELF and serial or debug console log
+in the attempt directory. The AluminOS-DerpL plan also checks full OS boot
+markers on local KVM and on Spark using the project's prepared images.
+Run `bin/derp test ../AluminOS-DerpL --tag boot` to select those jobs.
+
+### AArch64 Linux over SSH
+
+The manual `spark:aarch64` suite verifies the remote machine type and writes a per-case architecture artifact. Run it from the SDK checkout.
+
+```sh
+bin/derp test --plan tests.toml --exact spark:aarch64 --json
+```
+
+For another self-contained suite use an external job like this one. Select the host through an existing SSH alias with noninteractive authentication and a known host key.
+
+```toml
+[tests."spark:harness"]
+command = ["$DERP", "run", "tools/test_ssh.derp", "--", "spark-3", "tests/pass/system_test.derp"]
+report = "test"
+resource = "spark-3"
+tags = ["spark", "remote"]
+timeout_ms = 180000
+manual = true
+```
+
+The adapter uses the current SDK's `emit-c --test --target aarch64-linux-gnu` locally. It sends the generated C and numeric seed over SSH. The remote host needs a POSIX shell, Clang with C2x support, GNU timeout and ustar-capable tar. It runs in a private temporary directory with its own HOME, TMPDIR and test paths. No remote SDK, checkout or deployment is required. Fixtures on the controller's filesystem and its environment variables are not copied.
+
+The adapter bounds the remote compile at 60 seconds and the suite at 40 seconds. It retrieves report.jsonl, stderr, platform and per-case artifacts in one stream even on test failure. The archive and SSH diagnostics share a 32 MiB transfer budget. The adapter checks archive paths, rejects links and creates fresh files below `$DERP_TEST_ARTIFACTS/ssh-*`. It forwards the native JSON lines to the runner for validation and propagates remote failures. A remote exit trap removes the private directory after the transfer. The host account must be trusted to run the selected test code.

@@ -197,7 +197,7 @@ Run `bin/derp test libs/ai --sanitize` for local provider fixtures and `bash tes
 compiler/build.sh
 
 # 2. Run the native parallel test suite
-bin/derp-test
+bin/derp test
 
 # 3. Common compiler commands
 bin/derp check  path/to/file.derp       # type, borrow, linearity & capability check
@@ -210,15 +210,25 @@ bin/derp miri   --test --schedule-seed 42 tests/pass/miri_publication.derp
 bin/derp fmt    --write path/to/dir
 ```
 
+### Testing
+
+[Testing DerpL projects](TESTING.md) covers named cases, generated inputs and replay, process and HTTP tests, private PostgreSQL, snapshots, Spark and QEMU. The [SDK plan](tests.toml) is also a working example for multi-package projects.
+
+```sh
+bin/derp test --tag sdk --list
+bin/derp test --tag libs -j 4 --json
+bin/derp test --exact 'pass:allocator.derp::allocator' --engine native,miri
+```
+
 ### Tooling & Machine-Readable Output
 
 - Every core command (`check`, `test`, `verify`, `miri`, `fix`) supports `--json` for editors and coding agents.
 - `derp miri --test` uses the manifest's test entry for a package directory or a `derp.toml` path. Add `--list --json` to enumerate tests. Both `test` and `miri --test` reject empty selections during execution.
-- `derp-test` requires a nonempty selection for execution. Negative fixtures declare each required diagnostic in a comma-separated `// expect-error: DL2001@2:0, DL2006@3:0` header. The runner checks distinct matches independent of emission order. Duplicate test names and incomplete reports fail the run.
+- `derp test` requires a nonempty selection for execution. Negative fixtures declare each required diagnostic in a comma-separated `// expect-error: DL2001@2:0, DL2006@3:0` header. The runner checks each required occurrence independent of emission order. Duplicate test names and incomplete reports fail the run.
 - `bin/derp inspect <file> --state --line L --column C` reports live bindings, pending linear obligations, and active loans even on files that do not yet compile.
 - `bin/derp fix` applies verified machine fixes (with cascading multi-pass convergence); `bin/derp lsp` starts the built-in language server (diagnostics, hover, definition, references, completion, signature help, document symbols, code actions, formatting).
 - Workspaces (`[workspace]` in `derp.toml`), incremental modular builds (`--modular`), and offline lockfiles (`--write-lock` / `--locked`) are built into `bin/derp`.
-- The `bin/derp-test --miri` profile runs a quick selection and all interpreter failure fixtures. For full standalone SDK verification (all packages, QEMU freestanding guests, Rune, FFI, CLI/LSP contracts), run `python3 tests/matrix.py --sdk-only`. Run `python3 tests/matrix.py` to include pinned sibling projects and their integration checks.
+- The `bin/derp test --tag miri` profile runs a quick selection and all interpreter failure fixtures. For full standalone SDK verification (all packages, QEMU freestanding guests, Rune, FFI, CLI/LSP contracts), run `python3 tests/matrix.py --sdk-only`. Run `python3 tests/matrix.py` to include sibling projects and their integration checks.
 - The [execution check](tests/interpreted.py) compares declarations, native results and Miri executions for every positive SDK suite, including libraries, examples and OS tests. It also runs tests in the compiler, standalone examples, reference solutions and generated bindings. The binding clients check layouts and callbacks under Miri and sanitizers. Their native executables also link the actual C fixtures. Expected Miri diagnostics are counted separately. The matrix checks the Vulkan ABI table against the installed LP64 headers and registry. It starts a private PipeWire server and uses a private D-Bus session for RPC tests. For standalone PipeWire tests, provide a running server. [Generated contracts](tests/language_contracts.py) exercise equivalent programs with sanitizers, optimization and Miri, as well as negative diagnostics and allocation failure.
 - Each public SDK declaration needs a checked reference from an executed test root. This includes statically referenced callbacks. The SDK index does not measure branch coverage.
 

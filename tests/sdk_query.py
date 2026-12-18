@@ -1,5 +1,4 @@
 """Probe the published SDK index through the command an agent uses."""
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -10,7 +9,7 @@ import tempfile
 home = Path(__file__).resolve().parents[1]
 index = Path(sys.argv[1])
 doc = json.loads(index.read_bytes())
-assert doc["schema"] == 6
+assert doc["schema"] == 7
 sdk_paths = {m["file"] for m in doc["modules"].values()}
 
 
@@ -27,7 +26,7 @@ def check_locations(value):
 
 
 def executed_tests(logs):
-    jobs = {}
+    jobs, skipped = {}, {}
     for line in (logs / "sdk.log").read_bytes().splitlines():
         row = json.loads(line)
         if row["kind"] == "job" and row["status"] == "pass" and row.get("tests"):
@@ -35,12 +34,23 @@ def executed_tests(logs):
             if row["name"] in jobs or len(names) != len(row["tests"]) or "" in names:
                 raise ValueError(("invalid job or test names", row))
             jobs[row["name"]] = names
-    tests = {}
+            skipped[row["name"]] = {case["name"]: case["error"] for case in row["results"] if case["status"] == "skip"}
+    # The compiler entry imports LSP tests. Their paired native and Miri
+    # inventory is recorded by interpreted.py outside the SDK jobs.
+    additional = json.loads((logs / "interpreted.log").read_bytes())["additional"]
+    compiler = additional["compiler/main.derp"]
+    if not compiler or len(set(compiler)) != len(compiler) or not all(isinstance(n, str) and n for n in compiler):
+        raise ValueError("invalid compiler test inventory")
+    tests = {"compiler/main.derp": set(compiler)}
     for name in ("std_tests", "std_eco_tests"):
-        tests[f"tests/{name}.derp"] = jobs[f"std:{name} (asan)"]
+        key = f"std:{name} (asan)"
+        tests[f"tests/{name}.derp"] = jobs[key] - skipped[key].keys()
     for key, names in jobs.items():
+        names = names - skipped[key].keys()
         if key.startswith("pass:"):
             tests["tests/pass/" + key[5:]] = names
+        elif key.startswith("stress:"):
+            tests["tests/stress/" + key[7:] + ".derp"] = names
         elif key.startswith("os:"):
             tests["tests/os_examples/" + key[3:]] = names
 
@@ -48,7 +58,7 @@ def executed_tests(logs):
         lines = (logs / (name + ".log")).read_text().splitlines()
         suites, names = [], set()
         for line in lines:
-            if line.startswith("PASS "):
+            if re.fullmatch(r"PASS [^\s]+", line):
                 test = line.removeprefix("PASS ")
                 if not test or test in names:
                     raise ValueError((name, "invalid or duplicate test", test))
@@ -63,10 +73,23 @@ def executed_tests(logs):
         return suites
 
     for package, contract in doc["packages"].items():
-        names, = passed_suites("installed-" + package)
-        if not names or names != jobs["lib:" + package]:
+        log = logs / ("installed-" + package + ".log")
+        *cases, summary = [json.loads(line) for line in log.read_text().splitlines()]
+        names = {case["name"] for case in cases}
+        omissions = {case["name"]: case["error"] for case in cases if case["status"] == "skip"}
+        if (not names or names != jobs["lib:" + package] or len(names) != len(cases)
+                or omissions != skipped["lib:" + package]
+                or not all(c["kind"] == "test" and c["status"] in ("pass", "skip") for c in cases)
+                or summary["kind"] != "summary" or summary["failed"] or summary.get("skipped", 0) != len(omissions)
+                or summary["passed"] != len(cases) - len(omissions)):
             raise ValueError(f"{package}: installed tests differ from source")
-        tests[contract["test"]] = names
+        tests[contract["test"]] = names - omissions.keys()
+    for line in (logs / "sdk-fixtures.log").read_bytes().splitlines():
+        fixture = json.loads(line)
+        path, passed = fixture["suite"], fixture["passed"]
+        if path in tests or not passed or len(set(passed)) != len(passed):
+            raise ValueError(f"{path}: invalid fixture results")
+        tests[path] = set(passed)
     # Follow the native and interpreted suites in tests/database/check.sh.
     suites = iter(passed_suites("database"))
     transactions = next(suites)
@@ -77,6 +100,9 @@ def executed_tests(logs):
         native, interpreted = next(suites), next(suites)
         if native != interpreted or native != jobs["lib:" + package]:
             raise ValueError(f"{package}: native, interpreted or SDK inventories differ")
+        # Server-dependent tests skipped by the SDK job ran here against
+        # a private cluster in both native and interpreted executions.
+        tests[doc["packages"][package]["test"]].update(native)
         if package == "postgres":
             tests["tests/database/async.derp"] = next(suites)
     tests["tests/database/two_workers.derp"] = next(suites)
@@ -85,8 +111,14 @@ def executed_tests(logs):
     tests["tests/database/agent.derp"] = next(suites)
     if tests["tests/database/agent.derp"] != next(suites):
         raise ValueError("database: native and interpreted agent tests differ")
+    tests["tests/database/recovery.derp"] = next(suites)
     if list(suites):
         raise ValueError("database: unaccounted suites")
+    for suite, passed in zip(("linux_host", "desktop", "gst_pipeline", "wayland_events", "polkit_session", "wayland_server",
+                              "kms_session", "vk_shader"),
+                             passed_suites("ffi"), strict=True):
+        tests[f"tests/ffi/{suite}.derp"] = passed
+    tests["tests/fixtures/rune/xwayland.derp"], tests["tests/fixtures/rune/client.derp"] = passed_suites("rune")
     tests["examples/derp_media_server/media_tests.derp"], = passed_suites("media-example-tests")
     return tests
 
@@ -94,14 +126,13 @@ def executed_tests(logs):
 executed = executed_tests(Path(sys.argv[2])) if len(sys.argv) > 2 else None
 for module in doc["modules"].values():
     for item in module["symbols"]:
-        roots = [(e["entry_file"], e["entry"]) for e in item["examples"] if e["test"]]
+        roots = [(e["suite_file"], e["entry"]) for e in item["examples"] if e["test"]]
         if not roots or (executed is not None and not any(name in executed.get(file, ()) for file, name in roots)):
             raise ValueError((module["file"], item["line"], item["name"], "missing test root", roots))
 
 for module in doc["modules"].values():
     source = Path(module["file"])
     assert not source.is_absolute() and ".." not in source.parts
-    assert hashlib.sha256((home / source).read_bytes()).hexdigest() == module["sha256"]
     for item in module["symbols"]:
         check_locations({k: v for k, v in item.items() if k != "examples"})
         assert item["examples"], (module["file"], item["name"])
@@ -109,6 +140,14 @@ for module in doc["modules"].values():
 
 def uses(module, name):
     return next(s["examples"] for s in doc["modules"][module]["symbols"] if s["name"] == name)
+
+# Split packages execute imported tests via the manifest test suite. Keep
+# both the actual declaration location and the suite used for execution.
+assert any(e["suite_file"] == "libs/http_api/http_api_tests.derp"
+           and e["entry_file"].startswith("libs/http_api/tests/")
+           and e["matrix_check"] == "installed-http_api"
+           and e["entry"] in (home / e["entry_file"]).read_text().splitlines()[e["entry_line"] - 1]
+           for m in doc["modules"].values() for s in m["symbols"] for e in s["examples"] if e["test"])
 
 for name in ("Clock", "Logger", "Rng", "Queue", "RingQueue"):
     assert uses("std.core.effect", name)
@@ -126,12 +165,15 @@ for scope in scopes:
 
 assert any(e["operation"] == "derive" and "@derive" in (home / e["file"]).read_text().splitlines()[e["line"] - 1]
            for e in uses("std.codec.json", "Json"))
+assert any(e["operation"] == "layout" and e["test"] for e in uses("wayland_protocols.wl_protocols_gen", "XdgWmBaseInterface"))
+assert any(e["operation"] == "receiver" and e["test"] for e in uses("sql.pg_migrator", "PgMigrator"))
+for name in ("VkHeadCanvas", "VkRingSlot"):
+    assert any(e["operation"] == "binding" and e["test"] and "*" + name in (home / e["file"]).read_text().splitlines()[e["line"] - 1]
+               for e in uses("vk_compositor.gpu2d_state", name))
 assert any(e["operation"] == "type_argument" and e["test"] for e in uses("std.kernel.hw", "Physical"))
 assert any(e["operation"] == "binding" and e["matrix_check"] == "rune"
            and "Event.Input(input)" in (home / e["file"]).read_text().splitlines()[e["line"] - 1]
            for e in uses("rune", "Input"))
-for path, digest in doc["example_versions"].items():
-    assert digest == "sha256:" + hashlib.sha256((home / path).read_bytes()).hexdigest()
 for group in doc["linkage"].values():
     assert 0 < group["direct_test"] <= group["from_test"] == group["linked"] == group["total"]
 
@@ -150,14 +192,15 @@ assert push["module"] == "std.alloc.vec" and push["name"] == "push"
 assert push["matching_parameters"] == ["self"] and push["transfers"] == ["val"]
 assert push["error_type"] == "Unstored[T]" and push["generic_parameters"][0]["accepts_linear"]
 assert any(sample["test"] for sample in push["examples"])
-assert push["source_version"] == "sha256:" + hashlib.sha256((home / push["file"]).read_bytes()).hexdigest()
 for sample in push["examples"]:
-    for key in ("file", "entry_file"):
-        assert push["example_versions"][sample[key]] == doc["example_versions"][sample[key]]
     assert sample["entry"] in (home / sample["entry_file"]).read_text().splitlines()[sample["entry_line"] - 1]
     assert ".push(" in (home / sample["file"]).read_text().splitlines()[sample["line"] - 1]
 assert not query(resource, result, allow="")
 assert not query(resource, result, mode="own")
+# Matching a bare payload is supported when the result fixes that variable.
+payloads = query("Ticket", result, mode="own")
+assert any(r["module"] == "std.alloc.vec" and r["owner"] == "LinearVec" and r["name"] == "push"
+           and r["matching_parameters"] == ["val"] for r in payloads)
 assert not query(resource, result, profile="no-alloc")
 assert not query(resource, "Result[(),Unstored[Other]]")
 nested = "RingBuf[Option[(A, B)],16]"

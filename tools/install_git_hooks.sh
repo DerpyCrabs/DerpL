@@ -9,5 +9,5 @@ chmod +x .githooks/pre-commit .githooks/pre-push
 git config core.hooksPath .githooks
 
 echo "git hooks enabled: core.hooksPath=.githooks"
-echo "  pre-commit: staged derp check + Z3 verification + fast suite (~2s)"
-echo "  pre-push:   bin/derp-test --all (~30s; full release gate: python3 tests/matrix.py)"
+echo "  pre-commit: staged derp check + Z3 verification + default suite"
+echo "  pre-push:   bin/derp test --tag sdk (full release gate: python3 tests/matrix.py)"

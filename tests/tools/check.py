@@ -80,7 +80,7 @@ pub fn sample(x: u64) -> u64 can(Clock, Ffi)
 { return Clock.now(); }
 pub fn generic[T](x: T) -> u64 can(Clock) { return Clock.now(); }
 """)
-    entry = declarations(derp, root / "std", module, "core", module.name, [])
+    entry = declarations((derp, root / "std", module, "core", module.name, [], None, []))[module]
     clock, sample, generic = entry["symbols"]
     assert generic["effects"] == ["Clock"] and generic["signature"].endswith("can(Clock)")
     assert clock["doc"] == "Read the clock." and clock["methods"] == ["fn now(self) -> u64"]
@@ -89,7 +89,7 @@ pub fn generic[T](x: T) -> u64 can(Clock) { return Clock.now(); }
                                    "ensures": ["result >= (x & 1u64)"]}
     assert set(sample["effects"]) == {"Clock", "Ffi"} and "Clock" in sample["signature"]
     sample["examples"] = []
-    index = dict(schema=6, modules={"context": entry}, packages={})
+    index = dict(schema=7, modules={"context": entry}, packages={})
     assert not list(search(index, "u64", "in", None, "hosted", {"Ffi"}, None))
     print("PASS SDK docs, contracts, interfaces and contextual effects")
 

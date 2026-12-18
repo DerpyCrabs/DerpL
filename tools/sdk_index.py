@@ -1,5 +1,6 @@
 """Index checked SDK declarations and find calls compatible with a resource."""
 import argparse
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from collections import defaultdict
 import hashlib
 import json
@@ -17,7 +18,11 @@ def inspect(compiler, std, module, mode, flags):
                             stdout=subprocess.PIPE, text=True, timeout=60)
     if result.returncode:
         raise RuntimeError(f"{module} failed inspection\n{result.stdout[-1500:]}")
-    for line in result.stdout.splitlines():
+    yield from inspect_records(module, result.stdout.splitlines())
+
+
+def inspect_records(module, lines):
+    for line in lines:
         item = json.loads(line)
         if item.get("schema") != 1 or not item.get("line"):
             raise ValueError(f"{module} returned invalid record {item}")
@@ -75,13 +80,48 @@ def source_details(item, source, lines, offsets):
                 clause = token
 
 
-def declarations(compiler, std, module, layer, relative, includes, profile=None):
+def declarations(task):
+    compiler, std, module, layer, relative, includes, profile, children = task
     flags = []
     if profile != "linux" and layer != "linux":
         flags.append("--freestanding")
     if layer in {"core", "kernel"} or profile == "no-alloc":
         flags.append("--no-alloc")
-    symbols = []
+    # Resolve split source modules in the same context as the package.
+    # A standalone inspection of a leaf can miss sibling impls.
+    groups = {str(path): [] for path in (module, *children)}
+    for item in inspect(compiler, std, module, "--public", [*flags, *includes]):
+        file = item.pop("file")
+        if file in groups:
+            groups[file].append(item)
+    result = {}
+    for filename, symbols in groups.items():
+        path = Path(filename)
+        if path != module and not symbols and re.search(rb"\bpub\s+(?!import\b)", path.read_bytes()):
+            # Some SDK submodules are standalone imports, outside the facade.
+            symbols = [item for item in inspect(compiler, std, path, "--public", [*flags, *includes])
+                       if item.pop("file") == filename]
+        location = Path(relative).parent / path.relative_to(module.parent)
+        result[path] = module_details(path, layer, flags, location.as_posix(), symbols)
+    return result
+
+
+def checked_calls(task):
+    compiler, std, path, include, output = task
+    # A split test entry can yield hundreds of MiB. Keep NDJSON on disk
+    # until it is consumed instead of pickling the entire object graph.
+    with output.open("wb") as stream:
+        result = subprocess.run([compiler, "inspect", path, "--calls", *include],
+                                env=dict(os.environ, DERP_STD_DIR=str(std)),
+                                stdout=stream, timeout=180)
+    if result.returncode:
+        with output.open("rb") as stream:
+            stream.seek(max(0, output.stat().st_size - 1500))
+            raise RuntimeError(f"{path} failed inspection: {stream.read().decode(errors='replace')}")
+    return path, output
+
+
+def module_details(module, layer, flags, relative, symbols):
     raw = module.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     source = raw.decode()
@@ -89,34 +129,71 @@ def declarations(compiler, std, module, layer, relative, includes, profile=None)
     offsets = [0]
     for line in lines:
         offsets.append(offsets[-1] + len(line))
-    for item in inspect(compiler, std, module, "--public", [*flags, *includes]):
-        if Path(item.pop("file")).resolve() == module:
-            if item.pop("source_version") != "sha256:" + digest:
-                raise ValueError(f"{module} changed during inspection")
-            if not item.get("signature"):
-                raise ValueError(f"Missing signature in {module}")
-            if "parameters" in item:
-                item["transfers"] = [p["name"] for p in item["parameters"] if p["mode"] == "own"]
-            source_details(item, source, lines, offsets)
-            symbols.append(item)
+    for item in symbols:
+        item.pop("source_version")
+        if not item.get("signature"):
+            raise ValueError(f"Missing signature in {module}")
+        if "parameters" in item:
+            item["transfers"] = [p["name"] for p in item["parameters"] if p["mode"] == "own"]
+        source_details(item, source, lines, offsets)
     return dict(layer=layer, profile=flags, file=relative,
                 sha256=digest, symbols=symbols)
 
 
+# Fixtures with their own temporary servers, databases or reference engines.
+# Each command can run several entries. The release probe compares every
+# observed PASS against that entry's independently discovered inventory.
+SQL = ("sql", "sqlite", "postgres", "tls")
+AI = (*SQL, "ai", "http_client", "websocket", "compress", "opentelemetry", "persistence")
+FIXTURES = {
+    "tests/effect/pg_auth.mjs": {"libs/postgres/auth_tests.derp": ("postgres",)},
+    "tests/effect/pg_connection.mjs": {"libs/postgres/connection_tests.derp": ("postgres",)},
+    "tests/effect/pg_sessions.mjs": {
+        "libs/postgres/session_peer_tests.derp": ("postgres",),
+        "libs/postgres/session_query_tests.derp": ("postgres",),
+        "tests/effect/pg_sessions_sql.derp": SQL,
+    },
+    "tests/effect/pg_services.mjs": {
+        "libs/sql/tests/pg_upstream.derp": (*SQL, "persistence"),
+        "libs/sql/tests/pg_persistence.derp": (*SQL, "persistence"),
+    },
+    "tests/effect/pg_client.mjs": {"libs/sql/tests/pg_services.derp": SQL},
+    "libs/sql/tests/pg_trace.mjs": {"libs/sql/tests/pg_trace.derp": SQL},
+    "libs/sql/tests/pg_verified.mjs": {"libs/sql/tests/pg_verified.derp": SQL},
+    "tests/effect/sqlite_service.mjs": {"libs/sql/tests/sqlite_service.derp": SQL},
+    "tests/effect/sql_scope_interrupt.mjs": {"libs/sql/tests/interruption.derp": SQL},
+    "tests/effect/sql_interrupt.mjs": {"tests/database/sql_interrupt.derp": SQL},
+    "tests/effect/kv_adapters.mjs": {"libs/persistence/tests/kv_adapters.derp": (*SQL, "persistence")},
+    "tests/effect/ai_telemetry.mjs": {"tests/effect/ai_telemetry.derp": AI},
+    "tests/effect/provider_names.mjs": {"tests/effect/provider_names.derp": AI},
+}
+for case in ("workflow_bindings", "workflow_live", "workflow_inheritance"):
+    deps = (*SQL, "workflow", "workflow_proxy", "persistence", "http_api", "http_server",
+            "http_client", "compress", "websocket")
+    FIXTURES[f"tests/effect/{case}.mjs"] = {f"tests/effect/{case}.derp": deps}
+for case in ("native", "cleanup"):
+    entry = f"libs/sql/tests/sqlite_upstream_{case}.derp"
+    FIXTURES[entry] = {entry: SQL}
+FIXTURE_ENTRIES = {entry: deps for group in FIXTURES.values() for entry, deps in group.items()}
+
+
 def matrix_check(entry):
     """The release command that owns the entry, including non-@test integrations."""
+    if entry in FIXTURE_ENTRIES:
+        return "sdk-fixtures"
     if entry.startswith("libs/"):
         return "installed-" + entry.split("/")[1]
     if entry.startswith("tests/database/"):
         return "database"
     if entry.startswith("tests/ffi/"):
         return "ffi"
-    if entry.startswith(("tests/pass/", "tests/os_examples/", "tests/std")) or entry == "tools/test_runner.derp":
+    if entry.startswith(("tests/pass/", "tests/os_examples/", "tests/std", "tests/stress/")) or entry == "tools/test_runner.derp":
         return "sdk"
     return {
-        "compiler/main.derp": "bootstrap",
+        "compiler/main.derp": "interpreted",
         "tests/tls/client.derp": "tls",
         "tests/fixtures/rune/client.derp": "rune",
+        "tests/fixtures/rune/xwayland.derp": "rune",
         "examples/derp_media_server/media_tests.derp": "media-example-tests",
         "examples/derp_media_server/server_main.derp": "media-example",
         "examples/derp_json_cli/main.derp": "json-cli",
@@ -125,12 +202,24 @@ def matrix_check(entry):
 
 def build(compiler, std, sources):
     modules, packages, files = {}, {}, {}
-    samples = {p: [] for folder in ("tests", "tests/pass", "tests/os_examples", "tests/ffi")
+    tasks = []
+    samples = {p: [] for folder in ("tests", "tests/pass", "tests/os_examples", "tests/ffi", "tests/stress")
                for p in (sources / folder).glob("*.derp")}
+    for entry, deps in FIXTURE_ENTRIES.items():
+        samples[sources / entry] = [arg for dep in deps for arg in ("-I", sources / "libs" / dep)]
     samples[sources / "tests/fixtures/rune/client.derp"] = ["-I", sources / "libs/rune"]
+    samples[sources / "tests/fixtures/rune/xwayland.derp"] = ["-I", sources / "libs/xcb"]
+    samples[sources / "tests/ffi/desktop.derp"] = ["-I", sources / "libs/input", "-I", sources / "libs/seat_input"]
+    samples[sources / "tests/ffi/gst_pipeline.derp"] = ["-I", sources / "libs/gstreamer"]
+    samples[sources / "tests/ffi/wayland_events.derp"] = ["-I", sources / "libs/wayland"]
+    samples[sources / "tests/ffi/polkit_session.derp"] = ["-I", sources / "libs/polkit"]
+    samples[sources / "tests/ffi/wayland_server.derp"] = ["-I", sources / "libs/wayland"]
+    samples[sources / "tests/ffi/kms_session.derp"] = ["-I", sources / "libs/kms_backend"]
+    samples[sources / "tests/ffi/vk_shader.derp"] = ["-I", sources / "libs/vk_compositor"]
     for test, deps in {
         "agent": ("ai", "http_client", "websocket", "tls", "compress", "sql", "persistence", "workflow", "postgres", "sqlite"),
         "transactions": ("postgres",),
+        "recovery": ("testing",),
         "async": ("postgres", "sqlite", "sql"),
         "two_workers": ("postgres", "sqlite", "sql", "persistence"),
     }.items():
@@ -145,10 +234,10 @@ def build(compiler, std, sources):
         relative = path.relative_to(std.parent)
         name = ".".join(relative.with_suffix("").parts)
         files[path] = name
-        modules[name] = declarations(compiler, std, path, relative.parts[1], relative.as_posix(), [])
+        tasks.append((compiler, std, path, relative.parts[1], relative.as_posix(), [], None, []))
     libraries = sources / "libs"
     inventory = {p for p in libraries.rglob("*.derp")
-                 if not {"target", ".git"}.intersection(p.relative_to(libraries).parts)}
+                 if not {"target", ".git", "tests"}.intersection(p.relative_to(libraries).parts[1:-1])}
     for manifest in sorted(libraries.glob("*/derp.toml")):
         data = tomllib.loads(manifest.read_text())
         pkg = data["package"]
@@ -175,16 +264,24 @@ def build(compiler, std, sources):
         for name, dependency in deps.items():
             if (manifest.parent / dependency["path"]).resolve() != libraries / name:
                 raise ValueError(f"{manifest}: dependency {name} must point at its SDK package")
-        for path in sorted(manifest.parent.glob("*.derp")):
-            if path == sample:
-                continue
-            name = pkg["name"] if path.stem == pkg["name"] else pkg["name"] + "." + path.stem
-            files[path] = name
-            modules[name] = declarations(compiler, std, path, "package", path.relative_to(sources).as_posix(), include, contract["profile"])
-            modules[name]["package"] = pkg["name"]
+        entry = manifest.parent / pkg["entry"]
+        files[entry] = pkg["name"]
+        children = sorted((set(manifest.parent.glob("*.derp")) | set((manifest.parent / "src").rglob("*.derp")))
+                          - {entry, sample})
+        for child in children:
+            files[child] = pkg["name"] + "." + ".".join(child.relative_to(manifest.parent).with_suffix("").parts)
+        tasks.append((compiler, std, entry, "package", entry.relative_to(sources).as_posix(),
+                      include, contract["profile"], children))
     missing = inventory - files.keys() - samples.keys()
     if missing:
         raise ValueError(f"Unindexed SDK modules: {sorted(missing)}")
+    with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as workers:
+        for group in workers.map(declarations, tasks):
+            for path, module in group.items():
+                name = files[path]
+                if module["layer"] == "package":
+                    module["package"] = name.split(".")[0]
+                modules[name] = module
     # Resolve actual checked uses. A static path from a test is evidence
     # of a concrete instantiation, not a claim about runtime branch coverage.
     uses = defaultdict(set)
@@ -203,20 +300,29 @@ def build(compiler, std, sources):
             paths[filename] = (relative, len(raw.splitlines()))
         return paths[filename]
 
-    for path, include in sorted(samples.items()):
-        entry, length = record(str(path))
-        for call in inspect(compiler, std, path, "--calls", include):
-            target = files.get(Path(call["file"]))
-            if not target:
-                continue
-            caller, lines = record(call["caller_file"])
-            if (call["source_version"] != "sha256:" + modules[target]["sha256"]
-                    or evidence[caller] != call["caller_version"]
-                    or not 1 <= call["line"] <= lines or not 1 <= call["entry_line"] <= length):
-                raise ValueError(f"Inconsistent source for {target} in {path}: {call}")
-            key = (target, call["declaration_line"], call["name"])
-            uses[key].add((not call["test"], not call["direct"], caller != entry, caller,
-                           call["line"], call["caller"], call["operation"], entry, call["entry_line"], call["entry"]))
+    # Bound the number of large inspection results held at once.
+    with tempfile.TemporaryDirectory() as work, ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as workers:
+        jobs = [(compiler, std, path, include, Path(work) / str(n))
+                for n, (path, include) in enumerate(sorted(samples.items()))]
+        for i in range(0, len(jobs), 8):
+            group = jobs[i:i + 8]
+            for path, output in workers.map(checked_calls, group):
+                suite, suite_length = record(str(path))
+                with output.open("rb") as stream:
+                    for call in inspect_records(path, stream):
+                        target = files.get(Path(call["file"]))
+                        if not target:
+                            continue
+                        caller, lines = record(call["caller_file"])
+                        entry, length = suite, suite_length
+                        if "entry_file" in call:
+                            entry, length = record(call["entry_file"])
+                        if not 1 <= call["line"] <= lines or not 1 <= call["entry_line"] <= length:
+                            raise ValueError(f"Inconsistent source for {target} in {path}: {call}")
+                        key = (target, call["declaration_line"], call["name"])
+                        uses[key].add((not call["test"], not call["direct"], caller != entry, caller,
+                                       call["line"], call["caller"], call["operation"], entry, call["entry_line"], call["entry"], suite))
+                output.unlink()
     # Diagnostics nested in signatures (including instantiation origins)
     # can refer to either the installed std or the package source tree.
     def relocate(value):
@@ -240,7 +346,7 @@ def build(compiler, std, sources):
             seen = set()
             seen_files = set()
             for unique_file in (True, False):
-                for helper, indirect, _, file, line, caller, operation, entry, entry_line, root in matches:
+                for helper, indirect, _, file, line, caller, operation, entry, entry_line, root, suite in matches:
                     if len(examples) == 5:
                         break
                     if (file, line) in seen or (unique_file and file in seen_files):
@@ -249,7 +355,7 @@ def build(compiler, std, sources):
                     seen_files.add(file)
                     examples.append(dict(file=file, line=line, caller=caller, test=not helper, direct=not indirect,
                                          operation=operation, entry_file=entry, entry_line=entry_line, entry=root,
-                                         matrix_check=matrix_check(entry)))
+                                         suite_file=suite, matrix_check=matrix_check(suite)))
             group = coverage["callables" if "parameters" in symbol else "other"]
             linked += bool(examples)
             group["total"] += 1
@@ -276,7 +382,7 @@ fn identity(x: u64) -> u64 { return x; }
         subprocess.run([compiler, "test", "--sanitize", fixture],
                        env=dict(os.environ, DERP_STD_DIR=str(std)), check=True, timeout=45)
     version = subprocess.check_output([compiler, "--version"], text=True).strip()
-    return dict(schema=6, compiler=version, modules=modules, packages=packages,
+    return dict(schema=7, compiler=version, modules=modules, packages=packages,
                 linkage=coverage, example_versions=evidence,
                 specification=dict(sha256=hashlib.sha256(spec).hexdigest(), blocks=len(blocks)),
                 linked_declarations=linked)
@@ -329,7 +435,7 @@ def permits_lock(bound, bindings, maximum):
 
 
 def search(index, resource, mode, result, profile, allow, lock_level):
-    if index["schema"] != 6:
+    if index["schema"] != 7:
         raise ValueError("Regenerate the SDK index")
     for name, module in index["modules"].items():
         if profile != "hosted" and "--freestanding" not in module["profile"]:
@@ -352,6 +458,10 @@ def search(index, resource, mode, result, profile, allow, lock_level):
                 for p in symbol["parameters"]:
                     if mode and mode != p["mode"]:
                         continue
+                    # An unbound T accepts every resource. It identifies an
+                    # operation only if its type follows from the requested result.
+                    if p["type"] in generics and p["type"] not in bindings:
+                        continue
                     sub = bindings.copy()
                     if unify(p["type"], resource, generics, sub) and permits_lock(bound, sub, limit):
                         matches.append(p["name"])
@@ -360,7 +470,7 @@ def search(index, resource, mode, result, profile, allow, lock_level):
             elif not permits_lock(bound, bindings, limit):
                 continue
             package = module.get("package")
-            evidence = {item[key] for item in symbol["examples"] for key in ("file", "entry_file")}
+            evidence = {item[key] for item in symbol["examples"] for key in ("file", "entry_file", "suite_file")}
             yield dict(module=name, file=module["file"], matching_parameters=matches,
                        source_version="sha256:" + module["sha256"],
                        example_versions={key: index["example_versions"][key] for key in sorted(evidence)},

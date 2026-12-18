@@ -18,7 +18,7 @@ The compiler resolves qualified imports from the directory of [main.derp](compil
 - [tooling](compiler/tooling) handles diagnostics, edits, formatting, LSP and bindgen.
 - [miri](compiler/miri) executes MIR. The engine owns execution frames. Memory tracks storage, provenance and loans. The scheduler and race detector track execution order. The x86 module interprets register operations without assembling guest text.
 
-The [Linux dispatcher](compiler/miri/linux/dispatch.derp) routes hosted operations to file, socket, signal, process, synchronization and io_uring models. [FFI adapters](compiler/miri/ffi) translate guest arguments into library-specific calls, register host handles and re-enter the interpreter for supported callbacks. [Graphics](compiler/miri/ffi/graphics) includes the offscreen Vulkan adapter. Run `python3 tools/vulkan_layout.py --check` with the Vulkan registry and LP64 headers installed to verify its generated field offsets. See [the execution contract](SPEC.md#63-miri-execution) for the limits of these checks.
+The [Linux dispatcher](compiler/miri/linux/dispatch.derp) routes hosted operations to file, socket, signal, process, synchronization and io_uring models. [FFI adapters](compiler/miri/ffi) translate guest arguments into library-specific calls, register host handles and re-enter the interpreter for supported callbacks. [Graphics](compiler/miri/ffi/graphics) supports offscreen Vulkan rendering, Cairo, librsvg and Poppler. Vulkan extension procedures are bound to a device and signature. The PDF adapter resolves supported Poppler procedures through typed handles. Run `python3 tools/vulkan_layout.py --check` with the Vulkan registry and LP64 headers installed to verify its generated field offsets. See [the execution contract](SPEC.md#63-miri-execution) for the limits of these checks.
 
 ## Pipeline
 
@@ -38,7 +38,7 @@ Compiler tables must stop on failed growth before publishing an index. `require_
 
 [MIR](compiler/mir.derp) lowers cleanup (`defer`, `errdefer`, `out` destination initialization, `with` handler scopes), performs dataflow analysis (linearity, `out`-parameter full initialization on normal exit and linear rollback on `Err` exit, scoped borrows, view escape, storage origin), and records state inspection markers. Linear initialization and scoped borrows use changed blocks and reach a fixed point before diagnostics are issued. The CLI and LSP both check MIR.
 
-`inspect --state` is error-tolerant: even when MIR dataflow reports borrow or linearity errors (`DL300x`/`DL310x`), the lowered state markers (live bindings, `must_consume` obligations, pending cleanups, active loans) are still emitted so agents can diagnose and fix errors in a single turn. Diagnostics carry machine-applicable `edits` verified against `source_version` SHA-256 digests (`derp fix`), and `--json` is supported uniformly across `check`, `verify`, `test`, `miri`, `build`, `dump-mir`, and `bin/derp-test`.
+`inspect --state` is error-tolerant: even when MIR dataflow reports borrow or linearity errors (`DL300x`/`DL310x`), the lowered state markers (live bindings, `must_consume` obligations, pending cleanups, active loans) are still emitted so agents can diagnose and fix errors in a single turn. Diagnostics carry machine-applicable `edits` verified against `source_version` SHA-256 digests (`derp fix`), and `--json` is supported uniformly across `check`, `verify`, `test`, `miri`, `build`, and `dump-mir`.
 
 [Verification](compiler/verify.derp), [interpretation](compiler/miri/engine.derp) and [C emission](compiler/codegen/c23.derp) are separate consumers. `derp verify --json` emits Z3 counterexamples for satisfiable negated conditions. Infeasible `requires` entries (`infeasible`) and unknown results fail verification with no counterexample. An explicit `assume` is guarded in SMT so the verifier retries successful proofs without the assumption, distinguishes `conditional` results, and aborts `--verify-elide-checks` when any proof is conditional, infeasible, or fails. Raw-pointer writes keep runtime checks in that body, and static/const initializer escapes preserve private callee `requires` checks. Bounded quantifiers (`forall`/`exists` over `..` or `..=`) lower to executable loops in MIR/C23/MIRI and are translated directly into SMT-LIB2 quantifiers by the verifier; `old(expr)` inside `ensures(...)` snapshots pre-body state at function entry (and uses pre-call state at modular call sites).
 
@@ -67,3 +67,10 @@ The generated C and its native dependencies must agree on layout, aliasing and c
 12. **Static capabilities**: erased completely at codegen time (zero runtime bytes, zero instructions).
 13. **Source mapping**: `#line <line> "<file>"` emitted before functions and statements for GDB/QEMU/UBSan diagnostics and `tools/coverage.py` LLVM source-mapped coverage.
 14. **Global initializers** require function prototypes after type definitions and before `const` and `static` definitions so initializers can take the address of a named function or capture-free closure.
+
+
+## Test execution
+
+The compiler resolves a single entry and builds the [native harness](compiler/codegen/test_runtime.derp) or runs MIR. A project plan delegates to `derp-test` beside the resolved compiler executable. [Discovery](tools/test_plan.derp) produces immutable jobs and offsets into a shared byte buffer. The [scheduler](tools/test_runner.derp) claims jobs and publishes results under a mutex. Child processes own compilation and execution. Only jobs with the same resource name exclude each other. [Remote execution](tools/test_ssh.derp) is an explicit plan command using the same native reports.
+
+[Testing DerpL projects](TESTING.md) describes the execution contract and the Linux harness.

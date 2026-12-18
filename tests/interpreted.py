@@ -40,13 +40,23 @@ def discovered():
         yield suite, {suite + ":" + path.name for path in (Path("tests") / directory).glob("*.derp")}
 
 
-def interpret(compiler, path, names, flags=()):
+# These are process limits. The individual tests retain their own deadlines.
+PROCESS_LIMITS = {
+    Path("tests/pass/std_crypto_asymmetric.derp"): 600,  # RFC 7748, 1,000 iterations
+    Path("tests/pass/effect_stack.derp"): 1800,  # 100,000 suspended calls
+    Path("libs/rune/derp.toml"): 600,  # software Vulkan + text shaping
+    Path("libs/http_api/derp.toml"): 900,  # 400+ cases, including 10,000 streamed messages
+}
+
+
+def interpret(compiler, path, names, flags=(), skipped=None):
+    skipped = skipped or {}
     cmd = [compiler, "miri", "--test", "--json", path, *flags]
     # Exercise service registration and RPC even on hosts without a session.
     if path == Path("libs/dbus/derp.toml"):
         cmd = ["dbus-run-session", "--", *cmd]
-    # The unmodified RFC 7748 test performs 1,000 successive scalar multiplications.
-    proc = subprocess.run(cmd, capture_output=True, timeout=600 if path.name == "std_crypto_asymmetric.derp" else 180)
+    proc = subprocess.run(cmd, capture_output=True, timeout=PROCESS_LIMITS.get(path, 180))
+    require(proc.returncode >= 0, (cmd, "terminated by signal", -proc.returncode, proc.stderr[-1000:]))
     rows = [json.loads(line) for line in proc.stdout.splitlines()]
     require(rows and all(r["schema"] == 1 for r in rows), (cmd, proc.stderr[-1000:]))
     summary = rows.pop()
@@ -55,12 +65,14 @@ def interpret(compiler, path, names, flags=()):
         key = row["name"]
         require(row["kind"] == "miri" and key in names and key not in seen, (path, row))
         seen.add(key)
-        require(row["status"] == "pass" and row["error"] == "", (path, row))
+        expected = ("skip", skipped[key]) if key in skipped else ("pass", "")
+        require((row["status"], row["error"]) == expected, (path, row, expected))
     require(seen == set(names), (path, "missing or extra Miri tests", seen ^ set(names)))
     require(rows and summary["kind"] == "summary" and summary["failed"] == 0
-            and summary["passed"] == len(rows) and proc.returncode == 0,
+            and summary["passed"] == len(rows) - len(skipped) and summary.get("skipped", 0) == len(skipped)
+            and proc.returncode == 0,
             (cmd, summary, proc.returncode, proc.stderr[-1000:]))
-    return len(seen)
+    return len(seen) - len(skipped)
 
 
 def paired(compiler, path, flags=(), native_flags=()):
@@ -139,8 +151,16 @@ def main(compiler, log):
     require(summary["kind"] == "summary" and summary["failed"] == 0
             and summary["passed"] == len(rows) == len(jobs), summary)
     require(all(row["kind"] == "job" and row["status"] == "pass" for row in rows), "failed native job")
+    skips = {}
     for row in rows:
         if "tests" in row:
+            require([case["name"] for case in row["results"]] == row["tests"], row)
+            for case in row["results"]:
+                if case["status"] == "skip":
+                    require(row["name"].startswith("lib:") and case["error"] == "requires DERP_TEST_PG", case)
+                    skips.setdefault(row["name"], {})[case["name"]] = case["error"]
+                else:
+                    require(case["status"] == "pass", case)
             names = row["tests"]
             require(isinstance(names, list) and names and all(isinstance(n, str) and n for n in names)
                     and len(names) == len(set(names)), row)
@@ -153,7 +173,8 @@ def main(compiler, log):
                       for p in Path("examples").glob("*/*_tests.derp")})
     inventory.update({"os:" + p.name: p for p in Path("tests/os_examples").glob("*.derp")
                       if "@test" in p.read_text()})
-    declared = {name for name in jobs if name.startswith(("lib:", "example:"))
+    inventory["stress:subscribers"] = Path("tests/stress/subscribers.derp")
+    declared = {name for name in jobs if name.startswith(("lib:", "example:", "stress:"))
                 or (name.startswith("os:") and "tests" in jobs[name])}
     require(declared == inventory.keys(), ("missing or extra suites", declared ^ inventory.keys()))
     native = jobs["std:std_tests (asan)"]["tests"]
@@ -170,25 +191,28 @@ def main(compiler, log):
             if names:
                 cases[path] = names
     cases.update({path: jobs[job]["tests"] for job, path in inventory.items()})
+    skipped_by_path = {inventory[job]: names for job, names in skips.items()}
+    skipped = sum(map(len, skips.values()))
+    require(summary["skipped_tests"] == skipped, (summary, skips))
     with ThreadPoolExecutor(min(int(os.environ.get("JOBS", 5)), 6)) as pool:
         checks = [pool.submit(check_inventory, compiler, path, names)
                   for path, names in (declarations | cases).items()]
         for check in checks:
             check.result()
-        results = [pool.submit(interpret, compiler, path, cases[path])
-                   for path in sorted(cases, key=lambda p: p.name != "std_crypto_asymmetric.derp")]
+        results = [pool.submit(interpret, compiler, path, cases[path], skipped=skipped_by_path.get(path))
+                   for path in sorted(cases, key=lambda p: -PROCESS_LIMITS.get(p, 0))]
         with tempfile.TemporaryDirectory() as work:
             extra = standalone(compiler, Path(work))
         passed = len(native) + sum(result.result() for result in results)
     count = sum(map(len, extra.values()))
     passed += count
     total = len(native) + sum(map(len, cases.values())) + count
-    require(total == passed, (total, passed))
+    require(total == passed + skipped, (total, passed, skips))
     diagnostics = sum(name.startswith("miri-fail:") for name in jobs)
     by_group = {group: sum(len(jobs[job]["tests"]) for job in inventory if job.startswith(group + ":"))
                 for group in ("lib", "example", "os")}
-    print(json.dumps(dict(suites=len(cases) + 1 + len(extra), additional=extra, native=total, executed=passed, interpreted=passed,
-                          expected_diagnostics=diagnostics, groups=by_group, exceptions=0, skipped=total - passed)))
+    print(json.dumps(dict(suites=len(cases) + 1 + len(extra), additional=extra, native=total - skipped, executed=passed, interpreted=passed,
+                          expected_diagnostics=diagnostics, groups=by_group, exceptions=0, skipped=skipped, skip_reasons=skips)))
 
 
 if __name__ == "__main__":
