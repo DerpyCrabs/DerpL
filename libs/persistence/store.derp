@@ -1,0 +1,603 @@
+import backing.{BackingSlot};
+import failure.{StorageFailure, FailureSource};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.core.storage.{Unstored};
+import std.codec.json.{json_emit_value, json_read_value, json_dispose_value};
+import std.codec.json_dom.{JsonDoc, JsonErr, JsonWriteError, JSON_ARRAY, JSON_NULL};
+import sql.{update_journal, Database, SqlError, Dialect, exec, find_one, query_each, quote_identifier};
+import postgres.{PgParam};
+import std.core.text.{is_valid_utf8, slice_contains};
+
+// Durable typed values. The SQL deadline is absolute and survives a restart.
+
+pub fn install_store() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    return update_journal(|| {
+        let _ = try exec("CREATE TABLE IF NOT EXISTS derp_store(ns TEXT NOT NULL,entry TEXT NOT NULL,payload TEXT NOT NULL,expires_ms BIGINT,PRIMARY KEY(ns,entry))", []);
+        let _ = try exec("CREATE INDEX IF NOT EXISTS derp_store_expiry ON derp_store(ns,expires_ms) WHERE expires_ms IS NOT NULL", []);
+        return Ok(());
+    });
+}
+
+pub fn install_effect_store() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+    return update_journal(|| {
+        let _ = try exec("CREATE TABLE IF NOT EXISTS effect_persistence(store_id TEXT NOT NULL,id TEXT NOT NULL,value TEXT NOT NULL,expires BIGINT,PRIMARY KEY(store_id,id))",[]);
+        let _ = try exec("CREATE INDEX IF NOT EXISTS effect_persistence_expires_idx ON effect_persistence(expires) WHERE expires IS NOT NULL",[]);
+        return Ok(());
+    });
+}
+
+/// Shared names are SQL values. Dedicated stores use Effect's exact physical
+/// table layout. Limit these names before quoting to prevent truncation on
+/// PostgreSQL or accidental schema qualification by other clients.
+@view
+pub enum StoreId { Shared(Slice[u8]), Effect(Slice[u8]), Table(Slice[u8]), KeyValue(Slice[u8]) }
+
+impl StoreId {
+    fn name(self) -> Slice[u8] {
+        return match self { StoreId.Shared(ns) => ns, StoreId.Effect(ns) => ns, StoreId.Table(ns) => ns, StoreId.KeyValue(ns) => ns };
+    }
+
+    fn kv_key(self, key: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+        let ns = self.name();
+        ensure(ns.len() > 0 && valid_key(ns) && valid_key(key), SqlError.Invalid);
+        var full = StrBuf.new();
+        errdefer (move full).dispose();
+        escape_segment(inout full,ns);
+        full.write_byte(':');
+        full.append(key);
+        ensure(!full.failed(), SqlError.OutOfMemory);
+        return Ok(move full);
+    }
+
+    fn table(self) -> Result[StrBuf,SqlError] can(Alloc) {
+        let name = self.name();
+        ensure(name.len() > 0 && name.len() <= 44 && is_valid_utf8(name) &&
+            !slice_contains(name, ".") && !slice_contains(name, "\0"), SqlError.Invalid);
+        var full = StrBuf.new();
+        defer (move full).dispose();
+        full.append("effect_persistence_");
+        full.append(name);
+        ensure(!full.failed(), SqlError.OutOfMemory);
+        return quote_identifier(full.as_slice());
+    }
+
+    fn query(self, prefix: Slice[u8], suffix: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+        let quoted = try self.table();
+        defer (move quoted).dispose();
+        var statement = StrBuf.new();
+        errdefer (move statement).dispose();
+        statement.append(prefix);
+        statement.append(quoted.as_slice());
+        statement.append(suffix);
+        ensure(!statement.failed(), SqlError.OutOfMemory);
+        return Ok(move statement);
+    }
+
+    /// Initialize the layout. The Effect table has one cleanup worker per SQL scope.
+    pub fn install(self, now_ms: i64) -> Result[(),SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(now_ms >= 0 && self.name().len() > 0, SqlError.Invalid);
+        if let StoreId.Effect(ns) = self {
+            ensure(valid_key(ns),SqlError.Invalid);
+            return install_effect_store();
+        }
+        if let StoreId.Shared(ns) = self {
+            try install_store();
+            let _ = try exec("DELETE FROM derp_store WHERE ns=$1 AND expires_ms<=$2", [PgParam.Text(ns), PgParam.Int64(now_ms)]);
+            return Ok(());
+        }
+        if let StoreId.KeyValue(ns) = self {
+            ensure(valid_key(ns), SqlError.Invalid);
+            return update_journal(|| {
+                let _ = try exec(match Database.dialect() {
+                    Dialect.Sqlite => "CREATE TABLE IF NOT EXISTS effect_key_value_store(id TEXT PRIMARY KEY, value BLOB NOT NULL, value_type INTEGER NOT NULL)",
+                    Dialect.Postgres => "CREATE TABLE IF NOT EXISTS effect_key_value_store(id TEXT PRIMARY KEY, value BYTEA NOT NULL, value_type SMALLINT NOT NULL)",
+                }, []);
+                return Ok(());
+            });
+        }
+        let create = try self.query("CREATE TABLE IF NOT EXISTS ", "(id TEXT PRIMARY KEY, value TEXT NOT NULL, expires BIGINT)");
+        defer (move create).dispose();
+        let cleanup = try self.query("DELETE FROM ", " WHERE expires<=$1");
+        defer (move cleanup).dispose();
+        return update_journal(|| {
+            let _ = try exec(create.as_slice(), []);
+            let _ = try exec(cleanup.as_slice(), [PgParam.Int64(now_ms)]);
+            return Ok(());
+        });
+    }
+}
+
+@view
+pub struct Store[linear T] { pub id: StoreId }
+pub linear struct Record { pub payload: StrBuf }
+linear struct StoreSlot { pub payload: Option[StrBuf] }
+
+pub fn decode[linear T](input: Slice[u8]) -> Result[T, JsonErr] can(Alloc) {
+    let doc = try JsonDoc.parse(input);
+    defer (move doc).dispose();
+    return json_read_value::[T](doc, doc.root());
+}
+
+pub fn encode_field[linear T](item: T, inout output: StrBuf) -> Result[(), SqlError] can(Alloc) {
+    try json_emit_value::[T](item, inout output) else |e| return Err(match e {
+        JsonWriteError.Storage(_) => SqlError.OutOfMemory, _ => SqlError.InvalidPayload,
+    });
+    return Ok(());
+}
+
+pub fn encoded_value[linear T](item: T) -> Result[StrBuf, SqlError] can(Alloc) {
+    var encoded = StrBuf.new();
+    errdefer (move encoded).dispose();
+    try encode_field::[T](item, inout encoded);
+    return Ok(move encoded);
+}
+
+pub fn decoded_value[linear T](input: Slice[u8]) -> Result[T, SqlError] can(Alloc) {
+    let value = try decode::[T](input) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    return Ok(move value);
+}
+
+pub fn escape_segment(inout full: StrBuf, text: Slice[u8]) can(Alloc) {
+    for b in text {
+        match b {
+            '%' => full.append("%25"),
+            ':' => full.append("%3A"),
+            _ => full.write_byte(b),
+        }
+    }
+}
+
+// SQLite TEXT bindings accept embedded NULs, but its JSON extraction
+// truncates them and libpq rejects them. Keep single and batch keys aligned.
+pub fn valid_key(key: Slice[u8]) -> bool {
+    return is_valid_utf8(key) && !slice_contains(key, "\0");
+}
+
+// The outer KVS string contains [value, expires]. Keep the inner JSON
+// untouched, including exact integers and escaped string data.
+pub fn kv_encode(data: Slice[u8], expires: Option[i64]) -> Result[StrBuf,SqlError] can(Alloc) {
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    out.write_byte('[');
+    out.append(data);
+    out.write_byte(',');
+    if let Some(t) = expires { out.write_i64(t); } else { out.append("null"); }
+    out.write_byte(']');
+    ensure(!out.failed(), SqlError.OutOfMemory);
+    return Ok(move out);
+}
+
+@view
+enum KvsCell { Missing, Expired, Data(Slice[u8]) }
+
+fn kv_cell(data: Slice[u8], now_ms: i64) -> Result[KvsCell,SqlError] can(Alloc) {
+    let doc = try JsonDoc.parse(data) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    defer (move doc).dispose();
+    let root = doc.root();
+    if doc.kind(root) != JSON_ARRAY { return Ok(KvsCell.Missing); }
+    let item = doc.array_get(root, 0) ?? return Ok(KvsCell.Missing);
+    if let Some(expiry) = doc.array_get(root, 1) {
+        if doc.kind(expiry) != JSON_NULL {
+            let at = doc.as_i64(expiry) ?? return Err(SqlError.InvalidPayload);
+            if at <= now_ms { return Ok(KvsCell.Expired); }
+        }
+    }
+    var start = 0usize;
+    while start < data.len() && data[start] != '[' { start += 1; }
+    let end = doc.source_end(item);
+    ensure(start < end && end <= data.len(), SqlError.InvalidPayload);
+    return Ok(KvsCell.Data(data[start+1..end]));
+}
+
+fn kv_delete_snapshot(full: Slice[u8], raw: Slice[u8]) -> Result[i64, SqlError] can(Database, Alloc, Block, Ffi) {
+    return exec("DELETE FROM effect_key_value_store WHERE id=$1 AND value_type=0 AND value=$2", [PgParam.Text(full), PgParam.Bytes(raw)]);
+}
+
+pub fn write_payload(id: StoreId, key: Slice[u8], data: Slice[u8], expires_ms: Option[i64])
+    -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(valid_key(key), SqlError.Invalid);
+    if let StoreId.KeyValue(_) = id {
+        let full = try id.kv_key(key);
+        defer (move full).dispose();
+        let body = try kv_encode(data, expires_ms);
+        defer (move body).dispose();
+        let _ = try exec("INSERT INTO effect_key_value_store(id,value,value_type) VALUES($1,$2,0) ON CONFLICT(id) DO UPDATE SET value=excluded.value,value_type=0",
+            [PgParam.Text(full.as_slice()),PgParam.Bytes(body.as_slice())]);
+        return Ok(());
+    }
+    let end = match expires_ms { Some(t) => PgParam.Int64(t), None => PgParam.Null };
+    if let StoreId.Effect(ns) = id {
+        let _ = try exec("INSERT INTO effect_persistence(store_id,id,value,expires) VALUES($1,$2,$3,$4) ON CONFLICT(store_id,id) DO UPDATE SET value=excluded.value,expires=excluded.expires",
+            [PgParam.Text(ns), PgParam.Text(key), PgParam.Text(data), end]);
+    } else if let StoreId.Shared(ns) = id {
+        let _ = try exec("INSERT INTO derp_store(ns,entry,payload,expires_ms) VALUES($1,$2,$3,$4) ON CONFLICT(ns,entry) DO UPDATE SET payload=excluded.payload,expires_ms=excluded.expires_ms",
+            [PgParam.Text(ns), PgParam.Text(key), PgParam.Text(data), end]);
+    } else {
+        let query = try id.query("INSERT INTO ", "(id,value,expires) VALUES($1,$2,$3) ON CONFLICT(id) DO UPDATE SET value=excluded.value,expires=excluded.expires");
+        defer (move query).dispose();
+        let _ = try exec(query.as_slice(), [PgParam.Text(key), PgParam.Text(data), end]);
+    }
+    return Ok(());
+}
+
+// Payloads stay encoded strings through SQL JSON extraction. Numbers inside
+// them (including i64) never pass through the database's JSON number codec.
+pub fn batch_row(id: StoreId, inout data: StrBuf, key: Slice[u8], value: Slice[u8], expires: Option[i64]) -> Result[(),SqlError] can(Alloc) {
+    ensure(valid_key(key), SqlError.Invalid);
+    data.append(if data.len() == 0 { "[[" } else { ",[" });
+    try encode_field::[Slice[u8]](key,inout data);
+    data.write_byte(',');
+    if let StoreId.KeyValue(_) = id {
+        let body = try kv_encode(value, expires);
+        defer (move body).dispose();
+        try encode_field::[Slice[u8]](body.as_slice(),inout data);
+        data.write_byte(']');
+        ensure(!data.failed(), SqlError.OutOfMemory);
+        return Ok(());
+    }
+    try encode_field::[Slice[u8]](value,inout data);
+    data.write_byte(',');
+    if let Some(t) = expires { data.write_i64(t); } else { data.append("null"); }
+    data.write_byte(']');
+    ensure(!data.failed(), SqlError.OutOfMemory);
+    return Ok(());
+}
+
+// One atomic upsert. Postgres cannot update a row twice in one INSERT,
+// so retain the last occurrence in input order on both engines.
+pub fn write_batch(id: StoreId, inout data: StrBuf) -> Result[(),SqlError] can(Database, Alloc, Block, Ffi) {
+    if data.len() == 0 { return Ok(()); }
+    data.write_byte(']');
+    ensure(!data.failed(), SqlError.OutOfMemory);
+    var query = StrBuf.new();
+    defer (move query).dispose();
+    if let StoreId.KeyValue(_) = id {
+        let prefix = try id.kv_key("");
+        defer (move prefix).dispose();
+        ensure(!data.failed(), SqlError.OutOfMemory);
+        let statement = match Database.dialect() {
+            Dialect.Sqlite => "INSERT INTO effect_key_value_store(id,value,value_type) SELECT $2||json_extract(value,'$[0]'),CAST(json_extract(value,'$[1]') AS BLOB),0 FROM json_each($1) WHERE true ORDER BY key ON CONFLICT(id) DO UPDATE SET value=excluded.value,value_type=0",
+            Dialect.Postgres => "INSERT INTO effect_key_value_store(id,value,value_type) SELECT $2||(v->>0),convert_to(v->>1,'UTF8'),0 FROM (SELECT DISTINCT ON (v->>0) v FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS r(v,pos) ORDER BY v->>0,pos DESC) AS last_write ON CONFLICT(id) DO UPDATE SET value=excluded.value,value_type=0",
+        };
+        let _ = try exec(statement, [PgParam.Text(data.as_slice()),PgParam.Text(prefix.as_slice())]);
+        return Ok(());
+    }
+    let effect = match id { StoreId.Effect(_) => true, _ => false };
+    let shared = match id { StoreId.Shared(_) => true, _ => effect };
+    if effect {
+        query.append("INSERT INTO effect_persistence(store_id,id,value,expires) SELECT $2,");
+    } else if shared {
+        query.append("INSERT INTO derp_store(ns,entry,payload,expires_ms) SELECT $2,");
+    } else {
+        let table = try id.table();
+        defer (move table).dispose();
+        query.append("INSERT INTO ");
+        query.append(table.as_slice());
+        query.append("(id,value,expires) SELECT ");
+    }
+    query.append(match Database.dialect() {
+        Dialect.Sqlite => "json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each($1) WHERE true ORDER BY key",
+        Dialect.Postgres => "v->>0,v->>1,(v->>2)::bigint FROM (SELECT DISTINCT ON (v->>0) v FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS r(v,pos) ORDER BY v->>0,pos DESC) AS last_write WHERE true",
+    });
+    query.append(if effect { " ON CONFLICT(store_id,id) DO UPDATE SET value=excluded.value,expires=excluded.expires" }
+        else if shared { " ON CONFLICT(ns,entry) DO UPDATE SET payload=excluded.payload,expires_ms=excluded.expires_ms" }
+        else { " ON CONFLICT(id) DO UPDATE SET value=excluded.value,expires=excluded.expires" });
+    ensure(!query.failed(), SqlError.OutOfMemory);
+    if shared {
+        let _ = try exec(query.as_slice(), [PgParam.Text(data.as_slice()), PgParam.Text(id.name())]);
+    } else {
+        let _ = try exec(query.as_slice(), [PgParam.Text(data.as_slice())]);
+    }
+    return Ok(());
+}
+
+pub fn read_payload(id: StoreId, key: Slice[u8], now_ms: i64)
+    -> Result[Option[Record], SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(valid_key(key) && id.name().len() > 0 && now_ms >= 0, SqlError.Invalid);
+    if let StoreId.KeyValue(_) = id {
+        let full = try id.kv_key(key);
+        defer (move full).dispose();
+        let statement = match Database.dialect() {
+            Dialect.Sqlite => "SELECT CASE value_type WHEN 0 THEN CAST(value AS TEXT) ELSE '' END AS payload FROM effect_key_value_store WHERE id=$1",
+            Dialect.Postgres => "SELECT CASE value_type WHEN 0 THEN convert_from(value,'UTF8') ELSE '' END AS payload FROM effect_key_value_store WHERE id=$1",
+        };
+        let stored = (try find_one::[Record](statement,[PgParam.Text(full.as_slice())])) ?? return Ok(None);
+        let Record { payload } = move stored;
+        defer (move payload).dispose();
+        match try kv_cell(payload.as_slice(), now_ms) {
+            KvsCell.Missing => return Ok(None),
+            KvsCell.Expired => {
+                let _ = kv_delete_snapshot(full.as_slice(), payload.as_slice());
+                return Ok(None);
+            }
+            KvsCell.Data(data) => {
+                let copy = try StrBuf.from_slice(data) else |e| return Err(SqlError.OutOfMemory);
+                return Ok(Some(Record { payload: move copy }));
+            }
+        }
+    }
+    if let StoreId.Effect(ns) = id {
+        return find_one::[Record]("SELECT value AS payload FROM effect_persistence WHERE store_id=$1 AND id=$2 AND (expires IS NULL OR expires>$3)",
+            [PgParam.Text(ns), PgParam.Text(key), PgParam.Int64(now_ms)]);
+    }
+    if let StoreId.Shared(ns) = id {
+        return find_one::[Record]("SELECT payload FROM derp_store WHERE ns=$1 AND entry=$2 AND (expires_ms IS NULL OR expires_ms>$3)",
+            [PgParam.Text(ns), PgParam.Text(key), PgParam.Int64(now_ms)]);
+    }
+    let query = try id.query("SELECT value AS payload FROM ", " WHERE id=$1 AND (expires IS NULL OR expires>$2)");
+    defer (move query).dispose();
+    return find_one::[Record](query.as_slice(), [PgParam.Text(key),PgParam.Int64(now_ms)]);
+}
+
+fn read_stored_slots(id: StoreId, count: usize, key_at: scoped fn(usize) -> Slice[u8], now_ms: i64,
+    visit: inout scoped fn(own Option[StrBuf]) -> Result[(),SqlError] can(Alloc,Block,Ffi))
+    -> Result[(),SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(id.name().len() > 0 && now_ms >= 0, SqlError.Invalid);
+    if count == 0 { return Ok(()); }
+    var encoded = StrBuf.new();
+    defer (move encoded).dispose();
+    encoded.write_byte('[');
+    for i in 0usize..count {
+        let key = key_at(i);
+        ensure(valid_key(key), SqlError.Invalid);
+        if i != 0 { encoded.write_byte(','); }
+        try encode_field::[Slice[u8]](key, inout encoded);
+    }
+    encoded.write_byte(']');
+    ensure(!encoded.failed(), SqlError.OutOfMemory);
+    let sqlite = Database.dialect() == Dialect.Sqlite;
+    if let StoreId.KeyValue(_) = id {
+        let prefix = try id.kv_key("");
+        defer (move prefix).dispose();
+        let query = if sqlite { "SELECT CASE WHEN s.id IS NULL THEN NULL WHEN s.value_type=0 THEN CAST(s.value AS TEXT) ELSE '' END AS payload FROM json_each($1) r LEFT JOIN effect_key_value_store s ON s.id=($2||r.value) ORDER BY r.key" }
+            else { "SELECT CASE WHEN s.id IS NULL THEN NULL WHEN s.value_type=0 THEN convert_from(s.value,'UTF8') ELSE '' END AS payload FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS r(value,pos) LEFT JOIN effect_key_value_store s ON s.id=($2||r.value) ORDER BY r.pos" };
+        try query_each::[StoreSlot](query, [PgParam.Text(encoded.as_slice()),PgParam.Text(prefix.as_slice())], |own row| {
+            let StoreSlot { payload } = move row;
+            return visit(move payload);
+        });
+    } else if let StoreId.Effect(ns) = id {
+        let query = if sqlite { "SELECT s.value AS payload FROM json_each($1) r LEFT JOIN effect_persistence s ON s.id=r.value AND s.store_id=$2 AND (s.expires IS NULL OR s.expires>$3) ORDER BY r.key" }
+            else { "SELECT s.value AS payload FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS r(value,pos) LEFT JOIN effect_persistence s ON s.id=r.value AND s.store_id=$2 AND (s.expires IS NULL OR s.expires>$3) ORDER BY r.pos" };
+        try query_each::[StoreSlot](query, [PgParam.Text(encoded.as_slice()), PgParam.Text(ns), PgParam.Int64(now_ms)], |own row| {
+            let StoreSlot { payload } = move row;
+            return visit(move payload);
+        });
+    } else if let StoreId.Shared(ns) = id {
+        let query = if sqlite { "SELECT s.payload FROM json_each($1) r LEFT JOIN derp_store s ON s.entry=r.value AND s.ns=$2 AND (s.expires_ms IS NULL OR s.expires_ms>$3) ORDER BY r.key" }
+            else { "SELECT s.payload FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS r(value,pos) LEFT JOIN derp_store s ON s.entry=r.value AND s.ns=$2 AND (s.expires_ms IS NULL OR s.expires_ms>$3) ORDER BY r.pos" };
+        try query_each::[StoreSlot](query, [PgParam.Text(encoded.as_slice()), PgParam.Text(ns), PgParam.Int64(now_ms)], |own row| {
+            let StoreSlot { payload } = move row;
+            return visit(move payload);
+        });
+    } else {
+        let query = try id.query(
+            if sqlite { "SELECT s.value AS payload FROM json_each($1) r LEFT JOIN " }
+                else { "SELECT s.value AS payload FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS r(value,pos) LEFT JOIN " },
+            if sqlite { " s ON s.id=r.value AND (s.expires IS NULL OR s.expires>$2) ORDER BY r.key" }
+                else { " s ON s.id=r.value AND (s.expires IS NULL OR s.expires>$2) ORDER BY r.pos" });
+        defer (move query).dispose();
+        try query_each::[StoreSlot](query.as_slice(), [PgParam.Text(encoded.as_slice()),PgParam.Int64(now_ms)], |own row| {
+            let StoreSlot { payload } = move row;
+            return visit(move payload);
+        });
+    }
+    return Ok(());
+}
+
+pub fn delete_snapshot(id: StoreId, key: Slice[u8], observed: Slice[u8])
+    -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+    if let StoreId.Effect(ns) = id {
+        let _ = try exec("DELETE FROM effect_persistence WHERE store_id=$1 AND id=$2 AND value=$3",
+            [PgParam.Text(ns), PgParam.Text(key), PgParam.Text(observed)]);
+    } else if let StoreId.Shared(ns) = id {
+        let _ = try exec("DELETE FROM derp_store WHERE ns=$1 AND entry=$2 AND payload=$3",
+            [PgParam.Text(ns), PgParam.Text(key), PgParam.Text(observed)]);
+    } else if let StoreId.KeyValue(_) = id {
+        let full = try id.kv_key(key);
+        defer (move full).dispose();
+        let _ = try kv_delete_snapshot(full.as_slice(),observed);
+    } else {
+        let query = try id.query("DELETE FROM ", " WHERE id=$1 AND value=$2");
+        defer (move query).dispose();
+        let _ = try exec(query.as_slice(), [PgParam.Text(key), PgParam.Text(observed)]);
+    }
+    return Ok(());
+}
+
+// Keep the exact wrapped KVS bytes for expiry and conditional schema cleanup.
+// An expired position owns only the wrapper, a miss owns neither buffer.
+pub fn kv_slot(id: StoreId, own stored: Option[StrBuf], now_ms: i64) -> Result[BackingSlot,SqlError] can(Alloc) {
+    if let StoreId.KeyValue(_) = id {
+        let raw = move stored ?? return Ok(BackingSlot { bytes: None, ..default });
+        errdefer (move raw).dispose();
+        match try kv_cell(raw.as_slice(),now_ms) {
+            KvsCell.Data(data) => {
+                let body = try StrBuf.from_slice(data) else |e| return Err(SqlError.OutOfMemory);
+                return Ok(BackingSlot { bytes: Some(move body), original: Some(move raw) });
+            }
+            KvsCell.Expired => return Ok(BackingSlot { bytes: None, original: Some(move raw) }),
+            KvsCell.Missing => {
+                (move raw).dispose();
+                return Ok(BackingSlot { bytes: None, ..default });
+            }
+        }
+    }
+    return Ok(BackingSlot { bytes: move stored, ..default });
+}
+
+pub fn read_slots(id: StoreId, count: usize, key_at: scoped fn(usize) -> Slice[u8], now_ms: i64)
+    -> Result[LinearVec[BackingSlot],SqlError] can(Database,Alloc,Block,Ffi) {
+    var slots = LinearVec::[BackingSlot].new();
+    errdefer (move slots).dispose();
+    try read_stored_slots(id,count,key_at,now_ms,|own stored| {
+        let slot = try kv_slot(id,move stored,now_ms);
+        try slots.push_or_dispose(move slot) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    });
+    ensure(slots.len() == count,SqlError.ResultLength(count,slots.len()));
+    if let StoreId.KeyValue(_) = id {
+        for i in 0usize..count {
+            if slots.at[i].bytes == None {
+                if let Some(raw) = slots.at[i].original { let _ = delete_snapshot(id,key_at(i),raw.as_slice()); }
+            }
+        }
+    }
+    return Ok(move slots);
+}
+
+linear struct KvsEntry { pub id: StrBuf, pub payload: StrBuf }
+
+impl KvsEntry {
+    pub fn dispose(own self) can(Alloc) {
+        let KvsEntry { id, payload } = move self;
+        (move id).dispose();
+        (move payload).dispose();
+    }
+}
+
+fn kv_expire(id: StoreId, now_ms: i64, limit: i64) -> Result[i64,SqlError] can(Database,Alloc,Block,Ffi) {
+    let prefix = try id.kv_key("");
+    defer (move prefix).dispose();
+    var expired = LinearVec::[KvsEntry].new();
+    defer (move expired).dispose();
+    let statement = match Database.dialect() {
+        Dialect.Sqlite => "SELECT id,CAST(value AS TEXT) AS payload FROM effect_key_value_store WHERE value_type=0 AND substr(id,1,length($1))=$1",
+        Dialect.Postgres => "SELECT id,convert_from(value,'UTF8') AS payload FROM effect_key_value_store WHERE value_type=0 AND starts_with(id,$1)",
+    };
+    try query_each::[KvsEntry](statement, [PgParam.Text(prefix.as_slice())], |own row| {
+        errdefer (move row).dispose();
+        if (expired.len() as i64) < limit {
+            if let KvsCell.Expired = try kv_cell(row.payload.as_slice(),now_ms) {
+                try expired.push_or_dispose(move row) else |e| return Err(SqlError.OutOfMemory);
+                return Ok(());
+            }
+        }
+        (move row).dispose();
+        return Ok(());
+    });
+    var count = 0i64;
+    while let Some(row) = expired.pop() {
+        defer (move row).dispose();
+        count += try kv_delete_snapshot(row.id.as_slice(),row.payload.as_slice());
+    }
+    return Ok(count);
+}
+
+impl[linear T] Store[T] {
+    pub fn failure(self, cause: SqlError) -> StorageFailure[SqlError] {
+        return StorageFailure::[SqlError] { source: FailureSource.Persistence,cause };
+    }
+
+    pub fn put(self, key: Slice[u8], item: T, expires_ms: Option[i64]) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(self.id.name().len() > 0 && (expires_ms ?? 0) >= 0, SqlError.Invalid);
+        let body = try encoded_value::[T](item);
+        defer (move body).dispose();
+        return write_payload(self.id, key, body.as_slice(), expires_ms);
+    }
+
+    pub fn get(self, key: Slice[u8], now_ms: i64) -> Result[Option[T], SqlError] can(Database, Alloc, Block, Ffi) {
+        let row = (try read_payload(self.id, key, now_ms)) ?? return Ok(None);
+        let Record { payload } = move row;
+        defer (move payload).dispose();
+        return Ok(Some(try decoded_value::[T](payload.as_slice())));
+    }
+
+    pub fn put_many(self, keys: Slice[Slice[u8]], values: Slice[T], expires_ms: Option[i64])
+        -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(keys.len() == values.len(), SqlError.Parameters);
+        if keys.len() == 0 { return Ok(()); }
+        ensure(self.id.name().len() > 0 && (expires_ms ?? 0) >= 0, SqlError.Invalid);
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        for i in 0usize..keys.len() {
+            let body = try encoded_value::[T](values[i]);
+            defer (move body).dispose();
+            try batch_row(self.id, inout data, keys[i], body.as_slice(), expires_ms);
+        }
+        return write_batch(self.id, inout data);
+    }
+
+    /// One bound JSON array gives each request an ordinal, including duplicates.
+    pub fn get_many(self, keys: Slice[Slice[u8]], now_ms: i64)
+        -> Result[LinearVec[Option[T]], SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(self.id.name().len() > 0 && now_ms >= 0, SqlError.Invalid);
+        var result = LinearVec::[Option[T]].new();
+        errdefer (move result).into_each(|own value| json_dispose_value::[Option[T]](move value));
+        let slots = try read_slots(self.id,keys.len(),|i| keys[i],now_ms);
+        defer (move slots).dispose();
+        for i in 0usize..slots.len() {
+            let value: Option[T] = match slots.at[i].bytes {
+                None => None,
+                Some(data) => Some(try decoded_value::[T](data.as_slice())),
+            };
+            if let Err(failure) = result.push(move value) {
+                let Unstored { item, reason: _ } = move failure;
+                json_dispose_value::[Option[T]](move item);
+                return Err(SqlError.OutOfMemory);
+            }
+        }
+        return Ok(move result);
+    }
+
+    pub fn remove(self, key: Slice[u8]) -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(valid_key(key), SqlError.Invalid);
+        if let StoreId.KeyValue(_) = self.id {
+            let full = try self.id.kv_key(key);
+            defer (move full).dispose();
+            return Ok(try exec("DELETE FROM effect_key_value_store WHERE id=$1", [PgParam.Text(full.as_slice())]) != 0);
+        }
+        if let StoreId.Effect(ns) = self.id {
+            return Ok(try exec("DELETE FROM effect_persistence WHERE store_id=$1 AND id=$2",[PgParam.Text(ns),PgParam.Text(key)]) != 0);
+        }
+        if let StoreId.Shared(ns) = self.id {
+            let changed = try exec("DELETE FROM derp_store WHERE ns=$1 AND entry=$2", [PgParam.Text(ns), PgParam.Text(key)]);
+            return Ok(changed != 0);
+        }
+        let query = try self.id.query("DELETE FROM ", " WHERE id=$1");
+        defer (move query).dispose();
+        return Ok(try exec(query.as_slice(), [PgParam.Text(key)]) != 0);
+    }
+
+    pub fn expire(self, now_ms: i64, limit: i64) -> Result[i64, SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(now_ms >= 0 && limit > 0, SqlError.Invalid);
+        if let StoreId.KeyValue(_) = self.id { return kv_expire(self.id,now_ms,limit); }
+        if let StoreId.Effect(ns) = self.id {
+            return exec("DELETE FROM effect_persistence WHERE store_id=$1 AND expires<=$2 AND id IN (SELECT id FROM effect_persistence WHERE store_id=$1 AND expires<=$2 ORDER BY expires LIMIT $3)",
+                [PgParam.Text(ns), PgParam.Int64(now_ms), PgParam.Int64(limit)]);
+        }
+        if let StoreId.Shared(ns) = self.id {
+            return exec("DELETE FROM derp_store WHERE ns=$1 AND expires_ms<=$2 AND entry IN (SELECT entry FROM derp_store WHERE ns=$1 AND expires_ms<=$2 ORDER BY expires_ms LIMIT $3)",
+                [PgParam.Text(ns), PgParam.Int64(now_ms), PgParam.Int64(limit)]);
+        }
+        let table = try self.id.table();
+        defer (move table).dispose();
+        var query = try self.id.query("DELETE FROM ", " WHERE expires<=$1 AND id IN (SELECT id FROM ");
+        defer (move query).dispose();
+        query.append(table.as_slice());
+        query.append(" WHERE expires<=$1 ORDER BY expires LIMIT $2)");
+        ensure(!query.failed(), SqlError.OutOfMemory);
+        return exec(query.as_slice(), [PgParam.Int64(now_ms), PgParam.Int64(limit)]);
+    }
+
+    pub fn clear(self) -> Result[i64, SqlError] can(Database, Alloc, Block, Ffi) {
+        if let StoreId.KeyValue(_) = self.id {
+            let prefix = try self.id.kv_key("");
+            defer (move prefix).dispose();
+            let statement = match Database.dialect() {
+                Dialect.Sqlite => "DELETE FROM effect_key_value_store WHERE substr(id,1,length($1))=$1",
+                Dialect.Postgres => "DELETE FROM effect_key_value_store WHERE starts_with(id,$1)",
+            };
+            return exec(statement, [PgParam.Text(prefix.as_slice())]);
+        }
+        if let StoreId.Effect(ns) = self.id {
+            return exec("DELETE FROM effect_persistence WHERE store_id=$1",[PgParam.Text(ns)]);
+        }
+        if let StoreId.Shared(ns) = self.id {
+            return exec("DELETE FROM derp_store WHERE ns=$1", [PgParam.Text(ns)]);
+        }
+        let query = try self.id.query("DELETE FROM ", "");
+        defer (move query).dispose();
+        return exec(query.as_slice(), []);
+    }
+}

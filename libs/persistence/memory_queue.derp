@@ -1,0 +1,514 @@
+import queue_store.{PersistedQueueStore,QueueOffer,QueueTake,QueueElement,QueueExit};
+import persistence.{JobState, OfferOptions, Deduplicate, Offered, NamedQueue, Retention};
+import std.alloc.arc.{Arc};
+import std.core.storage.{Unstored};
+import leases.{ProcessError, TakeError, current_ms, replay_delay, wait_check, monitored};
+import store.{valid_key};
+import queue_string.{JsString, encode_job, decode_job};
+import sql.{SqlError};
+import std.core.effect.{Clock, Rng};
+import std.core.retry.{Schedule};
+import std.core.time.{Instant};
+import std.alloc.map.{LinearStrMap};
+import std.alloc.vec.{LinearVec};
+import std.alloc.str.{StrBuf};
+import std.codec.json.{json_dispose_value};
+import std.linux.coordination.{Latch, LatchTicket};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{Rejected};
+import std.linux.rand.{uuid_v4, UuidFormat};
+import std.linux.reactor.{Cancellation, Interest, WaitError, wait_for};
+import std.linux.time.{deadline_after_ms};
+import std.linux.effect.{SystemClock};
+import std.linux.fd.{Event};
+import std.linux.task.{concurrent, TaskError};
+import queue_cleanup.{check_retention, cleanup_loop};
+
+struct Stamp { state: JobState, at: i64 }
+linear struct Entry { id: StrBuf, payload: StrBuf, attempts: i64, visible: i64 }
+
+impl Entry {
+    pub fn dispose(own self) can(Alloc) {
+        let Entry { id, payload, attempts: _, visible: _ } = move self;
+        (move id).dispose();
+        (move payload).dispose();
+    }
+}
+
+// Retain only the id and timestamp after settlement. The delivery moves
+// from pending to its worker and back without ever lending out the mutex.
+linear struct Backlog {
+    ids: LinearStrMap[Stamp],
+    pending: LinearVec[Entry],
+    running: usize,
+}
+
+impl Backlog {
+    pub fn dispose(own self) can(Alloc) {
+        let Backlog { ids, pending, running: _ } = move self;
+        (move ids).dispose();
+        (move pending).dispose();
+    }
+
+    fn set(inout self, id: Slice[u8], state: JobState, at: i64) can(Panic) {
+        let _ = self.ids.with_mut::[()](id,|inout stamp| {
+            stamp.state = state;
+            stamp.at = at;
+        }) ?? panic("missing queue id");
+    }
+
+    fn poll(inout self, now: i64, max_attempts: i64, inout due: Option[i64]) -> Option[Entry] can(Panic) {
+        for i in 0usize..self.pending.len() {
+            let (at, attempts) = self.pending.with::[(i64,i64)](i,|entry| (entry.visible,entry.attempts)) ?? panic("pending");
+            if attempts >= max_attempts { continue; }
+            if at > now {
+                due = Some(min(due ?? at,at));
+                continue;
+            }
+            var entry = self.pending.remove(i) ?? panic("pending");
+            entry.attempts += 1;
+            self.running += 1;
+            self.set(entry.id.as_slice(),JobState.Running,now);
+            return Some(move entry);
+        }
+        return None;
+    }
+}
+
+linear struct Publication { id: StrBuf, payload: StrBuf, visible: i64, mode: Deduplicate }
+
+fn insert(inout state: Backlog, own publication: Publication) -> Result[Offered,SqlError] can(Alloc) {
+    let Publication { id, payload, visible, mode } = move publication;
+    errdefer (move id).dispose();
+    errdefer (move payload).dispose();
+    if let Some(old) = state.ids.with::[JobState](id.as_slice(),|s| s.state) {
+        if mode != Deduplicate.UntilExecuted || (old != JobState.Completed && old != JobState.Dead) {
+            (move payload).dispose();
+            return Ok(Offered { id: move id, inserted: false });
+        }
+    }
+    // Reserve a slot for each live claim. Neither cancellation nor retry
+    // needs to allocate in order to restore the entry to the pending tail.
+    try state.pending.reserve(state.running + 1) else |e| return Err(SqlError.OutOfMemory);
+    let key = try id.clone() else |e| return Err(SqlError.OutOfMemory);
+    let entry = Entry { id: move key, payload: move payload, attempts: 0, visible };
+    try state.pending.push_or_dispose(move entry) else |e| return Err(SqlError.OutOfMemory);
+    let _ = try state.ids.insert(id.as_slice(),Stamp { state: JobState.Pending, at: visible }) else |e| {
+        if let Some(unpublished) = state.pending.pop() { (move unpublished).dispose(); }
+        return Err(SqlError.OutOfMemory);
+    };
+    return Ok(Offered { id: move id, inserted: true });
+}
+
+fn redeliver(inout backlog: Backlog, own entry: Entry) can(Alloc,Panic) {
+    backlog.running -= 1;
+    backlog.set(entry.id.as_slice(),JobState.Pending,entry.visible);
+    try backlog.pending.push_or_dispose(move entry) else |e| panic("reserved queue slot");
+}
+
+pub linear struct MemoryDelivery[linear T] { pub item: T, pub attempts: i64, entry: Entry }
+
+impl[linear T] MemoryDelivery[T] {
+    pub fn id(self) -> Slice[u8] { return self.entry.id.as_slice(); }
+
+    fn finish(own self) -> Entry can(Alloc) {
+        let MemoryDelivery { item, attempts: _, entry } = move self;
+        json_dispose_value::[T](move item);
+        return move entry;
+    }
+}
+
+// The store holds one strong reference per name, including while no
+// handle is open. The payload type and attempt budget belong to the taker.
+linear struct Mailbox { inner: Mutex[Backlog], ready: Latch }
+
+impl Mailbox {
+    fn new() -> Result[Arc[Mailbox],SqlError] can(Alloc,Block,Ffi) {
+        let ready = try Latch.new(false) else |e| return Err(SqlError.System(e));
+        errdefer (move ready).dispose();
+        let state = Backlog { ids: LinearStrMap::[Stamp].new(), pending: LinearVec::[Entry].new(), running: 0 };
+        let inner = try Mutex::[Backlog].new(move state) else |e| {
+            let Rejected { code, item } = move e;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        let box = Mailbox { inner: move inner, ready: move ready };
+        let shared = try Arc::[Mailbox].new(move box) else |e| {
+            let Unstored { item, reason: _ } = move e;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        return Ok(move shared);
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Mailbox { inner, ready } = move self;
+        (move inner).dispose();
+        (move ready).dispose();
+    }
+
+    fn cleanup(self, completed_before_ms: i64, failed_before_ms: Option[i64], limit: usize) -> usize can(Alloc,Block) {
+        return self.inner.with::[usize](|inout state| {
+            var left = limit;
+            return state.ids.retain(|key,s| {
+                if left == 0 { return true; }
+                let cutoff = match s.state {
+                    JobState.Completed => completed_before_ms,
+                    JobState.Dead => failed_before_ms ?? return true,
+                    _ => return true,
+                };
+                if s.at > cutoff { return true; }
+                left -= 1;
+                return false;
+            });
+        });
+    }
+
+}
+
+fn publish(box: Mailbox, own data: Publication) -> Result[Offered,SqlError] can(Alloc,Block,Ffi) {
+    let offered = try box.inner.apply::[Publication,Result[Offered,SqlError]](move data,insert);
+    errdefer (move offered).dispose();
+    if offered.inserted { let _ = try box.ready.release() else |e| return Err(SqlError.System(e)); }
+    return Ok(move offered);
+}
+
+fn restore(box: Mailbox, own entry: Entry) -> Result[(),TakeError] can(Alloc,Block,Ffi,Panic) {
+    box.inner.apply::[Entry,()](move entry,redeliver);
+    let _ = try box.ready.release() else |e| return Err(TakeError.Wait(WaitError.System(e)));
+    return Ok(());
+}
+
+pub linear struct MemoryQueueStore { names: Mutex[LinearStrMap[Arc[Mailbox]]] }
+
+impl MemoryQueueStore {
+    pub fn new() -> Result[MemoryQueueStore,SqlError] can(Alloc,Block,Ffi) {
+        let names = try Mutex::[LinearStrMap[Arc[Mailbox]]].new(LinearStrMap::[Arc[Mailbox]].new()) else |e| {
+            let Rejected { code, item } = move e;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        return Ok(MemoryQueueStore { names: move names });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let MemoryQueueStore { names } = move self;
+        (move names).dispose();
+    }
+
+    pub fn make[linear T](self, queue: NamedQueue[T]) -> Result[MemoryQueue[T],SqlError] can(Alloc,Block,Ffi) {
+        ensure(queue.name.len() > 0 && valid_key(queue.name) && queue.max_attempts > 0,SqlError.Invalid);
+        let mailbox = try self.names.with::[Result[Arc[Mailbox],SqlError]](|inout names| {
+            if let Some(found) = names.with::[Option[Arc[Mailbox]]](queue.name,|box| box.clone()) {
+                return Ok(move found ?? return Err(SqlError.OutOfMemory));
+            }
+            let box = try Mailbox.new();
+            errdefer (move box).dispose();
+            let owner = box.clone() ?? return Err(SqlError.OutOfMemory);
+            let previous = try names.insert(queue.name,move owner) else |e| {
+                let Unstored { item, reason: _ } = move e;
+                (move item).dispose();
+                return Err(SqlError.OutOfMemory);
+            };
+            if let Some(old) = move previous { (move old).dispose(); }
+            return Ok(move box);
+        });
+        return Ok(MemoryQueue::[T] { mailbox: move mailbox, max_attempts: queue.max_attempts });
+    }
+
+    // Only the directory and one mailbox lock are held at once. No user
+    // callbacks, clock reads, waits or JSON codecs run under either lock.
+    fn sweep(self, done: i64, dead: Option[i64], limit: usize) -> usize can(Alloc,Block) {
+        return self.names.with::[usize](|inout names| {
+            var removed = 0usize;
+            names.for_each(|key,owner| {
+                if removed < limit {
+                    let left = limit - removed;
+                    removed += owner.with::[usize](|box| box.cleanup(done,dead,left));
+                }
+            });
+            return removed;
+        });
+    }
+
+    /// Keep the calling thread available for process(), its bound services
+    /// and nested workers. The sweeper uses real Unix time on a joined thread.
+    pub fn with_cleanup[linear A,E: Send + Sync,cap C](self, policy: Retention, stop: Cancellation,
+        use: inout scoped fn(MemoryQueueStore,Cancellation) -> Result[A,E] can(C))
+        -> Result[A,ProcessError[E]] can(Alloc,Block,Ffi,Panic,C,A.dispose) {
+        try check_retention(policy,stop) else |e| return Err(ProcessError::[E].Lease(e));
+        let parent = try stop.duplicate() else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+        defer { let _ = (move parent).close(); }
+        let done = try Event.new() else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+        defer { let _ = (move done).close(); }
+        let joined = concurrent::[(),A,ProcessError[E]](|cancel| {
+            with Clock = SystemClock {};
+            try cleanup_loop::[SqlError](policy,parent.watch(),Some(Interest.read(done.borrow())),|now,completed,failed,first| {
+                return Ok(self.sweep(completed,failed,policy.batch_size as usize) as i64);
+            },|batch| true) else |e| return Err(ProcessError::[E].Lease(e));
+            return Ok(());
+        },|cancel| {
+            defer { let _ = done.signal(); }
+            let value = try use(self,cancel) else |e| return Err(ProcessError::[E].Handler(e));
+            return Ok(move value);
+        });
+        return match move joined {
+            Ok(pair) => { let (_,value) = move pair; Ok(move value) }
+            Err(TaskError.Wait(e)) => Err(ProcessError::[E].Lease(TakeError.Wait(e))),
+            Err(TaskError.Failed(e)) => Err(e),
+        };
+    }
+}
+
+pub linear struct MemoryQueue[linear T] { mailbox: Arc[Mailbox], max_attempts: i64 }
+
+impl[linear T] MemoryQueue[T] {
+    /// Isolated queue without a directory or name.
+    pub fn new(max_attempts: i64) -> Result[MemoryQueue[T],SqlError] can(Alloc,Block,Ffi) {
+        ensure(max_attempts > 0,SqlError.Invalid);
+        let mailbox = try Mailbox.new();
+        return Ok(MemoryQueue::[T] { mailbox: move mailbox, max_attempts });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let MemoryQueue { mailbox, max_attempts: _ } = move self;
+        (move mailbox).dispose();
+    }
+
+    pub fn type_id(self) -> Slice[u8] { return "~effect/persistence/PersistedQueue"; }
+
+    pub fn enqueue(self, item: T, options: OfferOptions) -> Result[Offered,SqlError] can(Clock,Alloc,Block,Ffi) {
+        var id = StrBuf.new();
+        errdefer (move id).dispose();
+        if let Some(key) = options.id {
+            ensure(key.len() > 0 && valid_key(key),SqlError.Invalid);
+            try id.push_slice(key) else |e| return Err(SqlError.OutOfMemory);
+        } else {
+            try uuid_v4(UuidFormat.Hyphenated,inout id) else |e| return Err(SqlError.System(e));
+        }
+        return self.enqueue_id(item,move id,options.delay_ms,options.deduplicate);
+    }
+
+    /// The memory index can distinguish a projected JS id from all valid
+    /// ordinary ids because the latter never contain NUL.
+    pub fn enqueue_js_id(self, item: T, id: JsString, delay_ms: Option[i64], mode: Deduplicate)
+        -> Result[Offered,SqlError] can(Clock,Alloc,Block,Ffi) {
+        ensure(id.units().len() > 0,SqlError.Invalid);
+        let key = try id.to_json_string() else |e| return Err(SqlError.OutOfMemory);
+        return self.enqueue_id(item,move key,delay_ms,mode);
+    }
+
+    fn enqueue_id(self,item: T,own id: StrBuf,delay_ms: Option[i64],mode: Deduplicate)
+        -> Result[Offered,SqlError] can(Clock,Alloc,Block,Ffi) {
+        errdefer (move id).dispose();
+        let delay = delay_ms ?? return Ok(Offered { id: move id, inserted: false });
+        let now = try current_ms();
+        ensure(now >= 0,SqlError.Invalid);
+        let visible = checked_add(now,max(0i64,delay)) ?? return Err(SqlError.Invalid);
+        let payload = try encode_job::[T](item);
+        let data = Publication { id: move id, payload: move payload, visible, mode };
+        return self.mailbox.apply::[Publication,Result[Offered,SqlError]](move data,publish);
+    }
+
+    pub fn status(self, id: Slice[u8]) -> Option[JobState] can(Block) {
+        return self.mailbox.with::[Option[JobState]](|box| {
+            return box.inner.with::[Option[JobState]](|inout state| state.ids.with::[JobState](id,|s| s.state));
+        });
+    }
+
+    pub fn cleanup(self, completed_before_ms: i64, failed_before_ms: Option[i64]) -> usize can(Alloc,Block) {
+        return self.mailbox.with::[usize](|box| box.cleanup(completed_before_ms,failed_before_ms,usize.MAX));
+    }
+
+    fn terminal(self, own entry: Entry, state: JobState, now: i64) can(Alloc,Block,Panic) {
+        defer (move entry).dispose();
+        self.mailbox.with::[()](|box| {
+            box.inner.with::[()](|inout backlog| {
+                backlog.running -= 1;
+                backlog.set(entry.id.as_slice(),state,now);
+            });
+        });
+    }
+
+    fn requeue(self, own entry: Entry, retry_at: Option[i64]) -> Result[(),TakeError] can(Alloc,Block,Ffi,Panic) {
+        var next = move entry;
+        if let Some(at) = retry_at { next.visible = at; }
+        else { next.attempts -= 1; }
+        return self.mailbox.apply::[Entry,Result[(),TakeError]](move next,restore);
+    }
+
+    // A handler failure always consumes an attempt. If the clock or schedule
+    // fails there is no lease to expire, so return the charged entry directly.
+    fn failed[const N: usize](self, own entry: Entry, policy: Schedule[N])
+        -> Result[(),TakeError] can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+        let now = current_ms();
+        if entry.attempts >= self.max_attempts {
+            let at = try now else |e| {
+                self.terminal(move entry,JobState.Dead,i64.MAX);
+                return Err(TakeError.Storage(e));
+            };
+            self.terminal(move entry,JobState.Dead,at);
+            return Ok(());
+        }
+        let at = try now else |e| {
+            try self.requeue(move entry,Some(0));
+            return Err(TakeError.Storage(e));
+        };
+        let delay = try replay_delay(policy,entry.attempts - 1) else |e| {
+            try self.requeue(move entry,Some(at));
+            return Err(TakeError.Storage(SqlError.System(e)));
+        };
+        return self.requeue(move entry,Some(saturating_add(at,delay)));
+    }
+
+    fn take_entry(self, deadline: Option[Instant], stop: Cancellation) -> Result[(Entry,i64),TakeError]
+        can(Clock,Alloc,Block,Ffi,Panic) {
+        loop {
+            try wait_check(deadline,stop);
+            // Register before scanning. A concurrent offer or refund releases
+            // this generation even if another waiter immediately takes it.
+            let ticket = try self.mailbox.with::[Result[LatchTicket,i32]](|box| box.ready.arrive()) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+            defer (move ticket).dispose();
+            let now = try current_ms() else |e| return Err(TakeError.Storage(e));
+            ensure(now >= 0,TakeError.Storage(SqlError.Invalid));
+            var due: Option[i64] = None;
+            let selected = self.mailbox.with::[Option[Entry]](|box| {
+                return box.inner.with::[Option[Entry]](|inout state| state.poll(now,self.max_attempts,inout due));
+            });
+            if let Some(entry) = move selected {
+                return Ok((move entry,now));
+            }
+            var end = deadline;
+            if let Some(at) = due {
+                let wake = try deadline_after_ms(min((at - now) as u64,i32.MAX as u64)) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+                if wake.before(deadline ?? wake) || deadline == None { end = Some(wake); }
+            }
+            if let Err(e) = ticket.wait(end,stop) {
+                ensure(e == WaitError.Timeout,TakeError.Wait(e));
+            }
+        }
+        return Err(TakeError.Storage(SqlError.Invalid));
+    }
+
+    fn take(self, deadline: Option[Instant], stop: Cancellation) -> Result[MemoryDelivery[T],TakeError]
+        can(Clock,Alloc,Block,Ffi,Panic) {
+        loop {
+            let (entry,now) = try self.take_entry(deadline,stop);
+            let item = try decode_job::[T](entry.payload.as_slice()) else |e| {
+                if e == SqlError.InvalidPayload {
+                    self.terminal(move entry,JobState.Dead,now);
+                    continue;
+                }
+                try self.requeue(move entry,None);
+                return Err(TakeError.Storage(e));
+            };
+            return Ok(MemoryDelivery::[T] { item: move item, attempts: entry.attempts, entry: move entry });
+        }
+        return Err(TakeError.Storage(SqlError.Invalid));
+    }
+}
+
+impl[linear T: Sync] MemoryQueue[T] {
+    pub fn process[linear A: Send,E: Send + Sync,const N: usize](self, deadline: Option[Instant], stop: Cancellation,
+        policy: Schedule[N], handler: sync scoped fn(MemoryDelivery[T],Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,ProcessError[E]] can(Clock,Rng,Alloc,Block,Ffi,Panic,A.dispose) {
+        let job = try self.take(deadline,stop) else |e| return Err(ProcessError::[E].Lease(e));
+        if let Err(e) = wait_check(deadline,stop) {
+            try self.requeue((move job).finish(),None) else |x| return Err(ProcessError::[E].Lease(x));
+            return Err(ProcessError::[E].Lease(e));
+        }
+        let result = monitored::[MemoryDelivery[T],A,E](job,deadline,stop,|finish| {
+            try wait_for(finish,stop,deadline) else |e| return Err(TakeError.Wait(e));
+            return Ok(());
+        },handler);
+        let entry = (move job).finish();
+        match move result {
+            Ok(value) => {
+                let now = try current_ms() else |e| {
+                    self.terminal(move entry,JobState.Completed,i64.MAX);
+                    (move value).dispose();
+                    return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+                };
+                self.terminal(move entry,JobState.Completed,now);
+                return Ok(move value);
+            }
+            Err(ProcessError.Handler(x)) => {
+                try self.failed(move entry,policy) else |e| return Err(ProcessError::[E].Settlement(x,e));
+                return Err(ProcessError::[E].Handler(x));
+            }
+            Err(e) => {
+                try self.requeue(move entry,None) else |x| return Err(ProcessError::[E].Lease(x));
+                return Err(e);
+            }
+        }
+    }
+}
+
+impl PersistedQueueStore for MemoryQueueStore {
+    fn offer(self, request: QueueOffer) -> Result[bool,TakeError] can(Clock,Alloc,Block,Ffi) {
+        let queue = try self.make::[StrBuf](NamedQueue::[StrBuf] { name: request.name, ..default })
+            else |e| return Err(TakeError.Storage(e));
+        defer (move queue).dispose();
+        let now = try current_ms() else |e| return Err(TakeError.Storage(e));
+        ensure(now >= 0 && request.delay_ms >= 0 && request.id.len() > 0 && valid_key(request.id),TakeError.Storage(SqlError.Invalid));
+        let visible = checked_add(now,request.delay_ms) ?? return Err(TakeError.Storage(SqlError.Invalid));
+        let id = try StrBuf.from_slice(request.id) else |e| return Err(TakeError.Storage(SqlError.OutOfMemory));
+        errdefer (move id).dispose();
+        let payload = try StrBuf.from_slice(request.payload) else |e| return Err(TakeError.Storage(SqlError.OutOfMemory));
+        let data = Publication { id: move id, payload: move payload, visible, mode: request.deduplicate };
+        let result = try queue.mailbox.apply::[Publication,Result[Offered,SqlError]](move data,publish)
+            else |e| return Err(TakeError.Storage(e));
+        defer (move result).dispose();
+        return Ok(result.inserted);
+    }
+
+    fn take(self, request: QueueTake, stop: Cancellation,
+        use: inout scoped fn(QueueElement) -> QueueExit can(Alloc,Block,Ffi,Panic))
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi,Panic) {
+        let queue = try self.make::[StrBuf](NamedQueue::[StrBuf] { name: request.name, max_attempts: request.max_attempts })
+            else |e| return Err(TakeError.Storage(e));
+        defer (move queue).dispose();
+        let (entry,now) = try queue.take_entry(request.options.deadline,stop);
+        let exit = use(QueueElement { id: entry.id.as_slice(), payload: entry.payload.as_slice(),
+            attempts: entry.attempts, ..default });
+        defer (move exit).dispose();
+        match exit {
+            QueueExit.Interrupted => return queue.requeue(move entry,None),
+            QueueExit.DeadLetter => queue.terminal(move entry,JobState.Dead,now),
+            QueueExit.Retry(delay,_) => {
+                let at = try current_ms() else |e| {
+                    try queue.requeue(move entry,Some(0));
+                    return Err(TakeError.Storage(e));
+                };
+                return queue.requeue(move entry,Some(saturating_add(at,delay)));
+            }
+            _ => {
+                let state = match exit { QueueExit.Completed => JobState.Completed, _ => JobState.Dead };
+                let at = try current_ms() else |e| {
+                    queue.terminal(move entry,state,i64.MAX);
+                    return Err(TakeError.Storage(e));
+                };
+                queue.terminal(move entry,state,at);
+            }
+        }
+        return Ok(());
+    }
+
+    fn renew(self, element: QueueElement, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi) {
+        // The reservation is held exclusively until take returns.
+        return Ok(());
+    }
+
+    fn watch(self, element: QueueElement, finish: Interest, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi) {
+        try wait_for(finish,stop,options.deadline) else |e| return Err(TakeError.Wait(e));
+        return Ok(());
+    }
+
+    fn cleanup(self, completed_before_ms: i64, failed_before_ms: Option[i64], limit: i64)
+        -> Result[i64,TakeError] can(Clock,Alloc,Block,Ffi) {
+        ensure(limit > 0,TakeError.Storage(SqlError.Invalid));
+        return Ok(self.sweep(completed_before_ms,failed_before_ms,limit as usize) as i64);
+    }
+}

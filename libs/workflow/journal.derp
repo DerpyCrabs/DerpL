@@ -1,0 +1,474 @@
+import cleanup.{CleanupExit, combine_cleanup, inherit_children};
+import sql.{update_journal, column_exists, Database, Dialect, SqlError, exec, find_one, transaction};
+import persistence.{Delivery, offer};
+import postgres.{PgParam};
+import std.alloc.str.{StrBuf};
+import std.core.crypto.{sha256, sha256_hex};
+import std.core.text.{is_valid_utf8};
+import std.codec.json.{json_emit_value, json_parse, json_stringify, json_dispose_value};
+
+pub fn install() -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+    return update_journal(|| {
+        let _ = try exec("CREATE TABLE IF NOT EXISTS derp_steps (run_id TEXT NOT NULL, step_id TEXT NOT NULL, kind TEXT NOT NULL, owner_epoch BIGINT NOT NULL DEFAULT 0, attempt BIGINT NOT NULL DEFAULT 1, epoch BIGINT NOT NULL DEFAULT 0, due BIGINT NOT NULL DEFAULT 0, queue TEXT, input TEXT, payload TEXT, PRIMARY KEY(run_id, step_id))", []);
+        if !(try column_exists("derp_steps", "owner_epoch")) {
+            let _ = try exec("ALTER TABLE derp_steps ADD COLUMN owner_epoch BIGINT NOT NULL DEFAULT 0", []);
+        }
+        if !(try column_exists("derp_steps", "attempt")) {
+            let _ = try exec("ALTER TABLE derp_steps ADD COLUMN attempt BIGINT NOT NULL DEFAULT 1", []);
+        }
+        let _ = try exec("CREATE INDEX IF NOT EXISTS derp_signal_waiters ON derp_steps(run_id,owner_epoch) WHERE kind='signal' AND payload IS NOT NULL", []);
+        let _ = try exec("CREATE TABLE IF NOT EXISTS derp_runs (run_id TEXT PRIMARY KEY, workflow TEXT NOT NULL, run_key TEXT NOT NULL, input TEXT NOT NULL, state INTEGER NOT NULL, epoch BIGINT NOT NULL DEFAULT 0, due BIGINT NOT NULL, notified INTEGER NOT NULL DEFAULT 0, pending_interrupt INTEGER NOT NULL DEFAULT 0, exit_state INTEGER NOT NULL DEFAULT 0, output TEXT, cause TEXT)", []);
+        if !(try column_exists("derp_runs", "pending_interrupt")) {
+            let _ = try exec("ALTER TABLE derp_runs ADD COLUMN pending_interrupt INTEGER NOT NULL DEFAULT 0", []);
+        }
+        if !(try column_exists("derp_runs", "exit_state")) {
+            let _ = try exec("ALTER TABLE derp_runs ADD COLUMN exit_state INTEGER NOT NULL DEFAULT 0", []);
+        }
+        if !(try column_exists("derp_runs", "cause")) {
+            let _ = try exec("ALTER TABLE derp_runs ADD COLUMN cause TEXT", []);
+        }
+        // A callback can win before submit. A NULL payload is a waiter, never
+        // a result. The deferred address is independent of every step name.
+        let _ = try exec("CREATE TABLE IF NOT EXISTS derp_deferreds (workflow TEXT NOT NULL, run_id TEXT NOT NULL, name TEXT NOT NULL, waiter BIGINT NOT NULL DEFAULT 0, preempt BIGINT NOT NULL DEFAULT 0, fire_at BIGINT, payload TEXT, PRIMARY KEY(workflow, run_id, name))", []);
+        if !(try column_exists("derp_deferreds", "preempt")) {
+            let _ = try exec("ALTER TABLE derp_deferreds ADD COLUMN preempt BIGINT NOT NULL DEFAULT 0", []);
+        }
+        if !(try column_exists("derp_deferreds", "fire_at")) {
+            let _ = try exec("ALTER TABLE derp_deferreds ADD COLUMN fire_at BIGINT", []);
+        }
+        let _ = try exec("CREATE INDEX IF NOT EXISTS derp_deferreds_live ON derp_deferreds(run_id,workflow,preempt)", []);
+        // A live parallel hold may have several independent owners of the
+        // same watch. Branch paths are local to one run epoch.
+        let _ = try exec("CREATE TABLE IF NOT EXISTS derp_arm_scopes (run_id TEXT NOT NULL, epoch BIGINT NOT NULL, branch TEXT NOT NULL, kind INTEGER NOT NULL, name TEXT NOT NULL, lease BIGINT NOT NULL, PRIMARY KEY(run_id,epoch,branch,kind,name))", []);
+        let _ = try exec("CREATE TABLE IF NOT EXISTS derp_finalizers (run_id TEXT NOT NULL, name TEXT NOT NULL, position BIGINT NOT NULL, failure_only INTEGER NOT NULL, payload TEXT NOT NULL, defects TEXT, PRIMARY KEY(run_id,name), UNIQUE(run_id,position))", []);
+        if !(try column_exists("derp_finalizers", "defects")) {
+            let _ = try exec("ALTER TABLE derp_finalizers ADD COLUMN defects TEXT", []);
+        }
+        let _ = try exec("CREATE INDEX IF NOT EXISTS derp_runs_ready ON derp_runs(workflow,due,run_id) WHERE state IN (0,1)", []);
+        let _ = try exec("CREATE TABLE IF NOT EXISTS derp_children (parent TEXT NOT NULL, child TEXT NOT NULL, inline_driver INTEGER NOT NULL, waiter BIGINT NOT NULL DEFAULT 0, position BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(parent,child))", []);
+        if !(try column_exists("derp_children", "inline_driver")) {
+            let _ = try exec("ALTER TABLE derp_children ADD COLUMN inline_driver INTEGER NOT NULL DEFAULT 0", []);
+        }
+        if !(try column_exists("derp_children", "waiter")) {
+            let _ = try exec("ALTER TABLE derp_children ADD COLUMN waiter BIGINT NOT NULL DEFAULT 0", []);
+        }
+        if !(try column_exists("derp_children", "position")) {
+            let _ = try exec("ALTER TABLE derp_children ADD COLUMN position BIGINT NOT NULL DEFAULT 0", []);
+        }
+        let _ = try exec("CREATE INDEX IF NOT EXISTS derp_children_wake ON derp_children(child,parent)", []);
+        return Ok(());
+    });
+}
+
+@view
+pub struct Step { pub run: Slice[u8], pub name: Slice[u8] }
+pub linear struct Payload { pub payload: Option[StrBuf] }
+pub struct Claim { pub epoch: i64 }
+
+// On PostgreSQL the parent predicate alone would read an MVCC snapshot
+// taken before a wait on the step. Keep the parent locked until the step
+// write commits. All three managed transitions take locks in this order.
+// SQLite serializes the writer and tests the predicate in the same statement.
+pub fn guard_step[T](run: Slice[u8], parent: i64,
+    change: inout scoped fn() -> Result[T,SqlError] can(Database,Alloc,Block,Ffi))
+    -> Result[T,SqlError] can(Database,Alloc,Block,Ffi) {
+    if parent == 0 || Database.dialect() != Dialect.Postgres { return change(); }
+    var result: Option[T] = None;
+    try transaction(|| {
+        let current = try find_one::[Claim]("SELECT epoch FROM derp_runs WHERE run_id=$1 AND state=1 FOR UPDATE",
+            [PgParam.Text(run)]);
+        ensure(current == Some(Claim { epoch: parent }),SqlError.LostLease);
+        result = Some(try change());
+        return Ok(());
+    });
+    return Ok(result ?? return Err(SqlError.Invalid));
+}
+
+pub struct RunState { pub state: i32 }
+pub linear struct SavedRun { pub state: i32, pub due: i64, pub output: Option[StrBuf] }
+pub struct WorkflowTimerRow { pub due: i64 }
+pub struct ActivityLease { pub epoch: i64, pub attempt: i64 }
+
+pub enum StepStatus[linear T] { Waiting, Ready(T) }
+
+impl Payload {
+    fn decode[linear T](own self) -> Result[StepStatus[T],SqlError] can(Alloc) {
+        let Payload { payload } = move self;
+        let json = (move payload) ?? return Ok(StepStatus::[T].Waiting);
+        defer (move json).dispose();
+        let value = try json_parse::[T](json.as_slice()) else |e| return Err(SqlError.InvalidPayload);
+        return Ok(StepStatus::[T].Ready(move value));
+    }
+}
+
+impl Step {
+    fn valid(self) -> bool { return self.run.len() > 0usize && self.name.len() > 0usize; }
+
+    /// Supply the activity attempt only for remote calls that should be
+    /// distinct across retries. The workflow lease epoch is independent.
+    pub fn idempotency_key(self, attempt: Option[i64]) -> Result[StrBuf, SqlError] can(Alloc) {
+        ensure(self.valid() && is_valid_utf8(self.run) && is_valid_utf8(self.name), SqlError.Invalid);
+        var text = StrBuf.new();
+        defer (move text).dispose();
+        text.append(self.run);
+        if let Some(number) = attempt {
+            ensure(number >= 1i64, SqlError.Invalid);
+            text.write_byte('-');
+            text.write_i64(number);
+        }
+        text.write_byte('-');
+        text.append(self.name);
+        return digest(text);
+    }
+
+    fn load[linear T](self, kind: Slice[u8]) -> Result[StepStatus[T], SqlError] can(Database, Alloc, Ffi, Block) {
+        let row = (try find_one::[Payload]("SELECT payload FROM derp_steps WHERE run_id=$1 AND step_id=$2 AND kind=$3",
+            [PgParam.Text(self.run), PgParam.Text(self.name), PgParam.Text(kind)])) ?? return Err(SqlError.Invalid);
+        return (move row).decode::[T]();
+    }
+
+    // Idempotent start or external completion. Reusing the name with a
+    // different kind or payload is a conflict, never an overwrite.
+    pub fn signal[linear T](self, value: T) -> Result[bool, SqlError] can(Database, Alloc, Ffi, Block) {
+        ensure(self.valid(), SqlError.Invalid);
+        let json = try json_stringify::[T](value) else |e| return Err(SqlError.InvalidPayload);
+        defer (move json).dispose();
+        var created = false;
+        try transaction(|| {
+            let n = try exec("INSERT INTO derp_steps(run_id,step_id,kind,payload) VALUES ($1,$2,'signal',$3) ON CONFLICT(run_id,step_id) DO UPDATE SET payload=excluded.payload WHERE derp_steps.kind='signal' AND derp_steps.payload IS NULL",
+                [PgParam.Text(self.run), PgParam.Text(self.name), PgParam.Text(json.as_slice())]);
+            if n == 1i64 { created = true; return wake(self.run, false); }
+            let row = try find_one::[Claim]("SELECT epoch FROM derp_steps WHERE run_id=$1 AND step_id=$2 AND kind='signal' AND payload=$3",
+                [PgParam.Text(self.run), PgParam.Text(self.name), PgParam.Text(json.as_slice())]);
+            ensure(row != None, SqlError.Duplicate);
+            return Ok(());
+        });
+        return Ok(created);
+    }
+
+    /// Read a signal without installing an active wait on an execution.
+    pub fn await_signal[linear T](self) -> Result[StepStatus[T], SqlError] can(Database, Alloc, Ffi, Block) {
+        ensure(self.valid(), SqlError.Invalid);
+        let row = try find_one::[Claim]("SELECT epoch FROM derp_steps WHERE run_id=$1 AND step_id=$2",
+            [PgParam.Text(self.run), PgParam.Text(self.name)]);
+        if row == None { return Ok(StepStatus::[T].Waiting); }
+        return self.load::[T]("signal");
+    }
+
+    // Replays return the original wake time. No sleeping thread or live
+    // database connection is needed while the coordinator is suspended.
+    pub fn sleep(self, now_ms: i64, delay_ms: i64) -> Result[Option[i64], SqlError] can(Database, Alloc, Ffi, Block) {
+        ensure(self.valid() && delay_ms >= 0i64, SqlError.Invalid);
+        let due = checked_add(now_ms, delay_ms) ?? return Err(SqlError.Invalid);
+        let _ = try exec("INSERT INTO derp_steps(run_id,step_id,kind,due) VALUES ($1,$2,'timer',$3) ON CONFLICT DO NOTHING",
+            [PgParam.Text(self.run), PgParam.Text(self.name), PgParam.Int64(due)]);
+        let saved = (try find_one::[WorkflowTimerRow]("SELECT due FROM derp_steps WHERE run_id=$1 AND step_id=$2 AND kind='timer'",
+            [PgParam.Text(self.run), PgParam.Text(self.name)])) ?? return Err(SqlError.Invalid);
+        return Ok(if saved.due > now_ms { Some(saved.due) } else { None });
+    }
+
+    // The operation runs outside any transaction. A lost worker's lease
+    // can be taken over. Only the current epoch may publish a result.
+    // Encode terminal domain errors in T. A transient failure leaves the
+    // attempt retryable after expiry. Use (run, name) for idempotent I/O.
+    pub fn activity[linear T, cap E](self, now_ms: i64, lease_ms: i64,
+        op: inout scoped fn(i64) -> Result[T, SqlError] can(E))
+        -> Result[StepStatus[T], SqlError] can(Database, Alloc, Ffi, Block, E) {
+        let lease = (try self.acquire("activity", now_ms, lease_ms, 0, 0)) ?? return self.load::[T]("activity");
+        let value = try op(lease.epoch);
+        return self.publish::[T](lease, 0i64, move value);
+    }
+
+    fn acquire(self, kind: Slice[u8], now_ms: i64, lease_ms: i64, owner_epoch: i64, parent_epoch: i64)
+        -> Result[Option[ActivityLease], SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(self.valid() && lease_ms > 0i64 && Database.depth() == 0usize, SqlError.Invalid);
+        let due = checked_add(now_ms, lease_ms) ?? return Err(SqlError.Invalid);
+        // Managed activities also inherit the live workflow lease. A standalone
+        // claimant cannot take over a short step while its parent is renewing.
+        return guard_step::[Option[ActivityLease]](self.run,parent_epoch,|| find_one::[ActivityLease]("INSERT INTO derp_steps(run_id,step_id,kind,epoch,due,owner_epoch) SELECT $1,$2,$3,1,$4,$6 WHERE $7=0 OR EXISTS (SELECT 1 FROM derp_runs WHERE run_id=$1 AND epoch=$7 AND state=1 AND pending_interrupt=0) ON CONFLICT(run_id,step_id) DO UPDATE SET epoch=derp_steps.epoch+1,due=excluded.due,owner_epoch=excluded.owner_epoch WHERE derp_steps.kind=excluded.kind AND derp_steps.payload IS NULL AND derp_steps.due <= $5 AND derp_steps.epoch < 9223372036854775807 AND NOT EXISTS (SELECT 1 FROM derp_runs r WHERE r.run_id=$1 AND r.state=1 AND r.epoch=derp_steps.owner_epoch AND r.due>$5) RETURNING epoch,attempt",
+            [PgParam.Text(self.run), PgParam.Text(self.name), PgParam.Text(kind), PgParam.Int64(due), PgParam.Int64(now_ms), PgParam.Int64(owner_epoch), PgParam.Int64(parent_epoch)]));
+    }
+
+    fn publish[linear T](self, lease: ActivityLease, parent_epoch: i64, own value: T)
+        -> Result[StepStatus[T], SqlError] can(Database, Alloc, Block, Ffi) {
+        errdefer json_dispose_value::[T](move value);
+        let json = try json_stringify::[T](value) else |e| return Err(SqlError.InvalidPayload);
+        defer (move json).dispose();
+        try self.publish_json(lease,parent_epoch,json.as_slice());
+        return Ok(StepStatus::[T].Ready(move value));
+    }
+
+    fn publish_json(self, lease: ActivityLease, parent_epoch: i64, data: Slice[u8])
+        -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        let n = try guard_step::[i64](self.run,parent_epoch,|| exec("UPDATE derp_steps SET payload=$1 WHERE run_id=$2 AND step_id=$3 AND epoch=$4 AND payload IS NULL AND ($5=0 OR EXISTS (SELECT 1 FROM derp_runs WHERE run_id=$2 AND state=1 AND epoch=$5))",
+            [PgParam.Text(data), PgParam.Text(self.run), PgParam.Text(self.name), PgParam.Int64(lease.epoch), PgParam.Int64(parent_epoch)]));
+        ensure(n == 1i64, SqlError.LostLease);
+        return Ok(());
+    }
+}
+
+@derive(std.codec.json.Json)
+linear struct Address { pub run: StrBuf, pub name: StrBuf }
+linear struct Destination { pub queue: StrBuf }
+
+impl Step {
+    // The permanent checkpoint outlives queue retention, so pruning old
+    // acknowledged jobs cannot resurrect a completed workflow step.
+    pub fn dispatch[linear T](self, queue: Slice[u8], input: T, now_ms: i64, attempts: i64)
+        -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(self.valid(), SqlError.Invalid);
+        var id = StrBuf.new();
+        defer (move id).dispose();
+        try json_emit_value::[Step](self, inout id) else |e| return Err(SqlError.InvalidPayload);
+        let body = try json_stringify::[T](input) else |e| return Err(SqlError.InvalidPayload);
+        defer (move body).dispose();
+        return transaction(|| {
+            let n = try exec("INSERT INTO derp_steps(run_id,step_id,kind,queue,input) VALUES($1,$2,'job',$3,$4) ON CONFLICT DO NOTHING",
+                [PgParam.Text(self.run), PgParam.Text(self.name), PgParam.Text(queue), PgParam.Text(body.as_slice())]);
+            if n == 0i64 {
+                let prior = try find_one::[Claim]("SELECT epoch FROM derp_steps WHERE run_id=$1 AND step_id=$2 AND kind='job' AND queue=$3 AND input=$4",
+                    [PgParam.Text(self.run), PgParam.Text(self.name), PgParam.Text(queue), PgParam.Text(body.as_slice())]);
+                ensure(prior != None, SqlError.Duplicate);
+                return Ok(());
+            }
+            ensure(try offer::[T](queue, id.as_slice(), input, now_ms, attempts), SqlError.Duplicate);
+            return Ok(());
+        });
+    }
+
+    pub fn result[linear T](self) -> Result[StepStatus[T], SqlError] can(Database, Alloc, Block, Ffi) {
+        return self.load::[T]("job");
+    }
+}
+
+// Commit the result and ack together. On a stale lease the result rolls
+// back as well. A worker that cannot produce an output can retry the delivery.
+pub fn complete[linear T, linear R](own delivery: Delivery[T], value: R, now_ms: i64)
+    -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    errdefer (move delivery).abandon();
+    let address = try Address.from_json(delivery.id.as_slice()) else |e| return Err(SqlError.InvalidPayload);
+    defer json_dispose_value::[Address](move address);
+    let json = try json_stringify::[R](value) else |e| return Err(SqlError.InvalidPayload);
+    defer (move json).dispose();
+    let job = (try find_one::[Destination]("SELECT queue FROM derp_steps WHERE run_id=$1 AND step_id=$2 AND kind='job'",
+        [PgParam.Text(address.run.as_slice()), PgParam.Text(address.name.as_slice())])) ?? return Err(SqlError.Invalid);
+    defer json_dispose_value::[Destination](move job);
+    ensure(try delivery.matches(job.queue.as_slice()), SqlError.LostLease);
+    try Database.begin();
+    let count = try exec("UPDATE derp_steps SET payload=$1 WHERE run_id=$2 AND step_id=$3 AND kind='job' AND payload IS NULL",
+        [PgParam.Text(json.as_slice()), PgParam.Text(address.run.as_slice()), PgParam.Text(address.name.as_slice())])
+        else |e| { try Database.finish(false); return Err(e); };
+    if count != 1i64 { try Database.finish(false); return Err(SqlError.Invalid); }
+    try wake(address.run.as_slice(), false) else |e| { try Database.finish(false); return Err(e); };
+    let ack = (move delivery).ack(now_ms);
+    try Database.finish(ack == Ok(()));
+    return ack;
+}
+
+// A run is queued (0), leased (1), suspended (2), successful (3), failed
+// (4), or interrupted (5). A wake while leased sets a latch. The transition
+// to suspended consumes the latch in the same statement that drops the lease.
+// A suspended inline child has no independent worker. Route external wakes
+// through its drivers, stopping at an independently scheduled parent.
+// Failure-suspended runs (6) require explicit resumption. A resume
+// requested during a handler outranks an automatic wake in the same epoch.
+pub fn wake(run: Slice[u8], explicit: bool) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+    let _ = try exec("WITH RECURSIVE drivers(id) AS (SELECT run_id FROM derp_runs WHERE run_id=$1 AND (state IN (0,1,2) OR ($2=1 AND state=6)) UNION SELECT c.parent FROM derp_children c JOIN drivers d ON c.child=d.id WHERE c.inline_driver=1) UPDATE derp_runs SET notified=CASE WHEN state=1 AND ($2=1 AND run_id=$1 OR notified=2) THEN 2 WHEN state=1 THEN 1 ELSE 0 END, due=CASE WHEN state=1 THEN due ELSE 0 END, output=CASE WHEN state=6 THEN NULL ELSE output END, state=CASE WHEN state=1 THEN 1 ELSE 0 END WHERE run_id IN (SELECT id FROM drivers) AND (state IN (0,1,2) OR ($2=1 AND run_id=$1 AND state=6))",
+        [PgParam.Text(run), PgParam.Int64(if explicit { 1i64 } else { 0i64 })]);
+    return Ok(());
+}
+
+// An independently scheduled child may park after its parent. Replay only
+// current joins for a failure pause. Inline callers already see that turn.
+fn wake_parents(run: Slice[u8], paused: bool) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+    let _ = try exec("WITH RECURSIVE drivers(id) AS (SELECT c.parent FROM derp_children c JOIN derp_runs p ON p.run_id=c.parent WHERE c.child=$1 AND ($2=0 OR (c.waiter=p.epoch AND c.waiter>0 AND c.inline_driver=0)) UNION SELECT c.parent FROM derp_children c JOIN drivers d ON c.child=d.id WHERE c.inline_driver=1) UPDATE derp_runs SET notified=CASE WHEN state=1 AND notified=2 THEN 2 WHEN state=1 THEN 1 ELSE 0 END, due=CASE WHEN state=1 THEN due ELSE 0 END, state=CASE WHEN state=1 THEN 1 ELSE 0 END WHERE run_id IN (SELECT id FROM drivers) AND state IN (0,1,2)", [PgParam.Text(run),PgParam.Int64(if paused { 1i64 } else { 0i64 })]);
+    return Ok(());
+}
+
+pub fn qualified(prefix: Slice[u8], suffix: Slice[u8]) -> Result[StrBuf, SqlError] can(Alloc) {
+    var name = StrBuf.new();
+    errdefer (move name).dispose();
+    name.append(prefix);
+    name.write_byte('/');
+    name.append(suffix);
+    ensure(!name.failed(), SqlError.OutOfMemory);
+    return Ok(move name);
+}
+
+pub fn valid_execution_id(id: Slice[u8]) -> bool {
+    if id.len() != 32 { return false; }
+    for b in id {
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false; }
+    }
+    return true;
+}
+
+pub fn digest(text: StrBuf) -> Result[StrBuf, SqlError] can(Alloc) {
+    ensure(!text.failed(), SqlError.OutOfMemory);
+    let hex = sha256_hex(sha256(text.as_slice()));
+    let result = try StrBuf.from_slice(hex[..32usize]) else |e| return Err(SqlError.OutOfMemory);
+    return Ok(move result);
+}
+
+/// Commands accepted from a client that knows the public execution ID.
+/// Abandon is destructive. It skips unfinished cleanup on linked executions.
+pub enum ExecutionControl { Resume, RequestInterrupt, Interrupt, Abandon }
+
+pub fn control_execution(name: Slice[u8], id: Slice[u8], command: ExecutionControl)
+    -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+    ensure(valid_execution_id(id),SqlError.Invalid);
+    let row = try find_one::[Claim]("SELECT epoch FROM derp_runs WHERE workflow=$1 AND run_id=$2",
+        [PgParam.Text(name),PgParam.Text(id)]);
+    if row == None { return Ok(()); }
+    return match command {
+        ExecutionControl.Resume => wake(id,true),
+        ExecutionControl.RequestInterrupt => cancel_tree(id,StopMode.Request),
+        ExecutionControl.Interrupt => cancel_tree(id,StopMode.Immediate),
+        ExecutionControl.Abandon => cancel_tree(id,StopMode.Abandon),
+    };
+}
+
+pub enum StopMode { Request, Immediate, Abandon, Suspend(i64) }
+
+pub fn cancel_tree(run: Slice[u8], mode: StopMode) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+    return transaction(|| {
+        try lock_graph();
+        let hard = mode == StopMode.Abandon;
+        // A request belongs to the execution, not just its current lease.
+        // Leave active work alone. Wake parked work to replay checkpoints
+        // and rebuild the finalizers before deciding its terminal outcome.
+        if mode == StopMode.Request {
+            let row = try find_one::[RunState]("UPDATE derp_runs SET pending_interrupt=1,state=CASE WHEN state=1 THEN 1 ELSE 0 END,due=CASE WHEN state=1 THEN due ELSE 0 END,output=CASE WHEN state=6 THEN NULL ELSE output END WHERE run_id=$1 AND exit_state=0 AND state IN (0,1,2,6) RETURNING state",
+                [PgParam.Text(run)]);
+            if let Some(result) = row {
+                if result.state == 0 { try wake(run,false); }
+            }
+            return Ok(());
+        }
+        if let StopMode.Suspend(epoch) = mode {
+            let count = try exec("UPDATE derp_runs SET notified=0 WHERE run_id=$1 AND state=1 AND epoch=$2 AND pending_interrupt=1",
+                [PgParam.Text(run), PgParam.Int64(epoch)]);
+            ensure(count == 1, SqlError.LostLease);
+        } else {
+            let count = try exec("UPDATE derp_runs SET pending_interrupt=0 WHERE run_id=$1 AND state IN (0,1,2,6) AND (exit_state=0 OR $2=1)",
+                [PgParam.Text(run), PgParam.Int64(if hard { 1i64 } else { 0i64 })]);
+            if count == 0 { return Ok(()); }
+        }
+        // Only a parent that actually stops passes a graceful request on.
+        // Each live child gets its own chance to finish before its children
+        // are touched. Immediate revocation traverses the whole live tree.
+        let graceful = mode != StopMode.Immediate && !hard;
+        let _ = try exit_update("WITH RECURSIVE linked(id,stop) AS (SELECT run_id,0 FROM derp_runs WHERE run_id=$1 UNION SELECT c.child,CASE WHEN $3=1 THEN 1 ELSE 0 END FROM derp_children c JOIN linked l ON c.parent=l.id JOIN derp_runs r ON r.run_id=c.child WHERE l.stop=0 AND r.state IN (0,1,2,6) AND (r.exit_state=0 OR $2=1)) UPDATE derp_runs SET state=CASE WHEN l.stop=1 AND state=1 THEN 1 WHEN l.stop=1 THEN 0 WHEN $2=0 AND EXISTS (SELECT 1 FROM derp_finalizers f WHERE f.run_id=derp_runs.run_id) THEN 0 ELSE 5 END, exit_state=CASE WHEN l.stop=1 THEN 0 ELSE 5 END, pending_interrupt=l.stop, due=CASE WHEN l.stop=1 AND state=1 THEN due ELSE 0 END, notified=0, output=NULL, cause=NULL FROM linked l WHERE run_id=l.id AND state IN (0,1,2,6) AND (exit_state=0 OR $2=1)",
+            [PgParam.Text(run), PgParam.Int64(if hard { 1i64 } else { 0i64 }), PgParam.Int64(if graceful { 1i64 } else { 0i64 })]);
+        // A shared descendant may have a waiting parent outside this tree.
+        // Inline drivers must also process interrupted child finalizers.
+        let _ = try exec("WITH RECURSIVE linked(id) AS (SELECT run_id FROM derp_runs WHERE run_id=$1 UNION SELECT c.child FROM derp_children c JOIN linked l ON c.parent=l.id JOIN derp_runs r ON r.run_id=c.child WHERE r.exit_state=5), drivers(id) AS (SELECT c.parent FROM derp_children c JOIN derp_runs r ON r.run_id=c.child WHERE c.child IN (SELECT id FROM linked) AND (r.state=5 OR c.inline_driver=1) UNION SELECT c.parent FROM derp_children c JOIN drivers d ON c.child=d.id WHERE c.inline_driver=1) UPDATE derp_runs SET notified=CASE WHEN state=1 AND notified=2 THEN 2 WHEN state=1 THEN 1 ELSE 0 END, due=CASE WHEN state=1 THEN due ELSE 0 END, state=CASE WHEN state=1 THEN 1 ELSE 0 END WHERE run_id IN (SELECT id FROM drivers) AND exit_state=0 AND state IN (0,1,2)", [PgParam.Text(run)]);
+        return Ok(());
+    });
+}
+
+// A terminal row and its wake must commit together. RETURNING also covers
+// children interrupted by a single graph update. Queued finalizers and
+// nonterminal rows stay silent until the last cleanup has committed.
+fn exit_update(query: Slice[u8], params: Slice[PgParam]) -> Result[i64,SqlError] can(Database,Alloc,Ffi,Block) {
+    if Database.dialect() == Dialect.Sqlite { return exec(query,params); }
+    var sql = StrBuf.new();
+    defer (move sql).dispose();
+    sql.append(query);
+    sql.append(" RETURNING CASE WHEN derp_runs.state IN (3,4,5,7) THEN pg_notify('derp_workflow_' || derp_runs.run_id,'') END");
+    ensure(!sql.failed(),SqlError.OutOfMemory);
+    return exec(sql.as_slice(),params);
+}
+
+// Called with the execution locked. Only the last cleanup publishes the
+// result. A worker crash before acknowledgement replays the same action.
+fn advance_exit(run: Slice[u8]) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    let n = try exit_update("UPDATE derp_runs SET state=exit_state WHERE run_id=$1 AND NOT EXISTS (SELECT 1 FROM derp_finalizers WHERE run_id=$1)", [PgParam.Text(run)]);
+    if n == 1i64 { return wake_parents(run,false); }
+    let _ = try exec("UPDATE derp_runs SET state=0, due=0, notified=0 WHERE run_id=$1", [PgParam.Text(run)]);
+    return Ok(());
+}
+
+fn settle_run(run: Slice[u8], epoch: i64, state: i32, output: Slice[u8], cause: PgParam) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    return transaction(|| {
+        let n = try exec("UPDATE derp_runs SET exit_state=$1, output=$2, cause=$5, pending_interrupt=0 WHERE run_id=$3 AND state=1 AND exit_state=0 AND epoch=$4",
+            [PgParam.Int64(state as i64), PgParam.Text(output), PgParam.Text(run), PgParam.Int64(epoch), cause]);
+        ensure(n == 1i64, SqlError.LostLease);
+        if state == 3i32 {
+            let _ = try exec("DELETE FROM derp_finalizers WHERE run_id=$1 AND failure_only=1", [PgParam.Text(run)]);
+        }
+        return advance_exit(run);
+    });
+}
+
+pub fn finish_cleanup[linear X](run: Slice[u8], epoch: i64, name: Slice[u8], original: CleanupExit, defects: Option[Slice[u8]]) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    return transaction(|| {
+        let n = try exec("UPDATE derp_runs SET notified=0 WHERE run_id=$1 AND epoch=$2 AND state=1 AND exit_state<>0",
+            [PgParam.Text(run), PgParam.Int64(epoch)]);
+        ensure(n == 1i64, SqlError.LostLease);
+        var count = 0i64;
+        if let Some(reasons) = defects {
+            count = try exec("UPDATE derp_finalizers SET defects=$3 WHERE run_id=$1 AND name=$2 AND defects IS NULL",
+                [PgParam.Text(run),PgParam.Text(name),PgParam.Text(reasons)]);
+        } else {
+            count = try exec("DELETE FROM derp_finalizers WHERE run_id=$1 AND name=$2 AND defects IS NULL", [PgParam.Text(run), PgParam.Text(name)]);
+        }
+        ensure(count == 1i64, SqlError.Invalid);
+        try combine_cleanup::[X](run,original);
+        return advance_exit(run);
+    });
+}
+
+pub fn lock_graph() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    // SQLite's immediate transaction already serializes graph writers.
+    if Database.dialect() == Dialect.Postgres {
+        let _ = try exec("LOCK TABLE derp_children IN SHARE ROW EXCLUSIVE MODE", []);
+    }
+    return Ok(());
+}
+
+// The scalar projection serves RunStatus and failure suspension. The
+// terminal cause, when present, commits under the same lease as that value.
+pub fn store_result[linear V](run: Slice[u8], epoch: i64, state: i32, own value: V, pause: bool, cause: PgParam)
+    -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    defer json_dispose_value::[V](move value);
+    let data = try json_stringify::[V](value) else |e| return Err(SqlError.InvalidPayload);
+    defer (move data).dispose();
+    if pause && (try suspend_failure(run, epoch, PgParam.Text(data.as_slice()))) { return Ok(()); }
+    // A pending graceful interrupt lets a replayed failure finish. Retain
+    // the original defect tag and every reason even on this path.
+    return settle_run(run, epoch, state, data.as_slice(), cause);
+}
+
+// Preserve registrations and checkpoints. Only a queued explicit resume
+// can bypass the pause. A pending graceful interrupt still takes priority.
+pub fn suspend_failure(run: Slice[u8], epoch: i64, reason: PgParam) -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+    var saved = false;
+    try transaction(|| {
+        let row = try find_one::[RunState]("UPDATE derp_runs SET state=CASE WHEN notified=2 THEN 0 ELSE 6 END, due=0, cause=NULL, output=CASE WHEN notified=2 THEN NULL ELSE COALESCE(CAST($1 AS TEXT),output) END, notified=0 WHERE run_id=$2 AND state=1 AND epoch=$3 AND pending_interrupt=0 AND exit_state=0 RETURNING state",
+            [reason,PgParam.Text(run),PgParam.Int64(epoch)]);
+        if let Some(result) = row {
+            saved = true;
+            if result.state == 6 { try wake_parents(run,true); }
+        }
+        return Ok(());
+    });
+    return Ok(saved);
+}
+
+pub fn suspend_run(run: Slice[u8], epoch: i64, next_ms: Option[i64], inherited: Slice[u8]) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    // A scheduled clock survives an early replay even if that turn only
+    // awaits its deferred. Fold all unresolved timers into the lease handoff.
+    return transaction(|| {
+        // An external scheduler may arm a timer concurrently. Under READ
+        // COMMITTED, take the run lock before snapshotting pending alarms.
+        if Database.dialect() == Dialect.Postgres {
+            let _ = try find_one::[Claim]("SELECT epoch FROM derp_runs WHERE run_id=$1 FOR UPDATE",[PgParam.Text(run)]);
+        }
+        let parked = try find_one::[RunState]("WITH deadline AS (SELECT MIN(ms) AS at_ms FROM (SELECT CAST($1 AS BIGINT) AS ms UNION ALL SELECT fire_at FROM derp_deferreds WHERE run_id=$2 AND workflow=(SELECT workflow FROM derp_runs WHERE run_id=$2) AND payload IS NULL AND fire_at IS NOT NULL) AS pending) UPDATE derp_runs SET state=CASE WHEN notified<>0 OR at_ms IS NOT NULL THEN 0 ELSE 2 END, due=CASE WHEN notified<>0 THEN 0 ELSE COALESCE(at_ms,0) END, notified=0, cause=CASE WHEN exit_state=0 THEN NULL ELSE cause END FROM deadline WHERE run_id=$2 AND state=1 AND epoch=$3 AND pending_interrupt=0 RETURNING state",
+            [match next_ms { Some(ms) => PgParam.Int64(ms), None => PgParam.Null }, PgParam.Text(run), PgParam.Int64(epoch)]);
+        let result = parked ?? return cancel_tree(run,StopMode.Suspend(epoch));
+        if result.state == 2 && (try inherit_children(run,epoch,inherited)) { try wake_parents(run,true); }
+        return Ok(());
+    });
+}

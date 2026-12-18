@@ -1,0 +1,448 @@
+import sql.{Database, SqlError, exec, find_one, transaction};
+import postgres.{PgParam};
+import std.alloc.str.{StrBuf};
+import std.core.text.{is_valid_utf8, slice_contains, slice_eq};
+import std.codec.base64.{base64url_encode, base64url_decode};
+import std.codec.json_dom.{JsonDoc, json_quote, JsonErr, JsonWriteError, JSON_NULL};
+import std.codec.json.{json_parse, json_stringify, json_dispose_value, json_emit_value, json_read_value};
+import persistence.{serialize_exit, deserialize_exit, ExitSchema};
+import std.core.effect.{Computation};
+import attempt.{strip_interrupts};
+import std.core.cause.{Exit as EffectExit};
+import journal.{Payload, Claim, StepStatus};
+import execution.{Instance, HoldMode};
+import engine.{Workflow};
+import results.{ExecutionDriver};
+
+pub enum Outcome[linear V, linear F] { Success(V), Failure(F) }
+
+fn encode_address(workflow: Slice[u8], execution_id: Slice[u8], name: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+    ensure(workflow.len() > 0 && name.len() > 0 && !slice_contains(workflow,"\0") && !slice_contains(name,"\0") && execution_id.len() > 0usize && !slice_contains(execution_id, "\0"), SqlError.Invalid);
+    var data = StrBuf.new();
+    defer (move data).dispose();
+    data.write_byte('[');
+    try json_quote(workflow, inout data) else |e| return Err(SqlError.InvalidPayload);
+    data.write_byte(',');
+    try json_quote(execution_id, inout data) else |e| return Err(SqlError.InvalidPayload);
+    data.write_byte(',');
+    try json_quote(name, inout data) else |e| return Err(SqlError.InvalidPayload);
+    data.write_byte(']');
+    ensure(!data.failed(), SqlError.OutOfMemory);
+    var encoded = StrBuf.new();
+    errdefer (move encoded).dispose();
+    try base64url_encode(data.as_slice(), inout encoded) else |e| return Err(SqlError.OutOfMemory);
+    return Ok(move encoded);
+}
+
+/// A decoded transport address owns its JSON document. All three views
+/// borrow it. Re-encoding uses the same canonical tuple as token_from_key.
+pub linear struct DeferredToken {
+    doc: JsonDoc, workflow_index: u32, run_index: u32, name_index: u32,
+}
+
+impl DeferredToken {
+    pub fn type_id(self) -> Slice[u8] { return "~effect/workflow/DurableDeferred/Token"; }
+
+    pub fn from_string(token: Slice[u8]) -> Result[DeferredToken,SqlError] can(Alloc) {
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        try base64url_decode(token, inout data) else |e| return Err(SqlError.InvalidPayload);
+        let doc = try JsonDoc.parse(data.as_slice()) else |e| return Err(SqlError.InvalidPayload);
+        errdefer (move doc).dispose();
+        let root = doc.root();
+        ensure(doc.array_len(root) == 3usize, SqlError.InvalidPayload);
+        let first = doc.array_get(root, 0usize) ?? return Err(SqlError.InvalidPayload);
+        let second = doc.array_get(root, 1usize) ?? return Err(SqlError.InvalidPayload);
+        let third = doc.array_get(root, 2usize) ?? return Err(SqlError.InvalidPayload);
+        for index in [first,second,third] {
+            let field = doc.str_slice(index);
+            ensure(field.len() > 0 && is_valid_utf8(field) && !slice_contains(field,"\0"), SqlError.InvalidPayload);
+        }
+        return Ok(DeferredToken { doc: move doc, workflow_index: first, run_index: second, name_index: third });
+    }
+
+    pub fn workflow(self) -> Slice[u8] { return self.doc.str_slice(self.workflow_index); }
+    pub fn execution_id(self) -> Slice[u8] { return self.doc.str_slice(self.run_index); }
+    pub fn name(self) -> Slice[u8] { return self.doc.str_slice(self.name_index); }
+
+    pub fn encode(self) -> Result[StrBuf,SqlError] can(Alloc) {
+        return encode_address(self.workflow(),self.execution_id(),self.name());
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let DeferredToken { doc, workflow_index: _, run_index: _, name_index: _ } = move self;
+        (move doc).dispose();
+    }
+}
+
+/// Own a generated address while lending the typed deferred to callers.
+pub linear struct NamedDeferred[linear V,linear F] { pub name: StrBuf }
+
+impl[linear V,linear F] NamedDeferred[V,F] {
+    pub fn gate(self) -> DurableDeferred[V,F] { return DurableDeferred::[V,F] { name: self.name.as_slice() }; }
+
+    pub fn dispose(own self) can(Alloc) {
+        let NamedDeferred { name } = move self;
+        (move name).dispose();
+    }
+}
+
+@view
+pub struct DurableDeferred[linear V, linear F] { pub name: Slice[u8] }
+
+impl[linear V, linear F] DurableDeferred[V, F] {
+    fn valid(self, workflow: Slice[u8]) -> bool {
+        return self.name.len() > 0usize && workflow.len() > 0usize &&
+            !slice_contains(self.name, "\0") && !slice_contains(workflow, "\0");
+    }
+
+    /// Keep attempts distinct using the Effect wire name, e.g. "charge/2".
+    pub fn attempt_name(self, attempt: i64) -> Result[StrBuf, SqlError] can(Alloc) {
+        ensure(attempt > 0i64 && self.name.len() > 0usize && !slice_contains(self.name, "\0") && is_valid_utf8(self.name), SqlError.Invalid);
+        var name = StrBuf.new();
+        errdefer (move name).dispose();
+        name.append(self.name);
+        name.write_byte('/');
+        name.write_i64(attempt);
+        ensure(!name.failed(), SqlError.OutOfMemory);
+        return Ok(move name);
+    }
+
+    /// Derive the address before a run exists using submit's business key.
+    pub fn token_from_key[linear P, linear S, linear X](self, workflow: Workflow[P, S, X], key: Slice[u8])
+        -> Result[StrBuf, SqlError] can(Alloc) {
+        ensure(!slice_contains(key, "\0"), SqlError.Invalid);
+        let id = try workflow.execution_id(key);
+        defer (move id).dispose();
+        return self.token(workflow.name, id.as_slice());
+    }
+
+    pub fn token_from_payload[linear P,linear S,linear X,cap E](self, workflow: Workflow[P,S,X], payload: P,
+        derive: scoped fn(P) -> Result[StrBuf,SqlError] can(E)) -> Result[StrBuf,SqlError] can(Alloc,E) {
+        let key = try derive(payload);
+        defer (move key).dispose();
+        return self.token_from_key(workflow,key.as_slice());
+    }
+
+    /// An address for transport. Authorize the sender at the application boundary.
+    pub fn token(self, workflow: Slice[u8], execution_id: Slice[u8]) -> Result[StrBuf, SqlError] can(Alloc) {
+        return encode_address(workflow,execution_id,self.name);
+    }
+
+    /// The first committed outcome wins, even before submit. Re-delivery
+    /// returns false, including when a later sender reports a different exit.
+    pub fn resolve(self, workflow: Slice[u8], token: Slice[u8], result: Outcome[V, F])
+        -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+        let doc = try self.address(token);
+        defer (move doc).dispose();
+        ensure(slice_eq(doc.workflow(), workflow), SqlError.InvalidPayload);
+        return self.record(workflow, doc.execution_id(), result,0);
+    }
+
+    fn address(self, token: Slice[u8]) -> Result[DeferredToken, SqlError] can(Alloc) {
+        let doc = try DeferredToken.from_string(token);
+        errdefer (move doc).dispose();
+        ensure(slice_eq(doc.name(),self.name), SqlError.InvalidPayload);
+        return Ok(move doc);
+    }
+
+    fn record(self, workflow: Slice[u8], run: Slice[u8], result: Outcome[V, F], owner: i64)
+        -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+        let json = try json_stringify::[Outcome[V, F]](result) else |e| return Err(SqlError.InvalidPayload);
+        defer (move json).dispose();
+        return self.key().record_json(workflow, run, json.as_slice(),owner);
+    }
+}
+
+impl DeferredKey {
+    fn record_json(self, workflow: Slice[u8], run: Slice[u8], json: Slice[u8], owner: i64)
+        -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+        var created = false;
+        try transaction(|| {
+            let first = try find_one::[Claim]("INSERT INTO derp_deferreds(workflow,run_id,name,payload) VALUES ($1,$2,$3,$4) ON CONFLICT(workflow,run_id,name) DO UPDATE SET payload=excluded.payload,preempt=CASE WHEN derp_deferreds.preempt=$5 THEN 0 ELSE derp_deferreds.preempt END WHERE derp_deferreds.payload IS NULL RETURNING waiter AS epoch",
+                [PgParam.Text(workflow), PgParam.Text(run), PgParam.Text(self.name), PgParam.Text(json), PgParam.Int64(owner)]);
+            let claim = first ?? return Ok(());
+            created = true;
+            // The producer has already released its own nested watches.
+            // A sibling waiting on this address must still wake the monitor.
+            if owner == 0 || claim.epoch == owner {
+                // A first external delivery wakes even a body that only
+                // inspected the result. Live preemption still requires a
+                // matching watch. A held body's own wake is epoch fenced.
+                let _ = try exec("WITH RECURSIVE drivers(id) AS (SELECT run_id FROM derp_runs WHERE workflow=$1 AND run_id=$2 AND ($3=0 OR epoch=$3) AND state IN (0,1,2) UNION SELECT c.parent FROM derp_children c JOIN drivers d ON c.child=d.id WHERE c.inline_driver=1) UPDATE derp_runs SET notified=CASE WHEN state=1 AND notified=2 THEN 2 WHEN state=1 THEN 1 ELSE 0 END, due=CASE WHEN state=1 THEN due ELSE 0 END, state=CASE WHEN state=1 THEN 1 ELSE 0 END WHERE run_id IN (SELECT id FROM drivers) AND state IN (0,1,2)",
+                    [PgParam.Text(workflow), PgParam.Text(run), PgParam.Int64(owner)]);
+            }
+            return Ok(());
+        });
+        return Ok(created);
+    }
+}
+
+impl[linear V, linear F] DurableDeferred[V,F] {
+    /// Record the first completed body for this execution. Each call
+    /// still runs its own body and returns that body's outcome. A wait or
+    /// a failed storage operation never publishes a completion.
+    pub fn into[cap E](self, inout ctx: Instance,
+        op: inout scoped fn(inout Instance) -> Result[StepStatus[Outcome[V,F]], SqlError] can(E))
+        -> Result[StepStatus[Outcome[V,F]], SqlError] can(Database, Alloc, Block, Ffi, E) {
+        try ctx.begin_hold();
+        defer ctx.leave_operation();
+        return self.hold::[Outcome[V,F]](inout ctx,HoldMode.Into,op,|value| {
+            let json = try json_stringify::[Outcome[V,F]](value) else |e| return Err(SqlError.InvalidPayload);
+            return Ok(Some(move json));
+        });
+    }
+
+    pub fn wait(self, instance: Instance) -> Result[StepStatus[Outcome[V, F]], SqlError] can(Database, Alloc, Block, Ffi) {
+        let payload = try self.key().register_wait(instance);
+        let json = (move payload) ?? return Ok(StepStatus::[Outcome[V, F]].Waiting);
+        defer (move json).dispose();
+        let value = try json_parse::[Outcome[V, F]](json.as_slice()) else |e| return Err(SqlError.InvalidPayload);
+        return Ok(StepStatus::[Outcome[V, F]].Ready(move value));
+    }
+
+    pub fn key(self) -> DeferredKey { return DeferredKey { name: self.name }; }
+    pub fn type_id(self) -> Slice[u8] { return self.key().type_id(); }
+}
+
+impl DeferredKey {
+    fn register_wait(self, instance: Instance) -> Result[Option[StrBuf],SqlError] can(Database, Alloc, Block, Ffi) {
+        try instance.register_wait(self.name);
+        return instance.track_operation::[Option[StrBuf]](|| self.read_wait(instance));
+    }
+
+    fn read_wait(self, instance: Instance) -> Result[Option[StrBuf],SqlError] can(Database, Alloc, Block, Ffi) {
+        let ready = try self.result(instance);
+        if let Some(json) = move ready { return Ok(Some(move json)); }
+        // A completion racing the registration is returned by the upsert.
+        let marker = instance.preempt_epoch();
+        let row = (try find_one::[Payload]("INSERT INTO derp_deferreds(workflow,run_id,name,waiter,preempt) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(workflow,run_id,name) DO UPDATE SET waiter=excluded.waiter,preempt=CASE WHEN derp_deferreds.preempt=excluded.waiter THEN derp_deferreds.preempt ELSE excluded.preempt END WHERE derp_deferreds.waiter<=excluded.waiter RETURNING payload",
+            [PgParam.Text(instance.workflow), PgParam.Text(instance.id), PgParam.Text(self.name), PgParam.Int64(instance.epoch),
+             PgParam.Int64(marker)])) ?? return Err(SqlError.LostLease);
+        let Payload { payload } = move row;
+        errdefer json_dispose_value::[Option[StrBuf]](move payload);
+        if payload == None { try instance.arm_watch(self.name,false); }
+        return Ok(move payload);
+    }
+}
+
+impl[linear V, linear F] Outcome[V,F] {
+    // Void deferreds also have an Outcome view. Keep the externally tagged
+    // Outcome wire shape and represent a unit field by JSON null.
+    pub fn to_json(self, inout out: StrBuf) -> Result[(),JsonWriteError] can(Alloc) {
+        match self {
+            Outcome.Success(v) => {
+                out.append("{\"Success\":");
+                comptime if is_same_type::[V,()]() { out.append("null"); }
+                else { try json_emit_value::[V](v,inout out); }
+            },
+            Outcome.Failure(f) => {
+                out.append("{\"Failure\":");
+                comptime if is_same_type::[F,()]() { out.append("null"); }
+                else { try json_emit_value::[F](f,inout out); }
+            },
+        }
+        try out.push_byte('}') else |e| return Err(JsonWriteError.Storage(e));
+        return Ok(());
+    }
+
+    pub fn from_json(input: Slice[u8]) -> Result[Outcome[V,F],JsonErr] can(Alloc) {
+        let doc = try JsonDoc.parse(input);
+        defer (move doc).dispose();
+        let root = doc.root();
+        ensure(doc.obj_len(root) == 1,JsonErr.InvalidSyntax);
+        if let Some(node) = doc.obj_get(root,"Success") {
+            comptime if is_same_type::[V,()]() {
+                ensure(doc.kind(node) == JSON_NULL,JsonErr.InvalidSyntax);
+                return Ok(Outcome::[V,F].Success(()));
+            } else { return Ok(Outcome::[V,F].Success(try json_read_value::[V](doc,node))); }
+        }
+        let node = doc.obj_get(root,"Failure") ?? return Err(JsonErr.InvalidSyntax);
+        comptime if is_same_type::[F,()]() {
+            ensure(doc.kind(node) == JSON_NULL,JsonErr.InvalidSyntax);
+            return Ok(Outcome::[V,F].Failure(()));
+        } else { return Ok(Outcome::[V,F].Failure(try json_read_value::[F](doc,node))); }
+    }
+
+
+    pub fn dispose(own self) can(Alloc) {
+        json_dispose_value::[Outcome[V,F]](move self);
+    }
+}
+
+/// The encoded engine only needs an address. Reading it never registers a wait.
+@view
+pub struct DeferredKey { pub name: Slice[u8] }
+
+impl DeferredKey {
+    pub fn type_id(self) -> Slice[u8] { return "~effect/workflow/DurableDeferred"; }
+
+    pub fn result(self, ctx: Instance) -> Result[Option[StrBuf],SqlError] can(Database,Alloc,Block,Ffi) {
+        ensure(self.name.len() > 0 && is_valid_utf8(self.name) && !slice_contains(self.name,"\0"),SqlError.Invalid);
+        let row = (try find_one::[Payload]("SELECT payload FROM derp_deferreds WHERE workflow=$1 AND run_id=$2 AND name=$3 AND payload IS NOT NULL",
+            [PgParam.Text(ctx.workflow),PgParam.Text(ctx.id),PgParam.Text(self.name)])) ?? return Ok(None);
+        let Payload { payload } = move row;
+        return Ok(move payload);
+    }
+}
+
+/// A full-exit address fixes both transformation services and the reason bound.
+@view
+pub struct DeferredExit[linear V,F,D,Enc,Dec,const N:usize] {
+    pub gate: DurableDeferred[V,F],
+    pub schema: ExitSchema[V,F,Enc,Dec],
+}
+
+impl[linear V,F] DurableDeferred[V,F] {
+    pub fn exits[D,const N:usize](self) -> DeferredExit[V,F,D,(),(),N] {
+        return DeferredExit::[V,F,D,(),(),N] { gate: self, schema: ExitSchema::[V,F,(),()] { ..default } };
+    }
+}
+
+impl[linear V,F,D,Enc,Dec,const N:usize] DeferredExit[V,F,D,Enc,Dec,N] {
+    fn publish[cap E](self, writer: Enc, workflow: Slice[u8], token: Slice[u8], exit: EffectExit[V,F,D,N],
+        send: scoped fn(DeferredToken,Slice[u8]) -> Result[bool,SqlError] can(E))
+        -> Result[bool,SqlError] can(Alloc,Block,Ffi,E) {
+        let address = try self.gate.address(token);
+        defer (move address).dispose();
+        ensure(slice_eq(address.workflow(),workflow),SqlError.InvalidPayload);
+        let payload = try self.schema.serialize::[D,N](writer,exit);
+        defer (move payload).dispose();
+        return send(address,payload.as_slice());
+    }
+
+    pub fn type_id(self) -> Slice[u8] { return self.gate.type_id(); }
+
+    /// The driver borrows a checked address and a fully transformed exit.
+    pub fn deferred_done(self, writer: Enc, workflow: Slice[u8], token: Slice[u8], exit: EffectExit[V,F,D,N])
+        -> Result[bool,SqlError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        return self.publish(writer,workflow,token,exit,|address,bytes| ExecutionDriver.deferred_done(address,bytes));
+    }
+
+    pub fn deferred_result(self, reader: Dec, ctx: Instance, wait: bool)
+        -> Result[Option[EffectExit[V,F,D,N]],SqlError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        ensure(self.gate.valid(ctx.workflow) && is_valid_utf8(self.gate.name),SqlError.Invalid);
+        let value = if wait {
+            try ctx.register_wait(self.gate.name);
+            try ctx.track_operation::[Option[StrBuf]](|| ExecutionDriver.deferred_result(ctx,self.gate.name,true))
+        } else { try ExecutionDriver.deferred_result(ctx,self.gate.name,false) };
+        let json = (move value) ?? return Ok(None);
+        defer (move json).dispose();
+        return Ok(Some(try self.schema.deserialize::[D,N](reader,json.as_slice())));
+    }
+
+    /// Explicit completion retains interrupts. Validate the route before
+    /// invoking the sender's transform, even on duplicate delivery.
+    pub fn done(self, writer: Enc, workflow: Slice[u8], token: Slice[u8], exit: EffectExit[V,F,D,N])
+        -> Result[bool,SqlError] can(Database,Alloc,Block,Ffi) {
+        return self.publish(writer,workflow,token,exit,|address,bytes|
+            self.gate.key().record_json(workflow,address.execution_id(),bytes,0));
+    }
+
+    pub fn result(self, reader: Dec, ctx: Instance)
+        -> Result[Option[EffectExit[V,F,D,N]],SqlError] can(Database,Alloc,Block,Ffi) {
+        let json = (try self.gate.key().result(ctx)) ?? return Ok(None);
+        defer (move json).dispose();
+        return Ok(Some(try self.schema.deserialize::[D,N](reader,json.as_slice())));
+    }
+
+    pub fn wait(self, reader: Dec, ctx: Instance)
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,Alloc,Block,Ffi) {
+        let json = (try self.gate.key().register_wait(ctx)) ?? return Ok(StepStatus::[EffectExit[V,F,D,N]].Waiting);
+        defer (move json).dispose();
+        return Ok(StepStatus::[EffectExit[V,F,D,N]].Ready(try self.schema.deserialize::[D,N](reader,json.as_slice())));
+    }
+
+    fn encode_held(self, writer: Enc, exit: EffectExit[V,F,D,N]) -> Result[Option[StrBuf],SqlError] can(Alloc,Block,Ffi) {
+        if let Some(cause) = exit.cause() {
+            if cause.interrupts_only() { return Ok(None); }
+            if cause.has_interrupts() {
+                let failure = ExitSchema::[(),F,Enc,Dec] { error: self.schema.error, ..default };
+                let filtered = EffectExit::[(),F,D,N].Failure(strip_interrupts::[F,D,N](cause));
+                return Ok(Some(try failure.serialize::[D,N](writer,filtered)));
+            }
+        }
+        return Ok(Some(try self.schema.serialize::[D,N](writer,exit)));
+    }
+
+    pub fn into[cap E](self, writer: Enc, inout ctx: Instance,
+        op: inout scoped fn(inout Instance) -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(E))
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,Alloc,Block,Ffi,E,V.dispose) {
+        try ctx.begin_hold();
+        defer ctx.leave_operation();
+        return self.gate.hold::[EffectExit[V,F,D,N]](inout ctx,HoldMode.Into,op,|exit| self.encode_held(writer,exit));
+    }
+
+    /// Hold a registered execution across the body and its driver write.
+    /// A leased SQL turn uses the transactional hold and its epoch fence.
+    pub fn into_driver[cap E](self, writer: Enc, inout ctx: Instance,
+        op: inout scoped fn(inout Instance) -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(E))
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,E,V.dispose) {
+        if ctx.epoch != 0 { return self.into(writer,inout ctx,op); }
+        ensure(self.gate.valid(ctx.workflow) && is_valid_utf8(self.gate.name),SqlError.Invalid);
+        try ctx.cancellation.check() else |e| return Err(SqlError.Aborted);
+        try ctx.begin_hold();
+        defer ctx.leave_operation();
+        return self.record_driver(writer,inout ctx,op);
+    }
+
+    // The caller holds the registration across any preceding cache read.
+    fn record_driver[cap E](self, writer: Enc, inout ctx: Instance,
+        op: inout scoped fn(inout Instance) -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(E))
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(ExecutionDriver,Alloc,Block,Ffi,E,V.dispose) {
+        let start = ctx.wait_checkpoint();
+        let step = try ctx.held::[StepStatus[EffectExit[V,F,D,N]]](op) else |e| {
+            ctx.release_waits(start);
+            return Err(e);
+        };
+        let StepStatus.Ready(exit) = move step else {
+            return Ok(StepStatus::[EffectExit[V,F,D,N]].Waiting);
+        };
+        defer ctx.release_waits(start);
+        errdefer (move exit).dispose();
+        try ctx.cancellation.check() else |e| return Err(SqlError.Aborted);
+        if let Some(payload) = move try self.encode_held(writer,exit) {
+            defer (move payload).dispose();
+            let token = try self.gate.token(ctx.workflow,ctx.id);
+            defer (move token).dispose();
+            let address = try DeferredToken.from_string(token.as_slice());
+            defer (move address).dispose();
+            let _ = try ExecutionDriver.deferred_done(address,payload.as_slice());
+        }
+        return Ok(StepStatus::[EffectExit[V,F,D,N]].Ready(move exit));
+    }
+
+    /// Run a suspended computation and publish its actual exit under the hold.
+    pub fn run[linear T](self, writer: Enc, inout ctx: Instance, inout effect: Computation[T,V,F,D,N])
+        -> Result[EffectExit[V,F,D,N],SqlError] can(Database,Alloc,Block,Ffi,T.evaluate,V.dispose) {
+        let status = try self.into(writer,inout ctx,|inout local| {
+            return Ok(StepStatus::[EffectExit[V,F,D,N]].Ready(effect.run()));
+        });
+        let StepStatus.Ready(exit) = move status else { return Err(SqlError.Invalid); };
+        return Ok(move exit);
+    }
+}
+
+/// Schema-aware dispatch across different payload types. The caller supplies
+/// ordinary Exit JSON on the application side and transformed JSON on storage.
+pub interface DeferredCodec[Enc,Dec] {
+    fn key(self) -> DeferredKey;
+    fn encode(self, writer: Enc, data: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi);
+    fn decode(self, reader: Dec, data: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi);
+}
+
+impl[linear V,F,D,Enc,Dec,const N:usize] DeferredCodec[Enc,Dec] for DeferredExit[V,F,D,Enc,Dec,N] {
+    fn key(self) -> DeferredKey { return self.gate.key(); }
+
+    fn encode(self, writer: Enc, data: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        let value = try deserialize_exit::[V,F,D,N](data);
+        defer { if let EffectExit.Success(item) = move value { json_dispose_value::[V](move item); } }
+        return self.schema.serialize::[D,N](writer,value);
+    }
+
+    fn decode(self, reader: Dec, data: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        let value = try self.schema.deserialize::[D,N](reader,data);
+        defer { if let EffectExit.Success(item) = move value { json_dispose_value::[V](move item); } }
+        return serialize_exit::[V,F,D,N](value);
+    }
+}

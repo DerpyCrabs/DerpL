@@ -1,0 +1,328 @@
+import std.core.math.{ceil_f64};
+import sql.{Database, SqlError};
+import store.{StoreId, Store, Record, read_payload, read_slots, delete_snapshot, write_payload, write_batch, batch_row};
+import std.alloc.str.{StrBuf};
+import std.codec.json_dom.{JsonDoc, JsonErr};
+import std.alloc.vec.{LinearVec, Vec};
+import std.alloc.map.{LinearStrMap};
+import std.core.storage.{Unstored, replace};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{Rejected};
+
+/// A raw entry borrows no request or codec state. The lifetime is relative.
+pub linear struct BackingEntry {
+    pub key: StrBuf, pub payload: StrBuf, pub ttl_ms: Option[i64],
+}
+
+// Reject non-finite inputs and values beyond the exact integer range
+// before converting a fractional lifetime for a millisecond provider.
+pub fn raw_ttl(ttl_ms: Option[f64]) -> Result[Option[i64],SqlError] {
+    let ms = ttl_ms ?? return Ok(None);
+    ensure(ms >= -9007199254740991.0 && ms <= 9007199254740991.0,SqlError.Invalid);
+    return Ok(Some(ceil_f64(ms) as i64));
+}
+
+impl BackingEntry {
+    pub fn new(key: Slice[u8],payload: Slice[u8],ttl_ms: Option[f64]) -> Result[BackingEntry,SqlError] can(Alloc) {
+        let rounded = try raw_ttl(ttl_ms);
+        let name = try StrBuf.from_slice(key) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move name).dispose();
+        let data = try StrBuf.from_slice(payload) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(BackingEntry { key: move name,payload: move data,ttl_ms: rounded });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let BackingEntry { key, payload, ttl_ms: _ } = move self;
+        (move key).dispose();
+        (move payload).dispose();
+    }
+}
+
+pub fn ttl_to_expires(now_ms: i64, ttl_ms: Option[i64]) -> Result[Option[i64],SqlError] {
+    ensure(now_ms >= 0,SqlError.Invalid);
+    let ms = ttl_ms ?? return Ok(None);
+    return Ok(Some(checked_add(now_ms,ms) ?? return Err(SqlError.Invalid)));
+}
+
+/// A batch owns one position per request. A wrapped value may carry its
+/// original storage representation for compare-and-delete.
+pub linear struct BackingSlot { pub bytes: Option[StrBuf], pub original: Option[StrBuf] = None }
+
+impl BackingSlot {
+    pub fn dispose(own self) can(Alloc) {
+        let BackingSlot { bytes, original } = move self;
+        if let Some(data) = move bytes { (move data).dispose(); }
+        if let Some(data) = move original { (move data).dispose(); }
+    }
+}
+
+/// Transfer the complete ordered result before any request decoder runs.
+/// Discard only the snapshot observed by this read.
+pub interface BackingPersistence {
+    fn make(self, id: StoreId, now_ms: i64) -> Result[(),SqlError];
+    fn get(self, id: StoreId, key: Slice[u8], now_ms: i64) -> Result[Option[StrBuf],SqlError];
+    fn get_many(self, id: StoreId, count: usize, key_at: scoped fn(usize) -> Slice[u8], now_ms: i64)
+        -> Result[LinearVec[BackingSlot],SqlError];
+    fn discard(self, id: StoreId, key: Slice[u8], observed: Slice[u8]) -> Result[(),SqlError];
+    fn set(self, id: StoreId, key: Slice[u8], payload: Slice[u8], now_ms: i64, ttl_ms: Option[i64]) -> Result[(),SqlError];
+    fn set_many(self, id: StoreId, entries: LinearVec[BackingEntry], now_ms: i64) -> Result[(),SqlError];
+    fn remove(self, id: StoreId, key: Slice[u8]) -> Result[bool,SqlError];
+    fn clear(self, id: StoreId) -> Result[i64,SqlError];
+    fn in_transaction(self) -> bool;
+}
+
+// Invalid SQL JSON fails a single read before any schema decoder runs.
+// A batch omits that value, leaving corrupt storage for the operator.
+pub fn check_json(bytes: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+    let doc = try JsonDoc.parse(bytes) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    (move doc).dispose();
+    return Ok(());
+}
+
+pub struct SqlPersistence {}
+
+impl BackingPersistence for SqlPersistence {
+    fn make(self, id: StoreId, now_ms: i64) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        return id.install(now_ms);
+    }
+
+    fn in_transaction(self) -> bool can(Database) { return Database.depth() != 0; }
+
+    fn get(self, id: StoreId, key: Slice[u8], now_ms: i64)
+        -> Result[Option[StrBuf],SqlError] can(Database,Alloc,Block,Ffi) {
+        let row = (try read_payload(id,key,now_ms)) ?? return Ok(None);
+        let Record { payload } = move row;
+        errdefer (move payload).dispose();
+        try check_json(payload.as_slice());
+        return Ok(Some(move payload));
+    }
+
+    fn get_many(self, id: StoreId, count: usize, key_at: scoped fn(usize) -> Slice[u8], now_ms: i64)
+        -> Result[LinearVec[BackingSlot],SqlError] can(Database,Alloc,Block,Ffi) {
+        var slots = try read_slots(id,count,key_at,now_ms);
+        errdefer (move slots).dispose();
+        for i in 0usize..slots.len() {
+            let valid = match slots.at[i].bytes {
+                Some(data) => check_json(data.as_slice()), None => Ok(()),
+            };
+            if let Err(e) = valid {
+                ensure(e == SqlError.InvalidPayload,e);
+                let _ = slots.with_mut::[()](i,|inout slot| {
+                    if let Some(raw) = replace(inout slot.bytes,None) { (move raw).dispose(); }
+                });
+            }
+        }
+        return Ok(move slots);
+    }
+
+    fn discard(self, id: StoreId, key: Slice[u8], observed: Slice[u8]) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        return delete_snapshot(id,key,observed);
+    }
+
+    fn set(self, id: StoreId, key: Slice[u8], payload: Slice[u8], now_ms: i64, ttl_ms: Option[i64])
+        -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        try check_json(payload);
+        return write_payload(id,key,payload,try ttl_to_expires(now_ms,ttl_ms));
+    }
+
+    fn set_many(self, id: StoreId, entries: LinearVec[BackingEntry], now_ms: i64)
+        -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        var data = StrBuf.new();
+        defer (move data).dispose();
+        for i in 0usize..entries.len() {
+            try check_json(entries.at[i].payload.as_slice());
+            try batch_row(id,inout data,entries.at[i].key.as_slice(),entries.at[i].payload.as_slice(),
+                try ttl_to_expires(now_ms,entries.at[i].ttl_ms));
+        }
+        return write_batch(id,inout data);
+    }
+
+    fn remove(self, id: StoreId, key: Slice[u8]) -> Result[bool,SqlError] can(Database,Alloc,Block,Ffi) {
+        let store = Store::[i64] { id };
+        return store.remove(key);
+    }
+
+    fn clear(self, id: StoreId) -> Result[i64,SqlError] can(Database,Alloc,Block,Ffi) {
+        let store = Store::[i64] { id };
+        return store.clear();
+    }
+}
+
+linear struct Cell { payload: StrBuf, expires: Option[i64] }
+
+impl Cell {
+    pub fn dispose(own self) can(Alloc) {
+        let Cell { payload, expires: _ } = move self;
+        (move payload).dispose();
+    }
+}
+
+linear struct Namespace { rows: LinearStrMap[Cell] }
+
+impl Namespace {
+    pub fn dispose(own self) can(Alloc) {
+        let Namespace { rows } = move self;
+        (move rows).dispose();
+    }
+
+    fn read(inout self, key: Slice[u8], now_ms: i64) -> Result[Option[StrBuf],SqlError] can(Alloc) {
+        let hit = self.rows.with::[Result[Option[StrBuf],SqlError]](key,|cell| {
+            if let Some(at) = cell.expires { if now_ms >= at { return Ok(None); } }
+            let copy = try StrBuf.from_slice(cell.payload.as_slice()) else |e| return Err(SqlError.OutOfMemory);
+            return Ok(Some(move copy));
+        }) ?? return Ok(None);
+        let live = try move hit;
+        if live == None { let _ = self.remove(key); }
+        return Ok(move live);
+    }
+
+    fn write(inout self, key: Slice[u8], payload: Slice[u8], expires: Option[i64]) -> Result[(),SqlError] can(Alloc) {
+        let copy = try StrBuf.from_slice(payload) else |e| return Err(SqlError.OutOfMemory);
+        let old = try self.rows.insert(key,Cell { payload: move copy, expires }) else |e| {
+            let Unstored { item, reason: _ } = move e;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        if let Some(prev) = move old { (move prev).dispose(); }
+        return Ok(());
+    }
+
+    fn remove(inout self, key: Slice[u8]) -> bool can(Alloc) {
+        let cell = self.rows.remove(key) ?? return false;
+        (move cell).dispose();
+        return true;
+    }
+}
+
+/// Each owner has an independent set of named maps. All decoded values,
+/// callbacks and backing entries stay outside the map's ownership boundary.
+pub linear struct MemoryPersistence { stores: Mutex[LinearStrMap[Namespace]] }
+
+impl MemoryPersistence {
+    pub fn new() -> Result[MemoryPersistence,SqlError] can(Alloc) {
+        let stores = try Mutex::[LinearStrMap[Namespace]].new(LinearStrMap::[Namespace].new()) else |e| {
+            let Rejected { item, code } = move e;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        return Ok(MemoryPersistence { stores: move stores });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let MemoryPersistence { stores } = move self;
+        (move stores).dispose();
+    }
+
+    fn access[linear R](self, id: StoreId,
+        use: inout scoped fn(inout Namespace) -> Result[R,SqlError] can(Alloc))
+        -> Result[R,SqlError] can(Alloc,Block) {
+        if let StoreId.Shared(name) = id {
+            return self.stores.with::[Result[R,SqlError]](|inout stores| {
+                if !stores.contains(name) {
+                    let old = try stores.insert(name,Namespace { rows: LinearStrMap::[Cell].new() }) else |e| {
+                        let Unstored { item, reason: _ } = move e;
+                        (move item).dispose();
+                        return Err(SqlError.OutOfMemory);
+                    };
+                    if let Some(prev) = move old { (move prev).dispose(); }
+                }
+                return stores.with_mut::[Result[R,SqlError]](name,use) ?? Err(SqlError.Invalid);
+            });
+        }
+        return Err(SqlError.Invalid);
+    }
+}
+
+impl BackingPersistence for MemoryPersistence {
+    fn make(self, id: StoreId, now_ms: i64) -> Result[(),SqlError] can(Alloc,Block) {
+        ensure(now_ms >= 0,SqlError.Invalid);
+        return self.access::[()](id,|inout ns| Ok(()));
+    }
+
+    fn in_transaction(self) -> bool { return false; }
+
+    fn get(self, id: StoreId, key: Slice[u8], now_ms: i64) -> Result[Option[StrBuf],SqlError] can(Alloc,Block) {
+        ensure(now_ms >= 0,SqlError.Invalid);
+        return self.access::[Option[StrBuf]](id,|inout ns| ns.read(key,now_ms));
+    }
+
+    fn get_many(self, id: StoreId, count: usize, key_at: scoped fn(usize) -> Slice[u8], now_ms: i64)
+        -> Result[LinearVec[BackingSlot],SqlError] can(Alloc,Block) {
+        ensure(now_ms >= 0,SqlError.Invalid);
+        var slots = LinearVec::[BackingSlot].new();
+        errdefer (move slots).dispose();
+        try self.access::[()](id,|inout ns| {
+            for i in 0usize..count {
+                let item = try ns.read(key_at(i),now_ms);
+                try slots.push_or_dispose(BackingSlot { bytes: move item, ..default }) else |e| return Err(SqlError.OutOfMemory);
+            }
+            return Ok(());
+        });
+        return Ok(move slots);
+    }
+
+    fn discard(self, id: StoreId, key: Slice[u8], observed: Slice[u8]) -> Result[(),SqlError] can(Alloc,Block) {
+        return self.access::[()](id,|inout ns| {
+            if ns.rows.with::[bool](key,|cell| cell.payload.eq_slice(observed)) ?? false {
+                let _ = ns.remove(key);
+            }
+            return Ok(());
+        });
+    }
+
+    fn set(self, id: StoreId, key: Slice[u8], payload: Slice[u8], now_ms: i64, ttl_ms: Option[i64])
+        -> Result[(),SqlError] can(Alloc,Block) {
+        try check_json(payload);
+        let expires = try ttl_to_expires(now_ms,ttl_ms);
+        return self.access::[()](id,|inout ns| ns.write(key,payload,expires));
+    }
+
+    fn set_many(self, id: StoreId, entries: LinearVec[BackingEntry], now_ms: i64)
+        -> Result[(),SqlError] can(Alloc,Block) {
+        // Allocate before publication. Reserve missing keys under the lock
+        // and roll them back if a later insertion fails. Existing values
+        // are untouched until every replacement can proceed without allocation.
+        var pending = LinearVec::[Cell].new();
+        defer (move pending).dispose();
+        for pos in 0usize..entries.len() {
+            let i = entries.len() - pos - 1usize;
+            try check_json(entries.at[i].payload.as_slice());
+            let expires = try ttl_to_expires(now_ms,entries.at[i].ttl_ms);
+            let payload = try entries.at[i].payload.clone() else |e| return Err(SqlError.OutOfMemory);
+            try pending.push_or_dispose(Cell { payload: move payload, expires }) else |e| return Err(SqlError.OutOfMemory);
+        }
+        var added = Vec::[usize].new();
+        defer (move added).dispose();
+        return self.access::[()](id,|inout ns| {
+            errdefer {
+                for i in added.as_slice() { let _ = ns.remove(entries.at[i].key.as_slice()); }
+            }
+            for i in 0usize..entries.len() {
+                if ns.rows.contains(entries.at[i].key.as_slice()) { continue; }
+                try added.push(i) else |e| return Err(SqlError.OutOfMemory);
+                try ns.write(entries.at[i].key.as_slice(),"",None);
+            }
+            for i in 0usize..entries.len() {
+                let _ = ns.rows.with_mut::[()](entries.at[i].key.as_slice(),|inout cell| {
+                    if let Some(next) = pending.pop() {
+                        let old = replace(inout cell,move next);
+                        (move old).dispose();
+                    }
+                });
+            }
+            return Ok(());
+        });
+    }
+
+    fn remove(self, id: StoreId, key: Slice[u8]) -> Result[bool,SqlError] can(Alloc,Block) {
+        return self.access::[bool](id,|inout ns| Ok(ns.remove(key)));
+    }
+
+    fn clear(self, id: StoreId) -> Result[i64,SqlError] can(Alloc,Block) {
+        return self.access::[i64](id,|inout ns| {
+            let count = ns.rows.len();
+            ns.rows.drain(|key,own value| (move value).dispose());
+            return Ok(count as i64);
+        });
+    }
+}

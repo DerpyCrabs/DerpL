@@ -1,0 +1,1887 @@
+import backing.{check_json};
+import queue_wake.{QueueWake};
+import queue_store.{PersistedQueueStore, QueueOffer, QueueTake, QueueElement, QueueExit};
+import std.linux.mutex.{Mutex};
+import std.linux.posix.{Rejected};
+import failure.{StorageFailure, FailureSource};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec, Vec};
+import std.core.storage.{Unstored};
+import std.core.float.{format_f64, parse_f64};
+import std.core.math.{abs_f64, ceil_f64};
+import std.core.effect.{Clock, Rng};
+import std.core.retry.{Schedule};
+import std.core.time.{Instant, Duration};
+import std.linux.reactor.{Cancellation, Selector, Selection, WaitError, timeout_ms, Interest, wait_for, wait_until};
+import std.linux.time.{deadline_after_ms};
+import std.codec.json.{json_read_value, json_dispose_value};
+import std.codec.json_dom.{JsonDoc, JsonErr};
+import sql.{SqlError};
+import std.core.cause.{Exit};
+import std.core.resilience.{Outcome};
+import std.linux.task.{concurrent, TaskError};
+import std.linux.fd.{Event, BorrowedFd, OwnedFd};
+import std.core.io.{Reason as IoReason};
+import std.linux.config.{LayeredConfig, ConfigError};
+import std.core.text.{SmallStr, parse_i64, slice_eq, slice_starts_with, slice_contains};
+import std.core.crypto.{sha1, hex_encode_into};
+import std.linux.net.{TcpStream, TcpConnectErr};
+import std.linux.rand.{uuid_v4, UuidFormat};
+import persistence.{TakeOptions, Deduplicate, OfferOptions, Offered};
+import leases.{monitor_interval, current_ms, BorrowedHandler, replay_delay, TakeError};
+import store.{StoreId, encoded_value, decoded_value, escape_segment, valid_key, encode_field};
+import exits.{serialize_exit, deserialize_exit, discard_exit};
+import guards.{
+    CircuitBreakerStore, Admission, Classification, CircuitDefect, CircuitRefusal, refusal, RateLimiterStore, RateFeedback, RateOptions,
+    Algorithm, Overflow, RateDecision, RatePolicy, AdaptivePhase, AdaptiveDecision,
+    GRACE_MS, MAX_WINDOW_MS, TripPolicy, SharedBreaker, CircuitState, CircuitReport, OpenOptions,
+    opening_delay, adaptive_window, duration_ms,
+};
+
+// The direct storage client classifies server errors. Service calls also
+// preserve the returned bytes and injected drivers can attach typed data.
+pub enum RedisError {
+    Connection, Wait(WaitError), Protocol, Server, NoScript, Limit, Codec(SqlError), LostLease,
+    ServerText(SmallStr[512]), Driver(SmallStr[512]),
+}
+
+@view
+pub struct RedisIo { pub deadline: Option[Instant], pub stop: Cancellation }
+
+impl RedisError {
+    pub fn from_cause[linear T](cause: T) -> RedisError can(Alloc) {
+        let json = try encoded_value::[T](cause) else |e| return RedisError.Codec(e);
+        defer (move json).dispose();
+        return RedisError.Driver(SmallStr::[512].from_slice(json.as_slice()) ?? return RedisError.Limit);
+    }
+
+    pub fn cause(self) -> Option[SmallStr[512]] {
+        return match self {
+            RedisError.ServerText(text) => Some(text),
+            RedisError.Driver(json) => Some(json),
+            _ => None,
+        };
+    }
+
+    pub fn is_server(self) -> bool {
+        return match self { RedisError.ServerText(_) => true, RedisError.Server => true, RedisError.NoScript => true, _ => false };
+    }
+
+    fn missing_script(self) -> bool {
+        // String(object) does not expose a record's nested field values.
+        return match self {
+            RedisError.NoScript => true,
+            RedisError.ServerText(text) => slice_contains(text.as_slice(),"NOSCRIPT"),
+            RedisError.Driver(json) => slice_starts_with(json.as_slice(),"\"") && slice_contains(json.as_slice(),"NOSCRIPT"),
+            _ => false,
+        };
+    }
+
+    pub fn tag(self) -> Slice[u8] { return "RedisError"; }
+    pub fn type_id(self) -> Slice[u8] { return "~effect/persistence/Redis/RedisError"; }
+}
+
+impl RedisIo {
+    fn check(self) -> Result[(),RedisError] can(Ffi) {
+        try self.stop.check() else |e| return Err(RedisError.Wait(e));
+        let left = try timeout_ms(self.deadline) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+        ensure(left != 0,RedisError.Wait(WaitError.Timeout));
+        return Ok(());
+    }
+
+    fn send(self, fd: BorrowedFd, data: Slice[u8]) -> Result[(),RedisError] can(Ffi,Block) {
+        var offset = 0usize;
+        while offset < data.len() {
+            try self.check();
+            if let Some(sent) = try fd.try_send(data[offset..]) else |e| return Err(RedisError.Wait(WaitError.System(e))) {
+                ensure(sent > 0,RedisError.Connection);
+                offset += sent;
+            } else {
+                try wait_for(Interest.write(fd),self.stop,self.deadline) else |e| return Err(RedisError.Wait(e));
+            }
+        }
+        return Ok(());
+    }
+}
+
+pub fn resp_memory() -> RedisError { return RedisError.Codec(SqlError.OutOfMemory); }
+
+const REPLY_LIMIT: usize = 16777216;
+pub const COMMAND_LIMIT: usize = 65536;
+
+pub fn bulk(inout frame: StrBuf, text: Slice[u8]) can(Alloc) {
+    frame.write_byte('$');
+    frame.write_u64(text.len() as u64);
+    frame.append("\r\n");
+    frame.append(text);
+    frame.append("\r\n");
+}
+
+pub fn number_arg(inout frame: StrBuf, n: i64) can(Alloc) {
+    var size = if n < 0 { 2u64 } else { 1u64 };
+    var value = n;
+    while value <= -10 || value >= 10 { value = value / 10; size += 1; }
+    frame.write_byte('$');
+    frame.write_u64(size);
+    frame.append("\r\n");
+    frame.write_i64(n);
+    frame.append("\r\n");
+}
+
+pub fn command(inout frame: StrBuf, n: usize, op: Slice[u8]) can(Alloc) {
+    frame.write_byte('*');
+    frame.write_u64(n as u64);
+    frame.append("\r\n");
+    bulk(inout frame,op);
+}
+
+pub enum ReplyKind { Null, Simple, Bulk, Integer, Array, Error, Value }
+struct ReplyField { start: usize, end: usize, kind: ReplyKind = ReplyKind.Null }
+
+/// Arrays own contiguous ranges of child descriptors. Scalar ranges point
+/// into the response bytes, so growing either buffer cannot stale a view.
+@view
+pub struct ReplyView { field: ReplyField, data: Slice[u8], fields: Slice[ReplyField] }
+
+impl ReplyView {
+    pub fn kind(self) -> ReplyKind { return self.field.kind; }
+    pub fn len(self) -> usize {
+        if self.field.kind != ReplyKind.Array { return 0; }
+        return self.field.end-self.field.start;
+    }
+    pub fn child(self,index: usize) -> Option[ReplyView] {
+        if index >= self.len() { return None; }
+        return Some(ReplyView { field: self.fields[self.field.start+index], data: self.data, fields: self.fields });
+    }
+    pub fn bytes(self) -> Option[Slice[u8]] {
+        if self.field.kind == ReplyKind.Array || self.field.kind == ReplyKind.Null { return None; }
+        return Some(self.data[self.field.start..self.field.end]);
+    }
+}
+
+pub linear struct RedisReply { data: StrBuf, fields: Vec[ReplyField], root_field: ReplyField, pos: usize }
+
+impl RedisReply {
+    fn new(own data: StrBuf) -> RedisReply {
+        return RedisReply { data: move data,fields: Vec::[ReplyField].new(),root_field: ReplyField { start: 0,end: 0,..default },pos: 0 };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let RedisReply { data, fields, root_field: _, pos: _ } = move self;
+        (move data).dispose();
+        (move fields).dispose();
+    }
+
+    pub fn root(self) -> ReplyView {
+        return ReplyView { field: self.root_field,data: self.data.as_slice(),fields: self.fields.as_slice() };
+    }
+    pub fn len(self) -> usize { return if self.is_array() { self.root().len() } else { 1usize }; }
+    pub fn is_array(self) -> bool { return self.root_field.kind == ReplyKind.Array; }
+    pub fn item(self, index: usize) -> Option[Slice[u8]] {
+        if self.is_array() {
+            let field = self.root().child(index) ?? return None;
+            if field.kind() == ReplyKind.Error { return None; }
+            return field.bytes();
+        }
+        if index != 0 { return None; }
+        return self.root().bytes();
+    }
+
+    pub fn from_value[linear T](value: T) -> Result[RedisReply,RedisError] can(Alloc) {
+        let data = try encoded_value::[T](value) else |e| return Err(RedisError.Codec(e));
+        let end = data.len();
+        var reply = RedisReply.new(move data);
+        reply.root_field = ReplyField { start: 0,end,kind: ReplyKind.Value };
+        return Ok(move reply);
+    }
+
+    pub fn value[linear T](self) -> Result[T,RedisError] can(Alloc) {
+        ensure(self.root_field.kind == ReplyKind.Value,RedisError.Protocol);
+        return Ok(try decoded_value::[T](self.data.as_slice()) else |e| return Err(RedisError.Codec(e)));
+    }
+
+    pub fn parse(frame: Slice[u8]) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi) {
+        ensure(frame.len() <= REPLY_LIMIT,RedisError.Limit);
+        var reply = RedisReply.new(try StrBuf.from_slice(frame) else |e| return Err(resp_memory()));
+        errdefer (move reply).dispose();
+        try reply.read(None,RedisIo { deadline: None,stop: Cancellation.none() });
+        ensure(reply.pos == reply.data.len(),RedisError.Protocol);
+        return Ok(move reply);
+    }
+
+    pub fn integer(self, index: usize) -> Result[i64,RedisError] {
+        let data = self.item(index) ?? return Err(RedisError.Protocol);
+        return Ok(parse_i64(data) ?? return Err(RedisError.Protocol));
+    }
+
+    fn read_more(inout self, source: Option[BorrowedFd], io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        let fd = source ?? return Err(RedisError.Protocol);
+        var part = [0u8; 8192];
+        loop {
+            try io.check();
+            match fd.try_recv(part.as_mut_slice()) {
+                Ok(n) => {
+                    ensure(n > 0,RedisError.Connection);
+                    ensure(n <= REPLY_LIMIT - self.data.len(),RedisError.Limit);
+                    try self.data.push_slice(part[..n]) else |e| return Err(resp_memory());
+                    return Ok(());
+                }
+                Err(e) => {
+                    ensure(e.reason == IoReason.WouldBlock,RedisError.Wait(WaitError.System(e.code)));
+                    try wait_for(Interest.read(fd),io.stop,io.deadline) else |e| return Err(RedisError.Wait(e));
+                }
+            }
+        }
+        return Err(RedisError.Connection);
+    }
+
+    fn line(inout self, fd: Option[BorrowedFd], io: RedisIo) -> Result[ReplyField,RedisError] can(Alloc,Ffi,Block) {
+        let begin = self.pos;
+        loop {
+            if self.pos >= self.data.len() { try self.read_more(fd,io); }
+            let byte = self.data.as_slice()[self.pos];
+            self.pos += 1;
+            if byte == '\n' {
+                ensure(self.pos >= begin+3 && self.data.as_slice()[self.pos-2] == '\r',RedisError.Protocol);
+                return Ok(ReplyField { start: begin, end: self.pos-2,..default });
+            }
+        }
+        return Err(RedisError.Connection);
+    }
+
+    fn field(inout self,fd: Option[BorrowedFd],io: RedisIo,depth: usize) -> Result[ReplyField,RedisError] can(Alloc,Ffi,Block) {
+        ensure(depth <= 64,RedisError.Limit);
+        let head = try self.line(fd,io);
+        let marker = self.data.as_slice()[head.start];
+        let start = head.start+1;
+        let end = head.end;
+        if marker == '+' || marker == ':' || marker == '-' {
+            if marker == ':' { ensure(parse_i64(self.data.as_slice()[start..end]) != None,RedisError.Protocol); }
+            let kind = match marker { '+' => ReplyKind.Simple, ':' => ReplyKind.Integer, _ => ReplyKind.Error };
+            return Ok(ReplyField { start,end,kind });
+        }
+        ensure(marker == '*' || marker == '$',RedisError.Protocol);
+        let size = parse_i64(self.data.as_slice()[start..end]) ?? return Err(RedisError.Protocol);
+        ensure(size >= -1,RedisError.Protocol);
+        if size == -1 { return Ok(ReplyField { start,end,kind: ReplyKind.Null }); }
+        ensure(size <= REPLY_LIMIT as i64,RedisError.Limit);
+        let count = size as usize;
+        if marker == '*' {
+            let first = self.fields.len();
+            ensure(count <= COMMAND_LIMIT-first,RedisError.Limit);
+            try self.fields.reserve(count) else |e| return Err(resp_memory());
+            for i in 0usize..count { try self.fields.push(head) else |e| return Err(resp_memory()); }
+            for i in 0usize..count {
+                let child = try self.field(fd,io,depth+1);
+                let _ = self.fields.set(first+i,child);
+            }
+            return Ok(ReplyField { start: first,end: first+count,kind: ReplyKind.Array });
+        }
+        ensure(count+2 <= REPLY_LIMIT-self.pos,RedisError.Limit);
+        let begin = self.pos;
+        let tail = begin+count;
+        while self.data.len() < tail+2 { try self.read_more(fd,io); }
+        ensure(self.data.as_slice()[tail] == '\r' && self.data.as_slice()[tail+1] == '\n',RedisError.Protocol);
+        self.pos = tail+2;
+        return Ok(ReplyField { start: begin,end: tail,kind: ReplyKind.Bulk });
+    }
+
+    fn read(inout self,fd: Option[BorrowedFd],io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        let field = try self.field(fd,io,0);
+        if field.kind == ReplyKind.Error {
+            ensure(self.pos == self.data.len(),RedisError.Protocol);
+            let text = self.data.as_slice()[field.start..field.end];
+            if let Some(detail) = SmallStr::[512].from_slice(text) { return Err(RedisError.ServerText(detail)); }
+            if slice_starts_with(text,"NOSCRIPT ") { return Err(RedisError.NoScript); }
+            return Err(RedisError.Server);
+        }
+        self.root_field = field;
+        return Ok(());
+    }
+
+    // One receive may hold multiple subscription frames, including a partial tail.
+    fn next_message(inout self,fd: BorrowedFd,io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        self.data.discard_prefix(self.pos);
+        self.fields.clear();
+        self.pos = 0;
+        try self.read(Some(fd),io);
+        ensure(self.len() == 3 && slice_eq(self.item(0) ?? "","message"),RedisError.Protocol);
+        return Ok(());
+    }
+}
+
+@not_sync
+pub linear struct RedisClient { socket: TcpStream, host: StrBuf, port: u16, unusable: bool, hashes: [Option[[u8;40]];8] }
+
+impl RedisClient {
+    pub fn connect(host: Slice[u8], port: u16, io: RedisIo) -> Result[RedisClient,RedisError] can(Alloc,Ffi,Block) {
+        try io.check();
+        let address = try StrBuf.from_slice(host) else |e| return Err(resp_memory());
+        errdefer (move address).dispose();
+        let socket = try TcpStream.connect_host(host,port,io.deadline,io.stop) else |e| return Err(match e {
+            TcpConnectErr.Wait(w) => RedisError.Wait(w), _ => RedisError.Connection,
+        });
+        return Ok(RedisClient { socket: move socket, host: move address, port, unusable: false, hashes: [None;8] });
+    }
+
+    // Only the queue provider retries fenced writes or starts a fresh poll.
+    fn reopen(inout self, io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        if !self.unusable { return Ok(()); }
+        try io.check();
+        let socket = try TcpStream.connect_host(self.host.as_slice(),self.port,io.deadline,io.stop)
+            else |e| return Err(match e { TcpConnectErr.Wait(w) => RedisError.Wait(w), _ => RedisError.Connection });
+        let old = replace::[TcpStream](inout self.socket,move socket);
+        let _ = (move old).close();
+        self.unusable = false;
+        return Ok(());
+    }
+
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let RedisClient { socket, host, port: _, unusable: _, hashes: _ } = move self;
+        (move host).dispose();
+        let _ = (move socket).close();
+    }
+
+    fn interrupt_handle(self) -> Result[OwnedFd,i32] can(Ffi) { return self.socket.borrow().duplicate(); }
+
+    fn subscription(inout self,channel: Slice[u8],io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi) {
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,2,"SUBSCRIBE");
+        bulk(inout frame,channel);
+        ensure(!frame.failed(),resp_memory());
+        self.unusable = true;
+        let fd = self.socket.borrow();
+        try io.send(fd,frame.as_slice());
+        var reply = RedisReply.new(StrBuf.new());
+        errdefer (move reply).dispose();
+        try reply.read(Some(fd),io);
+        ensure(reply.len() == 3 && slice_eq(reply.item(0) ?? "","subscribe") &&
+            slice_eq(reply.item(1) ?? "",channel) && (try reply.integer(2)) == 1,RedisError.Protocol);
+        return Ok(move reply);
+    }
+
+    fn listen(self,inout reply: RedisReply,io: RedisIo) -> Result[(),RedisError] can(Alloc,Block,Ffi) {
+        return reply.next_message(self.socket.borrow(),io);
+    }
+
+    fn send(inout self, frame: StrBuf, io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Ffi,Block) {
+        return Ok(try self.request(frame,io) else |e| {
+            if let RedisError.ServerText(text) = e {
+                if slice_starts_with(text.as_slice(),"NOSCRIPT ") { return Err(RedisError.NoScript); }
+                return Err(RedisError.Server);
+            }
+            return Err(e);
+        });
+    }
+
+    fn request(inout self, frame: StrBuf, io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Ffi,Block) {
+        ensure(!self.unusable,RedisError.Connection);
+        ensure(!frame.failed(),resp_memory());
+        ensure(frame.len() <= REPLY_LIMIT,RedisError.Limit);
+        try io.check();
+        self.unusable = true;
+        let fd = self.socket.borrow();
+        try io.send(fd,frame.as_slice());
+        var reply = RedisReply.new(StrBuf.new());
+        errdefer (move reply).dispose();
+        try reply.read(Some(fd),io) else |e| {
+            if e.is_server() { self.unusable = false; }
+            return Err(e);
+        };
+        ensure(reply.pos == reply.data.len(),RedisError.Protocol);
+        self.unusable = false;
+        return Ok(move reply);
+    }
+}
+
+pub struct RedisRaw {}
+
+impl RedisRaw {
+    fn invalid(self,input: Slice[u8]) -> Result[bool,RedisError] { return Ok(false); }
+    fn decode(self,data: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+        try check_json(data);
+        return Ok(try StrBuf.from_slice(data) else |e| return Err(SqlError.OutOfMemory));
+    }
+    fn encode(self,value: StrBuf) -> Result[StrBuf,SqlError] can(Alloc) { return self.decode(value.as_slice()); }
+    fn discard(self,own item: Option[StrBuf]) can(Alloc) {
+        if let Some(data) = move item { (move data).dispose(); }
+    }
+}
+
+pub fn redis_raw(name: Slice[u8]) -> RedisStore[StrBuf,RedisRaw] {
+    return RedisStore::[StrBuf,RedisRaw] { name,format: RedisRaw {} };
+}
+
+pub struct RedisJson[linear T] {}
+pub struct RedisExit[linear A,E,D,const N: usize] {}
+
+impl[linear T] RedisJson[T] {
+    fn invalid(self, input: Slice[u8]) -> Result[bool,RedisError] { return Ok(false); }
+    fn encode(self, value: T) -> Result[StrBuf,SqlError] can(Alloc) { return encoded_value::[T](value); }
+    fn decode(self, value: Slice[u8]) -> Result[T,SqlError] can(Alloc) { return decoded_value::[T](value); }
+    fn discard(self, own item: Option[T]) can(Alloc) { json_dispose_value::[Option[T]](move item); }
+}
+
+impl[linear A,E,D,const N: usize] RedisExit[A,E,D,N] {
+    fn invalid(self, input: Slice[u8]) -> Result[bool,RedisError] can(Alloc) {
+        // Only well-formed JSON rejected by the exit schema is removed.
+        // MGET treats invalid JSON as an absent backing value.
+        let doc = try JsonDoc.parse(input) else |e| {
+            if e == JsonErr.OutOfMemory { return Err(resp_memory()); }
+            return Ok(false);
+        };
+        (move doc).dispose();
+        return Ok(true);
+    }
+    fn encode(self, value: Exit[A,E,D,N]) -> Result[StrBuf,SqlError] can(Alloc) { return serialize_exit::[A,E,D,N](value); }
+    fn decode(self, value: Slice[u8]) -> Result[Exit[A,E,D,N],SqlError] can(Alloc) { return deserialize_exit::[A,E,D,N](value); }
+    fn discard(self, own item: Option[Exit[A,E,D,N]]) can(Alloc) { discard_exit::[A,E,D,N](move item); }
+}
+
+@view
+pub struct RedisStore[linear T,Format] { name: Slice[u8], format: Format }
+
+pub fn redis_json[linear T](name: Slice[u8]) -> RedisStore[T,RedisJson[T]] {
+    return RedisStore::[T,RedisJson[T]] { name, format: RedisJson::[T] {} };
+}
+
+pub fn redis_exits[linear A,E,D,const N: usize](name: Slice[u8]) -> RedisStore[Exit[A,E,D,N],RedisExit[A,E,D,N]] {
+    return RedisStore::[Exit[A,E,D,N],RedisExit[A,E,D,N]] { name, format: RedisExit::[A,E,D,N] {} };
+}
+
+impl[linear T,Format] RedisStore[T,Format] {
+    fn key(self, key: Slice[u8]) -> Result[StrBuf,RedisError] can(Alloc) {
+        let ns = StoreId.KeyValue(self.name);
+        return Ok(try ns.kv_key(key) else |e| return Err(RedisError.Codec(e)));
+    }
+
+    pub fn get(self, inout db: RedisClient, key: Slice[u8], io: RedisIo)
+        -> Result[Option[T],RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key);
+        defer (move name).dispose();
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,2,"GET");
+        bulk(inout frame,name.as_slice());
+        let reply = try db.send(frame,io);
+        defer (move reply).dispose();
+        let data = reply.item(0) ?? return Ok(None);
+        return Ok(Some(try self.format.decode(data) else |e| return Err(RedisError.Codec(e))));
+    }
+
+    pub fn put(self, inout db: RedisClient, key: Slice[u8], item: T, ttl_ms: Option[i64], io: RedisIo)
+        -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        if (ttl_ms ?? 1) <= 0 { return Ok(()); }
+        ensure((ttl_ms ?? 0) <= MAX_REDIS_NUMBER,RedisError.Limit);
+        let data = try self.format.encode(item) else |e| return Err(RedisError.Codec(e));
+        defer (move data).dispose();
+        return self.put_bytes(inout db,key,data.as_slice(),ttl_ms,io);
+    }
+
+    fn put_bytes(self,inout db: RedisClient,key: Slice[u8],data: Slice[u8],ttl_ms: Option[i64],io: RedisIo)
+        -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        ensure((ttl_ms ?? 0) <= MAX_REDIS_NUMBER,RedisError.Limit);
+        let name = try self.key(key);
+        defer (move name).dispose();
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,if ttl_ms == None { 3usize } else { 5usize },"SET");
+        bulk(inout frame,name.as_slice());
+        bulk(inout frame,data);
+        if let Some(duration) = ttl_ms {
+            bulk(inout frame,"PX");
+            number_arg(inout frame,duration);
+        }
+        let reply = try db.send(frame,io);
+        defer (move reply).dispose();
+        ensure(slice_eq(reply.item(0) ?? "", "OK"),RedisError.Protocol);
+        return Ok(());
+    }
+
+    fn mget(self,inout db: RedisClient,count: usize,key_at: scoped fn(usize) -> Slice[u8],io: RedisIo)
+        -> Result[RedisReply,RedisError] can(Alloc,Ffi,Block) {
+        ensure(count > 0 && count <= COMMAND_LIMIT,RedisError.Limit);
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,count+1,"MGET");
+        for i in 0usize..count {
+            let name = try self.key(key_at(i));
+            defer (move name).dispose();
+            bulk(inout frame,name.as_slice());
+        }
+        let reply = try db.send(frame,io);
+        errdefer (move reply).dispose();
+        ensure(reply.fields.len() == count,RedisError.Protocol);
+        return Ok(move reply);
+    }
+
+    fn discard_snapshot(self,inout db: RedisClient,key: Slice[u8],data: Slice[u8],io: RedisIo)
+        -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key);
+        defer (move name).dispose();
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        number_arg(inout frame,1);
+        bulk(inout frame,name.as_slice());
+        bulk(inout frame,data);
+        let deleted = try db.eval(REMOVE_INVALID,2,frame,io);
+        (move deleted).dispose();
+        return Ok(());
+    }
+
+    /// MGET preserves omissions and duplicate positions. Corrupt entries
+    /// are misses in a batch. A direct get exposes the decoding error.
+    pub fn get_many(self, inout db: RedisClient, keys: Slice[Slice[u8]], io: RedisIo)
+        -> Result[LinearVec[Option[T]],RedisError] can(Alloc,Ffi,Block) {
+        let format = self.format;
+        var entries = LinearVec::[Option[T]].new();
+        errdefer (move entries).into_each(|own value| format.discard(move value));
+        if keys.len() == 0 { return Ok(move entries); }
+        ensure(keys.len() <= COMMAND_LIMIT,RedisError.Limit);
+        try entries.reserve(keys.len()) else |e| return Err(resp_memory());
+        let reply = try self.mget(inout db,keys.len(),|i| keys[i],io);
+        defer (move reply).dispose();
+        for i in 0usize..keys.len() {
+            let value: Option[T] = match reply.item(i) {
+                None => None,
+                Some(data) => match format.decode(data) {
+                    Err(SqlError.InvalidPayload) => {
+                        if try format.invalid(data) {
+                            try self.discard_snapshot(inout db,keys[i],data,io);
+                        }
+                        None
+                    }
+                    Err(e) => return Err(RedisError.Codec(e)),
+                    Ok(v) => Some(move v),
+                }
+            };
+            if let Err(failure) = entries.push(move value) {
+                let Unstored { item, reason: _ } = move failure;
+                format.discard(move item);
+                return Err(resp_memory());
+            }
+        }
+        return Ok(move entries);
+    }
+
+    /// Build and validate every row before sending the single atomic script.
+    /// Apply expirations after values so the last finite TTL of a repeated
+    /// key survives a later unbounded write in this same batch.
+    pub fn put_many(self, inout db: RedisClient, keys: Slice[Slice[u8]], values: Slice[T],
+        ttl: scoped fn(Slice[u8],T) -> Option[i64], io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        ensure(keys.len() == values.len(),RedisError.Codec(SqlError.Parameters));
+        let format = self.format;
+        return self.write_many(inout db,keys.len(),|i,inout names,inout arguments| {
+            let ms = ttl(keys[i],values[i]);
+            if (ms ?? 1i64) <= 0 { return Ok(false); }
+            let data = try format.encode(values[i]) else |e| return Err(RedisError.Codec(e));
+            defer (move data).dispose();
+            try self.append_row(inout names,inout arguments,keys[i],data.as_slice(),ms);
+            return Ok(true);
+        },io);
+    }
+
+    fn append_row(self,inout names: StrBuf,inout arguments: StrBuf,key: Slice[u8],data: Slice[u8],ms: Option[i64])
+        -> Result[(),RedisError] can(Alloc) {
+        ensure((ms ?? 0) <= MAX_REDIS_NUMBER,RedisError.Limit);
+        let name = try self.key(key);
+        defer (move name).dispose();
+        bulk(inout names,name.as_slice());
+        bulk(inout arguments,data);
+        // Zero in the Lua protocol means no PEXPIRE. A raw zero TTL
+        // must instead delete the row after all SET operations.
+        number_arg(inout arguments,if ms == Some(0i64) { -1i64 } else { ms ?? 0 });
+        return Ok(());
+    }
+
+    fn write_many(self,inout db: RedisClient,length: usize,
+        append: scoped fn(usize,inout StrBuf,inout StrBuf) -> Result[bool,RedisError] can(Alloc),
+        io: RedisIo) -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        ensure(length <= COMMAND_LIMIT,RedisError.Limit);
+        var arguments = StrBuf.new();
+        defer (move arguments).dispose();
+        var names = StrBuf.new();
+        defer (move names).dispose();
+        var count = 0usize;
+        for i in 0usize..length {
+            if try append(i,inout names,inout arguments) { count += 1; }
+        }
+        if count == 0 { return Ok(()); }
+        ensure(!names.failed() && !arguments.failed(),resp_memory());
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        number_arg(inout frame,count as i64);
+        frame.append(names.as_slice());
+        frame.append(arguments.as_slice());
+        let reply = try db.eval(SET_BATCH,count*3,frame,io);
+        defer (move reply).dispose();
+        ensure((try reply.integer(0)) == count as i64,RedisError.Protocol);
+        return Ok(());
+    }
+
+    pub fn remove(self, inout db: RedisClient, key: Slice[u8], io: RedisIo)
+        -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key);
+        defer (move name).dispose();
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,2,"DEL");
+        bulk(inout frame,name.as_slice());
+        let reply = try db.send(frame,io);
+        defer (move reply).dispose();
+        return Ok((try reply.integer(0)) == 1);
+    }
+
+    pub fn clear(self, inout db: RedisClient, io: RedisIo) -> Result[i64,RedisError] can(Alloc,Ffi,Block) {
+        let prefix = try self.key("");
+        defer (move prefix).dispose();
+        var pattern = StrBuf.new();
+        defer (move pattern).dispose();
+        for c in prefix.as_slice() {
+            if c == '\\' || c == '*' || c == '?' || c == '[' || c == ']' { pattern.write_byte('\\'); }
+            pattern.write_byte(c);
+        }
+        pattern.write_byte('*');
+        ensure(!pattern.failed(),resp_memory());
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        number_arg(inout frame,0);
+        bulk(inout frame,pattern.as_slice());
+        let reply = try db.eval(CLEAR_STORE,1,frame,io);
+        defer (move reply).dispose();
+        return reply.integer(0);
+    }
+}
+
+const MAX_REDIS_NUMBER: i64 = 9007199254740991i64;
+const SET_BATCH: usize = 0;
+const CLEAR_STORE: usize = 1;
+const REMOVE_INVALID: usize = 2;
+const RATE_FIXED: usize = 3;
+const RATE_BUCKET: usize = 4;
+const RATE_ADAPTIVE: usize = 5;
+const REDIS_CIRCUIT: usize = 6;
+const REDIS_QUEUE: usize = 7;
+
+fn script_source(script: usize, inout lua: StrBuf) can(Alloc) {
+    if script == SET_BATCH {
+        lua.append("for i,k in ipairs(KEYS) do redis.call('SET',k,ARGV[i*2-1]) end ");
+        lua.append("for i,k in ipairs(KEYS) do local ms=ARGV[i*2] if ms~='0' then redis.call('PEXPIRE',k,ms) end end return #KEYS");
+    } else if script == CLEAR_STORE {
+        lua.append("local n=0 for _,k in ipairs(redis.call('KEYS',ARGV[1])) do n=n+redis.call('DEL',k) end return n");
+    } else if script == REMOVE_INVALID {
+        lua.append("if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0");
+    } else if script == RATE_FIXED {
+        // RESP2 numeric replies truncate fractions. Return the counter as text.
+        lua.append("local n,r,l,cap=unpack(ARGV) n,r,l=tonumber(n),tonumber(r),tonumber(l) ");
+        lua.append("local used=tonumber(redis.call('GET',KEYS[1])) local count=(used or 0)+n ");
+        lua.append("local ttl=math.max(0,redis.call('PTTL',KEYS[1])) local result=string.format('%.17g',count) ");
+        lua.append("if count>9007199254740991 then return redis.error_reply('range') end ");
+        lua.append("if cap=='1' and (count>l or (not used and n==0)) then return {result,ttl} end ");
+        lua.append("if cap=='1' then if not used then ttl=math.ceil(r*l) end else ttl=math.ceil(ttl+r*n) end ");
+        lua.append("ttl=math.max(1,ttl) if ttl>9007199254740991 then return redis.error_reply('range') end ");
+        lua.append("redis.call('SET',KEYS[1],count,'PX',ttl) return {result,ttl}");
+    } else if script == RATE_BUCKET {
+        lua.append("local n,r,l,cap,now=unpack(ARGV) n,r,l,now=tonumber(n),tonumber(r),tonumber(l),tonumber(now) ");
+        lua.append("local balance=tonumber(redis.call('GET',KEYS[1])) or l local start=tonumber(redis.call('GET',KEYS[2])) or now ");
+        lua.append("local refill=r>0 and math.floor((now-start)/r) or 0 if refill>0 then balance=math.min(l,balance+refill) start=start+refill*r end ");
+        lua.append("if balance>=l then start=now end local elapsed=math.max(0,now-start) local next=balance-n ");
+        lua.append("if next>=0 or cap=='0' then balance=next end local ttl=math.max(1,math.ceil(math.ceil(l-balance)*r-elapsed)) ");
+        lua.append("if ttl>9007199254740991 or next< -9007199254740991 then return redis.error_reply('range') end ");
+        lua.append("redis.call('SET',KEYS[1],balance,'PX',ttl) redis.call('SET',KEYS[2],start,'PX',ttl) ");
+        lua.append("return {string.format('%.17g',next),string.format('%.17g',elapsed)}");
+    } else if script == RATE_ADAPTIVE {
+        adaptive_script(inout lua);
+    } else if script == REDIS_CIRCUIT {
+        circuit_script(inout lua);
+    } else {
+        queue_script(inout lua);
+    }
+}
+
+fn adaptive_script(inout lua: StrBuf) can(Alloc) {
+    // All workers use server time for transitions and a receipt epoch to
+    // fence feedback from earlier learning windows.
+    lua.append("local k=KEYS[1] local t=redis.call('TIME') local now=t[1]*1000+math.floor(t[2]/1000) ");
+    lua.append("local v=redis.call('HMGET',k,'phase','epoch','cooldownUntil','learningStartedAt','observedTokens','learnedLimit','learnedWindowMillis') ");
+    lua.append("local phase=v[1] or 'inactive' local epoch=tonumber(v[2]) or 0 local due=tonumber(v[3]) or 0 local start=tonumber(v[4]) or now ");
+    lua.append("local count=tonumber(v[5]) or 0 local limit=tonumber(v[6]) or 0 local window=tonumber(v[7]) or 0 ");
+    lua.append("local tokens=tonumber(ARGV[1]) local ms=tonumber(ARGV[2]) local feedback=tonumber(ARGV[3]) local grace=tonumber(ARGV[4]) ");
+    lua.append("local function save(state,next,expiry,began,n,l,w,ttl) ");
+    lua.append("redis.call('HSET',k,'phase',state,'epoch',next,'cooldownUntil',expiry,'learningStartedAt',began,'observedTokens',n,'learnedLimit',l,'learnedWindowMillis',w) ");
+    lua.append("redis.call('PEXPIRE',k,math.ceil(ttl+grace)) return 1 end ");
+    lua.append("if feedback>=0 then if feedback~=epoch then return 0 end ");
+    lua.append("if phase=='learning' and count>tokens then local accepted=count-tokens ");
+    lua.append("local span=math.min(tonumber(ARGV[5]),(now-start)+ms) if span<=0 then span=1 end return save('learned',epoch+1,start+span,start,accepted,accepted,span,span) end ");
+    lua.append("if phase=='cooldown' then ms=math.max(ms,due-now) end return save('cooldown',epoch,now+ms,0,0,0,0,ms) end ");
+    lua.append("if phase=='cooldown' then if due>now then return {math.ceil(due-now),epoch,phase} end ");
+    lua.append("save('learning',epoch+1,0,now,tokens,0,0,ms) return {0,epoch+1,'learning'} end ");
+    lua.append("if phase=='learning' then redis.call('HSET',k,'observedTokens',count+tokens) end ");
+    lua.append("if phase=='learned' then if due<=now then count=0 due=now end count=count+tokens local r=window/limit due=due+r*tokens ");
+    lua.append("local wait=math.floor((count-1)/limit)*window-(count*r-(due-now)) ");
+    lua.append("redis.call('HSET',k,'observedTokens',count,'cooldownUntil',due) return {math.max(0,math.ceil(wait)),epoch,phase} end ");
+    lua.append("return {0,epoch,phase}");
+}
+
+impl RedisClient {
+    // After SCRIPT FLUSH the server explicitly reports that nothing ran.
+    // Retry just that case with EVAL, which also populates its script cache.
+    fn eval(inout self, script: usize, argc: usize, payload: StrBuf, io: RedisIo)
+        -> Result[RedisReply,RedisError] can(Alloc,Ffi,Block) {
+        ensure(!payload.failed(),resp_memory());
+        var lua = StrBuf.new();
+        defer (move lua).dispose();
+        if self.hashes[script] == None {
+            script_source(script,inout lua);
+            ensure(!lua.failed(),resp_memory());
+            var hex = [0u8;40];
+            let digest = sha1(lua.as_slice());
+            let _ = try hex_encode_into(digest.bytes.as_slice(),hex.as_mut_slice()) else |e| return Err(RedisError.Protocol);
+            self.hashes[script] = Some(hex);
+        }
+        let sha = self.hashes[script] ?? return Err(RedisError.Protocol);
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,3+argc,"EVALSHA");
+        bulk(inout frame,sha.as_slice());
+        frame.append(payload.as_slice());
+        match self.send(frame,io) {
+            Err(RedisError.NoScript) => {},
+            other => return move other,
+        }
+        if lua.is_empty() { script_source(script,inout lua); }
+        ensure(!lua.failed(),resp_memory());
+        frame.clear();
+        command(inout frame,3+argc,"EVAL");
+        bulk(inout frame,lua.as_slice());
+        frame.append(payload.as_slice());
+        return self.send(frame,io);
+    }
+}
+
+fn rate_arg(inout body: StrBuf, value: f64) can(Alloc) {
+    var bytes = [0u8;32];
+    let len = format_f64(value,inout bytes);
+    bulk(inout body,bytes[..len]);
+}
+
+fn rate_number(reply: RedisReply, index: usize) -> Result[f64,RedisError] {
+    let text = reply.item(index) ?? return Err(RedisError.Protocol);
+    let value = parse_f64(text) ?? return Err(RedisError.Protocol);
+    ensure(abs_f64(value) <= (MAX_REDIS_NUMBER as f64),RedisError.Protocol);
+    return Ok(value);
+}
+
+/// Shared Redis state. Distinct limiter algorithms need distinct keys.
+@view
+pub struct RedisRateStore { pub prefix: Slice[u8] = "ratelimiter:" }
+
+impl RedisRateStore {
+    fn key(self, key: Slice[u8], suffix: Slice[u8]) -> Result[StrBuf,RedisError] can(Alloc) {
+        ensure(key.len() > 0 && valid_key(key) && valid_key(self.prefix),RedisError.Codec(SqlError.Invalid));
+        var name = StrBuf.new();
+        errdefer (move name).dispose();
+        name.append(self.prefix);
+        escape_segment(inout name,key);
+        name.append(suffix);
+        ensure(!name.failed(),resp_memory());
+        return Ok(move name);
+    }
+
+    pub fn consume(self, inout db: RedisClient, policy: RatePolicy, key: Slice[u8], tokens: f64,
+        now_ms: i64, overflow: Overflow, io: RedisIo) -> Result[RateDecision,RedisError] can(Alloc,Ffi,Block) {
+        let p = try policy.normalized() else |e| return Err(RedisError.Codec(e));
+        let decision = try p.immediate(key,tokens,now_ms,overflow) else |e| return Err(RedisError.Codec(e));
+        if let Some(result) = decision { return Ok(result); }
+        let (value,time) = try self.charge(inout db,p,key,tokens,now_ms,overflow,io);
+        return Ok(p.decision(value,time,overflow));
+    }
+
+    fn charge(self, inout db: RedisClient, p: RatePolicy, key: Slice[u8], tokens: f64,
+        now_ms: i64, overflow: Overflow, io: RedisIo) -> Result[(f64,f64),RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key,"");
+        defer (move name).dispose();
+        let bucket = p.algorithm == Algorithm.TokenBucket;
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        number_arg(inout body,if bucket { 2i64 } else { 1i64 });
+        bulk(inout body,name.as_slice());
+        if bucket {
+            let refill = try self.key(key,":refill");
+            defer (move refill).dispose();
+            bulk(inout body,refill.as_slice());
+        }
+        rate_arg(inout body,tokens);
+        rate_arg(inout body,p.refill());
+        rate_arg(inout body,p.limit);
+        number_arg(inout body,if overflow == Overflow.Reject { 1i64 } else { 0i64 });
+        if bucket { number_arg(inout body,now_ms); }
+        let reply = try db.eval(if bucket { RATE_BUCKET } else { RATE_FIXED },if bucket { 7usize } else { 5usize },body,io);
+        defer (move reply).dispose();
+        let value = try rate_number(reply,0);
+        let time = try rate_number(reply,1);
+        ensure(time >= 0.0,RedisError.Protocol);
+        return Ok((value,time));
+    }
+
+    fn adaptive(self, inout db: RedisClient, key: Slice[u8], tokens: f64, ms: f64, epoch: i64, io: RedisIo)
+        -> Result[RedisReply,RedisError] can(Alloc,Ffi,Block) {
+        ensure(tokens >= 0.0 && ms >= 0.0,RedisError.Codec(SqlError.Invalid));
+        ensure(tokens <= (MAX_REDIS_NUMBER as f64) && ms <= ((MAX_REDIS_NUMBER-GRACE_MS) as f64),RedisError.Limit);
+        let name = try self.key(key,":adaptive");
+        defer (move name).dispose();
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        number_arg(inout body,1);
+        bulk(inout body,name.as_slice());
+        rate_arg(inout body,tokens);
+        rate_arg(inout body,ms);
+        number_arg(inout body,epoch);
+        number_arg(inout body,GRACE_MS);
+        number_arg(inout body,MAX_WINDOW_MS);
+        return db.eval(RATE_ADAPTIVE,6,body,io);
+    }
+
+    pub fn adaptive_consume(self, inout db: RedisClient, policy: RatePolicy, key: Slice[u8], tokens: f64, io: RedisIo)
+        -> Result[AdaptiveDecision,RedisError] can(Alloc,Ffi,Block) {
+        let reply = try self.adaptive(inout db,key,tokens,duration_ms(policy.window_ms),-1,io);
+        defer (move reply).dispose();
+        let name = reply.item(2) ?? return Err(RedisError.Protocol);
+        var phase = AdaptivePhase.Inactive;
+        if slice_eq(name,"learning") { phase = AdaptivePhase.Learning; }
+        else if slice_eq(name,"learned") { phase = AdaptivePhase.Learned; }
+        else if slice_eq(name,"cooldown") { phase = AdaptivePhase.Cooldown; }
+        else { ensure(slice_eq(name,"inactive"),RedisError.Protocol); }
+        return Ok(AdaptiveDecision.new(tokens,phase,try reply.integer(1),(try reply.integer(0)) as f64));
+    }
+
+    pub fn feedback(self, inout db: RedisClient, receipt: AdaptiveDecision, key: Slice[u8], status: u16,
+        retry_after_ms: Option[f64], io: RedisIo) -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+        if status != 429u16 { return Ok(false); }
+        let delay = retry_after_ms ?? return Ok(false);
+        let reply = try self.adaptive(inout db,key,receipt.charge(),adaptive_window(duration_ms(delay)),receipt.epoch,io);
+        defer (move reply).dispose();
+        return Ok((try reply.integer(0)) == 1);
+    }
+}
+
+fn circuit_script(inout lua: StrBuf) can(Alloc) {
+    // Decimal generation strings retain microsecond precision across processes.
+    lua.append("local k=KEYS[1] local cmd=ARGV[1] local lease,idle=tonumber(ARGV[2]),tonumber(ARGV[3]) ");
+    lua.append("local ts=redis.call('TIME') local us=ts[1]*1000000+ts[2] local now=math.floor(us/1000) ");
+    lua.append("local function int(n) return string.format('%.0f',n) end local function extend(ms) redis.call('PEXPIRE',k,int(ms+idle)) end ");
+    lua.append("local v=redis.call('HMGET',k,'state','generation','openUntil','openings','leaseUntil','resetAt','lastOpenFor','streak','ring','failures') ");
+    lua.append("local state=v[1] or 'Closed' local gen=v[2] local opens=tonumber(v[4]) or 0 local next=int(math.max(us,(tonumber(gen) or 0)+1)) ");
+    lua.append("local remain=math.max(0,(tonumber(v[3]) or 0)-now) local probing=math.max(0,(tonumber(v[5]) or 0)-now) ");
+    lua.append("if cmd=='state' then return {state,remain,opens,probing} end ");
+    lua.append("if cmd=='admit' then if state=='Closed' then if not gen then gen=next redis.call('HSET',k,'state','Closed','generation',gen) end ");
+    lua.append("if opens>0 and now>=(tonumber(v[6]) or 0) then opens=0 redis.call('HSET',k,'openings',0) end extend(0) return {'run',gen,opens,0,0} end ");
+    lua.append("if state=='Open' and remain>0 then return {'open',remain,opens} end ");
+    lua.append("if state=='HalfOpen' and probing>0 then return {'busy',probing,opens} end ");
+    lua.append("redis.call('HSET',k,'state','HalfOpen','generation',next,'leaseUntil',int(now+lease)) extend(lease) ");
+    lua.append("return {'run',next,opens,1,state=='Open' and 1 or 0} end ");
+    lua.append("if cmd=='renew' then if gen~=ARGV[4] or state~='HalfOpen' then return 0 end ");
+    lua.append("redis.call('HSET',k,'leaseUntil',int(now+lease)) extend(lease) return 1 end ");
+    lua.append("if gen~=ARGV[4] or state=='Open' then return {0,0} end local outcome=ARGV[5] local delay=tonumber(ARGV[6]) ");
+    lua.append("local function reset() redis.call('HSET',k,'generation',next,'streak',0,'ring','','failures',0,'leaseUntil',0) end ");
+    lua.append("if outcome=='ignored' then if state=='HalfOpen' then reset() end extend(0) return {1,opens} end ");
+    lua.append("local fail=outcome=='failure' if state=='HalfOpen' and not fail then reset() ");
+    lua.append("redis.call('HSET',k,'state','Closed','resetAt',int(now+(tonumber(v[7]) or 0))) extend(0) return {4,opens} end ");
+    lua.append("if state=='Closed' then local streak=fail and (tonumber(v[8]) or 0)+1 or 0 local history=v[9] or '' local failures=tonumber(v[10]) or 0 ");
+    lua.append("local size,minimum,threshold=tonumber(ARGV[7]),tonumber(ARGV[8]),tonumber(ARGV[9]) local trip=streak>=minimum ");
+    lua.append("if size>0 then history=string.sub(history..(fail and '1' or '0'),-size) local _,n=history:gsub('1','') failures=n ");
+    lua.append("trip=#history>=minimum and failures>0 and failures/#history>=threshold end ");
+    lua.append("if not trip then redis.call('HSET',k,'streak',streak,'ring',history,'failures',failures) extend(0) return {1,opens} end end ");
+    lua.append("reset() redis.call('HSET',k,'state','Open','openUntil',int(now+delay),'lastOpenFor',int(delay),'openings',opens+1) ");
+    lua.append("extend(delay) return {state=='Closed' and 2 or 3,opens+1}");
+}
+
+const MAX_CIRCUIT_ARGUMENT: i64 = 1125899906842624i64;
+
+@view
+pub struct RedisCircuit {
+    pub prefix: Slice[u8] = "circuitbreaker:",
+    pub idle_ms: i64 = 3600000i64,
+    pub config: SharedBreaker,
+}
+
+pub enum RedisAdmission { Run(RedisPermit), Blocked(CircuitState) }
+pub linear struct RedisPermit {
+    key: StrBuf, config: SharedBreaker, idle_ms: i64, generation: i64,
+    pub openings: i64, pub probe: bool, pub entered_half_open: bool,
+}
+
+fn circuit_frame(inout body: StrBuf, key: Slice[u8], op: Slice[u8], lease: i64, idle: i64) can(Alloc) {
+    number_arg(inout body,1);
+    bulk(inout body,key);
+    bulk(inout body,op);
+    number_arg(inout body,lease);
+    number_arg(inout body,idle);
+}
+
+impl RedisCircuit {
+    fn key(self, key: Slice[u8]) -> Result[StrBuf,RedisError] can(Alloc) {
+        try self.config.validate() else |e| return Err(RedisError.Codec(e));
+        ensure(key.len() > 0 && valid_key(key) && valid_key(self.prefix) && self.idle_ms > 0,RedisError.Codec(SqlError.Invalid));
+        ensure(self.idle_ms <= MAX_CIRCUIT_ARGUMENT && self.config.probe_ms <= MAX_CIRCUIT_ARGUMENT,RedisError.Limit);
+        match self.config.policy {
+            TripPolicy.Consecutive(n) => { ensure(n <= MAX_CIRCUIT_ARGUMENT,RedisError.Limit); }
+            TripPolicy.Rolling(n,_,_) => { ensure(n <= MAX_CIRCUIT_ARGUMENT,RedisError.Limit); }
+        }
+        var name = StrBuf.new();
+        errdefer (move name).dispose();
+        name.append(self.prefix);
+        name.append(key);
+        ensure(!name.failed(),resp_memory());
+        return Ok(move name);
+    }
+
+    pub fn state(self, inout db: RedisClient, key: Slice[u8], io: RedisIo)
+        -> Result[CircuitState,RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key);
+        defer (move name).dispose();
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        circuit_frame(inout body,name.as_slice(),"state",self.config.probe_ms,self.idle_ms);
+        let reply = try db.eval(REDIS_CIRCUIT,4,body,io);
+        defer (move reply).dispose();
+        let kind = reply.item(0) ?? return Err(RedisError.Protocol);
+        let count = try reply.integer(2);
+        if slice_eq(kind,"Closed") { return Ok(CircuitState.Closed); }
+        if slice_eq(kind,"Open") { return Ok(CircuitState.Open((try reply.integer(1)) as f64,count)); }
+        ensure(slice_eq(kind,"HalfOpen"),RedisError.Protocol);
+        let remaining = try reply.integer(3);
+        return Ok(if remaining == 0 { CircuitState.HalfOpen(count) } else { CircuitState.Probing(Some(remaining),count) });
+    }
+
+    pub fn admit(self, inout db: RedisClient, key: Slice[u8], io: RedisIo)
+        -> Result[RedisAdmission,RedisError] can(Alloc,Ffi,Block) {
+        let name = try self.key(key);
+        errdefer (move name).dispose();
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        circuit_frame(inout body,name.as_slice(),"admit",self.config.probe_ms,self.idle_ms);
+        let reply = try db.eval(REDIS_CIRCUIT,4,body,io);
+        defer (move reply).dispose();
+        let kind = reply.item(0) ?? return Err(RedisError.Protocol);
+        let value = try reply.integer(1);
+        let count = try reply.integer(2);
+        if slice_eq(kind,"open") || slice_eq(kind,"busy") {
+            (move name).dispose();
+            return Ok(RedisAdmission.Blocked(if slice_eq(kind,"open") { CircuitState.Open(value as f64,count) } else { CircuitState.Probing(Some(value),count) }));
+        }
+        ensure(slice_eq(kind,"run"),RedisError.Protocol);
+        let probe = try reply.integer(3);
+        let entered = try reply.integer(4);
+        return Ok(RedisAdmission.Run(RedisPermit { key: move name, config: self.config, idle_ms: self.idle_ms,
+            generation: value, openings: count, probe: probe == 1, entered_half_open: entered == 1 }));
+    }
+}
+
+/// One owned socket, serialized only for the duration of a command. The
+/// two providers have separate namespaces even when bound to the same store.
+pub linear struct RedisGuardStore {
+    db: Mutex[RedisClient], rate_prefix: StrBuf, circuit_prefix: StrBuf,
+    timeout_ms: u64, idle_ms: i64, probe_ms: i64,
+}
+
+@view
+pub struct RedisGuardOptions {
+    pub rate_prefix: Slice[u8] = "ratelimiter:",
+    pub circuit_prefix: Slice[u8] = "circuitbreaker:",
+    pub timeout_ms: u64 = 5000u64,
+    pub idle_ms: i64 = 3600000i64,
+    pub probe_ms: i64 = 10000i64,
+}
+
+pub enum RedisGuardConfigError { Config(ConfigError), Store(RedisError) }
+
+// A configuration computation can build the whole record, or override
+// individual fields after reading layered settings. Prefixes are owned.
+pub linear struct RedisGuardSettings {
+    pub rate_prefix: StrBuf,
+    pub circuit_prefix: StrBuf,
+    pub idle_ms: i64,
+    pub probe_ms: i64,
+}
+
+impl RedisGuardSettings {
+    fn prefix(config: LayeredConfig, key: Slice[u8], fallback: Slice[u8]) -> Result[StrBuf,ConfigError] can(Alloc) {
+        if let Some(value) = try config.get_str(key) { return Ok(move value); }
+        return Ok(try StrBuf.from_slice(fallback) else |e| return Err(ConfigError.OutOfMemory));
+    }
+
+    pub fn read(config: LayeredConfig) -> Result[RedisGuardSettings,ConfigError] can(Alloc) {
+        let defaults = RedisGuardOptions { ..default };
+        let rate = try RedisGuardSettings.prefix(config,"rate.prefix",defaults.rate_prefix);
+        errdefer (move rate).dispose();
+        let circuit = try RedisGuardSettings.prefix(config,"circuit.prefix",defaults.circuit_prefix);
+        errdefer (move circuit).dispose();
+        let idle = try config.get_i64("circuit.idle_ms");
+        let probe = try config.get_i64("circuit.probe_ms");
+        return Ok(RedisGuardSettings { rate_prefix: move rate, circuit_prefix: move circuit,
+            idle_ms: idle ?? defaults.idle_ms, probe_ms: probe ?? defaults.probe_ms });
+    }
+
+    pub fn duration_ms(value: Duration) -> i64 {
+        let extra = if value.as_ns() % 1000000u64 == 0 { 0i64 } else { 1i64 };
+        return max(1i64,(value.as_ms() as i64) + extra);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let RedisGuardSettings { rate_prefix, circuit_prefix, idle_ms: _, probe_ms: _ } = move self;
+        (move rate_prefix).dispose();
+        (move circuit_prefix).dispose();
+    }
+}
+
+impl RedisGuardStore {
+    pub fn new(own client: RedisClient, options: RedisGuardOptions)
+        -> Result[RedisGuardStore,RedisError] can(Alloc,Block,Ffi) {
+        let db = try Mutex::[RedisClient].new(move client) else |e| {
+            let Rejected { code,item } = move e;
+            (move item).dispose();
+            return Err(RedisError.Wait(WaitError.System(code)));
+        };
+        errdefer (move db).dispose();
+        ensure(valid_key(options.rate_prefix) && valid_key(options.circuit_prefix) && options.timeout_ms > 0,
+            RedisError.Codec(SqlError.Invalid));
+        let rate_prefix = try StrBuf.from_slice(options.rate_prefix) else |e| return Err(resp_memory());
+        errdefer (move rate_prefix).dispose();
+        let circuit_prefix = try StrBuf.from_slice(options.circuit_prefix) else |e| return Err(resp_memory());
+        return Ok(RedisGuardStore { db: move db, rate_prefix: move rate_prefix, circuit_prefix: move circuit_prefix,
+            timeout_ms: options.timeout_ms, idle_ms: max(1i64,options.idle_ms), probe_ms: max(1i64,options.probe_ms) });
+    }
+
+    pub fn from_config[cap C](own client: RedisClient, resolve: scoped fn() -> Result[RedisGuardSettings,ConfigError] can(C))
+        -> Result[RedisGuardStore,RedisGuardConfigError] can(Alloc,Block,Ffi,C) {
+        let config = try resolve() else |e| {
+            (move client).dispose();
+            return Err(RedisGuardConfigError.Config(e));
+        };
+        defer (move config).dispose();
+        let options = RedisGuardOptions { rate_prefix: config.rate_prefix.as_slice(),
+            circuit_prefix: config.circuit_prefix.as_slice(), idle_ms: config.idle_ms,
+            probe_ms: config.probe_ms, ..default };
+        let store = try RedisGuardStore.new(move client,options) else |e| return Err(RedisGuardConfigError.Store(e));
+        return Ok(move store);
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RedisGuardStore { db,rate_prefix,circuit_prefix,timeout_ms: _,idle_ms: _,probe_ms: _ } = move self;
+        (move db).dispose();
+        (move rate_prefix).dispose();
+        (move circuit_prefix).dispose();
+    }
+
+    fn policy(self, config: SharedBreaker) -> SharedBreaker {
+        return SharedBreaker { policy: config.policy, open_ms: config.open_ms, max_open_ms: config.max_open_ms,
+            probe_ms: self.probe_ms };
+    }
+
+    fn deadline(self, deadline: Option[Instant]) -> Result[Instant,TakeError] can(Ffi) {
+        let end = try deadline_after_ms(self.timeout_ms) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+        if let Some(at) = deadline { if at.before(end) { return Ok(at); } }
+        return Ok(end);
+    }
+}
+
+impl RateLimiterStore for RedisGuardStore {
+    fn charge(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, now: i64, stop: Cancellation)
+        -> Result[(f64,f64),TakeError] can(Alloc,Block,Ffi) {
+        let io = RedisIo { deadline: Some(try self.deadline(options.deadline)), stop };
+        let rate = RedisRateStore { prefix: self.rate_prefix.as_slice() };
+        return Ok(try self.db.with::[Result[(f64,f64),RedisError]](|inout db|
+            rate.charge(inout db,policy,key,options.tokens,now,options.overflow,io)) else |e| return Err(store_error(e)));
+    }
+
+    fn learn(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, now: i64, stop: Cancellation)
+        -> Result[AdaptiveDecision,TakeError] can(Alloc,Block,Ffi) {
+        let io = RedisIo { deadline: Some(try self.deadline(options.deadline)), stop };
+        let rate = RedisRateStore { prefix: self.rate_prefix.as_slice() };
+        return Ok(try self.db.with::[Result[AdaptiveDecision,RedisError]](|inout db|
+            rate.adaptive_consume(inout db,policy,key,options.tokens,io)) else |e| return Err(store_error(e)));
+    }
+
+    fn report(self, receipt: AdaptiveDecision, key: Slice[u8], hint: RateFeedback, now: i64)
+        -> Result[(),TakeError] can(Alloc,Block,Ffi) {
+        let io = try fresh_io(self.timeout_ms);
+        let rate = RedisRateStore { prefix: self.rate_prefix.as_slice() };
+        let _ = try self.db.with::[Result[bool,RedisError]](|inout db|
+            rate.feedback(inout db,receipt,key,hint.status,hint.retry_after_ms,io)) else |e| return Err(store_error(e));
+        return Ok(());
+    }
+}
+
+impl CircuitBreakerStore for RedisGuardStore {
+    fn admit(self, config: SharedBreaker, key: SmallStr[256], now: i64)
+        -> Exit[Admission,CircuitRefusal,CircuitDefect,2] can(Alloc,Block,Ffi) {
+        let io = try fresh_io(self.timeout_ms) else |e| return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(CircuitRefusal.Store(e));
+        let circuit = RedisCircuit { prefix: self.circuit_prefix.as_slice(), idle_ms: self.idle_ms, config: self.policy(config) };
+        let result = try self.db.with::[Result[RedisAdmission,RedisError]](|inout db|
+            circuit.admit(inout db,key.as_slice(),io)) else |e| return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(CircuitRefusal.Store(store_error(e)));
+        match move result {
+            RedisAdmission.Blocked(state) => return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(refusal(state)),
+            RedisAdmission.Run(p) => {
+                let RedisPermit { key: name,config: actual,idle_ms: _,generation,openings,probe,entered_half_open } = move p;
+                (move name).dispose();
+                return Exit::[Admission,CircuitRefusal,CircuitDefect,2].Success(Admission { key, config: actual, began: now, generation: generation as u64,
+                    openings, probe, entered_half_open, lease_ms: if probe { Some(self.probe_ms) } else { None } });
+            }
+        }
+        return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(CircuitRefusal.Store(TakeError.Redis(RedisError.Protocol)));
+    }
+
+    fn state(self, config: SharedBreaker, key: Slice[u8], now: i64) -> Result[CircuitState,TakeError] can(Alloc,Block,Ffi) {
+        let io = try fresh_io(self.timeout_ms);
+        let circuit = RedisCircuit { prefix: self.circuit_prefix.as_slice(), idle_ms: self.idle_ms, config: self.policy(config) };
+        return Ok(try self.db.with::[Result[CircuitState,RedisError]](|inout db|
+            circuit.state(inout db,key,io)) else |e| return Err(store_error(e)));
+    }
+
+    fn renew(self, call: Admission, now: i64) -> Result[bool,TakeError] can(Alloc,Block,Ffi) {
+        if !call.probe { return Ok(false); }
+        let io = try fresh_io(self.timeout_ms);
+        let circuit = RedisCircuit { prefix: self.circuit_prefix.as_slice(), idle_ms: self.idle_ms, config: call.config };
+        let key = try circuit.key(call.key.as_slice()) else |e| return Err(store_error(e));
+        defer (move key).dispose();
+        return Ok(try self.db.with::[Result[bool,RedisError]](|inout db|
+            renew_probe(inout db,key.as_slice(),call.config.probe_ms,self.idle_ms,call.generation as i64,io))
+            else |e| return Err(store_error(e)));
+    }
+
+    fn record(self, own call: Admission, now: i64, decision: Classification)
+        -> Exit[CircuitReport,TakeError,CircuitDefect,2] can(Alloc,Block,Ffi) {
+        let Admission { key,config,began: _,generation,openings,probe,entered_half_open,lease_ms: _ } = move call;
+        let io = try fresh_io(self.timeout_ms) else |e| return Exit::[CircuitReport,TakeError,CircuitDefect,2].fail(e);
+        let circuit = RedisCircuit { prefix: self.circuit_prefix.as_slice(), idle_ms: self.idle_ms, config: self.policy(config) };
+        let result = try self.db.with::[Result[CircuitReport,RedisError]](|inout db| {
+            let name = try circuit.key(key.as_slice());
+            let permit = RedisPermit { key: move name, config, idle_ms: self.idle_ms, generation: generation as i64,
+                openings, probe, entered_half_open };
+            return (move permit).report(inout db,decision.outcome,decision.options,io);
+        }) else |e| return Exit::[CircuitReport,TakeError,CircuitDefect,2].fail(store_error(e));
+        return Exit::[CircuitReport,TakeError,CircuitDefect,2].Success(result);
+    }
+}
+
+fn renew_probe(inout db: RedisClient, key: Slice[u8], probe_ms: i64, idle_ms: i64, generation: i64, io: RedisIo)
+    -> Result[bool,RedisError] can(Alloc,Block,Ffi) {
+    var body = StrBuf.new();
+    defer (move body).dispose();
+    circuit_frame(inout body,key,"renew",probe_ms,idle_ms);
+    number_arg(inout body,generation);
+    let reply = try db.eval(REDIS_CIRCUIT,5,body,io);
+    defer (move reply).dispose();
+    return Ok((try reply.integer(0)) == 1);
+}
+impl RedisPermit {
+    pub fn renew(self, inout db: RedisClient, io: RedisIo) -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+        if !self.probe { return Ok(false); }
+        return renew_probe(inout db,self.key.as_slice(),self.config.probe_ms,self.idle_ms,self.generation,io);
+    }
+
+    pub fn report(own self, inout db: RedisClient, outcome: Outcome, options: OpenOptions, io: RedisIo)
+        -> Result[CircuitReport,RedisError] can(Alloc,Ffi,Block) {
+        let RedisPermit { key, config, idle_ms, generation, openings, probe: _, entered_half_open: _ } = move self;
+        defer (move key).dispose();
+        let delay = try opening_delay(config,openings,outcome,options) else |e| return Err(RedisError.Codec(e));
+        ensure(delay <= (MAX_CIRCUIT_ARGUMENT as f64),RedisError.Limit);
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        circuit_frame(inout body,key.as_slice(),"report",config.probe_ms,idle_ms);
+        number_arg(inout body,generation);
+        bulk(inout body,match outcome { Outcome.Success => "success", Outcome.Failure(_) => "failure", Outcome.Ignored => "ignored" });
+        number_arg(inout body,ceil_f64(delay) as i64);
+        match config.policy {
+            TripPolicy.Consecutive(n) => {
+                number_arg(inout body,0);
+                number_arg(inout body,n);
+                number_arg(inout body,0);
+            }
+            TripPolicy.Rolling(size,minimum,threshold) => {
+                number_arg(inout body,size);
+                number_arg(inout body,minimum);
+                var text = StrBuf.new();
+                defer (move text).dispose();
+                try text.push_f64(threshold) else |e| return Err(resp_memory());
+                bulk(inout body,text.as_slice());
+            }
+        }
+        let reply = try db.eval(REDIS_CIRCUIT,10,body,io);
+        defer (move reply).dispose();
+        let n = try reply.integer(1);
+        return Ok(match try reply.integer(0) {
+            0 => CircuitReport.Stale,
+            1 => CircuitReport.Recorded,
+            2 => CircuitReport.Tripped(delay,n),
+            3 => CircuitReport.Reopened(delay,n),
+            4 => CircuitReport.Closed,
+            _ => return Err(RedisError.Protocol),
+        });
+    }
+
+    pub fn run_renewing[linear A: Send,E: Send + Sync](self, inout db: RedisClient, io: RedisIo,
+        call: sync scoped fn(RedisPermit,Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,RedisProcessError[E]] can(Alloc,Ffi,Block,Panic,A.dispose) {
+        return supervise_redis::[RedisPermit,A,E](self,inout db,if self.probe { self.config.probe_ms } else { 0i64 },io,call);
+    }
+}
+
+pub enum RedisProcessError[E] { Lease(RedisError), Handler(E), Settlement(E,RedisError) }
+impl[E] RedisProcessError[E] {
+    pub fn store_failure(self) -> Option[StorageFailure[RedisError]] {
+        let cause = match self {
+            RedisProcessError.Lease(error) => error,
+            RedisProcessError.Settlement(_,error) => error,
+            RedisProcessError.Handler(_) => return None,
+        };
+        if let RedisError.Wait(_) = cause { return None; }
+        return Some(StorageFailure::[RedisError] { source: FailureSource.PersistedQueue,cause });
+    }
+}
+
+
+fn supervise_redis[linear L: Sync,linear A: Send,E: Send + Sync](lease: L, inout db: RedisClient, period_ms: i64, io: RedisIo,
+    handler: sync scoped fn(L,Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+    -> Result[A,RedisProcessError[E]] can(Alloc,Ffi,Block,Panic,A.dispose) {
+    try io.check() else |e| return Err(RedisProcessError::[E].Lease(e));
+    if period_ms > 0 {
+        let active = try lease.renew(inout db,io) else |e| return Err(RedisProcessError::[E].Lease(e));
+        ensure(active,RedisProcessError::[E].Lease(RedisError.LostLease));
+    }
+    let done = try Event.new() else |e| return Err(RedisProcessError::[E].Lease(RedisError.Wait(WaitError.System(e))));
+    defer { let _ = (move done).close(); }
+    let work = BorrowedHandler.new(trust(RawPtr) { raw_ptr(handler) as *u8 });
+    let joined = concurrent::[A,(),RedisProcessError[E]](|cancel| {
+        defer { let _ = done.signal(); }
+        let callback = work.raw() as *sync scoped fn(L,Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535);
+        let result = trust(RawPtr) { (*callback)(lease,cancel) };
+        return match move result { Ok(value) => Ok(move value), Err(e) => Err(RedisProcessError::[E].Handler(e)) };
+    }, |cancel| {
+        var selector = Selector::[2].new();
+        loop {
+            let period = max(1i64,period_ms/3i64);
+            var next = io.deadline;
+            if period_ms > 0 {
+                let t = try deadline_after_ms(period as u64) else |e| return Err(RedisProcessError::[E].Lease(RedisError.Wait(WaitError.System(e))));
+                if t.before(next ?? t) || next == None { next = Some(t); }
+            }
+            let event = try selector.wait([Interest.read(done.borrow())],next,io.stop)
+                else |e| return Err(RedisProcessError::[E].Lease(RedisError.Wait(WaitError.System(e))));
+            try io.check() else |e| return Err(RedisProcessError::[E].Lease(e));
+            if event == Selection.Source(0) { return Ok(()); }
+            if period_ms > 0 {
+                let active = try lease.renew(inout db,io) else |e| return Err(RedisProcessError::[E].Lease(e));
+                ensure(active,RedisProcessError::[E].Lease(RedisError.LostLease));
+            }
+        }
+        return Ok(());
+    });
+    return match move joined {
+        Ok(pair) => { let (v,_) = move pair; Ok(move v) }
+        Err(TaskError.Wait(e)) => Err(RedisProcessError::[E].Lease(RedisError.Wait(e))),
+        Err(TaskError.Failed(e)) => Err(e),
+    };
+}
+
+// The script keeps the raw element bytes. Lua's cjson would round large
+// integers and can reject a valid JSON string containing a lone surrogate.
+fn queue_script(inout lua: StrBuf) can(Alloc) {
+    lua.append("local q=KEYS[1] local cmd=ARGV[1] local pending=q..':pending' local owners=q..':owners' local attempts=q..':attempts' ");
+    lua.append("local failed=q..':failed' local ids=q..':ids' local delayed=q..':delayed' local active=1e15 local dead=2e15 ");
+    lua.append("local function int(n) return string.format('%.0f',n) end local function record(payload) ");
+    lua.append("if payload:sub(1,7)~='{\"id\":\"' then return nil end local i=8 while i<=#payload do local b=payload:byte(i) ");
+    lua.append("if b==92 then i=i+2 elseif b==34 then return cjson.decode(payload:sub(7,i)) else i=i+1 end end end ");
+    lua.append("if cmd=='offer' then local id,data,at,mode=ARGV[2],ARGV[3],tonumber(ARGV[4]),ARGV[5] ");
+    lua.append("if mode~='generated' then local score=redis.call('ZSCORE',ids,id) ");
+    lua.append("if score and (mode~='reuse' or score=='inf' or tonumber(score)==active) then return 0 end redis.call('ZADD',ids,int(active),id) end ");
+    lua.append("if at<0 then redis.call('RPUSH',q,data) else redis.call('ZADD',delayed,ARGV[4],data) end return 1 end ");
+    lua.append("local function trim(failed,ids,untilAt,limit) local n=0 ");
+    lua.append("if untilAt>=0 then for i=1,limit do local data=redis.call('LINDEX',failed,0) if not data then break end ");
+    lua.append("local at=tonumber(data:match(',\"failedAt\":([^,}]+)%}$')) if at and at>=untilAt then break end ");
+    lua.append("local ok,id=pcall(record,data) if ok and id then local score=redis.call('ZSCORE',ids,id) ");
+    lua.append("if score=='inf' or (at and tonumber(score)==dead+at) then redis.call('ZREM',ids,id) end end ");
+    lua.append("redis.call('LPOP',failed) n=n+1 end end return n end ");
+    lua.append("if cmd=='clean' then local n=redis.call('ZREMRANGEBYSCORE',ids,'-inf','('..ARGV[2]) ");
+    lua.append("return n+trim(failed,ids,tonumber(ARGV[3]),tonumber(ARGV[4])) end ");
+    // Scan one page per call. Prefix matching is literal even for glob characters.
+    lua.append("if cmd=='sweep' then local page=redis.call('SCAN',ARGV[5],'COUNT',64) local n,limit=0,tonumber(ARGV[4]) ");
+    lua.append("for _,k in ipairs(page[2]) do if n>=limit then break end if k:sub(1,#q)==q then ");
+    lua.append("if k:sub(-4)==':ids' then local done=redis.call('ZRANGEBYSCORE',k,'-inf','('..ARGV[2],'LIMIT',0,limit-n) ");
+    lua.append("if #done>0 then n=n+redis.call('ZREM',k,unpack(done)) end ");
+    lua.append("elseif k:sub(-7)==':failed' then n=n+trim(k,k:sub(1,-8)..':ids',tonumber(ARGV[3]),limit-n) end end end return {page[1],n} end ");
+    lua.append("local function release(id) redis.call('HDEL',pending,id) redis.call('HDEL',owners,id) end ");
+    lua.append("local function fail(id,data,n,msg,at) local row=data:sub(1,-2)..',\"attempts\":'..n..',\"lastFailure\":'..msg..',\"failedAt\":'..at..'}' ");
+    lua.append("redis.call('RPUSH',failed,row) redis.call('HDEL',attempts,id) redis.call('ZADD',ids,'XX',int(dead+at),id) end ");
+    lua.append("if cmd=='claim' then local lock,ttl,now,budget=ARGV[2],ARGV[3],ARGV[4],tonumber(ARGV[5]) ");
+    // Advance a shared recovery cursor instead of scanning the entire pending
+    // hash on every poll. The extra cursor key expires when polling stops.
+    lua.append("local cursor=q..':recovery' local page=redis.call('HSCAN',pending,redis.call('GET',cursor) or '0','COUNT',64) ");
+    lua.append("for i=1,#page[2],2 do local id,data=page[2][i],page[2][i+1] local owner=redis.call('HGET',owners,id) ");
+    lua.append("if not owner or redis.call('EXISTS',owner)==0 then local n=tonumber(redis.call('HGET',attempts,id)) or 0 ");
+    lua.append("if n>=budget then fail(id,data,n,'\"Lock expired after final attempt\"',now) else redis.call('RPUSH',q,data) end release(id) end end ");
+    lua.append("if page[1]=='0' then redis.call('DEL',cursor) else redis.call('SET',cursor,page[1],'EX',3600) end ");
+    lua.append("local due=redis.call('ZRANGEBYSCORE',delayed,'-inf',now,'LIMIT',0,100) ");
+    lua.append("if #due>0 then redis.call('RPUSH',q,unpack(due)) redis.call('ZREM',delayed,unpack(due)) end ");
+    lua.append("local data=redis.call('LINDEX',q,0) if not data then return {} end local id=record(data) ");
+    lua.append("if not id then return redis.error_reply('bad record id') end ");
+    lua.append("local n=redis.call('HINCRBY',attempts,id,1) redis.call('SET',lock,1,'PX',ttl) ");
+    lua.append("redis.call('HSET',owners,id,lock) redis.call('HSET',pending,id,data) redis.call('LPOP',q) return {id,data,n} end ");
+    // The per-acquisition receipt distinguishes a lost reply from a stolen
+    // lease. Never replay a transition against the next owner of the ID.
+    lua.append("local id,lock,at=ARGV[2],ARGV[3],ARGV[4] local receipt=ARGV[6] ");
+    lua.append("if redis.call('HGET',owners,id)~=lock then if receipt then return redis.call('EXISTS',lock..':settled') end return 0 end ");
+    lua.append("if cmd=='renew' then redis.call('SET',lock,1,'PX',at) return 1 end ");
+    lua.append("local data=redis.call('HGET',pending,id) if not data then return 0 end ");
+    lua.append("if cmd=='ack' then redis.call('HDEL',attempts,id) redis.call('ZADD',ids,'XX',at,id) ");
+    lua.append("elseif cmd=='interrupt' then if redis.call('HINCRBY',attempts,id,-1)<=0 then redis.call('HDEL',attempts,id) end redis.call('RPUSH',q,data) ");
+    lua.append("elseif cmd=='retry' then redis.call('ZADD',delayed,at,data) ");
+    lua.append("else fail(id,data,redis.call('HGET',attempts,id),ARGV[5],at) end release(id) redis.call('DEL',lock) ");
+    lua.append("if receipt then redis.call('SET',lock..':settled',1,'PX',receipt) end return 1");
+}
+
+@view
+pub struct RedisQueue[linear T] {
+    pub name: Slice[u8],
+    pub prefix: Slice[u8] = "effectq:",
+    pub max_attempts: i64 = 10i64,
+    pub lease_ms: i64 = 90000i64,
+}
+
+@view
+pub enum RedisSettlement { Ack, Interrupt, Retry(i64,Slice[u8]), DeadLetter(Slice[u8]) }
+
+pub linear struct RedisDelivery[linear T] {
+    queue: StrBuf, lock: StrBuf, lease_ms: i64,
+    pub id: StrBuf, pub attempts: i64, pub last: bool, pub item: T,
+}
+
+const QUEUE_TIME_LIMIT: i64 = 1000000000000000i64;
+
+fn queue_frame(inout body: StrBuf, name: Slice[u8], op: Slice[u8]) can(Alloc) {
+    number_arg(inout body,1);
+    bulk(inout body,name);
+    bulk(inout body,op);
+}
+
+fn queue_settle(inout db: RedisClient, queue: Slice[u8], id: Slice[u8], lock: Slice[u8], op: Slice[u8],
+    argument: i64, reason: Slice[u8], io: RedisIo, receipt: Option[i64]) -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+    ensure(argument >= 0 && argument < QUEUE_TIME_LIMIT,RedisError.Limit);
+    var body = StrBuf.new();
+    defer (move body).dispose();
+    queue_frame(inout body,queue,op);
+    bulk(inout body,id);
+    bulk(inout body,lock);
+    number_arg(inout body,argument);
+    if slice_eq(op,"fail") {
+        let quoted = try encoded_value::[Slice[u8]](reason) else |e| return Err(RedisError.Codec(e));
+        defer (move quoted).dispose();
+        bulk(inout body,quoted.as_slice());
+    }
+    var argc = if slice_eq(op,"fail") { 6usize } else { 5usize };
+    if let Some(ttl) = receipt {
+        if argc == 5 { bulk(inout body,""); }
+        number_arg(inout body,ttl);
+        argc = 7;
+    }
+    let reply = try db.eval(REDIS_QUEUE,argc,body,io);
+    defer (move reply).dispose();
+    return Ok((try reply.integer(0)) == 1);
+}
+
+fn publish_element(inout db: RedisClient, key: Slice[u8], id: Slice[u8], custom_id: bool,
+    delay_ms: i64, deduplicate: Deduplicate, io: RedisIo,
+    write: scoped fn(inout StrBuf) -> Result[(),SqlError] can(Alloc))
+    -> Result[bool,RedisError] can(Clock,Alloc,Ffi,Block) {
+    var at = -1i64;
+    if delay_ms > 0 {
+        let now = try current_ms() else |e| return Err(RedisError.Codec(e));
+        at = checked_add(now,delay_ms) ?? return Err(RedisError.Limit);
+        ensure(now >= 0 && at < QUEUE_TIME_LIMIT,RedisError.Limit);
+    }
+    var data = StrBuf.new();
+    defer (move data).dispose();
+    data.append("{\"id\":");
+    try encode_field::[Slice[u8]](id,inout data) else |e| return Err(RedisError.Codec(e));
+    data.append(",\"element\":");
+    try write(inout data) else |e| return Err(RedisError.Codec(e));
+    data.write_byte('}');
+    ensure(!data.failed(),resp_memory());
+    var body = StrBuf.new();
+    defer (move body).dispose();
+    queue_frame(inout body,key,"offer");
+    bulk(inout body,id);
+    bulk(inout body,data.as_slice());
+    number_arg(inout body,at);
+    bulk(inout body,if !custom_id { "generated" } else if deduplicate == Deduplicate.UntilExecuted { "reuse" } else { "once" });
+    let reply = try db.eval(REDIS_QUEUE,6,body,io);
+    defer (move reply).dispose();
+    let inserted = try reply.integer(0);
+    QueueWake.notify(key);
+    return Ok(inserted == 1);
+}
+
+fn queue_element[linear T](data: Slice[u8], read: scoped fn(JsonDoc,u32) -> Result[T,SqlError] can(Alloc))
+    -> Result[T,SqlError] can(Alloc) {
+    let doc = try JsonDoc.parse(data) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    defer (move doc).dispose();
+    let node = doc.obj_get(doc.root(),"element") ?? return Err(SqlError.InvalidPayload);
+    return read(doc,node);
+}
+
+impl[linear T] RedisQueue[T] {
+    pub fn type_id(self) -> Slice[u8] { return "~effect/persistence/PersistedQueue"; }
+
+    fn key(self) -> Result[StrBuf,RedisError] can(Alloc) {
+        ensure(self.name.len() > 0 && valid_key(self.name) && valid_key(self.prefix) && self.max_attempts > 0
+            && self.max_attempts <= MAX_REDIS_NUMBER && self.lease_ms > 0 && self.lease_ms < QUEUE_TIME_LIMIT,RedisError.Codec(SqlError.Invalid));
+        var key = StrBuf.new();
+        errdefer (move key).dispose();
+        key.append(self.prefix);
+        key.append(self.name);
+        ensure(!key.failed(),resp_memory());
+        return Ok(move key);
+    }
+
+    pub fn enqueue(self, inout db: RedisClient, item: T, options: OfferOptions, io: RedisIo)
+        -> Result[Offered,RedisError] can(Clock,Alloc,Ffi,Block) {
+        let key = try self.key();
+        defer (move key).dispose();
+        var id = StrBuf.new();
+        errdefer (move id).dispose();
+        if let Some(text) = options.id {
+            ensure(text.len() > 0 && valid_key(text),RedisError.Codec(SqlError.Invalid));
+            try id.push_slice(text) else |e| return Err(resp_memory());
+        } else {
+            try uuid_v4(UuidFormat.Hyphenated,inout id) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+        }
+        let delay = options.delay_ms ?? return Ok(Offered { id: move id, inserted: false });
+        let inserted = try publish_element(inout db,key.as_slice(),id.as_slice(),options.id != None,
+            delay,options.deduplicate,io,|inout data| encode_field::[T](item,inout data));
+        return Ok(Offered { id: move id, inserted });
+    }
+
+    pub fn claim(self, inout db: RedisClient, now_ms: i64, io: RedisIo)
+        -> Result[Option[RedisDelivery[T]],RedisError] can(Alloc,Ffi,Block) {
+        return self.claim_with(inout db,now_ms,io,|doc,node| {
+            return Ok(try json_read_value::[T](doc,node) else |e| return Err(if e == JsonErr.OutOfMemory {
+                SqlError.OutOfMemory
+            } else { SqlError.InvalidPayload }));
+        });
+    }
+
+    fn claim_with(self, inout db: RedisClient, now_ms: i64, io: RedisIo,
+        read: scoped fn(JsonDoc,u32) -> Result[T,SqlError] can(Alloc))
+        -> Result[Option[RedisDelivery[T]],RedisError] can(Alloc,Ffi,Block) {
+        ensure(now_ms >= 0 && now_ms < QUEUE_TIME_LIMIT,RedisError.Limit);
+        let key = try self.key();
+        errdefer (move key).dispose();
+        loop {
+            try io.check();
+            var lock = StrBuf.new();
+            errdefer (move lock).dispose();
+            lock.append(self.prefix);
+            lock.append("lock:");
+            try uuid_v4(UuidFormat.Hyphenated,inout lock) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+            lock.append(":1");
+            ensure(!lock.failed(),resp_memory());
+            var body = StrBuf.new();
+            defer (move body).dispose();
+            queue_frame(inout body,key.as_slice(),"claim");
+            bulk(inout body,lock.as_slice());
+            number_arg(inout body,self.lease_ms);
+            number_arg(inout body,now_ms);
+            number_arg(inout body,self.max_attempts);
+            let reply = try db.eval(REDIS_QUEUE,6,body,io);
+            defer (move reply).dispose();
+            if reply.fields.len() == 0 {
+                (move lock).dispose();
+                (move key).dispose();
+                return Ok(None);
+            }
+            let name = reply.item(0) ?? return Err(RedisError.Protocol);
+            let data = reply.item(1) ?? return Err(RedisError.Protocol);
+            let attempts = try reply.integer(2);
+            let id = try StrBuf.from_slice(name) else |e| return Err(resp_memory());
+            errdefer (move id).dispose();
+            let item = try queue_element::[T](data,read) else |e| {
+                if e != SqlError.InvalidPayload { return Err(RedisError.Codec(e)); }
+                ensure(try queue_settle(inout db,key.as_slice(),name,lock.as_slice(),"fail",now_ms,"Invalid payload",io,None),RedisError.LostLease);
+                (move id).dispose();
+                (move lock).dispose();
+                continue;
+            };
+            return Ok(Some(RedisDelivery::[T] { queue: move key, lock: move lock, lease_ms: self.lease_ms, id: move id,
+                attempts, last: attempts >= self.max_attempts, item: move item }));
+        }
+        return Err(RedisError.Protocol);
+    }
+
+    fn listen(self) -> Result[QueueWake,RedisError] can(Alloc,Ffi) {
+        let key = try self.key();
+        defer (move key).dispose();
+        return Ok(try QueueWake.listen(key.as_slice()) else |e| return Err(wake_error(e)));
+    }
+
+    pub fn take(self, inout db: RedisClient, poll_ms: u64, io: RedisIo)
+        -> Result[RedisDelivery[T],RedisError] can(Clock,Alloc,Ffi,Block) {
+        ensure(poll_ms > 0,RedisError.Codec(SqlError.Invalid));
+        let wake = try self.listen();
+        defer (move wake).dispose();
+        loop {
+            try wake.before_poll() else |e| return Err(wake_error(e));
+            let now = try current_ms() else |e| return Err(RedisError.Codec(e));
+            if let Some(item) = try self.claim(inout db,now,io) {
+                if let Err(e) = io.check() {
+                    try (move item).finalize(inout db,RedisSettlement.Interrupt,0);
+                    return Err(e);
+                }
+                return Ok(move item);
+            }
+            try wait_poll(wake,poll_ms,io,false);
+        }
+        return Err(RedisError.Protocol);
+    }
+
+    pub fn cleanup(self, inout db: RedisClient, completed_before_ms: i64, failed_before_ms: Option[i64],
+        limit: usize, io: RedisIo) -> Result[i64,RedisError] can(Alloc,Ffi,Block) {
+        ensure(completed_before_ms >= 0 && completed_before_ms < QUEUE_TIME_LIMIT && (failed_before_ms ?? 0) >= 0
+            && (failed_before_ms ?? 0) < QUEUE_TIME_LIMIT && limit > 0 && limit <= 1000,RedisError.Limit);
+        let key = try self.key();
+        defer (move key).dispose();
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        queue_frame(inout body,key.as_slice(),"clean");
+        number_arg(inout body,completed_before_ms);
+        number_arg(inout body,failed_before_ms ?? -1);
+        number_arg(inout body,limit as i64);
+        let reply = try db.eval(REDIS_QUEUE,5,body,io);
+        defer (move reply).dispose();
+        return reply.integer(0);
+    }
+}
+
+impl[linear T: Sync] RedisQueue[T] {
+    /// Finish the chosen outcome after joining the worker. A cancelled
+    /// handler cannot use its expired wait budget to refund the delivery.
+    pub fn process[linear A: Send,E: Send + Sync,const N: usize](self, inout db: RedisClient, poll_ms: u64,
+        io: RedisIo, policy: Schedule[N],
+        handler: sync scoped fn(RedisDelivery[T],Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,RedisProcessError[E]] can(Clock,Rng,Alloc,Ffi,Block,Panic,A.dispose) {
+        let job = try self.take(inout db,poll_ms,io) else |e| return Err(RedisProcessError::[E].Lease(e));
+        let result = job.run_renewing::[A,E](inout db,io,handler);
+        match move result {
+            Ok(value) => {
+                errdefer (move value).dispose();
+                errdefer (move job).abandon();
+                let now = try current_ms() else |e| return Err(RedisProcessError::[E].Lease(RedisError.Codec(e)));
+                try (move job).finalize(inout db,RedisSettlement.Ack,now) else |e| return Err(RedisProcessError::[E].Lease(e));
+                return Ok(move value);
+            }
+            Err(RedisProcessError.Handler(error)) => {
+                try (move job).failed::[E,N](inout db,policy,error) else |e| return Err(RedisProcessError::[E].Settlement(error,e));
+                return Err(RedisProcessError::[E].Handler(error));
+            }
+            Err(e) => {
+                try (move job).finalize(inout db,RedisSettlement.Interrupt,0) else |x| return Err(RedisProcessError::[E].Lease(x));
+                return Err(e);
+            }
+        }
+    }
+}
+
+impl[linear T] RedisDelivery[T] {
+    fn finalize(own self, inout db: RedisClient, outcome: RedisSettlement, now: i64)
+        -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        errdefer (move self).abandon();
+        let end = try deadline_after_ms(self.lease_ms as u64) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+        let io = RedisIo { deadline: Some(end), stop: Cancellation.none() };
+        return (move self).settle(inout db,outcome,now,io);
+    }
+
+    fn failed[E,const N: usize](own self, inout db: RedisClient, policy: Schedule[N], error: E)
+        -> Result[(),RedisError] can(Clock,Rng,Alloc,Ffi,Block) {
+        errdefer (move self).abandon();
+        let now = try current_ms() else |e| return Err(RedisError.Codec(e));
+        if self.last {
+            let text = try encoded_value::[E](error) else |e| return Err(RedisError.Codec(e));
+            defer (move text).dispose();
+            return (move self).finalize(inout db,RedisSettlement.DeadLetter(text.as_slice()),now);
+        }
+        let delay = try replay_delay(policy,self.attempts - 1) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+        return (move self).finalize(inout db,RedisSettlement.Retry(delay,""),now);
+    }
+
+    pub fn abandon(own self) can(Alloc) {
+        let RedisDelivery { queue, lock, lease_ms: _, id, attempts: _, last: _, item } = move self;
+        (move queue).dispose();
+        (move lock).dispose();
+        (move id).dispose();
+        json_dispose_value::[T](move item);
+    }
+
+    pub fn renew(self, inout db: RedisClient, io: RedisIo) -> Result[bool,RedisError] can(Alloc,Ffi,Block) {
+        return queue_settle(inout db,self.queue.as_slice(),self.id.as_slice(),self.lock.as_slice(),"renew",self.lease_ms,"",io,None);
+    }
+
+    pub fn settle(own self, inout db: RedisClient, outcome: RedisSettlement, now_ms: i64, io: RedisIo)
+        -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        defer (move self).abandon();
+        return self.commit(inout db,outcome,now_ms,io,None);
+    }
+
+    fn commit(self, inout db: RedisClient, outcome: RedisSettlement, now_ms: i64, io: RedisIo, receipt: Option[i64])
+        -> Result[(),RedisError] can(Alloc,Ffi,Block) {
+        ensure(now_ms >= 0 && now_ms < QUEUE_TIME_LIMIT,RedisError.Limit);
+        var at = now_ms;
+        var message: Slice[u8] = "";
+        let op = match outcome {
+            RedisSettlement.Ack => "ack",
+            RedisSettlement.Interrupt => "interrupt",
+            RedisSettlement.DeadLetter(reason) => { message = reason; "fail" }
+            RedisSettlement.Retry(delay,reason) => {
+                ensure(delay >= 0,RedisError.Codec(SqlError.Invalid));
+                message = reason;
+                if self.last { "fail" } else {
+                    at = checked_add(now_ms,delay) ?? return Err(RedisError.Limit);
+                    "retry"
+                }
+            }
+        };
+        ensure(try queue_settle(inout db,self.queue.as_slice(),self.id.as_slice(),self.lock.as_slice(),op,at,message,io,receipt),RedisError.LostLease);
+        return Ok(());
+    }
+}
+
+impl[linear T: Sync] RedisDelivery[T] {
+    pub fn run_renewing[linear A: Send,E: Send + Sync](self, inout db: RedisClient, io: RedisIo,
+        call: sync scoped fn(RedisDelivery[T],Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,RedisProcessError[E]] can(Alloc,Ffi,Block,Panic,A.dispose) {
+        let result = supervise_redis::[RedisDelivery[T],A,E](self,inout db,self.lease_ms,io,call);
+        // Cancellation may race a handler failure that wakes the monitor.
+        if let Err(e) = io.check() {
+            if let Ok(value) = move result { (move value).dispose(); }
+            return Err(RedisProcessError::[E].Lease(e));
+        }
+        return move result;
+    }
+}
+
+fn wake_error(error: TakeError) -> RedisError {
+    return match error {
+        TakeError.Wait(w) => RedisError.Wait(w),
+        TakeError.Storage(e) => RedisError.Codec(e),
+        TakeError.Redis(e) => e,
+    };
+}
+
+fn retryable(error: RedisError) -> bool {
+    return match error {
+        RedisError.Connection => true,
+        RedisError.Server => true,
+        RedisError.Wait(WaitError.System(_)) => true,
+        _ => false,
+    };
+}
+
+fn wait_poll(wake: QueueWake, poll_ms: u64, io: RedisIo, backoff: bool)
+    -> Result[(),RedisError] can(Ffi,Block) {
+    var until = try deadline_after_ms(if backoff { 500u64 } else { poll_ms }) else |e| return Err(RedisError.Wait(WaitError.System(e)));
+    if let Some(end) = io.deadline { if end.before(until) { until = end; } }
+    var selector = Selector::[2].new();
+    let _ = try (if backoff { selector.wait([],Some(until),io.stop) }
+        else { selector.wait([wake.interest()],Some(until),io.stop) })
+        else |e| return Err(RedisError.Wait(WaitError.System(e)));
+    return io.check();
+}
+
+// A binding owns a single session. Poll sleeps, decoding and the user
+// callback run outside the mutex, including the callback's watch operation.
+pub linear struct RedisQueueStore {
+    db: Mutex[RedisClient], prefix: StrBuf, timeout_ms: u64, refresh_ms: Option[i64],
+}
+
+fn store_error(error: RedisError) -> TakeError {
+    return match error {
+        RedisError.Wait(w) => TakeError.Wait(w),
+        RedisError.Codec(e) => TakeError.Storage(e),
+        _ => TakeError.Redis(error),
+    };
+}
+
+fn fresh_io(ms: u64) -> Result[RedisIo,TakeError] can(Ffi) {
+    let end = try deadline_after_ms(ms) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+    return Ok(RedisIo { deadline: Some(end), stop: Cancellation.none() });
+}
+
+impl RedisQueueStore {
+    pub fn new(own client: RedisClient, prefix: Slice[u8], timeout_ms: u64, refresh_ms: Option[i64])
+        -> Result[RedisQueueStore,RedisError] can(Alloc,Block,Ffi) {
+        errdefer (move client).dispose();
+        ensure(prefix.len() > 0 && valid_key(prefix) && timeout_ms > 0 && (refresh_ms ?? 1) > 0,RedisError.Codec(SqlError.Invalid));
+        let name = try StrBuf.from_slice(prefix) else |e| return Err(resp_memory());
+        errdefer (move name).dispose();
+        let db = try Mutex::[RedisClient].new(move client) else |e| {
+            let Rejected { code, item } = move e;
+            (move item).dispose();
+            return Err(RedisError.Wait(WaitError.System(code)));
+        };
+        return Ok(RedisQueueStore { db: move db, prefix: move name, timeout_ms, refresh_ms });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let RedisQueueStore { db, prefix, timeout_ms: _, refresh_ms: _ } = move self;
+        (move db).dispose();
+        (move prefix).dispose();
+    }
+
+    fn reserve(self, request: QueueTake, io: RedisIo) -> Result[RedisDelivery[StrBuf],RedisError]
+        can(Clock,Alloc,Block,Ffi) {
+        let queue = RedisQueue::[StrBuf] { prefix: self.prefix.as_slice(), name: request.name,
+            max_attempts: request.max_attempts, lease_ms: request.options.lease_ms };
+        ensure(request.options.poll_ms > 0,RedisError.Codec(SqlError.Invalid));
+        let wake = try queue.listen();
+        defer (move wake).dispose();
+        loop {
+            try io.check();
+            try wake.before_poll() else |e| return Err(wake_error(e));
+            let now = try current_ms() else |e| return Err(RedisError.Codec(e));
+            let result = try self.db.with::[Result[Option[RedisDelivery[StrBuf]],RedisError]](|inout db| {
+                try db.reopen(io);
+                return queue.claim_with(inout db,now,io,|doc,node| {
+                    var bytes = StrBuf.new();
+                    errdefer (move bytes).dispose();
+                    try doc.serialize(node,inout bytes) else |e| return Err(SqlError.OutOfMemory);
+                    return Ok(move bytes);
+                });
+            }) else |e| {
+                ensure(retryable(e),e);
+                try wait_poll(wake,request.options.poll_ms,io,true);
+                continue;
+            };
+            if let Some(job) = move result { return Ok(move job); }
+            try wait_poll(wake,request.options.poll_ms,io,false);
+        }
+        return Err(RedisError.Protocol);
+    }
+
+    // Keep the original result, timestamp and token across every attempt.
+    // Backoff must release the socket so sibling workers can renew.
+    fn settle(self, job: RedisDelivery[StrBuf], outcome: RedisSettlement, now: i64)
+        -> Result[(),TakeError] can(Alloc,Block,Ffi) {
+        let io = try fresh_io(job.lease_ms as u64);
+        var delay = 200u64;
+        loop {
+            let error = match self.db.with::[Result[(),RedisError]](|inout db| {
+                try db.reopen(io);
+                return job.commit(inout db,outcome,now,io,Some(job.lease_ms));
+            }) {
+                Ok(_) => return Ok(()),
+                Err(e) => e,
+            };
+            ensure(retryable(error),store_error(error));
+            let next = try deadline_after_ms(delay) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+            if let Some(end) = io.deadline { ensure(next.before(end),store_error(error)); }
+            try wait_until(Some(next),io.stop) else |e| return Err(TakeError.Wait(e));
+            delay = min(5000u64,delay + (delay + 1) / 2);
+        }
+        return Err(TakeError.Redis(RedisError.Protocol));
+    }
+
+    fn sweep(self, inout db: RedisClient, done: i64, dead: Option[i64], limit: i64, io: RedisIo)
+        -> Result[i64,RedisError] can(Alloc,Block,Ffi) {
+        ensure(limit > 0,RedisError.Limit);
+        var cursor = try StrBuf.from_slice("0") else |e| return Err(resp_memory());
+        defer (move cursor).dispose();
+        var count = 0i64;
+        while count < limit {
+            var body = StrBuf.new();
+            defer (move body).dispose();
+            queue_frame(inout body,self.prefix.as_slice(),"sweep");
+            // Convert inclusive cutoffs to exclusive ones below the in-flight marker.
+            number_arg(inout body,clamp(saturating_add(done,1i64),0i64,QUEUE_TIME_LIMIT));
+            number_arg(inout body,if let Some(at) = dead { clamp(saturating_add(at,1i64),0i64,QUEUE_TIME_LIMIT) } else { -1i64 });
+            let batch = min(1000i64,limit-count);
+            number_arg(inout body,batch);
+            bulk(inout body,cursor.as_slice());
+            let reply = try db.eval(REDIS_QUEUE,6,body,io);
+            defer (move reply).dispose();
+            let next = reply.item(0) ?? return Err(RedisError.Protocol);
+            let n = try reply.integer(1);
+            ensure(n >= 0 && n <= batch,RedisError.Protocol);
+            count += n;
+            // A full page can still contain eligible records for the same key.
+            if n == batch { continue; }
+            if slice_eq(next,"0") { break; }
+            cursor.clear();
+            try cursor.push_slice(next) else |e| return Err(resp_memory());
+        }
+        return Ok(count);
+    }
+}
+
+impl PersistedQueueStore for RedisQueueStore {
+    fn offer(self, request: QueueOffer) -> Result[bool,TakeError] can(Clock,Alloc,Block,Ffi) {
+        ensure(request.id.len() > 0 && valid_key(request.id) && request.delay_ms >= 0,TakeError.Storage(SqlError.Invalid));
+        let queue = RedisQueue::[StrBuf] { prefix: self.prefix.as_slice(), name: request.name, ..default };
+        let key = try queue.key() else |e| return Err(store_error(e));
+        defer (move key).dispose();
+        let io = try fresh_io(self.timeout_ms);
+        return Ok(try self.db.with::[Result[bool,RedisError]](|inout db| {
+            return publish_element(inout db,key.as_slice(),request.id,request.custom_id,request.delay_ms,request.deduplicate,io,
+                |inout data| { data.append(request.payload); return Ok(()); });
+        }) else |e| return Err(store_error(e)));
+    }
+
+    fn take(self, request: QueueTake, stop: Cancellation,
+        use: inout scoped fn(QueueElement) -> QueueExit can(Alloc,Block,Ffi,Panic))
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi,Panic) {
+        let io = RedisIo { deadline: request.options.deadline, stop };
+        let job = try self.reserve(request,io) else |e| return Err(store_error(e));
+        defer (move job).abandon();
+        if let Err(e) = io.check() {
+            try self.settle(job,RedisSettlement.Interrupt,0);
+            return Err(store_error(e));
+        }
+        let exit = use(QueueElement { id: job.id.as_slice(), payload: job.item.as_slice(), attempts: job.attempts,
+            key: job.queue.as_slice(), token: job.lock.as_slice(), ..default });
+        defer (move exit).dispose();
+        let now = if let QueueExit.Interrupted = exit { 0i64 } else {
+            try current_ms() else |e| return Err(TakeError.Storage(e))
+        };
+        return match exit {
+            QueueExit.Completed => self.settle(job,RedisSettlement.Ack,now),
+            QueueExit.Interrupted => self.settle(job,RedisSettlement.Interrupt,now),
+            QueueExit.Retry(delay,text) => self.settle(job,RedisSettlement.Retry(delay,text.as_slice()),now),
+            QueueExit.Failed(text) => self.settle(job,RedisSettlement.DeadLetter(text.as_slice()),now),
+            QueueExit.DeadLetter => self.settle(job,RedisSettlement.DeadLetter("Invalid payload"),now),
+        };
+    }
+
+    fn renew(self, element: QueueElement, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi) {
+        let io = RedisIo { deadline: options.deadline, stop };
+        let active = try self.db.with::[Result[bool,RedisError]](|inout db|
+            queue_settle(inout db,element.key,element.id,element.token,"renew",options.lease_ms,"",io,None))
+            else |e| return Err(store_error(e));
+        ensure(active,TakeError.Redis(RedisError.LostLease));
+        return Ok(());
+    }
+
+    fn watch(self, element: QueueElement, finish: Interest, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi) {
+        let period = self.refresh_ms ?? max(1i64,options.lease_ms / 3i64);
+        with PersistedQueueStore = self;
+        return monitor_interval(period,options.deadline,stop,finish,|| {
+            return PersistedQueueStore.renew(element,options,stop);
+        });
+    }
+
+    fn cleanup(self, done: i64, dead: Option[i64], limit: i64) -> Result[i64,TakeError] can(Clock,Alloc,Block,Ffi) {
+        let io = try fresh_io(self.timeout_ms);
+        return Ok(try self.db.with::[Result[i64,RedisError]](|inout db| self.sweep(inout db,done,dead,limit,io))
+            else |e| return Err(store_error(e)));
+    }
+}

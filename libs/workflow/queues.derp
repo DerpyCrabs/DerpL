@@ -1,0 +1,463 @@
+import registry.{DefinitionKind};
+import sql.{Database, SqlError, SqlReason, exec, find_one, transaction};
+import persistence.{
+    Delivery, offer, NamedQueue, ProcessError, TakeOptions, TakeError, Consumers, serialize_exit,
+    deserialize_exit,
+};
+import std.core.effect.{Clock, Rng};
+import std.core.telemetry.{SpanId, Traceparent, Attributes, SpanKind, SpanOptions, Tracer, ActiveSpan};
+import postgres.{PgParam};
+import std.alloc.str.{StrBuf};
+import std.core.text.{is_valid_utf8, slice_contains, SmallStr};
+import std.core.storage.{replace};
+import std.codec.json.{json_parse, json_stringify, json_dispose_value};
+import std.linux.task.{concurrent, TaskError};
+import std.linux.reactor.{CancelToken, Cancellation, Selector, WaitError};
+import std.core.cause.{Exit as EffectExit};
+import std.core.retry.{RetryState, Schedule};
+import std.linux.effect.{SystemClock, SystemRng};
+import journal.{Step, Claim, StepStatus, qualified};
+import execution.{Instance, JoinedCallback};
+import engine.{EngineError, wait_cycle};
+import deferred.{Outcome, DeferredToken, DurableDeferred, NamedDeferred};
+import registry.{Definition, build, WireType};
+
+// Use the same names, SHA-256 key and callback envelope as Effect DurableQueue.
+// The payload is owned by the queue. Workers only borrow it for the lease.
+@derive(std.codec.json.Json)
+pub linear struct QueueMessage[linear P] {
+    pub token: StrBuf,
+    @json(rename = "traceId") pub trace_id: StrBuf,
+    @json(rename = "spanId") pub span_id: StrBuf,
+    pub sampled: bool,
+    pub payload: P,
+}
+
+impl[linear P] QueueMessage[P] {
+    fn set_parent(inout self, parent: Option[SpanId]) -> Result[(),SqlError] can(Alloc) {
+        if let Some(span) = parent {
+            let header = try span.traceparent() else |e| return Err(SqlError.Invalid);
+            let text = header.format();
+            self.trace_id.append(text.as_slice()[3..35]);
+            self.span_id.append(text.as_slice()[36..52]);
+            self.sampled = header.is_sampled();
+        }
+        ensure(!self.trace_id.failed() && !self.span_id.failed(), SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+    pub fn parent(self) -> Result[Option[SpanId], SqlError] {
+        if self.trace_id.len() == 0 && self.span_id.len() == 0 && !self.sampled { return Ok(None); }
+        ensure(self.trace_id.len() == 32 && self.span_id.len() == 16, SqlError.InvalidPayload);
+        var text = SmallStr::[55].new();
+        let _ = text.push_slice("00-");
+        let _ = text.push_slice(self.trace_id.as_slice());
+        let _ = text.push_byte('-');
+        let _ = text.push_slice(self.span_id.as_slice());
+        let _ = text.push_slice(if self.sampled { "-01" } else { "-00" });
+        let trace = try Traceparent.parse(text.as_slice()) else |e| return Err(SqlError.InvalidPayload);
+        return Ok(Some(trace.as_parent()));
+    }
+}
+
+/// The executable payload schema keeps its construction and conversion
+/// policy when separated from the queue name and delivery settings.
+pub struct QueuePayload[linear P,linear W,K] { codec: K }
+
+impl[linear P,linear W,K] QueuePayload[P,W,K] {
+    pub fn make[linear Fields](self, fields: Fields) -> Result[P,SqlError] can(Alloc,Block,Ffi) {
+        return self.codec.make(fields);
+    }
+
+    pub fn encode[linear C](self, client: C, value: P) -> Result[W,SqlError] can(Alloc,Block,Ffi) {
+        return self.codec.encode_payload(client,value);
+    }
+
+    pub fn decode[linear H](self, worker: H, wire: W) -> Result[P,SqlError] can(Alloc,Block,Ffi) {
+        return self.codec.decode_payload(worker,wire);
+    }
+
+    pub fn encoded(self) -> WireType { return WireType.of::[W](); }
+}
+
+@view
+pub struct DurableQueue[linear P, linear V, linear F, K] {
+    pub name: Slice[u8],
+    /// The same deterministic payload key must be deployed on producers
+    /// and workers. A failed key derivation precedes any durable write.
+    pub key: K,
+    pub max_attempts: i64 = 10,
+    /// Retry the idempotent enqueue on transient errors. Managed workflows
+    /// default to 500 ms multiplied by 1.5, capped at one minute. Manual
+    /// ticks only wait when a schedule has been supplied explicitly.
+    pub offer_retry: Option[Schedule[3]] = None,
+}
+
+impl[linear P, linear V, linear F, K] DurableQueue[P,V,F,K] {
+    pub fn type_id(self) -> Slice[u8] { return DefinitionKind.Queue.type_id(); }
+
+    pub fn payload_schema[linear W](self) -> QueuePayload[P,W,K] {
+        return QueuePayload::[P,W,K] { codec: self.key };
+    }
+
+    pub fn deferred(self) -> Result[NamedDeferred[V,F],SqlError] can(Alloc) {
+        return Ok(NamedDeferred::[V,F] { name: try self.queue_name() });
+    }
+
+    pub fn queue_name(self) -> Result[StrBuf, SqlError] can(Alloc) {
+        ensure(self.name.len() > 0 && is_valid_utf8(self.name) && !slice_contains(self.name, "\0") &&
+            self.max_attempts > 0, SqlError.Invalid);
+        return qualified("DurableQueue", self.name);
+    }
+
+    pub fn describe(self) -> Result[Definition,SqlError] can(Alloc) {
+        let name = try self.queue_name();
+        (move name).dispose();
+        return build::[P,V,F](DefinitionKind.Queue,self.name,None,None);
+    }
+
+    pub fn idempotency_key(self, payload: P) -> Result[StrBuf,SqlError] can(Alloc) {
+        var key = StrBuf.new();
+        errdefer (move key).dispose();
+        try self.key.idempotency_key(payload,inout key);
+        ensure(!key.failed(),SqlError.OutOfMemory);
+        ensure(is_valid_utf8(key.as_slice()),SqlError.InvalidPayload);
+        return Ok(move key);
+    }
+
+    fn derive(self, name: Slice[u8], run: Slice[u8], payload: P) -> Result[StrBuf,SqlError] can(Alloc) {
+        let key = try self.idempotency_key(payload);
+        defer (move key).dispose();
+        let activity = try qualified(name,key.as_slice());
+        defer (move activity).dispose();
+        let step = Step { run: run, name: activity.as_slice() };
+        return step.idempotency_key(None);
+    }
+
+    /// The persistent job id can be used to find or requeue a dead letter.
+    pub fn job_id(self, run: Slice[u8], payload: P) -> Result[StrBuf,SqlError] can(Alloc) {
+        let name = try self.queue_name();
+        defer (move name).dispose();
+        return self.derive(name.as_slice(),run,payload);
+    }
+
+    /// Derive the deferred address independently of submission or replay.
+    pub fn callback_name(self, run: Slice[u8], payload: P) -> Result[StrBuf,SqlError] can(Alloc) {
+        let name = try self.queue_name();
+        defer (move name).dispose();
+        let id = try self.derive(name.as_slice(),run,payload);
+        defer (move id).dispose();
+        return qualified(name.as_slice(),id.as_slice());
+    }
+
+    // Reject a corrupt delivery or a worker deployed with a different key
+    // convention before a handler can perform an external side effect.
+    fn route(self, name: Slice[u8], gate: DurableDeferred[V,F], job: Delivery[QueueMessage[P]])
+        -> Result[DeferredToken,SqlError] can(Database,Alloc,Block,Ffi) {
+        let doc = try gate.route::[P](job.item);
+        errdefer (move doc).dispose();
+        let expected = try self.derive(name,doc.execution_id(),job.item.payload);
+        defer (move expected).dispose();
+        ensure(expected.eq_slice(job.id.as_slice()),SqlError.InvalidPayload);
+        return Ok(move doc);
+    }
+
+    /// On replay the first offer for a payload key wins, even when the
+    /// producer span changed.
+    pub fn process(self, ctx: Instance, own payload: P, parent: Option[SpanId])
+        -> Result[StepStatus[Outcome[V,F]], SqlError] can(Database, Alloc, Block, Ffi) {
+        let json = (try self.submit_job(ctx,move payload,|name,id,gate,inout item| {
+            return self.enqueue_job(ctx,name,id,gate,inout item,parent);
+        })) ?? return Ok(StepStatus::[Outcome[V,F]].Waiting);
+        defer (move json).dispose();
+        let value = try json_parse::[Outcome[V,F]](json.as_slice()) else |e| return Err(SqlError.InvalidPayload);
+        return Ok(StepStatus::[Outcome[V,F]].Ready(move value));
+    }
+
+    fn submit_job[cap E](self, ctx: Instance, own payload: P,
+        send: inout scoped fn(Slice[u8],Slice[u8],DurableDeferred[V,F],inout QueueMessage[P]) -> Result[(),SqlError] can(E))
+        -> Result[Option[StrBuf],SqlError] can(Database,Alloc,Block,Ffi,E) {
+        var item = QueueMessage::[P] { token: StrBuf.new(), payload: move payload,
+            trace_id: StrBuf.new(), span_id: StrBuf.new(), sampled: false };
+        defer json_dispose_value::[QueueMessage[P]](move item);
+        try ctx.check();
+        let name = try self.queue_name();
+        defer (move name).dispose();
+        let id = try self.derive(name.as_slice(),ctx.id,item.payload);
+        defer (move id).dispose();
+        let callback = try qualified(name.as_slice(), id.as_slice());
+        defer (move callback).dispose();
+        let gate = DurableDeferred::[V,F] { name: callback.as_slice() };
+        if let Some(json) = try gate.key().register_wait(ctx) { return Ok(Some(move json)); }
+        let token = try gate.token(ctx.workflow, ctx.id);
+        let old = replace::[StrBuf](inout item.token, move token);
+        (move old).dispose();
+        try send(name.as_slice(),id.as_slice(),gate,inout item);
+        return Ok(None);
+    }
+
+    fn enqueue_job(self, ctx: Instance, name: Slice[u8], id: Slice[u8], gate: DurableDeferred[V,F],
+        inout item: QueueMessage[P], parent: Option[SpanId]) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        try item.set_parent(parent);
+        with Clock = SystemClock {};
+        var rng = SystemRng {};
+        with Rng = inout rng;
+        var driver = match self.offer_retry {
+            Some(schedule) => Some(try RetryState::[3].new(schedule) else |e| return Err(SqlError.System(e))),
+            None => None,
+        };
+        var backoff = 500000000u64;
+        var selector = Selector::[1].new();
+        loop {
+            let attempt = transaction(|| {
+                // Lock in callback -> run order, just like worker completion. A
+                // callback that won after wait has already latched our wake. Even
+                // if retention removed the job in between, never submit it again.
+                let waiting = try exec("UPDATE derp_deferreds SET waiter=waiter WHERE workflow=$1 AND run_id=$2 AND name=$3 AND waiter=$4 AND payload IS NULL",
+                    [PgParam.Text(ctx.workflow), PgParam.Text(ctx.id), PgParam.Text(gate.name), PgParam.Int64(ctx.epoch)]);
+                if waiting == 0 { return Ok(()); }
+                let live = try exec("UPDATE derp_runs SET notified=notified WHERE run_id=$1 AND epoch=$2 AND state=1 AND pending_interrupt=0 AND exit_state=0",
+                    [PgParam.Text(ctx.id), PgParam.Int64(ctx.epoch)]);
+                ensure(live == 1, SqlError.LostLease);
+                let _ = try offer::[QueueMessage[P]](name, id, item, ctx.now_ms, self.max_attempts);
+                return Ok(());
+            });
+            let error = match attempt { Ok(_) => break, Err(e) => e };
+            // Only the offer transaction is replayable on this connection.
+            // A broken session needs external replacement.
+            if Database.depth() != 0 || !error.retryable() || error.reason() == SqlReason.Connection { return Err(error); }
+            let delay = if let Some(state) = driver {
+                var policy = state;
+                let ns = (try policy.next_delay_ns() else |e| return Err(SqlError.System(e))) ?? return Err(error);
+                driver = Some(policy);
+                ns
+            } else {
+                if !ctx.managed() { return Err(error); }
+                let ns = backoff;
+                backoff = min(backoff + backoff / 2u64,60000000000u64);
+                ns
+            };
+            let ms = delay / 1000000u64 + (if delay % 1000000u64 == 0 { 0u64 } else { 1u64 });
+            if ms > 0 {
+                let deadline = ctx.worker_deadline();
+                try wait_cycle(inout selector,ms,deadline,ctx.cancellation) else |e| return Err(match e {
+                    EngineError.Wait(WaitError.System(code)) => SqlError.System(code), _ => SqlError.Aborted,
+                });
+            }
+            try ctx.check();
+            if let Some(state) = driver {
+                ensure(try state.in_budget() else |e| return Err(SqlError.System(e)),error);
+            }
+        }
+        return Ok(());
+    }
+
+    /// The handler runs under a local consumer span. Explicit parent
+    /// propagation keeps an unrelated thread-local span out of the trace.
+    pub fn trace_worker[linear T,cap C](self, job: Delivery[QueueMessage[P]],
+        body: inout scoped fn(SpanId) -> Result[T,SqlError] can(C))
+        -> Result[T,SqlError] can(Tracer,ActiveSpan,Clock,Alloc,C) {
+        let parent = try job.item.parent();
+        var label = try self.queue_name();
+        defer (move label).dispose();
+        label.append("/worker");
+        ensure(!label.failed(),SqlError.OutOfMemory);
+        let options = SpanOptions { parent: parent, root: parent == None, kind: Some(SpanKind.Consumer), ..default };
+        return options.scoped_span::[T,SqlError](label.as_slice(),body);
+    }
+}
+
+fn queue_time() -> Result[i64, SqlError] can(Clock) {
+    let now = try Clock.wall_time() else |e| return Err(SqlError.System(e));
+    return Ok(now.unix_ms() ?? return Err(SqlError.Invalid));
+}
+
+impl[linear V, linear F] DurableDeferred[V,F] {
+    // A forged or corrupted route must never invoke user code. The queue is
+    // trusted storage, and the callback must belong to a registered waiter.
+    fn route[linear P](self, item: QueueMessage[P]) -> Result[DeferredToken, SqlError] can(Database, Alloc, Block, Ffi) {
+        let doc = try self.address(item.token.as_slice());
+        errdefer (move doc).dispose();
+        let _ = try item.parent();
+        let workflow = doc.workflow();
+        let run = doc.execution_id();
+        let claim = try find_one::[Claim]("SELECT waiter AS epoch FROM derp_deferreds WHERE workflow=$1 AND run_id=$2 AND name=$3 AND waiter>0",
+            [PgParam.Text(workflow), PgParam.Text(run), PgParam.Text(self.name)]);
+        ensure(claim != None, SqlError.InvalidPayload);
+        return Ok(move doc);
+    }
+
+    fn settle[linear P](self, doc: DeferredToken, own job: Delivery[QueueMessage[P]], value: Outcome[V,F])
+        -> Result[(), SqlError] can(Database, Clock, Alloc, Block, Ffi) {
+        errdefer (move job).abandon();
+        let workflow = doc.workflow();
+        let run = doc.execution_id();
+        // Losing the job lease rolls back both the result and the wake.
+        try Database.begin();
+        let _ = try self.record(workflow, run, value,0) else |e| { try Database.finish(false); return Err(e); };
+        let now = try queue_time() else |e| { try Database.finish(false); return Err(e); };
+        let ack = (move job).ack(now);
+        try Database.finish(ack == Ok(()));
+        return ack;
+    }
+}
+
+impl[linear P: Sync, linear V: Send, linear F: Send, K] DurableQueue[P,V,F,K] {
+    /// Domain outcomes acknowledge the job. A handler error is a transport
+    /// failure and consumes a retry. Interrupts release the lease and refund it.
+    pub fn work_one[E: Send + Sync](self, options: TakeOptions, stop: Cancellation, retry_ms: i64,
+        handler: sync scoped fn(Delivery[QueueMessage[P]], Cancellation) -> Result[Outcome[V,F], E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+        -> Result[(), ProcessError[E]] can(Database, Clock, Alloc, Ffi, Block, Panic) {
+        ensure(retry_ms >= 0, ProcessError::[E].Lease(TakeError.Storage(SqlError.Invalid)));
+        let name = try self.queue_name() else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+        defer (move name).dispose();
+        let queue = NamedQueue::[QueueMessage[P]] { name: name.as_slice(), max_attempts: self.max_attempts };
+        let job = try queue.take_until(options, stop) else |e| return Err(ProcessError::[E].Lease(e));
+        errdefer (move job).abandon();
+        let callback = try qualified(name.as_slice(), job.id.as_slice()) else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+        defer (move callback).dispose();
+        let gate = DurableDeferred::[V,F] { name: callback.as_slice() };
+        let address = try self.route(name.as_slice(),gate,job) else |e| {
+            if e == SqlError.InvalidPayload {
+                let now = try queue_time() else |x| return Err(ProcessError::[E].Lease(TakeError.Storage(x)));
+                try (move job).dead_letter(now, "Invalid durable callback address") else |x| return Err(ProcessError::[E].Lease(TakeError.Storage(x)));
+                return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+            }
+            return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+        };
+        defer (move address).dispose();
+        match move job.run_renewing::[Outcome[V,F],E](options.lease_ms, options.deadline, stop, handler) {
+            Ok(value) => {
+                defer (move value).dispose();
+                try gate.settle::[P](address, move job, value) else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+                return Ok(());
+            }
+            Err(ProcessError.Handler(x)) => {
+                let now = try queue_time() else |e| return Err(ProcessError::[E].Settlement(x, TakeError.Storage(e)));
+                try (move job).retry::[E](now, retry_ms, x) else |e| return Err(ProcessError::[E].Settlement(x, TakeError.Storage(e)));
+                return Err(ProcessError::[E].Handler(x));
+            }
+            Err(e) => {
+                let now = try queue_time() else |x| return Err(ProcessError::[E].Lease(TakeError.Storage(x)));
+                try (move job).interrupt(now) else |x| return Err(ProcessError::[E].Lease(TakeError.Storage(x)));
+                return Err(e);
+            }
+        }
+    }
+
+}
+
+impl[linear P: Send + Sync, linear V, linear F, K] DurableQueue[P,V,F,K] {
+    fn workers[linear A: Send + Sync, E: Send + Sync](self, config: Consumers, stop: Cancellation,
+        handler: sync scoped fn(Delivery[QueueMessage[P]], Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535),
+        encode: scoped fn(A) -> Result[StrBuf,SqlError] can(Alloc))
+        -> Result[(),ProcessError[E]] can(Database,Clock,Alloc,Ffi,Block,Panic,A.dispose) {
+        let name = try self.queue_name() else |e| return Err(ProcessError::[E].Lease(TakeError.Storage(e)));
+        defer (move name).dispose();
+        let queue = NamedQueue::[QueueMessage[P]] { name: name.as_slice(), max_attempts: self.max_attempts };
+        return queue.consume::[A,E](config,stop,|job| {
+            let callback = try qualified(name.as_slice(),job.id.as_slice());
+            defer (move callback).dispose();
+            let gate = DurableDeferred::[V,F] { name: callback.as_slice() };
+            let address = try self.route(name.as_slice(),gate,job);
+            (move address).dispose();
+            return Ok(());
+        },handler,|job,value| {
+            let callback = try qualified(name.as_slice(),job.id.as_slice());
+            defer (move callback).dispose();
+            let gate = DurableDeferred::[V,F] { name: callback.as_slice() };
+            let address = try gate.address(job.item.token.as_slice());
+            defer (move address).dispose();
+            let json = try encode(value);
+            defer (move json).dispose();
+            let _ = try gate.key().record_json(address.workflow(),address.execution_id(),json.as_slice(),0);
+            return Ok(());
+        });
+    }
+}
+
+impl[linear P: Send + Sync, linear V: Send + Sync, linear F: Send + Sync, K] DurableQueue[P,V,F,K] {
+    pub fn run_worker[E: Send + Sync](self, config: Consumers, stop: Cancellation,
+        handler: sync scoped fn(Delivery[QueueMessage[P]], Cancellation) -> Result[Outcome[V,F], E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[(),ProcessError[E]] can(Database,Clock,Alloc,Ffi,Block,Panic) {
+        return self.workers::[Outcome[V,F],E](config,stop,handler,|value| {
+            return Ok(try json_stringify::[Outcome[V,F]](value) else |e| return Err(SqlError.InvalidPayload));
+        });
+    }
+}
+
+impl[linear P, linear V, F, K] DurableQueue[P,V,F,K] {
+    /// Each queue name selects one response codec. Pair this with run_exit_worker.
+    pub fn process_exit[D,const N: usize](self, ctx: Instance, own payload: P, parent: Option[SpanId])
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,Alloc,Block,Ffi) {
+        let reply = try self.submit_job(ctx,move payload,|name,id,gate,inout item| {
+            return self.enqueue_job(ctx,name,id,gate,inout item,parent);
+        });
+        return self.exit_reply::[D,N](move reply);
+    }
+
+    /// Trace only a real offer. A saved reply skips the producer span, and
+    /// all retries of the offer carry the same trace and job identity.
+    pub fn process_traced[D,const N: usize](self, ctx: Instance, own payload: P)
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,Alloc,Block,Ffi,Tracer,ActiveSpan,Clock) {
+        let reply = try self.submit_job(ctx,move payload,|name,id,gate,inout item| {
+            let label = try qualified(name,"process");
+            defer (move label).dispose();
+            var attributes = Attributes.new();
+            ensure(attributes.text("id",id),SqlError.Invalid);
+            let options = SpanOptions { attributes: Some(attributes), kind: Some(SpanKind.Producer), ..default };
+            return options.use_span::[(),SqlError](label.as_slice(),|span| {
+                let parent = if span.span_id == 0 { None } else { Some(span) };
+                return self.enqueue_job(ctx,name,id,gate,inout item,parent);
+            });
+        });
+        return self.exit_reply::[D,N](move reply);
+    }
+
+    fn exit_reply[D,const N:usize](self, own reply: Option[StrBuf])
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Alloc) {
+        let json = (move reply) ?? return Ok(StepStatus::[EffectExit[V,F,D,N]].Waiting);
+        defer (move json).dispose();
+        return Ok(StepStatus::[EffectExit[V,F,D,N]].Ready(try deserialize_exit::[V,F,D,N](json.as_slice())));
+    }
+}
+
+impl[linear P: Send + Sync, linear V: Send + Sync, F: Send + Sync, K] DurableQueue[P,V,F,K] {
+    /// A returned Exit, including an explicit interruption or defect, is a
+    /// terminal reply. Cancellation of this pool instead refunds the lease.
+    pub fn run_exit_worker[D: Send + Sync, const N: usize, E: Send + Sync](self, config: Consumers, stop: Cancellation,
+        handler: sync scoped fn(Delivery[QueueMessage[P]], Cancellation) -> Result[EffectExit[V,F,D,N],E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[(),ProcessError[E]] can(Database,Clock,Alloc,Ffi,Block,Panic,V.dispose) {
+        return self.workers::[EffectExit[V,F,D,N],E](config,stop,handler,|value| serialize_exit::[V,F,D,N](value));
+    }
+
+    /// Run the full-exit worker for the lifetime of a program. The program
+    /// runs on a separate thread and can open its own database connection.
+    /// Returning from it cancels live handlers, joins and refunds their leases.
+    pub fn with_workers[D: Send + Sync, const N: usize, E: Send + Sync, linear A: Send](
+        self, config: Consumers,
+        handler: sync scoped fn(Delivery[QueueMessage[P]],Cancellation) -> Result[EffectExit[V,F,D,N],E] can(Block,Alloc,Ffi,LockLevel <= 65535),
+        program: sync scoped fn(Cancellation) -> Result[A,ProcessError[E]] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,ProcessError[E]] can(Database,Clock,Alloc,Ffi,Block,Panic,V.dispose,A.dispose) {
+        ensure(config.limit == None,ProcessError::[E].Lease(TakeError.Storage(SqlError.Invalid)));
+        let close = try CancelToken.new() else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+        defer { let _ = (move close).close(); }
+        let work = JoinedCallback.new(trust(RawPtr) { raw_ptr(program) as *u8 });
+        let pair = concurrent::[A,(),ProcessError[E]](|cancel| {
+            defer { let _ = close.cancel(); }
+            let invoke = work.raw() as *sync scoped fn(Cancellation) -> Result[A,ProcessError[E]] can(Block,Alloc,Ffi,LockLevel <= 65535);
+            return trust(RawPtr) { (*invoke)(cancel) };
+        },|cancel| {
+            let result = self.run_exit_worker::[D,N,E](config,close.watch(),handler);
+            if let Err(ProcessError.Lease(TakeError.Wait(WaitError.Cancelled))) = result {
+                if close.watch().check() == Err(WaitError.Cancelled) { return Ok(()); }
+            }
+            return result;
+        });
+        let (value,_) = try move pair else |e| return Err(match e {
+            TaskError.Failed(error) => error,
+            TaskError.Wait(reason) => ProcessError::[E].Lease(TakeError.Wait(reason)),
+        });
+        return Ok(move value);
+    }
+}

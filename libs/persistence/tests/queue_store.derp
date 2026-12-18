@@ -1,0 +1,411 @@
+import tests.queue_dispatch;
+import tests.queue_layers;
+import persistence.{
+    PersistedQueueStore, SqlQueueLayer, MemoryQueueStore, QueueOffer, QueueTake, QueueElement,
+    QueueExit, QueueFailure, is_dead_letter_cause, NamedQueue, make_factory, PersistedQueueFactory, StoredQueue, OfferOptions, Deduplicate,
+    QueueCodec, RedisClient, RedisIo, RedisQueueStore, RedisError,
+    Retention, TakeOptions, TakeError, ProcessError, OfferError, JobState, status, offer,
+};
+import std.codec.json_dom.{JsonDoc};
+import std.core.cause.{Cause, Reason, Exit};
+import std.core.sync.{Cell};
+import std.core.text.{SmallStr, slice_eq, parse_i64};
+import std.core.effect.{Clock, Rng, FixedClock, SeededRng};
+import std.core.retry.{Schedule};
+import std.core.time.{WallTime};
+import std.alloc.str.{StrBuf};
+import std.linux.reactor.{Cancellation, CancelToken, WaitError, Selector, Selection, Interest, wait_for};
+import std.linux.time.{deadline_after_ms};
+import std.linux.fd.{Event};
+import std.linux.posix.{EOPNOTSUPP};
+import std.linux.proc.{getenv_str};
+import sql.{Database, SqlError, Client, exec};
+
+// An application-owned, single-threaded store with a malformed head and
+// one writable slot. It observes the protocol without any built-in backend.
+struct Slot {
+    can_enumerate: bool,
+    bad: Cell[bool], item: Cell[Option[SmallStr[16]]], attempts: Cell[i64], terminal: Cell[bool],
+}
+
+impl PersistedQueueStore for Slot {
+    fn offer(self, request: QueueOffer) -> Result[bool,TakeError] can(Clock,Alloc,Block,Ffi) {
+        ensure(slice_eq(request.name,"jobs") && request.custom_id && request.delay_ms == 0,TakeError.Storage(SqlError.Invalid));
+        if slice_eq(request.id,"bad") { self.bad.set(true); return Ok(true); }
+        ensure(slice_eq(request.id,"x"),TakeError.Storage(SqlError.Invalid));
+        if self.item.get() != None && !(self.terminal.get() && request.deduplicate == Deduplicate.UntilExecuted) {
+            return Ok(false);
+        }
+        let text = SmallStr::[16].from_slice(request.payload) ?? return Err(TakeError.Storage(SqlError.InvalidPayload));
+        self.item.set(Some(text));
+        self.terminal.set(false);
+        self.attempts.set(0);
+        return Ok(true);
+    }
+
+    fn take(self, request: QueueTake, stop: Cancellation,
+        use: inout scoped fn(QueueElement) -> QueueExit can(Alloc,Block,Ffi,Panic))
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi,Panic) {
+        if self.bad.get() {
+            let exit = use(QueueElement { id: "bad", payload: "true", attempts: 1, ..default });
+            defer (move exit).dispose();
+            let dead: Cause[QueueFailure[()],(),1] = exit.cause() ?? panic("missing cause");
+            let handler = Cause::[QueueFailure[()],(),1].one(Reason::[QueueFailure[()],()].Fail(QueueFailure::[()].Handler(())));
+            let defect = Cause::[QueueFailure[()],(),1].one(Reason::[QueueFailure[()],()].Die(()));
+            let stop_reason = Cause::[QueueFailure[()],(),1].one(Reason::[QueueFailure[()],()].Interrupt(None));
+            let mixed = handler.combine::[1](defect).combine::[1](stop_reason);
+            let marker = QueueFailure::[()].DeadLetter;
+            let defect_only = Cause::[QueueFailure[()],QueueFailure[()],1].one(
+                Reason::[QueueFailure[()],QueueFailure[()]].Die(marker));
+            assert(!is_dead_letter_cause::[(),QueueFailure[()],1](defect_only));
+            assert(!is_dead_letter_cause::[(),(),3](mixed));
+            assert(is_dead_letter_cause::[(),(),4](mixed.combine::[1](dead)));
+            assert(is_dead_letter_cause::[(),(),4](dead.combine::[3](mixed)));
+            self.bad.set(false);
+            return Ok(());
+        }
+        let payload = self.item.get() ?? return Err(TakeError.Storage(SqlError.NoRows));
+        let n = self.attempts.get() + 1;
+        assert(!self.terminal.get() && n <= request.max_attempts);
+        self.attempts.set(n);
+        let exit = use(QueueElement { id: "x", payload: payload.as_slice(), attempts: n, ..default });
+        defer (move exit).dispose();
+        match exit {
+            QueueExit.Interrupted => self.attempts.set(n - 1),
+            QueueExit.Retry(delay,error) => assert(delay == 0 && error.eq_slice("503")),
+            QueueExit.Failed(error) => { assert(n == 2 && error.eq_slice("503")); self.terminal.set(true); }
+            QueueExit.Completed => self.terminal.set(true),
+            QueueExit.DeadLetter => panic("valid job"),
+        }
+        return Ok(());
+    }
+
+    fn renew(self, element: QueueElement, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi) {
+        // The reservation is held exclusively until take returns.
+        return Ok(());
+    }
+
+    fn watch(self, element: QueueElement, finish: Interest, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi) {
+        try wait_for(finish,stop,options.deadline) else |e| return Err(TakeError.Wait(e));
+        return Ok(());
+    }
+
+    fn cleanup(self, done: i64, dead: Option[i64], limit: i64) -> Result[i64,TakeError] can(Clock,Alloc,Block,Ffi) {
+        ensure(self.can_enumerate,TakeError.Storage(SqlError.System(EOPNOTSUPP)));
+        ensure(self.terminal.get() && limit == 1,TakeError.Storage(SqlError.Invalid));
+        self.item.set(None);
+        return Ok(1);
+    }
+}
+
+enum Action { Fail, Cancel, Success }
+
+fn run_job[linear S](queue: StoredQueue[S,i64,1], action: Action, inout trace: StrBuf)
+    can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let source = try CancelToken.new() else |e| panic("cancel");
+    defer { let _ = (move source).close(); }
+    let end = try deadline_after_ms(5000) else |e| panic("deadline");
+    let opts = TakeOptions { deadline: Some(end), ..default };
+    let seen = AtomicU64.new(0);
+    let joined = AtomicBool.new(false);
+    let result = queue.take::[i64,i32](opts,source.watch(),|job,stop| {
+        ensure(job.id.eq_slice("x"),400i32);
+        let code = job.item * 10 + job.attempts;
+        seen.store(code as u64,Ordering.Release);
+        if action == Action.Fail { return Err(503i32); }
+        if action == Action.Cancel {
+            try source.cancel();
+            var selector = Selector::[1].new();
+            ensure(try selector.wait([],Some(end),stop) == Selection.Cancelled,409i32);
+            joined.store(true,Ordering.Release);
+        }
+        return Ok(code);
+    });
+    let count = seen.load(Ordering.Acquire);
+    match action {
+        Action.Fail => assert(result == Err(ProcessError::[i32].Handler(503))),
+        Action.Cancel => {
+            assert(result == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled))));
+            assert(joined.load(Ordering.Acquire));
+        }
+        Action.Success => assert(result == Ok(count as i64)),
+    }
+    if trace.len() > 0 { trace.write_byte(','); }
+    trace.write_u64(count);
+}
+
+fn scenario[linear S](factory: PersistedQueueFactory[S]) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    factory.make::[i64,()](NamedQueue::[i64] { name: "jobs", max_attempts: 1 },|publisher| {
+        factory.make::[bool,()](NamedQueue::[bool] { name: "jobs", ..default },|wrong| {
+            let worker = StoredQueue::[S,i64,1] { factory, queue: NamedQueue::[i64] { name: "jobs", max_attempts: 2 }, policy: Schedule::[1].spaced(0) };
+            let once = OfferOptions { id: Some("x"), delay_ms: Some(-1), deduplicate: Deduplicate.UntilRemoved };
+            let reuse = OfferOptions { id: Some("x"), delay_ms: Some(0), deduplicate: Deduplicate.UntilExecuted };
+            let ignored = try publisher.offer(8,OfferOptions { delay_ms: None, deduplicate: Deduplicate.UntilRemoved, ..default })
+                else |e| panic("infinite delay");
+            assert(!ignored.inserted && ignored.id.len() == 36);
+            (move ignored).dispose();
+            let bad = try wrong.offer(true,OfferOptions { id: Some("bad"), delay_ms: Some(0), deduplicate: Deduplicate.UntilRemoved })
+                else |e| panic("malformed");
+            (move bad).dispose();
+            let sent = try publisher.offer(7,once) else |e| panic("publish");
+            assert(sent.inserted && sent.id.eq_slice("x"));
+            (move sent).dispose();
+            var trace = StrBuf.new();
+            defer (move trace).dispose();
+            run_job::[S](worker,Action.Fail,inout trace);
+            let duplicate = try publisher.offer(9,reuse) else |e| panic("duplicate");
+            assert(!duplicate.inserted);
+            (move duplicate).dispose();
+            run_job::[S](worker,Action.Cancel,inout trace);
+            run_job::[S](worker,Action.Fail,inout trace);
+            let fresh = try publisher.offer(3,reuse) else |e| panic("reuse");
+            assert(fresh.inserted);
+            (move fresh).dispose();
+            run_job::[S](worker,Action.Success,inout trace);
+            assert(factory.cleanup(1000,None,1) == Ok(1));
+            let again = try publisher.offer(5,once) else |e| panic("cleanup");
+            assert(again.inserted);
+            (move again).dispose();
+            run_job::[S](worker,Action.Success,inout trace);
+            assert(trace.eq_slice("71,72,72,31,51"));
+            if let Some(expected) = try getenv_str(c_literal("DERP_QUEUE_STORE")) else |e| panic("env") {
+                defer (move expected).dispose();
+                assert(trace.eq_slice(expected.as_slice()));
+            }
+        });
+    });
+}
+
+struct Writer { add: i64 }
+struct Reader { subtract: i64, cancel: bool = false }
+
+fn encode(writer: Writer, value: i64, inout bytes: StrBuf) -> Result[(),SqlError] can(Alloc) {
+    ensure(value >= 0,SqlError.InvalidPayload);
+    if value == 0 { bytes.append("1,2"); return Ok(()); }
+    bytes.write_i64(value + writer.add);
+    return Ok(());
+}
+
+fn decode(reader: Reader, doc: JsonDoc, node: u32) -> Exit[i64,SqlError,SqlError,2] can(Alloc) {
+    let n = doc.as_i64(node) ?? return Exit::[i64,SqlError,SqlError,2].fail(SqlError.InvalidPayload);
+    if reader.cancel || n == 11 {
+        let interrupt = Reason::[SqlError,SqlError].Interrupt(Some(1));
+        let other = if reader.cancel { Reason::[SqlError,SqlError].Interrupt(None) }
+            else { Reason::[SqlError,SqlError].Die(SqlError.Invalid) };
+        let mixed = try Cause::[SqlError,SqlError,2].from_reasons([interrupt,other])
+            else |e| return Exit::[i64,SqlError,SqlError,2].fail(SqlError.Invalid);
+        return Exit::[i64,SqlError,SqlError,2].Failure(mixed);
+    }
+    if n == 12 { return Exit::[i64,SqlError,SqlError,2].fail(SqlError.NoRows); }
+    return Exit::[i64,SqlError,SqlError,2].Success(n - reader.subtract);
+}
+
+fn codec_scenario[linear S](factory: PersistedQueueFactory[S]) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    factory.make::[i64,()](NamedQueue::[i64] { name: "codec", ..default },|jobs| {
+        let queue = QueueCodec::[S,i64,Writer,Reader,1,2] { queue: jobs, encode, decode };
+        assert(slice_eq(queue.type_id(),"~effect/persistence/PersistedQueue"));
+        let writer = Writer { add: 10 };
+        let once = OfferOptions { id: Some("fresh"), delay_ms: Some(0), deduplicate: Deduplicate.UntilRemoved };
+        let ignored = try queue.offer(writer,-1,OfferOptions { delay_ms: None, deduplicate: Deduplicate.UntilRemoved, ..default })
+            else |e| panic("skipped offer called the encoder");
+        assert(!ignored.inserted);
+        (move ignored).dispose();
+        for invalid in [-1i64,0i64] {
+            match queue.offer(writer,invalid,once) {
+                Err(e) => assert(e == OfferError.Encoding(SqlError.InvalidPayload)),
+                Ok(sent) => { (move sent).dispose(); panic("invalid JSON was published"); }
+            }
+        }
+        let fresh = try queue.offer(writer,7,once) else |e| panic("encode");
+        assert(fresh.inserted);
+        (move fresh).dispose();
+        let end = try deadline_after_ms(5000) else |e| panic("deadline");
+        let opts = TakeOptions { deadline: Some(end), ..default };
+        let interrupted = queue.take::[i64,i32](Reader { subtract: 0, cancel: true },opts,Cancellation.none(),|job,stop| Err(1i32));
+        assert(interrupted == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled))));
+        let first = try queue.take::[i64,i32](Reader { subtract: 4, ..default },opts,Cancellation.none(),
+            |job,stop| Ok(job.item * 10 + job.attempts)) else |e| panic("redelivery");
+        let names = ["mixed","rejected","valid"];
+        for i in 0usize..3usize {
+            let sent = try queue.offer(writer,(i as i64)+1,OfferOptions {
+                id: Some(names[i]), delay_ms: Some(0), deduplicate: Deduplicate.UntilRemoved,
+            }) else |e| panic("publish");
+            assert(sent.inserted);
+            (move sent).dispose();
+        }
+        let second = try queue.take::[i64,i32](Reader { subtract: 6, ..default },opts,Cancellation.none(),|job,stop| {
+            ensure(job.id.eq_slice("valid"),1i32);
+            return Ok(job.item * 10 + job.attempts);
+        }) else |e| panic("skipping failed decodes");
+        assert(first == 131 && second == 71);
+        if let Some(expected) = try getenv_str(c_literal("DERP_QUEUE_CODEC")) else |e| panic("env") {
+            defer (move expected).dispose();
+            var trace = StrBuf.new();
+            defer (move trace).dispose();
+            trace.write_i64(first);
+            trace.write_byte(',');
+            trace.write_i64(second);
+            assert(trace.eq_slice(expected.as_slice()));
+        }
+    });
+}
+
+fn redis_scenario(port: u16) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let end = try deadline_after_ms(30000) else |e| panic("deadline");
+    let io = RedisIo { deadline: Some(end), stop: Cancellation.none() };
+    let client = try RedisClient.connect("127.0.0.1",port,io) else |e| panic("redis");
+    let store = try RedisQueueStore.new(move client,"store:*:",5000,None) else |e| panic("store");
+    defer (move store).dispose();
+    let factory = make_factory::[RedisQueueStore](store);
+    scenario::[RedisQueueStore](factory);
+    codec_scenario::[RedisQueueStore](factory);
+    assert(factory.cleanup(999,Some(999),10) == Ok(0));
+    assert(factory.cleanup(1000,Some(1000),2) == Ok(2));
+    // Three completed IDs, two codec rejections, one malformed head and a
+    // previous terminal failure for the reused ID.
+    let swept = try Event.new() else |e| panic("event");
+    defer { let _ = (move swept).close(); }
+    let policy = Retention { completed_ms: 0, failed_ms: Some(0), batch_size: 2, deadline: Some(end), ..default };
+    var removed = 0i64;
+    let finished = factory.with_cleanup::[Event,(),i32](swept,policy,Cancellation.none(),|result| {
+        let count = try result else |e| panic("redis sweep");
+        removed += count;
+        if count < policy.batch_size { assert(swept.signal() == Ok(())); }
+    },|signal,cancel| {
+        try wait_for(Interest.read(signal.borrow()),cancel,Some(end)) else |e| return Err(499i32);
+        return Ok(());
+    });
+    assert(finished == Ok(()) && removed == 5);
+    factory.make::[i64,()](NamedQueue::[i64] { name: "exchange", ..default },|jobs| {
+        let bridge = QueueCodec::[RedisQueueStore,i64,Writer,Reader,1,2] { queue: jobs, encode, decode };
+        let incoming = try bridge.take::[i64,i32](Reader { subtract: 4, ..default },TakeOptions { deadline: Some(end), ..default },
+            Cancellation.none(),|job,stop| Ok(job.item)) else |e| panic("Effect offer");
+        assert(incoming == 23);
+        let sent = try bridge.offer(Writer { add: 9 },incoming,OfferOptions {
+            id: Some("out"), delay_ms: Some(0), deduplicate: Deduplicate.UntilRemoved,
+        }) else |e| panic("reply");
+        assert(sent.inserted);
+        (move sent).dispose();
+    });
+    let projected = ProcessError::[i32].Settlement(1,TakeError.Redis(RedisError.Connection)).store_failure()
+        ?? panic("lost Redis diagnostic");
+    assert(projected.cause == TakeError.Redis(RedisError.Connection));
+}
+
+fn sql_scenario(store: SqlQueueLayer) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let factory = make_factory::[SqlQueueLayer](store);
+    scenario::[SqlQueueLayer](factory);
+    codec_scenario::[SqlQueueLayer](factory);
+    with Database = store.client;
+    assert(status("codec","mixed") == Ok(Some(JobState.Dead)));
+    assert(status("codec","rejected") == Ok(Some(JobState.Dead)));
+    assert(status("jobs","bad") == Ok(Some(JobState.Dead)));
+    let small = NamedQueue::[i64] { name: "scope", max_attempts: 1 };
+    let large = NamedQueue::[i64] { name: "scope", max_attempts: 3 };
+    assert(offer::[i64]("scope","key",4,0,1) == Ok(true));
+    let first = (try large.take(0,10) else |e| panic("claim")) ?? panic("missing");
+    assert((move first).retry(0,0,503i32) == Ok(()));
+    if let Some(extra) = try small.take(0,10) else |e| panic("skip") { (move extra).abandon(); panic("over budget"); }
+    let second = (try large.take(0,10) else |e| panic("retry")) ?? panic("skipped forever");
+    assert(second.attempts == 2);
+    (move second).abandon();
+    let last = (try large.take(10,10) else |e| panic("reclaim")) ?? panic("expired");
+    assert(last.attempts == 3);
+    (move last).abandon();
+    if let Some(extra) = try large.take(20,10) else |e| panic("reap") { (move extra).abandon(); panic("final"); }
+    assert(status("scope","key") == Ok(Some(JobState.Dead)));
+}
+
+@test
+fn queue_store_unsupported_cleanup() can(Alloc,Block,Ffi,Panic) {
+    with Clock = FixedClock.new(0,WallTime.from_unix(2,0) ?? panic("clock"));
+    let slot = Slot { bad: Cell::[bool].new(false), item: Cell::[Option[SmallStr[16]]].new(None),
+        attempts: Cell::[i64].new(0), terminal: Cell::[bool].new(false), can_enumerate: false };
+    let factory = make_factory::[Slot](slot);
+    let cutoffs: [Option[i64];2] = [None,Some(1000i64)];
+    for dead in cutoffs {
+        match factory.cleanup(1000,dead,1) {
+            Ok(_) => panic("unsupported cleanup"),
+            Err(e) => {
+                assert(slice_eq(e.tag(),"PersistedQueueError"));
+                assert(e.cause() == TakeError.Storage(SqlError.System(EOPNOTSUPP)));
+                assert(slice_eq(e.message(),"Persisted queue cleanup is unsupported"));
+            }
+        }
+    }
+}
+
+@test
+fn queue_store_service() can(Alloc,Block,Ffi,Panic) {
+    var rng = SeededRng.new(1);
+    with Rng = inout rng, Clock = FixedClock.new(0,WallTime.from_unix(1,0) ?? panic("clock"));
+    let slot = Slot { bad: Cell::[bool].new(false), item: Cell::[Option[SmallStr[16]]].new(None),
+        attempts: Cell::[i64].new(0), terminal: Cell::[bool].new(false), can_enumerate: true };
+    scenario::[Slot](make_factory::[Slot](slot));
+    let memory = try MemoryQueueStore.new() else |e| panic("memory");
+    scenario::[MemoryQueueStore](make_factory::[MemoryQueueStore](memory));
+    codec_scenario::[MemoryQueueStore](make_factory::[MemoryQueueStore](memory));
+    (move memory).dispose();
+    if let Some(port) = try getenv_str(c_literal("DERP_QUEUE_STORE_PORT")) else |e| panic("env") {
+        defer (move port).dispose();
+        redis_scenario((parse_i64(port.as_slice()) ?? panic("port")) as u16);
+    }
+    let db = try Client.memory() else |e| panic("sqlite");
+    let store = try SqlQueueLayer.open(move db) else |e| panic("install");
+    sql_scenario(store);
+    assert((move store).close() == Ok(()));
+    if let Some(source) = try getenv_str(c_literal("DERP_TEST_PG")) else |e| panic("env") {
+        defer (move source).dispose();
+        let pg = try Client.postgres(source.as_slice()) else |e| panic("connect");
+        {
+            with Database = pg;
+            let _ = try exec("SET search_path TO pg_temp",[]) else |e| panic("schema");
+        }
+        let layer = try SqlQueueLayer.open(move pg) else |e| panic("install");
+        sql_scenario(layer);
+        assert((move layer).close() == Ok(()));
+    }
+}
+
+// A diagnostic that the JSON codec rejects must never refund a handler
+// failure. The following worker should see the last attempt.
+fn invalid_diagnostic(store: SqlQueueLayer) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    with Database = store.client;
+    let factory = make_factory::[SqlQueueLayer](store);
+    let large = StoredQueue::[SqlQueueLayer,i64,1] { factory, queue: NamedQueue::[i64] { name: "diagnostic", max_attempts: i64.MAX },
+        policy: Schedule::[1].spaced(0) };
+    factory.make::[i64,()](NamedQueue::[i64] { name: "diagnostic", max_attempts: 2 },|final_job| {
+        assert(offer::[i64]("diagnostic","id",7,0,1) == Ok(true));
+        let end = try deadline_after_ms(3000) else |e| panic("deadline");
+        let opts = TakeOptions { deadline: Some(end), ..default };
+        let first = large.take::[i64,f64](opts,Cancellation.none(),|job,stop| Err(1.0f64 / 0.0f64));
+        if let Err(ProcessError.Settlement(_,TakeError.Storage(SqlError.InvalidPayload))) = first {}
+        else { panic("expected diagnostic failure"); }
+        let final_result = final_job.take::[i64,f64](opts,Cancellation.none(),|job,stop| Err(job.attempts as f64));
+        assert(final_result == Err(ProcessError::[f64].Handler(2.0f64)));
+        assert(status("diagnostic","id") == Ok(Some(JobState.Dead)));
+    });
+}
+
+@test
+fn queue_store_failure() can(Alloc,Block,Ffi,Panic) {
+    var rng = SeededRng.new(1);
+    with Rng = inout rng, Clock = FixedClock.new(0,WallTime.from_unix(1,0) ?? panic("clock"));
+    let db = try Client.memory() else |e| panic("sqlite");
+    let store = try SqlQueueLayer.open(move db) else |e| panic("install");
+    invalid_diagnostic(store);
+    assert((move store).close() == Ok(()));
+    if let Some(source) = try getenv_str(c_literal("DERP_TEST_PG")) else |e| panic("env") {
+        defer (move source).dispose();
+        let pg = try Client.postgres(source.as_slice()) else |e| panic("connect");
+        {
+            with Database = pg;
+            let _ = try exec("SET search_path TO pg_temp",[]) else |e| panic("schema");
+        }
+        let layer = try SqlQueueLayer.open(move pg) else |e| panic("install");
+        invalid_diagnostic(layer);
+        assert((move layer).close() == Ok(()));
+    }
+}

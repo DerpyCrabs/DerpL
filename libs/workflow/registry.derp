@@ -1,0 +1,480 @@
+import activity_schema.{ActivityField, transform_field, transform_partial};
+import std.core.storage.{MemErr};
+import std.core.retry.{Schedule};
+import sql.{Database, SqlError};
+import std.core.telemetry.{Attributes, Tracer, ActiveSpan, SpanOptions};
+import std.core.effect.{Clock};
+import std.alloc.str.{StrBuf};
+import std.core.text.{is_valid_utf8, slice_contains, slice_eq};
+import std.codec.json.{json_dispose_value, json_read_value};
+import std.codec.json_dom.{JsonDoc, JsonErr, JSON_NULL};
+import std.alloc.vec.{LinearVec};
+import std.core.cause.{Exit as EffectExit};
+import std.codec.schema.{json_schema_value};
+import journal.{StepStatus};
+import execution.{Instance, Activity};
+import engine.{EngineError};
+import persistence.{serialize_exit, deserialize_exit, ExitSchema};
+import results.{ExecutionDriver};
+
+/// Wire metadata for a workflow, activity or durable queue. Activity definitions
+/// have no payload. Names and JSON documents outlive the registry.
+pub enum DefinitionKind { Activity, Queue, Workflow }
+
+impl DefinitionKind {
+    pub fn type_id(self) -> Slice[u8] {
+        return match self {
+            DefinitionKind.Activity => "~effect/workflow/Activity",
+            DefinitionKind.Queue => "~effect/workflow/DurableQueue",
+            DefinitionKind.Workflow => "~effect/workflow/Workflow",
+        };
+    }
+}
+
+/// A wire type carries its actual reader as well as schema documentation.
+/// The callbacks own no application values or registration services.
+pub struct WireType {
+    document: fn() -> Result[StrBuf,SqlError] can(Alloc),
+    check: fn(Slice[u8]) -> Result[(),SqlError] can(Alloc),
+}
+
+impl WireType {
+    pub fn of[linear T]() -> WireType {
+        return WireType { document: schema_document::[T], check: check_wire::[T] };
+    }
+
+    pub fn schema(self) -> Result[StrBuf,SqlError] can(Alloc) {
+        let emit = self.document;
+        return emit();
+    }
+
+    pub fn validate(self, json: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        let read = self.check;
+        return read(json);
+    }
+}
+
+/// A field retains the wire codec after erasure. Names and callbacks refer
+/// only to the static type, never to the registry or a handler service.
+@view
+pub struct PayloadField {
+    pub name: Slice[u8],
+    pub key: Slice[u8],
+    pub type_name: Slice[u8],
+    pub nullable: bool,
+    pub defaulted: bool,
+    wire: WireType,
+}
+
+impl PayloadField {
+    pub fn required(self) -> bool { return !self.nullable && !self.defaulted; }
+
+    pub fn schema(self) -> Result[StrBuf,SqlError] can(Alloc) { return self.wire.schema(); }
+
+    pub fn validate(self, json: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        return self.wire.validate(json);
+    }
+}
+
+pub fn field_error(e: JsonErr) -> SqlError {
+    return if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload };
+}
+
+fn check_wire[linear T](bytes: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+    let doc = try JsonDoc.parse(bytes) else |e| return Err(field_error(e));
+    defer (move doc).dispose();
+    comptime if is_same_type::[T,()]() {
+        ensure(doc.kind(doc.root()) == JSON_NULL,SqlError.InvalidPayload);
+    } else {
+        let value = try json_read_value::[T](doc,doc.root()) else |e| return Err(field_error(e));
+        json_dispose_value::[T](move value);
+    }
+    return Ok(());
+}
+
+fn payload_field[linear T](index: usize) -> Option[PayloadField] {
+    comptime if is_struct::[T]() && !is_same_type::[T,StrBuf]() && !T.has_attr("vector") && !T.has_attr("json","tuple") {
+        comptime for f in fields_of::[T]() {
+            if index == f.index {
+                let key = comptime if f.has_attr("json","rename") { f.attr_str("json","rename") } else { f.name };
+                return Some(PayloadField { name: f.name, key, type_name: type_name::[f.type](),
+                    nullable: is_option::[f.type](), defaulted: f.has_attr("json","default"),
+                    wire: WireType.of::[f.type]() });
+            }
+        }
+    }
+    return None;
+}
+
+/// A turn can expose its definition without borrowing an engine or
+/// allocating any schema documents until the handler asks for them.
+pub struct WorkflowSchema {
+    pub schedule: Option[Schedule[3]],
+    build: fn(DefinitionKind,Slice[u8],Option[Attributes],Option[Schedule[3]]) -> Result[Definition,SqlError] can(Alloc),
+}
+
+impl WorkflowSchema {
+    fn of[linear P,linear S,linear X](schedule: Option[Schedule[3]]) -> WorkflowSchema {
+        return WorkflowSchema { schedule, build: build::[P,S,X] };
+    }
+
+    fn describe(self, name: Slice[u8], annotations: Option[Attributes]) -> Result[Definition,SqlError] can(Alloc) {
+        let build = self.build;
+        return build(DefinitionKind.Workflow,name,annotations,self.schedule);
+    }
+}
+
+pub linear struct Definition {
+    pub kind: DefinitionKind,
+    pub name: StrBuf,
+    pub annotations: Attributes,
+    pub payload: Option[StrBuf],
+    pub success: StrBuf,
+    pub error: StrBuf,
+    pub suspended_retry_schedule: Option[Schedule[3]],
+    lookup: fn(usize) -> Option[PayloadField],
+    input: fn(Slice[u8]) -> Result[(),SqlError] can(Alloc),
+    output: fn(Slice[u8]) -> Result[(),SqlError] can(Alloc),
+    failure: fn(Slice[u8]) -> Result[(),SqlError] can(Alloc),
+}
+
+pub fn schema_document[linear T]() -> Result[StrBuf,SqlError] can(Alloc) {
+    var json = StrBuf.new();
+    errdefer (move json).dispose();
+    comptime if is_same_type::[T,()]() { json.append("{\"type\":\"null\"}"); }
+    else { try json_schema_value::[T](inout json) else |e| return Err(SqlError.OutOfMemory); }
+    ensure(!json.failed(),SqlError.OutOfMemory);
+    return Ok(move json);
+}
+
+impl Definition {
+    /// These checks use the wire types alone. Application constructors
+    /// and service-dependent transformations run at admission and dispatch.
+    pub fn validate_payload(self, json: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        ensure(self.kind != DefinitionKind.Activity,SqlError.Invalid);
+        let check = self.input;
+        return check(json);
+    }
+
+    pub fn validate_success(self, json: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        let check = self.output;
+        return check(json);
+    }
+
+    pub fn validate_error(self, json: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        let check = self.failure;
+        return check(json);
+    }
+
+    pub fn field_at(self, index: usize) -> Option[PayloadField] {
+        let lookup = self.lookup;
+        return lookup(index);
+    }
+
+    pub fn field_index(self, key: Slice[u8]) -> Option[usize] {
+        var index = 0usize;
+        loop {
+            let item = try self.field_at(index);
+            if slice_eq(item.key,key) { return Some(index); }
+            index += 1;
+        }
+        return None;
+    }
+}
+
+pub fn build[linear P,linear S,linear X](kind: DefinitionKind, name: Slice[u8], fields: Option[Attributes],
+    schedule: Option[Schedule[3]])
+    -> Result[Definition,SqlError] can(Alloc) {
+    let payload = if kind == DefinitionKind.Activity { None } else { Some(try schema_document::[P]()) };
+    errdefer json_dispose_value::[Option[StrBuf]](move payload);
+    let id = try StrBuf.from_slice(name) else |e| return Err(SqlError.OutOfMemory);
+    errdefer (move id).dispose();
+    let success = try schema_document::[S]();
+    errdefer (move success).dispose();
+    let error = try schema_document::[X]();
+    return Ok(Definition { kind, name: move id, annotations: fields ?? Attributes.new(),
+        suspended_retry_schedule: schedule, lookup: payload_field::[P],
+        input: check_wire::[P], output: check_wire::[S], failure: check_wire::[X],
+        payload: move payload, success: move success, error: move error });
+}
+
+impl Definition {
+    pub fn dispose(own self) can(Alloc) {
+        let Definition { kind: _, name, annotations: _, suspended_retry_schedule: _, lookup: _,
+            input: _, output: _, failure: _, payload, success, error } = move self;
+        (move name).dispose();
+        json_dispose_value::[Option[StrBuf]](move payload);
+        (move success).dispose();
+        (move error).dispose();
+    }
+}
+
+interface ActivityRunner {
+    fn field_json(self, which: ActivityField, encode: bool, bytes: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi);
+    fn exit_json(self, partial: bool, encode: bool, bytes: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi);
+    fn describe(self, name: Slice[u8], fields: Option[Attributes]) -> Result[Definition,SqlError] can(Alloc);
+    fn invoke(self, inout ctx: Instance, entry: ActivityRegistration, attempt: Option[i64])
+        -> Result[StepStatus[StrBuf],SqlError] can(Database,ExecutionDriver,Alloc,Ffi,Block,Panic);
+    fn decode(self, bytes: Slice[u8]) -> Result[Option[StrBuf],SqlError] can(Alloc,Block,Ffi);
+}
+
+linear struct ActivityMethod[linear V,F,D,const N: usize,linear R,Enc,Dec] {
+    exhausted: D,
+    elect: fn(F) -> D,
+    services: R,
+    schema: ExitSchema[V,F,Enc,Dec],
+    writer: Enc,
+    reader: Dec,
+    action: fn(R,inout Instance) -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic),
+}
+
+impl[linear V,F,D,const N: usize,linear R,Enc,Dec] ActivityMethod[V,F,D,N,R,Enc,Dec] {
+    pub fn dispose(own self) can(Alloc,R.dispose) {
+        let ActivityMethod { exhausted: _,elect: _,services,action: _,schema: _,writer: _,reader: _ } = move self;
+        (move services).dispose();
+    }
+}
+
+fn invoke_action[linear V,F,D,const N: usize](
+    action: fn(inout Instance) -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic),
+    inout ctx: Instance) -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+    return action(inout ctx);
+}
+
+impl[linear V,F,D,const N: usize,linear R,Enc,Dec] ActivityRunner for ActivityMethod[V,F,D,N,R,Enc,Dec] {
+    fn describe(self, name: Slice[u8], fields: Option[Attributes]) -> Result[Definition,SqlError] can(Alloc) {
+        return build::[(),V,F](DefinitionKind.Activity,name,fields,None);
+    }
+
+    fn invoke(self, inout ctx: Instance, entry: ActivityRegistration, attempt: Option[i64])
+        -> Result[StepStatus[StrBuf],SqlError] can(Database,ExecutionDriver,Alloc,Ffi,Block,Panic) {
+        let activity = Activity::[V,F] { name: entry.name.as_slice(), lease_ms: entry.lease_ms,
+            annotations: entry.fields, interrupt_retry: entry.policy };
+        let action = self.action;
+        if let Some(number) = attempt {
+            return activity.run_exit::[StrBuf,D,N,Enc,Dec](inout ctx,number,self.exhausted,self.elect,
+                self.schema,self.writer,self.reader,|inout local| action(self.services,inout local));
+        }
+        let step = try activity.run::[D,N](inout ctx,self.exhausted,|inout local| action(self.services,inout local));
+        let StepStatus.Ready(raw) = move step else { return Ok(StepStatus::[StrBuf].Waiting); };
+        let exit = match move raw {
+            EffectExit.Success(item) => EffectExit::[V,F,D,N].Success(move item),
+            EffectExit.Failure(cause) => EffectExit::[V,F,D,N].Failure(
+                try Activity::[V,F].failure::[D,N](cause,self.exhausted,self.elect)),
+        };
+        defer (move exit).dispose();
+        return Ok(StepStatus::[StrBuf].Ready(try self.schema.serialize::[D,N](self.writer,exit)));
+    }
+
+    fn field_json(self, which: ActivityField, encode: bool, bytes: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        return match which {
+            ActivityField.Success => transform_field::[V,Enc,Dec](self.schema.success,self.writer,self.reader,encode,bytes),
+            ActivityField.Error => transform_field::[F,Enc,Dec](self.schema.error,self.writer,self.reader,encode,bytes),
+        };
+    }
+
+    fn exit_json(self, partial: bool, encode: bool, bytes: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        if partial {
+            return transform_partial(bytes,N,|which,data| self.field_json(which,encode,data));
+        }
+        if encode {
+            let exit = try deserialize_exit::[V,F,D,N](bytes);
+            defer (move exit).dispose();
+            return self.schema.serialize::[D,N](self.writer,exit);
+        }
+        let exit = try self.schema.deserialize::[D,N](self.reader,bytes);
+        defer (move exit).dispose();
+        return serialize_exit::[V,F,D,N](exit);
+    }
+
+    // Only transformed fields need a second envelope at the typed boundary.
+    fn decode(self, bytes: Slice[u8]) -> Result[Option[StrBuf],SqlError] can(Alloc,Block,Ffi) {
+        let result = try self.schema.deserialize::[D,N](self.reader,bytes);
+        defer (move result).dispose();
+        if self.schema.success == None && self.schema.error == None { return Ok(None); }
+        return Ok(Some(try serialize_exit::[V,F,D,N](result)));
+    }
+}
+
+pub linear struct ActivityRegistration {
+    name: StrBuf,
+    lease_ms: i64,
+    fields: Option[Attributes],
+    policy: Option[fn(i64,Slice[u8]) -> Option[i64]],
+    runner: Box[dyn ActivityRunner],
+}
+
+impl ActivityRegistration {
+    pub fn name(self) -> Slice[u8] { return self.name.as_slice(); }
+
+    pub fn describe(self) -> Result[Definition,SqlError] can(Alloc) {
+        return self.runner.describe(self.name(),self.fields);
+    }
+
+    pub fn encode_field(self, which: ActivityField, bytes: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        return self.runner.field_json(which,true,bytes);
+    }
+
+    pub fn decode_field(self, which: ActivityField, bytes: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        return self.runner.field_json(which,false,bytes);
+    }
+
+    pub fn encode_exit(self, bytes: Slice[u8], partial: bool) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        return self.runner.exit_json(partial,true,bytes);
+    }
+
+    pub fn decode_exit(self, bytes: Slice[u8], partial: bool) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        return self.runner.exit_json(partial,false,bytes);
+    }
+
+    pub fn run_encoded(self, inout ctx: Instance) -> Result[StepStatus[StrBuf],SqlError]
+        can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        return self.runner.invoke(inout ctx,self,None);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let ActivityRegistration { name, lease_ms: _, fields: _, policy: _, runner } = move self;
+        (move name).dispose();
+        (move runner).dispose();
+    }
+}
+
+impl[linear V,F] Activity[V,F] {
+    fn registration_name[const N: usize](self) -> Result[StrBuf,SqlError] can(Alloc) {
+        ensure(N > 0 && self.lease_ms > 0 && self.name.len() > 0 && is_valid_utf8(self.name)
+            && !slice_contains(self.name,"\0"),SqlError.Invalid);
+        let name = try StrBuf.from_slice(self.name) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(move name);
+    }
+
+    pub fn make[D,const N: usize,linear R: Send + Sync,Enc: Send + Sync,Dec: Send + Sync](self,
+        exhausted: D, elect: fn(F) -> D, own services: R,
+        action: fn(R,inout Instance) -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic),
+        schema: ExitSchema[V,F,Enc,Dec], writer: Enc, reader: Dec)
+        -> Result[ActivityRegistration,SqlError] can(Alloc,R.dispose) {
+        let name = try self.registration_name::[N]() else |e| {
+            (move services).dispose();
+            return Err(e);
+        };
+        errdefer (move name).dispose();
+        let code = ActivityMethod::[V,F,D,N,R,Enc,Dec] { exhausted,elect,services: move services,action,schema,writer,reader };
+        let runner = try box_dyn::[ActivityRunner](move code) else |e| return Err(SqlError.OutOfMemory);
+        let entry = ActivityRegistration { name: move name, lease_ms: self.lease_ms, fields: self.annotations,
+            policy: self.interrupt_retry, runner: move runner };
+        return Ok(move entry);
+    }
+}
+
+/// A typed activity catalog for handlers that dispatch on a persisted name.
+/// Each operation keeps its schema and interrupt policy after type erasure.
+pub linear struct ActivityRegistry { entries: LinearVec[ActivityRegistration] }
+
+impl ActivityRegistry {
+    pub fn new() -> ActivityRegistry { return ActivityRegistry { entries: LinearVec::[ActivityRegistration].new() }; }
+
+    pub fn dispose(own self) can(Alloc) {
+        let ActivityRegistry { entries } = move self;
+        (move entries).dispose();
+    }
+
+    fn find(self, name: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.entries.len() {
+            if self.entries.at[i].name.eq_slice(name) { return Some(i); }
+        }
+        return None;
+    }
+
+    pub fn register[linear V,F,D,const N: usize](inout self, activity: Activity[V,F], exhausted: D, elect: fn(F) -> D,
+        action: fn(inout Instance) -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic))
+        -> Result[(),SqlError] can(Alloc) {
+        let entry = try activity.make::[D,N,
+            fn(inout Instance) -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic),(),()](
+                exhausted,elect,action,invoke_action::[V,F,D,N],ExitSchema::[V,F,(),()] { ..default },(),());
+        return self.install(move entry);
+    }
+
+    pub fn install(inout self, own entry: ActivityRegistration) -> Result[(),SqlError] can(Alloc) {
+        if self.find(entry.name()) != None {
+            (move entry).dispose();
+            return Err(SqlError.Duplicate);
+        }
+        try self.entries.push_or_dispose(move entry) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+    pub fn describe(self, name: Slice[u8]) -> Result[Definition,EngineError] can(Alloc) {
+        let i = self.find(name) ?? return Err(EngineError.Unregistered);
+        let item = try self.entries.at[i].describe() else |e| return Err(EngineError.Store(e));
+        return Ok(move item);
+    }
+
+    /// The callback borrows the registration and its codec services.
+    pub fn with_registration[linear A,cap E](self, name: Slice[u8], body: inout scoped fn(ActivityRegistration) -> A can(E))
+        -> Option[A] can(E) {
+        let i = try self.find(name);
+        return self.entries.with::[A](i,body);
+    }
+
+    /// Waiting propagates to the surrounding workflow. A ready result owns
+    /// the JSON Exit, including ordered typed failures and explicit defects.
+    pub fn execute_encoded(self, name: Slice[u8], inout ctx: Instance)
+        -> Result[StepStatus[StrBuf],EngineError] can(ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        if self.find(name) == None { return Err(EngineError.Unregistered); }
+        let attempt = ctx.current_attempt();
+        try ctx.enter_operation() else |e| return Err(EngineError.Store(e));
+        defer ctx.leave_operation();
+        let result = try ExecutionDriver.activity_execute(self,name,attempt,inout ctx) else |e| return Err(EngineError.Store(e));
+        return Ok(move result);
+    }
+
+    /// Evaluate the annotated activity for the current logical attempt.
+    /// The span also covers a cache hit and any schema decoding failure.
+    pub fn execute[linear V,F,D,const N:usize](self, name: Slice[u8], inout ctx: Instance)
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(ExecutionDriver,Tracer,ActiveSpan,Clock,Alloc,Block,Ffi,Panic) {
+        var attrs = Attributes.new();
+        ensure(attrs.text("executionId",ctx.id),SqlError.Invalid);
+        let span = SpanOptions { attributes: Some(attrs), ..default };
+        let attempt = ctx.current_attempt();
+        return span.scoped_span::[StepStatus[EffectExit[V,F,D,N]],SqlError](name,|id|
+            ctx.activity_execute::[V,F,D,N](self,name,attempt));
+    }
+
+    /// Execute a fresh body including its interruption policy. The backend
+    /// decides whether to memoize a completed exit. Waiting is never cached.
+    pub fn run_encoded(self, name: Slice[u8], inout ctx: Instance)
+        -> Result[StepStatus[StrBuf],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        return self.with_registration::[Result[StepStatus[StrBuf],SqlError]](name,|entry| entry.run_encoded(inout ctx))
+            ?? return Err(SqlError.NoRows);
+    }
+
+    /// Run one external activity under the workflow's failure policies.
+    /// A driver stores only a Complete reply and re-enters a suspended body.
+    pub fn run_result(self, name: Slice[u8], ctx: Instance)
+        -> Result[StrBuf,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        return ctx.activity_turn(|inout local| self.run_encoded(name,inout local));
+    }
+
+    fn journal(self, name: Slice[u8], attempt: i64, inout ctx: Instance)
+        -> Result[StepStatus[StrBuf],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        return self.with_registration::[Result[StepStatus[StrBuf],SqlError]](name,|entry|
+            entry.runner.invoke(inout ctx,entry,Some(attempt))) ?? return Err(SqlError.NoRows);
+    }
+}
+
+impl Instance {
+    pub fn activity_execute[linear V,F,D,const N:usize](inout self, catalog: ActivityRegistry, name: Slice[u8], attempt: i64)
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        ensure(attempt > 0 && N > 0,SqlError.Invalid);
+        let index = catalog.find(name) ?? return Err(SqlError.NoRows);
+        try self.enter_operation();
+        defer self.leave_operation();
+        let step = try ExecutionDriver.activity_execute(catalog,name,attempt,inout self);
+        let StepStatus.Ready(json) = move step else { return Ok(StepStatus::[EffectExit[V,F,D,N]].Waiting); };
+        defer (move json).dispose();
+        let plain = try catalog.entries.at[index].runner.decode(json.as_slice());
+        defer { if let Some(bytes) = move plain { (move bytes).dispose(); } }
+        let value = if let Some(bytes) = plain { try deserialize_exit::[V,F,D,N](bytes.as_slice()) }
+            else { try deserialize_exit::[V,F,D,N](json.as_slice()) };
+        return Ok(StepStatus::[EffectExit[V,F,D,N]].Ready(move value));
+    }
+}

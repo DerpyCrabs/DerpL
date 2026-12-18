@@ -7,7 +7,7 @@ import { $ } from "bun"
 
 const jobs = 2048
 const source = await Bun.file("libs/persistence/persistence.derp").text()
-const literals = [...source.matchAll(/"([^"\n]+)"/g)].map(m => m[1])
+const literals = [...source.matchAll(/^(?!\s*Dialect\.Postgres\b)[^"\n]*"([^"\n]+)"/gm)].map(m => m[1])
 function sql(prefix: string) {
   const match = literals.filter(s => s.startsWith(prefix) && !s.includes("DO UPDATE"))
   if (match.length !== 1) throw new Error("Cannot identify SQL for " + prefix)
@@ -22,9 +22,9 @@ function reference(path: string) {
   db.exec(sql("CREATE INDEX IF NOT EXISTS derp_jobs_exhausted"))
   db.exec(sql("CREATE INDEX IF NOT EXISTS derp_jobs_retention"))
   const insert = db.prepare(sql("INSERT INTO derp_jobs"))
-  const expire = db.prepare(sql("UPDATE derp_jobs SET state=3, lease=NULL WHERE queue="))
+  const expire = db.prepare(sql("UPDATE derp_jobs SET state=3,lease=NULL,visible_ms="))
   const claim = db.prepare(sql("UPDATE derp_jobs SET state=1, attempts=attempts+1, lease=hex"))
-  const ack = db.prepare(sql("UPDATE derp_jobs SET visible_ms=$1, lease=NULL"))
+  const ack = db.prepare(sql("UPDATE derp_jobs SET visible_ms=$1,lease=NULL,state=2"))
   const samples: number[][] = []
   for (let i = 0; i < 7; i++) {
     for (const limit of [1, 32]) {
@@ -39,13 +39,13 @@ function reference(path: string) {
       let sum = 0
       for (let n = 0; n < jobs / limit; n++) {
         db.exec("BEGIN IMMEDIATE")
-        expire.run("index", 1)
+        expire.run({ $1: "index", $2: 1 })
         const rows = claim.all(10001, "index", 1, limit) as {seq: number, lease: string, payload: string}[]
         db.exec("COMMIT")
         if (rows.length !== limit) throw new Error("claim")
         for (const row of rows) {
           sum += JSON.parse(row.payload).document_id
-          if (ack.run(2, 2, row.seq, row.lease, 2).changes !== 1) throw new Error("ack")
+          if (ack.run(2, row.seq, row.lease).changes !== 1) throw new Error("ack")
         }
       }
       const end = Bun.nanoseconds()

@@ -1,0 +1,844 @@
+import persistence.{
+    PersistedQueueStore, MemoryQueueStore, NamedQueue, Retention, MemoryQueue, OfferOptions, Deduplicate,
+    JobState, ProcessError, TakeError, make_factory, QueueOffer, QueueTake, QueueExit, TakeOptions, JsString,
+};
+import std.core.effect.{Clock, FixedClock, Rng, SeededRng};
+import std.core.retry.{Schedule};
+import std.core.time.{WallTime, Duration};
+import std.alloc.str.{StrBuf};
+import std.linux.reactor.{CancelToken, Cancellation, WaitError, Interest, wait_for};
+import std.linux.fd.{Event, BorrowedFd, event_signal};
+import std.linux.task.{concurrent, parallel_map};
+import tests.worker.{with_taker};
+import std.core.text.{slice_eq};
+import std.linux.effect.{SystemClock};
+import sql.{SqlError};
+import std.linux.time.{deadline_after_ms, monotonic, wall_clock, sleep};
+import std.linux.proc.{getenv_str};
+
+fn publish(queue: MemoryQueue[i64], id: Slice[u8], item: i64, delay: Option[i64], mode: Deduplicate)
+    -> bool can(Clock,Alloc,Block,Ffi,Panic) {
+    let offered = try queue.enqueue(item,OfferOptions { id: Some(id), delay_ms: delay, deduplicate: mode })
+        else |e| panic("offer");
+    defer (move offered).dispose();
+    assert(offered.id.eq_slice(id));
+    return offered.inserted;
+}
+
+enum Action { Fail, Cancel, Success }
+
+fn take(queue: MemoryQueue[i64], action: Action, inout trace: StrBuf) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let stop = try CancelToken.new() else |e| panic("cancel");
+    defer { let _ = (move stop).close(); }
+    let end = try deadline_after_ms(1000) else |e| panic("time");
+    let policy = Schedule::[1].exponential(3000000,2.0f64,u64.MAX).up_to(5000000);
+    let seen = AtomicUsize.new(0);
+    let result = queue.process::[i64,i32,1](Some(end),stop.watch(),policy,|job,cancel| {
+        ensure(queue.status(job.id()) == Some(JobState.Running),400i32);
+        let code = job.item * 10 + job.attempts;
+        seen.store(code as usize,Ordering.Release);
+        if action == Action.Fail { return Err(503i32); }
+        if action == Action.Cancel { try stop.cancel(); }
+        return Ok(code);
+    });
+    let code = seen.load(Ordering.Acquire);
+    if action == Action.Fail { assert(result == Err(ProcessError::[i32].Handler(503))); }
+    if action == Action.Cancel { assert(result == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled)))); }
+    if action == Action.Success { assert(result == Ok(code as i64)); }
+    if trace.len() > 0 { trace.write_byte(','); }
+    trace.write_u64(code as u64);
+}
+
+@test
+fn queue_memory_redelivery() can(Alloc,Block,Ffi,Panic) {
+    let queue = try MemoryQueue::[i64].new(4) else |e| panic("queue");
+    defer (move queue).dispose();
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    var rng = SeededRng.new(2);
+    with Rng = inout rng;
+    let once = Deduplicate.UntilRemoved;
+    let reuse = Deduplicate.UntilExecuted;
+    for ms in [0u32,2u32,3u32,4u32,8u32,9u32,14u32,15u32] {
+        with Clock = FixedClock.new(0,WallTime.from_unix(0,ms * 1000000) ?? panic("wall"));
+        match ms {
+            0 => {
+                assert(!publish(queue,"a",1,None,once));
+                assert(publish(queue,"later",9,Some(4),once));
+                assert(publish(queue,"a",7,Some(-1),once));
+                assert(!publish(queue,"a",1,Some(0),reuse));
+                take(queue,Action.Fail,inout trace);
+                assert(!publish(queue,"a",2,Some(0),reuse));
+            }
+            2 => {
+                assert(publish(queue,"early",8,Some(0),once));
+                take(queue,Action.Success,inout trace);
+            }
+            3 => {
+                assert(publish(queue,"next",6,Some(0),once));
+                take(queue,Action.Cancel,inout trace);
+                take(queue,Action.Success,inout trace);
+                take(queue,Action.Fail,inout trace);
+            }
+            4 => take(queue,Action.Success,inout trace),
+            9 => take(queue,Action.Fail,inout trace),
+            15 => {
+                take(queue,Action.Fail,inout trace);
+                assert(queue.status("a") == Some(JobState.Dead));
+                assert(!publish(queue,"a",1,Some(0),once));
+                assert(queue.cleanup(4,None) == 3);
+                assert(queue.status("a") == Some(JobState.Dead));
+                assert(publish(queue,"later",3,Some(0),once));
+                assert(publish(queue,"a",2,Some(0),reuse));
+                take(queue,Action.Success,inout trace);
+                take(queue,Action.Success,inout trace);
+            }
+            _ => {
+                assert(publish(queue,"marker",5,Some(0),reuse));
+                take(queue,Action.Success,inout trace);
+            }
+        }
+    }
+    assert(trace.eq_slice("71,81,72,61,72,91,51,73,51,74,31,21"));
+    if let Some(expected) = try getenv_str(c_literal("DERP_QUEUE_MEMORY")) else |e| panic("env") {
+        defer (move expected).dispose();
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+}
+
+// Release the producer after the consumer has registered its latch ticket.
+struct ObservedClock { fd: i32 }
+impl Clock for ObservedClock {
+    fn monotonic_ns(self) -> Result[u64,i32] can(Ffi) { return Ok((try monotonic()).as_ns()); }
+    fn wall_time(self) -> Result[WallTime,i32] can(Ffi) {
+        try event_signal(BorrowedFd.from_raw(self.fd) ?? return Err(9i32));
+        return wall_clock();
+    }
+}
+
+@test
+fn queue_memory_wait() can(Alloc,Block,Ffi,Panic) {
+    let store = try MemoryQueueStore.new() else |e| panic("store");
+    defer (move store).dispose();
+    let queue = try store.make::[StrBuf](NamedQueue::[StrBuf] { name: "shared", max_attempts: 1 }) else |e| panic("queue");
+    defer (move queue).dispose();
+    let scanned = try Event.new() else |e| panic("event");
+    defer { let _ = (move scanned).close(); }
+    let deadline = try deadline_after_ms(3000) else |e| panic("clock");
+    var rng = SeededRng.new(7);
+    with Rng = inout rng, Clock = ObservedClock { fd: scanned.borrow().raw_fd() };
+    let schedule = Schedule::[1].spaced(0);
+    let joined = concurrent::[(),(),SqlError](|stop| {
+        try wait_for(Interest.read(scanned.borrow()),stop,Some(deadline)) else |e| return Err(SqlError.Aborted);
+        with Clock = SystemClock {};
+        let body = try StrBuf.from_slice("owned") else |e| return Err(SqlError.OutOfMemory);
+        defer (move body).dispose();
+        let producer = try store.make::[StrBuf](NamedQueue::[StrBuf] { name: "shared", ..default });
+        defer (move producer).dispose();
+        let offered = try producer.enqueue(body,OfferOptions { delay_ms: Some(12), deduplicate: Deduplicate.UntilRemoved, ..default });
+        defer (move offered).dispose();
+        ensure(offered.inserted && offered.id.len() == 36,SqlError.Invalid);
+        return Ok(());
+    },|stop| {
+        let result = queue.process::[i64,i32,1](Some(deadline),stop,schedule,|job,cancel| {
+            ensure(job.item.eq_slice("owned") && job.id().len() == 36,400i32);
+            with Clock = SystemClock {};
+            let duplicate = try queue.enqueue(job.item,OfferOptions {
+                id: Some(job.id()), delay_ms: Some(0), deduplicate: Deduplicate.UntilExecuted
+            }) else |e| return Err(500i32);
+            defer (move duplicate).dispose();
+            ensure(!duplicate.inserted,409i32);
+            return Ok(job.attempts);
+        });
+        ensure(result == Ok(1),SqlError.Invalid);
+        return Ok(());
+    });
+    if let Err(_) = joined { panic("delayed delivery"); }
+    let body = try StrBuf.from_slice("last") else |e| panic("body");
+    defer (move body).dispose();
+    let offer = try queue.enqueue(body,OfferOptions { id: Some("last"), delay_ms: Some(0), deduplicate: Deduplicate.UntilRemoved })
+        else |e| panic("offer");
+    defer (move offer).dispose();
+    let cancelled = try CancelToken.new() else |e| panic("token");
+    defer { let _ = (move cancelled).close(); }
+    assert(cancelled.cancel() == Ok(()));
+    assert(queue.process::[i64,i32,1](Some(deadline),cancelled.watch(),schedule,|job,cancel| Ok(0))
+        == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled))));
+    assert(queue.process::[i64,i32,1](Some(deadline),Cancellation.none(),schedule,|job,cancel| Err(job.attempts as i32))
+        == Err(ProcessError::[i32].Handler(1)));
+    assert(queue.status("last") == Some(JobState.Dead));
+    assert(queue.cleanup(i64.MAX,None) == 1 && queue.cleanup(i64.MAX,Some(i64.MAX)) == 1);
+}
+
+struct UnavailableRng {}
+impl Rng for UnavailableRng {
+    fn fill_bytes(inout self, inout dst: MutSlice[u8]) -> Result[(),i32] { return Err(5); }
+}
+
+@test
+fn queue_memory_settlement() can(Alloc,Block,Ffi,Panic) {
+    var rng = UnavailableRng {};
+    with Rng = inout rng, Clock = SystemClock {};
+    let queue = try MemoryQueue::[i64].new(2) else |e| panic("queue");
+    defer (move queue).dispose();
+    assert(publish(queue,"a",7,Some(0),Deduplicate.UntilRemoved));
+    let end = try deadline_after_ms(2000) else |e| panic("clock");
+    let policy = Schedule::[1].spaced(10000000).with_jitter_pct(25);
+    let first = queue.process::[i64,i32,1](Some(end),Cancellation.none(),policy,|job,cancel| Err(job.attempts as i32));
+    assert(first == Err(ProcessError::[i32].Settlement(1,TakeError.Storage(SqlError.System(5)))));
+    assert(queue.status("a") == Some(JobState.Pending));
+    let last = queue.process::[i64,i32,1](Some(end),Cancellation.none(),policy,|job,cancel| Err(job.attempts as i32));
+    assert(last == Err(ProcessError::[i32].Handler(2)));
+    assert(queue.status("a") == Some(JobState.Dead));
+}
+
+fn open_queue(store: MemoryQueueStore, name: Slice[u8], attempts: i64) -> MemoryQueue[i64] can(Alloc,Block,Ffi,Panic) {
+    return try store.make::[i64](NamedQueue::[i64] { name, max_attempts: attempts }) else |e| panic("make");
+}
+
+@test
+fn queue_memory_named() can(Alloc,Block,Ffi,Panic) {
+    let store = try MemoryQueueStore.new() else |e| panic("store");
+    defer (move store).dispose();
+    let other = try MemoryQueueStore.new() else |e| panic("store");
+    defer (move other).dispose();
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    var rng = SeededRng.new(1);
+    with Rng = inout rng, Clock = SystemClock {};
+    let mode = Deduplicate.UntilRemoved;
+    {
+        // Closing the last publisher leaves the named backlog in the store.
+        let wrong = try store.make::[bool](NamedQueue::[bool] { name: "a", ..default }) else |e| panic("queue");
+        defer (move wrong).dispose();
+        let offered = try wrong.enqueue(true,OfferOptions { id: Some("bad"), delay_ms: Some(0), deduplicate: mode })
+            else |e| panic("wrong schema");
+        (move offered).dispose();
+        let publisher = open_queue(store,"a",1);
+        defer (move publisher).dispose();
+        assert(publish(publisher,"x",7,Some(0),mode));
+        assert(publish(publisher,"y",8,Some(0),mode));
+    }
+    let a = open_queue(store,"a",2);
+    defer (move a).dispose();
+    let peer = open_queue(store,"a",1);
+    defer (move peer).dispose();
+    let b = open_queue(store,"b",1);
+    defer (move b).dispose();
+    let separate = open_queue(other,"a",1);
+    defer (move separate).dispose();
+    assert(!publish(peer,"x",4,Some(0),mode));
+    assert(publish(b,"x",9,Some(0),mode));
+    assert(publish(separate,"x",6,Some(0),mode));
+    take(a,Action.Cancel,inout trace);
+    assert(peer.status("bad") == Some(JobState.Dead));
+    take(peer,Action.Success,inout trace);
+    take(a,Action.Fail,inout trace);
+    assert(peer.status("x") == Some(JobState.Pending));
+    // Let x become visible. The peer must skip it because its own budget
+    // is already spent, even though a can take the remaining attempt.
+    assert(sleep(Duration.from_ns(4000000)) == Ok(()));
+    assert(publish(peer,"marker",3,Some(0),mode));
+    take(peer,Action.Success,inout trace);
+    take(a,Action.Fail,inout trace);
+    take(b,Action.Success,inout trace);
+    take(separate,Action.Success,inout trace);
+    assert(a.status("x") == Some(JobState.Dead));
+    assert(publish(b,"pending",4,Some(0),mode));
+
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    let policy = Retention { completed_ms: 0, batch_size: 1, interval_ms: 5, deadline: Some(end), ..default };
+    let swept = store.with_cleanup::[i64,i32](policy,Cancellation.none(),|queues,stop| {
+        while a.status("y") != None || a.status("marker") != None || b.status("x") != None {
+            try stop.check() else |e| return Err(499i32);
+            try sleep(Duration.from_ns(1000000));
+        }
+        ensure(a.status("x") == Some(JobState.Dead) && a.status("bad") == Some(JobState.Dead),410i32);
+        ensure(b.status("pending") == Some(JobState.Pending),409i32);
+        let reopened = open_queue(queues,"b",1);
+        defer (move reopened).dispose();
+        assert(publish(reopened,"x",2,Some(0),mode));
+        take(reopened,Action.Success,inout trace);
+        take(b,Action.Success,inout trace);
+        // Wait for a later sweep. The first pass has already finished.
+        while b.status("x") != None || b.status("pending") != None {
+            try stop.check() else |e| return Err(499i32);
+            try sleep(Duration.from_ns(1000000));
+        }
+        return Ok(1);
+    });
+    assert(swept == Ok(1));
+    assert(separate.status("x") == Some(JobState.Completed));
+    assert(!publish(a,"x",1,Some(0),mode));
+    assert(store.cleanup(i64.MAX,Some(i64.MAX),i64.MAX) == Ok(2));
+    assert(publish(a,"x",5,Some(0),mode));
+    take(peer,Action.Success,inout trace);
+    assert(trace.eq_slice("71,81,71,31,72,91,61,41,21,51"));
+    if let Some(expected) = try getenv_str(c_literal("DERP_QUEUE_NAMED")) else |e| panic("env") {
+        defer (move expected).dispose();
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+}
+
+fn at_ms(ms: i64) -> FixedClock can(Panic) {
+    return FixedClock.new(0,WallTime.from_unix(ms / 1000,(ms % 1000) as u32 * 1000000) ?? panic("wall"));
+}
+
+fn expect_item(queue: MemoryQueue[i64], item: i64, attempt: i64) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    let result = queue.process::[(i64,i64),i32,1](Some(end),Cancellation.none(),Schedule::[1].spaced(0),
+        |job,stop| Ok((job.item,job.attempts)));
+    assert(result == Ok((item,attempt)));
+}
+
+fn expect_wait(queue: MemoryQueue[i64]) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let end = try deadline_after_ms(10) else |e| panic("deadline");
+    let called = AtomicBool.new(false);
+    let result = queue.process::[(),i32,1](Some(end),Cancellation.none(),Schedule::[1].spaced(0),|job,stop| {
+        called.store(true,Ordering.Release);
+        return Ok(());
+    });
+    assert(result == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Timeout))));
+    assert(!called.load(Ordering.Acquire));
+}
+
+fn expect_failure(queue: MemoryQueue[i64], item: i64, attempt: i64, policy: Schedule[1])
+    can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    let result = queue.process::[(),i32,1](Some(end),Cancellation.none(),policy,|job,stop| {
+        ensure(job.item == item && job.attempts == attempt,400i32);
+        return Err(503i32);
+    });
+    assert(result == Err(ProcessError::[i32].Handler(503)));
+}
+
+@test
+fn queue_memory_retry_schedule() can(Alloc,Block,Ffi,Panic) {
+    let queue = try MemoryQueue::[i64].new(3) else |e| panic("queue");
+    defer (move queue).dispose();
+    var rng = SeededRng.new(1);
+    with Rng = inout rng;
+    let exponential = Schedule::[1].exponential(1000000000,2.0f64,u64.MAX);
+    let spaced = Schedule::[1].spaced(2000000000);
+    for now in [0i64,500i64,1000i64,2500i64,3100i64,3200i64,5100i64] {
+        with Clock = at_ms(now);
+        match now {
+            0 => {
+                assert(publish(queue,"grow",1,Some(0),Deduplicate.UntilRemoved));
+                expect_failure(queue,1,1,exponential);
+            }
+            1000 => expect_failure(queue,1,2,exponential),
+            3100 => {
+                expect_failure(queue,1,3,exponential);
+                assert(publish(queue,"spaced",42,Some(0),Deduplicate.UntilRemoved));
+                expect_failure(queue,42,1,spaced);
+            }
+            5100 => expect_item(queue,42,2),
+            _ => expect_wait(queue),
+        }
+    }
+}
+
+@test
+fn queue_memory_offer_delays() can(Alloc,Block,Ffi,Panic) {
+    let queue = try MemoryQueue::[i64].new(1) else |e| panic("queue");
+    defer (move queue).dispose();
+    var rng = SeededRng.new(1);
+    with Rng = inout rng, Clock = at_ms(0);
+    let once = Deduplicate.UntilRemoved;
+    assert(publish(queue,"zero",1,Some(0),once));
+    assert(publish(queue,"negative",2,Some(-5000),once));
+    expect_item(queue,1,1);
+    expect_item(queue,2,1);
+    assert(!publish(queue,"infinite",1,None,once));
+    let ignored = try queue.enqueue(2,OfferOptions { delay_ms: None, ..default }) else |e| panic("offer");
+    defer (move ignored).dispose();
+    assert(!ignored.inserted && ignored.id.len() > 0 && queue.status(ignored.id.as_slice()) == None);
+    assert(publish(queue,"infinite",3,Some(0),once));
+    expect_item(queue,3,1);
+    expect_wait(queue);
+    assert(publish(queue,"delayed",42,Some(3000),once));
+    assert(publish(queue,"original",1,Some(3000),once));
+    assert(!publish(queue,"original",2,Some(0),once));
+    { with Clock = at_ms(1000); expect_wait(queue); }
+    {
+        with Clock = at_ms(3000);
+        expect_item(queue,42,1);
+        expect_item(queue,1,1);
+        expect_wait(queue);
+    }
+}
+
+@test
+fn queue_memory_cleanup_retention() can(Alloc,Block,Ffi,Panic) {
+    let queue = try MemoryQueue::[i64].new(1) else |e| panic("queue");
+    defer (move queue).dispose();
+    var rng = SeededRng.new(1);
+    with Rng = inout rng, Clock = at_ms(0);
+    let once = Deduplicate.UntilRemoved;
+    assert(publish(queue,"done",1,Some(0),once));
+    expect_item(queue,1,1);
+    assert(queue.cleanup(-2592000000,None) == 0);
+    assert(!publish(queue,"done",2,Some(0),once));
+    expect_wait(queue);
+    assert(publish(queue,"failed",1,Some(0),once));
+    expect_failure(queue,1,1,Schedule::[1].spaced(0));
+    assert(publish(queue,"pending",1,Some(0),once));
+    {
+        with Clock = at_ms(2000);
+        assert(queue.cleanup(1000,None) == 1);
+        assert(!publish(queue,"failed",2,Some(0),once));
+        assert(!publish(queue,"pending",2,Some(0),once));
+        expect_item(queue,1,1);
+        expect_wait(queue);
+        assert(publish(queue,"done",3,Some(0),once));
+        expect_item(queue,3,1);
+        assert(queue.cleanup(2000 - 2592000000i64,Some(1000)) == 1);
+        assert(publish(queue,"failed",3,Some(0),once));
+        expect_item(queue,3,1);
+        expect_wait(queue);
+    }
+}
+
+@test
+fn queue_memory_until_executed() can(Alloc,Block,Ffi,Panic) {
+    let queue = try MemoryQueue::[i64].new(1) else |e| panic("queue");
+    defer (move queue).dispose();
+    var rng = SeededRng.new(1);
+    with Rng = inout rng, Clock = at_ms(0);
+    let reuse = Deduplicate.UntilExecuted;
+    let once = Deduplicate.UntilRemoved;
+    assert(publish(queue,"key",1,Some(0),reuse));
+    assert(!publish(queue,"key",2,Some(0),reuse));
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    let policy = Schedule::[1].spaced(0);
+    let clock = at_ms(0);
+    assert(queue.process::[i64,i32,1](Some(end),Cancellation.none(),policy,|job,stop| {
+        with Clock = clock;
+        let duplicate = try queue.enqueue(3,OfferOptions { id: Some("key"), delay_ms: Some(0), deduplicate: reuse })
+            else |e| return Err(500i32);
+        defer (move duplicate).dispose();
+        ensure(!duplicate.inserted,409i32);
+        return Ok(job.item);
+    }) == Ok(1));
+    expect_wait(queue);
+    assert(publish(queue,"other",4,Some(0),once));
+    assert(publish(queue,"key",5,Some(0),reuse));
+    expect_item(queue,4,1);
+    expect_item(queue,5,1);
+
+    assert(publish(queue,"dead",1,Some(0),reuse));
+    expect_failure(queue,1,1,policy);
+    assert(publish(queue,"dead",2,Some(3000),reuse));
+    { with Clock = at_ms(1000); expect_wait(queue); }
+    { with Clock = at_ms(3000); expect_item(queue,2,1); }
+}
+
+@test
+fn queue_memory_cleanup_replacement() can(Alloc,Block,Ffi,Panic) {
+    let queue = try MemoryQueue::[i64].new(1) else |e| panic("queue");
+    defer (move queue).dispose();
+    var rng = SeededRng.new(1);
+    with Rng = inout rng;
+    let reuse = Deduplicate.UntilExecuted;
+    for now in [0i64,2000i64,4000i64] {
+        with Clock = at_ms(now);
+        if now == 0 {
+            assert(publish(queue,"key",1,Some(0),reuse));
+            expect_failure(queue,1,1,Schedule::[1].spaced(0));
+        } else if now == 2000 {
+            assert(publish(queue,"key",2,Some(0),reuse));
+            expect_failure(queue,2,1,Schedule::[1].spaced(0));
+            assert(queue.cleanup(2000 - 2592000000i64,Some(1000)) == 0);
+            assert(!publish(queue,"key",9,Some(0),Deduplicate.UntilRemoved));
+            assert(publish(queue,"key",3,Some(0),reuse));
+        } else {
+            assert(queue.cleanup(now - 2592000000i64,Some(now - 1000)) == 0);
+            assert(!publish(queue,"key",4,Some(0),reuse));
+            expect_item(queue,3,1);
+            expect_wait(queue);
+        }
+    }
+}
+
+@test
+fn queue_memory_in_flight() can(Alloc,Block,Ffi,Panic) {
+    let store = try MemoryQueueStore.new() else |e| panic("store");
+    defer (move store).dispose();
+    let invoices = open_queue(store,"invoices",1);
+    defer (move invoices).dispose();
+    let emails = open_queue(store,"emails",1);
+    defer (move emails).dispose();
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    let policy = Schedule::[1].spaced(0);
+    for interrupt in [true,false] {
+        let entered = try Event.new() else |e| panic("entered");
+        defer { let _ = (move entered).close(); }
+        let release = try Event.new() else |e| panic("release");
+        defer { let _ = (move release).close(); }
+        let settled = try Event.new() else |e| panic("settled");
+        defer { let _ = (move settled).close(); }
+        let scanned = try Event.new() else |e| panic("scanned");
+        defer { let _ = (move scanned).close(); }
+        let stop = try CancelToken.new() else |e| panic("stop");
+        defer { let _ = (move stop).close(); }
+        let end = try deadline_after_ms(5000) else |e| panic("deadline");
+        assert(publish(invoices,"order-1",42,Some(0),Deduplicate.UntilExecuted));
+        assert(publish(emails,"order-1",1,Some(0),Deduplicate.UntilExecuted));
+        with_taker(|| {
+            var random = SeededRng.new(2);
+            with Clock = SystemClock {}, Rng = inout random;
+            let result = invoices.process::[i64,i32,1](Some(end),stop.watch(),policy,|job,cancel| {
+                ensure(job.item == 42 && job.attempts == 1,400i32);
+                try entered.signal();
+                try wait_for(Interest.read(release.borrow()),cancel,Some(end)) else |e| return Err(499i32);
+                return Ok(job.item);
+            });
+            if interrupt { assert(result == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled)))); }
+            else { assert(result == Ok(42)); }
+            assert(settled.signal() == Ok(()));
+        },|| {
+            assert(wait_for(Interest.read(entered.borrow()),Cancellation.none(),Some(end)) == Ok(()));
+            expect_item(emails,1,1);
+            assert(invoices.status("order-1") == Some(JobState.Running));
+            expect_wait(invoices);
+            with_taker(|| {
+                assert(wait_for(Interest.read(scanned.borrow()),Cancellation.none(),Some(end)) == Ok(()));
+                if interrupt { assert(stop.cancel() == Ok(())); }
+                else { assert(release.signal() == Ok(())); }
+            },|| {
+                with Clock = ObservedClock { fd: scanned.borrow().raw_fd() };
+                if interrupt { expect_item(invoices,42,1); }
+                else { expect_wait(invoices); }
+            });
+            assert(wait_for(Interest.read(settled.borrow()),Cancellation.none(),Some(end)) == Ok(()));
+            assert(invoices.status("order-1") == Some(JobState.Completed));
+            expect_wait(invoices);
+        });
+    }
+}
+
+fn consume_jobs(queue: MemoryQueue[i64], tickets: AtomicUsize, delivered: AtomicU64, succeeded: AtomicU64)
+    can(Alloc,Block,Ffi,Panic) {
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    let end = try deadline_after_ms(10000) else |e| panic("deadline");
+    while tickets.fetch_add(1,Ordering.AcqRel) < 32 {
+        let result = queue.process::[(),i32,1](Some(end),Cancellation.none(),Schedule::[1].spaced(0),|job,stop| {
+            ensure(job.item >= 0 && job.item < 24,400i32);
+            let bit = 1u64 << (job.item as u32);
+            let seen = (delivered.fetch_or(bit,Ordering.AcqRel) & bit) != 0;
+            ensure(job.attempts == (if seen { 2i64 } else { 1i64 }),409i32);
+            if job.item % 3 == 0 && !seen { return Err(503i32); }
+            ensure(seen == (job.item % 3 == 0),410i32);
+            ensure((succeeded.fetch_or(bit,Ordering.AcqRel) & bit) == 0,411i32);
+            return Ok(());
+        });
+        assert(result == Ok(()) || result == Err(ProcessError::[i32].Handler(503)));
+    }
+}
+
+@test
+fn queue_memory_concurrent_retries() can(Alloc,Block,Ffi,Panic) {
+    let queue = try MemoryQueue::[i64].new(2) else |e| panic("queue");
+    defer (move queue).dispose();
+    var jobs = [0i64;24];
+    for i in 0usize..24usize { jobs[i] = i as i64; }
+    let published = try parallel_map::[i64,(),i32](jobs[..],8,None,Cancellation.none(),|item,stop| {
+        with Clock = SystemClock {};
+        let receipt = try queue.enqueue(item,OfferOptions { delay_ms: Some(0), ..default }) else |e| return Err(500i32);
+        defer (move receipt).dispose();
+        ensure(receipt.inserted,409i32);
+        return Ok(());
+    }) else |e| panic("publish");
+    defer (move published).dispose();
+    assert(published.len() == 24);
+    let tickets = AtomicUsize.new(0);
+    let delivered = AtomicU64.new(0);
+    let succeeded = AtomicU64.new(0);
+    with_taker(|| consume_jobs(queue,tickets,delivered,succeeded),|| {
+        with_taker(|| consume_jobs(queue,tickets,delivered,succeeded),|| {
+            consume_jobs(queue,tickets,delivered,succeeded);
+        });
+    });
+    assert(succeeded.load(Ordering.Acquire) == 0xffffffu64);
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    expect_wait(queue);
+}
+
+struct SweepClock { seconds: AtomicU64 }
+impl Clock for SweepClock {
+    fn monotonic_ns(self) -> Result[u64,i32] { return Ok(0); }
+    fn wall_time(self) -> Result[WallTime,i32] {
+        return Ok(WallTime.from_unix(self.seconds.load(Ordering.Acquire) as i64,0) ?? return Err(22));
+    }
+}
+
+@test
+fn queue_memory_cleanup_layer() can(Alloc,Block,Ffi,Panic) {
+    let store = try MemoryQueueStore.new() else |e| panic("store");
+    defer (move store).dispose();
+    let queue = open_queue(store,"cleanup-layer",1);
+    defer (move queue).dispose();
+    let clock = SweepClock { seconds: AtomicU64.new(0) };
+    var rng = SeededRng.new(1);
+    with Clock = clock, Rng = inout rng;
+    let mode = Deduplicate.UntilRemoved;
+    assert(publish(queue,"id",1,Some(0),mode));
+    expect_item(queue,1,1);
+    clock.seconds.store(120,Ordering.Release);
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    let policy = Retention { interval_ms: 5, completed_ms: 3600000, deadline: Some(end), ..default };
+    let done = try Event.new() else |e| panic("event");
+    defer { let _ = (move done).close(); }
+    var runs = 0usize;
+    let factory = make_factory::[MemoryQueueStore](store);
+    let result = factory.with_cleanup::[Event,(),i32](done,policy,Cancellation.none(),|batch| {
+        runs += 1;
+        if runs == 1 {
+            assert(batch == Ok(0) && !publish(queue,"id",2,Some(0),mode));
+            expect_wait(queue);
+            clock.seconds.store(7321,Ordering.Release);
+        } else if runs == 2 {
+            assert(batch == Ok(1) && publish(queue,"id",3,Some(0),mode));
+            expect_item(queue,3,1);
+            assert(done.signal() == Ok(()));
+        }
+    },|signal,cancel| {
+        try wait_for(Interest.read(signal.borrow()),cancel,Some(end)) else |e| return Err(499i32);
+        return Ok(());
+    });
+    assert(result == Ok(()) && runs >= 2);
+}
+
+struct Item { pub n: i64 }
+
+@test
+fn queue_memory_decode_failure() can(Alloc,Block,Ffi,Panic) {
+    let store = try MemoryQueueStore.new() else |e| panic("store");
+    defer (move store).dispose();
+    let queue = try store.make::[Item](NamedQueue::[Item] { name: "items", ..default }) else |e| panic("queue");
+    defer (move queue).dispose();
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    assert(store.offer(QueueOffer { name: "items", id: "poison", custom_id: true, payload: "{\"n\":null}",
+        delay_ms: 0, deduplicate: Deduplicate.UntilRemoved }) == Ok(true));
+    let sent = try queue.enqueue(Item { n: 42 },OfferOptions { delay_ms: Some(0), ..default }) else |e| panic("offer");
+    defer (move sent).dispose();
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    let policy = Schedule::[1].spaced(0);
+    assert(queue.process::[(i64,i64),i32,1](Some(end),Cancellation.none(),policy,|job,stop| {
+        ensure(sent.id.eq_slice(job.id()),400i32);
+        return Ok((job.item.n,job.attempts));
+    }) == Ok((42,1)));
+    assert(queue.status("poison") == Some(JobState.Dead));
+    let limit = try deadline_after_ms(10) else |e| panic("deadline");
+    assert(queue.process::[(),i32,1](Some(limit),Cancellation.none(),policy,|job,stop| Ok(()))
+        == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Timeout))));
+}
+
+linear struct Text { pub s: JsString }
+impl Text {
+    fn dispose(own self) can(Alloc) {
+        let Text { s } = move self;
+        (move s).dispose();
+    }
+}
+
+fn lone(value: JsString) -> bool {
+    return value.units().len() == 1 && value.units()[0] == 0xd83d;
+}
+
+fn publish_text(queue: MemoryQueue[Text],id: Option[Slice[u8]],json: Slice[u8]) -> bool can(Clock,Alloc,Block,Ffi,Panic) {
+    let item = Text { s: try JsString.from_json(json) else |e| panic("string") };
+    defer (move item).dispose();
+    let receipt = try queue.enqueue(item,OfferOptions { id,delay_ms: Some(0),..default }) else |e| panic("offer");
+    defer (move receipt).dispose();
+    return receipt.inserted;
+}
+
+fn take_text(queue: MemoryQueue[Text], seen: AtomicU64) can(Alloc,Block,Ffi,Panic) {
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    assert(queue.process::[(),i32,1](Some(end),Cancellation.none(),Schedule::[1].spaced(0),|job,stop| {
+        ensure(job.attempts == 1 && job.id().len() == 36,400i32);
+        let s = job.item.s.units();
+        let bit = if lone(job.item.s) { 1u64 } else {
+            ensure(s.len() == 2 && s[0] == 111 && s[1] == 107,401i32);
+            2u64
+        };
+        ensure((seen.fetch_or(bit,Ordering.AcqRel) & bit) == 0,409i32);
+        return Ok(());
+    }) == Ok(()));
+}
+
+@test
+fn queue_memory_surrogate_batch() can(Alloc,Block,Ffi,Panic) {
+    let queue = try MemoryQueue::[Text].new(10) else |e| panic("queue");
+    defer (move queue).dispose();
+    with Clock = SystemClock {};
+    assert(publish_text(queue,None,"\"\\ud83d\""));
+    assert(publish_text(queue,None,"\"ok\""));
+    let seen = AtomicU64.new(0);
+    with_taker(|| take_text(queue,seen),|| take_text(queue,seen));
+    assert(seen.load(Ordering.Acquire) == 3);
+}
+
+@test
+fn queue_memory_surrogate_id() can(Alloc,Block,Ffi,Panic) {
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    let queue = try MemoryQueue::[Item].new(10) else |e| panic("queue");
+    defer (move queue).dispose();
+    let bytes = [0xedu8,0xa0u8,0xbdu8];
+    match queue.enqueue(Item { n: 1 },OfferOptions { id: Some(bytes[..]), delay_ms: Some(0), ..default }) {
+        Err(e) => assert(e == SqlError.Invalid),
+        Ok(receipt) => { (move receipt).dispose(); panic("invalid UTF-8 id"); }
+    }
+    let id = try JsString.from_units([0xd83du16]) else |e| panic("id");
+    defer (move id).dispose();
+    let mode = Deduplicate.UntilRemoved;
+    let sent = try queue.enqueue_js_id(Item { n: 42 },id,Some(0),mode) else |e| panic("offer");
+    defer (move sent).dispose();
+    let returned = try JsString.from_memory_id(sent.id.as_slice()) else |e| panic("receipt");
+    defer (move returned).dispose();
+    assert(sent.inserted && lone(returned) && queue.status(sent.id.as_slice()) == Some(JobState.Pending));
+    let same = try JsString.from_json("\"\\uD83D\"") else |e| panic("id");
+    defer (move same).dispose();
+    let duplicate = try queue.enqueue_js_id(Item { n: 99 },same,Some(0),mode) else |e| panic("duplicate");
+    defer (move duplicate).dispose();
+    assert(!duplicate.inserted);
+    let literal = try queue.enqueue(Item { n: 43 },OfferOptions { id: Some("\\ud83d"),delay_ms: Some(0),..default })
+        else |e| panic("literal");
+    defer (move literal).dispose();
+    assert(literal.inserted && queue.status("�") == None);
+    let text = try JsString.from_utf8("\\ud83d") else |e| panic("text");
+    defer (move text).dispose();
+    let repeated = try queue.enqueue_js_id(Item { n: 44 },text,Some(0),mode) else |e| panic("repeated");
+    defer (move repeated).dispose();
+    assert(!repeated.inserted && repeated.id.eq_slice(literal.id.as_slice()));
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    let policy = Schedule::[1].spaced(0);
+    assert(queue.process::[i64,i32,1](Some(end),Cancellation.none(),policy,|job,stop| {
+        let key = try JsString.from_memory_id(job.id()) else |e| return Err(400i32);
+        defer (move key).dispose();
+        ensure(lone(key) && job.attempts == 1,409i32);
+        return Ok(job.item.n);
+    }) == Ok(42));
+    assert(queue.status(sent.id.as_slice()) == Some(JobState.Completed));
+    assert(queue.process::[i64,i32,1](Some(end),Cancellation.none(),policy,|job,stop| {
+        ensure(slice_eq(job.id(),"\\ud83d") && job.attempts == 1,409i32);
+        return Ok(job.item.n);
+    }) == Ok(43));
+}
+
+enum TextError { Boom, Wrong }
+
+@test
+fn queue_memory_surrogate_cleanup() can(Alloc,Block,Ffi,Panic) {
+    let store = try MemoryQueueStore.new() else |e| panic("store");
+    defer (move store).dispose();
+    let queue = try store.make::[Text](NamedQueue::[Text] { name: "text", max_attempts: 1 }) else |e| panic("queue");
+    defer (move queue).dispose();
+    var rng = SeededRng.new(1);
+    with Clock = at_ms(0), Rng = inout rng;
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    let id = Some("failed");
+    let policy = Schedule::[1].spaced(0);
+    assert(publish_text(queue,id,"\"\\ud83d\""));
+    assert(queue.process::[(),TextError,1](Some(end),Cancellation.none(),policy,|job,stop| {
+        ensure(lone(job.item.s) && job.attempts == 1,TextError.Wrong);
+        return Err(TextError.Boom);
+    }) == Err(ProcessError::[TextError].Handler(TextError.Boom)));
+    assert(store.cleanup(-1000,Some(-2592000000),10) == Ok(0));
+    assert(queue.status("failed") == Some(JobState.Dead));
+    assert(!publish_text(queue,id,"\"duplicate\""));
+    let limit = try deadline_after_ms(10) else |e| panic("deadline");
+    assert(queue.process::[(),i32,1](Some(limit),Cancellation.none(),policy,|job,stop| Ok(()))
+        == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Timeout))));
+    {
+        with Clock = at_ms(3000);
+        assert(store.cleanup(3000 - 2592000000i64,Some(2000),10) == Ok(1));
+        assert(publish_text(queue,id,"\"reoffered\""));
+        assert(queue.process::[(),i32,1](Some(end),Cancellation.none(),policy,|job,stop| {
+            let text = try job.item.s.to_json() else |e| return Err(400i32);
+            defer (move text).dispose();
+            ensure(text.eq_slice("\"reoffered\"") && job.attempts == 1,409i32);
+            return Ok(());
+        }) == Ok(()));
+    }
+}
+
+@test
+fn queue_memory_surrogate_wire() can(Alloc,Block,Ffi,Panic) {
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    let store = try MemoryQueueStore.new() else |e| panic("store");
+    defer (move store).dispose();
+    let wire = (try getenv_str(c_literal("DERP_QUEUE_JS")) else |e| panic("env")) ??
+        (try StrBuf.from_slice("{\"s\":\"\\ud83d😀\\ude00\\\\ud83d\\u0000d83d\\\"é\"}") else |e| panic("json"));
+    defer (move wire).dispose();
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    let options = TakeOptions { deadline: Some(end), ..default };
+    let request = QueueTake { name: "wire", max_attempts: 1, options };
+    let factory = make_factory::[MemoryQueueStore](store);
+    factory.make::[Text,()](NamedQueue::[Text] { name: "wire", ..default },|queue| {
+        assert(store.offer(QueueOffer { name: "wire", id: "in", custom_id: true, payload: wire.as_slice(),
+            delay_ms: 0, deduplicate: Deduplicate.UntilRemoved }) == Ok(true));
+        let result = queue.take::[JsString,i32](options,Cancellation.none(),|job,stop| {
+            let units = job.item.s.units();
+            let expected: [u16;17] = [0xd83d,0xd83d,0xde00,0xde00,92,117,100,56,51,100,0,100,56,51,100,34,233];
+            ensure(units.len() == expected.len(),400i32);
+            for i in 0usize..units.len() { ensure(units[i] == expected[i],409i32); }
+            return Ok(try JsString.from_units(units) else |e| return Err(500i32));
+        });
+        let item = Text { s: try move result else |e| panic("typed decode") };
+        defer (move item).dispose();
+        let receipt = try queue.offer(item,OfferOptions { delay_ms: Some(0),..default }) else |e| panic("typed encode");
+        defer (move receipt).dispose();
+        assert(store.take(request,Cancellation.none(),|job| {
+            assert(slice_eq(job.payload,wire.as_slice()));
+            return QueueExit.Completed;
+        }) == Ok(()));
+    });
+    let pair = try JsString.from_json("\"\\uD83D\\uDE00\"") else |e| panic("pair");
+    defer (move pair).dispose();
+    let encoded = try pair.to_json() else |e| panic("pair");
+    defer (move encoded).dispose();
+    assert(encoded.eq_slice("\"😀\""));
+    for invalid in ["\"\\ud83\"","\"\\ud83g\"","\"\\x00\"","null","\"\\ud83d\"!"] {
+        match JsString.from_json(invalid) {
+            Ok(text) => { (move text).dispose(); panic("invalid string"); }
+            Err(e) => assert(e == SqlError.InvalidPayload),
+        }
+    }
+}
+
+linear struct MixedText {
+    @json(rename="s")
+    pub js: JsString,
+    pub plain: StrBuf,
+}
+
+@test
+fn queue_memory_surrogate_fields() can(Alloc,Block,Ffi,Panic) {
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    let store = try MemoryQueueStore.new() else |e| panic("store");
+    defer (move store).dispose();
+    let queue = try store.make::[MixedText](NamedQueue::[MixedText] { name: "mixed", ..default }) else |e| panic("queue");
+    defer (move queue).dispose();
+    assert(store.offer(QueueOffer { name: "mixed", id: "invalid", custom_id: true,
+        payload: "{\"s\":\"\\ud83d\",\"plain\":\"\\ud83d\"}", delay_ms: 0, deduplicate: Deduplicate.UntilRemoved }) == Ok(true));
+    assert(store.offer(QueueOffer { name: "mixed", id: "valid", custom_id: true,
+        payload: "{\"plain\":\"\\u0000d83d\",\"\\u0073\":\"\\ud83d\"}", delay_ms: 0, deduplicate: Deduplicate.UntilRemoved }) == Ok(true));
+    let end = try deadline_after_ms(3000) else |e| panic("deadline");
+    assert(queue.process::[(),i32,1](Some(end),Cancellation.none(),Schedule::[1].spaced(0),|job,stop| {
+        ensure(lone(job.item.js) && job.item.plain.eq_slice("\0d83d"),400i32);
+        return Ok(());
+    }) == Ok(()));
+    assert(queue.status("invalid") == Some(JobState.Dead) && queue.status("valid") == Some(JobState.Completed));
+}

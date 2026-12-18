@@ -1,0 +1,407 @@
+import registry.{WireType};
+import owner.{Owner, Turn};
+import std.linux.reactor.{Cancellation};
+import results.{ExecutionDriver};
+import sql.{Database};
+import tracking.{InFlight, DeferredState};
+// The transport can validate an envelope before it knows the application's
+// success and error schemas. Payloads stay in the document until projected.
+import sql.{SqlError};
+import std.codec.json_dom.{JsonDoc, JsonErr, JSON_NULL, JSON_ARRAY};
+import std.alloc.str.{StrBuf};
+import std.alloc.map.{StrSet};
+import std.core.float.{is_finite};
+import std.core.cause.{Exit, Cause};
+import std.core.sync.{LinearCell};
+import persistence.{read_exit, read_cause, ExitSchema};
+import results.{WorkflowResult, Suspension};
+import execution.{Instance, Exit as Outcome};
+import journal.{StepStatus};
+
+fn parse(input: Slice[u8]) -> Result[JsonDoc,SqlError] can(Alloc) {
+    let doc = try JsonDoc.parse(input) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    return Ok(move doc);
+}
+
+fn json_field(doc: JsonDoc, node: u32) -> Result[StrBuf,SqlError] can(Alloc) {
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    try doc.serialize(node,inout out) else |e| return Err(SqlError.OutOfMemory);
+    return Ok(move out);
+}
+
+pub fn validate_reasons(doc: JsonDoc, list: u32, suspended: bool) -> Result[(),SqlError] {
+    ensure(doc.kind(list) == JSON_ARRAY,SqlError.InvalidPayload);
+    var current = doc.array_first_child(list);
+    while let Some(node) = current {
+        let tag = doc.obj_get(node,"_tag") ?? return Err(SqlError.InvalidPayload);
+        if doc.str_eq(tag,"Interrupt") {
+            let id = doc.obj_get(node,"fiberId") ?? return Err(SqlError.InvalidPayload);
+            if doc.kind(id) != JSON_NULL {
+                ensure(is_finite(doc.as_f64(id) ?? return Err(SqlError.InvalidPayload)),SqlError.InvalidPayload);
+            }
+        } else if doc.str_eq(tag,"Die") {
+            ensure(doc.obj_get(node,"defect") != None,SqlError.InvalidPayload);
+        } else {
+            ensure(!suspended && doc.str_eq(tag,"Fail") && doc.obj_get(node,"error") != None,SqlError.InvalidPayload);
+        }
+        current = doc.node_next_sibling(node);
+    }
+    return Ok(());
+}
+
+pub fn validate_exit(doc: JsonDoc, node: u32) -> Result[(),SqlError] {
+    let tag = doc.obj_get(node,"_tag") ?? return Err(SqlError.InvalidPayload);
+    if doc.str_eq(tag,"Success") {
+        ensure(doc.obj_get(node,"value") != None,SqlError.InvalidPayload);
+        return Ok(());
+    }
+    ensure(doc.str_eq(tag,"Failure"),SqlError.InvalidPayload);
+    return validate_reasons(doc,doc.obj_get(node,"cause") ?? return Err(SqlError.InvalidPayload),false);
+}
+
+/// Like the runtime property guard, this tests presence, even for null.
+/// Neither an unmarked JSON envelope nor a bare Exit carries the marker.
+pub fn has_result_marker(doc: JsonDoc, node: u32) -> bool {
+    return doc.obj_get(node,"~effect/workflow/Workflow/Result") != None;
+}
+
+pub linear struct ResultEncoded {
+    doc: JsonDoc,
+    exit: Option[u32],
+    cause: Option[u32],
+    failed: Option[Option[bool]],
+}
+
+impl ResultEncoded {
+    pub fn dispose(own self) can(Alloc) {
+        let ResultEncoded { doc,exit: _,cause: _,failed: _ } = move self;
+        (move doc).dispose();
+    }
+
+    pub fn decode(input: Slice[u8]) -> Result[ResultEncoded,SqlError] can(Alloc) {
+        let doc = try parse(input);
+        errdefer (move doc).dispose();
+        let root = doc.root();
+        let tag = doc.obj_get(root,"_tag") ?? return Err(SqlError.InvalidPayload);
+        if doc.str_eq(tag,"Complete") {
+            let exit = doc.obj_get(root,"exit") ?? return Err(SqlError.InvalidPayload);
+            try validate_exit(doc,exit);
+            return Ok(ResultEncoded { doc: move doc, exit: Some(exit),cause: None,failed: None });
+        }
+        ensure(doc.str_eq(tag,"Suspended"),SqlError.InvalidPayload);
+        let cause = doc.obj_get(root,"cause");
+        if let Some(node) = cause {
+            if doc.kind(node) != JSON_NULL { try validate_reasons(doc,node,true); }
+        }
+        var failed: Option[Option[bool]] = None;
+        if let Some(node) = doc.obj_get(root,"failed") {
+            ensure(doc.kind(node) == JSON_NULL || doc.as_bool(node) != None,SqlError.InvalidPayload);
+            failed = Some(doc.as_bool(node));
+        }
+        return Ok(ResultEncoded { doc: move doc,exit: None,cause,failed });
+    }
+
+    fn saved_cause(self) -> Result[StrBuf,SqlError] can(Alloc) {
+        let node = self.cause ?? return Ok(StrBuf.new());
+        if self.doc.kind(node) == JSON_NULL { return Ok(StrBuf.new()); }
+        return json_field(self.doc,node);
+    }
+
+    pub fn complete(self) -> bool { return self.exit != None; }
+
+    // Classify an erased exit without decoding user fields or imposing
+    // the parent's error schema on an activity.
+    pub fn outcome(self) -> Result[Option[Outcome],SqlError] {
+        let exit = self.exit ?? return Ok(None);
+        let tag = self.doc.obj_get(exit,"_tag") ?? return Err(SqlError.InvalidPayload);
+        if self.doc.str_eq(tag,"Success") { return Ok(Some(Outcome.Success)); }
+        let list = self.doc.obj_get(exit,"cause") ?? return Err(SqlError.InvalidPayload);
+        var node = self.doc.array_first_child(list);
+        var kind = Outcome.Interrupted;
+        while let Some(item) = node {
+            let reason = self.doc.obj_get(item,"_tag") ?? return Err(SqlError.InvalidPayload);
+            if self.doc.str_eq(reason,"Fail") { return Ok(Some(Outcome.Failure)); }
+            if self.doc.str_eq(reason,"Die") { kind = Outcome.Defect; }
+            node = self.doc.node_next_sibling(item);
+        }
+        return Ok(Some(kind));
+    }
+
+    fn has_defect(self) -> bool {
+        let exit = self.exit ?? return false;
+        let list = self.doc.obj_get(exit,"cause") ?? return false;
+        var current = self.doc.array_first_child(list);
+        while let Some(node) = current {
+            if self.doc.str_eq(self.doc.obj_get(node,"_tag") ?? return false,"Die") { return true; }
+            current = self.doc.node_next_sibling(node);
+        }
+        return false;
+    }
+
+    fn with_cleanup(self, defects: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+        let exit = self.exit ?? return Err(SqlError.InvalidPayload);
+        let prior = if let Some(list) = self.doc.obj_get(exit,"cause") { try json_field(self.doc,list) }
+            else { StrBuf.new() };
+        defer (move prior).dispose();
+        let cleanup = try parse(defects);
+        defer (move cleanup).dispose();
+        let merged = try merge_cause(prior,cleanup,cleanup.root());
+        defer (move merged).dispose();
+        var out = StrBuf.new();
+        errdefer (move out).dispose();
+        out.append("{\"_tag\":\"Complete\",\"exit\":{\"_tag\":\"Failure\",\"cause\":");
+        out.append(merged.as_slice());
+        out.append("}}");
+        ensure(!out.failed(),SqlError.OutOfMemory);
+        return Ok(move out);
+    }
+
+    /// A failed activity requires explicit recovery. A parent's inherited
+    /// child cause on its own does not block automatic wakes.
+    pub fn can_resume(self, explicit: bool) -> bool {
+        return !self.complete() && (explicit || self.failed != Some(Some(true)));
+    }
+
+    pub fn exit_json(self) -> Result[StrBuf,SqlError] can(Alloc) {
+        return json_field(self.doc,self.exit ?? return Err(SqlError.InvalidPayload));
+    }
+
+    /// Validate each application field without projecting the cause into a
+    /// fixed-capacity buffer. Interruptions and opaque defects pass through.
+    pub fn checked_exit_json(self, success: WireType, error: WireType) -> Result[StrBuf,SqlError] can(Alloc) {
+        let exit = self.exit ?? return Err(SqlError.InvalidPayload);
+        let tag = self.doc.obj_get(exit,"_tag") ?? return Err(SqlError.InvalidPayload);
+        if self.doc.str_eq(tag,"Success") {
+            let item = try json_field(self.doc,self.doc.obj_get(exit,"value") ?? return Err(SqlError.InvalidPayload));
+            defer (move item).dispose();
+            try success.validate(item.as_slice());
+        } else {
+            let list = self.doc.obj_get(exit,"cause") ?? return Err(SqlError.InvalidPayload);
+            var current = self.doc.array_first_child(list);
+            while let Some(node) = current {
+                let reason = self.doc.obj_get(node,"_tag") ?? return Err(SqlError.InvalidPayload);
+                if self.doc.str_eq(reason,"Fail") {
+                    let item = try json_field(self.doc,self.doc.obj_get(node,"error") ?? return Err(SqlError.InvalidPayload));
+                    defer (move item).dispose();
+                    try error.validate(item.as_slice());
+                }
+                current = self.doc.node_next_sibling(node);
+            }
+        }
+        return self.exit_json();
+    }
+
+    pub fn project[linear S,X,D,const N: usize](self) -> Result[WorkflowResult[S,X,D,N],SqlError] can(Alloc) {
+        if let Some(exit) = self.exit {
+            let value = try read_exit::[S,X,D,N](self.doc,exit);
+            return Ok(WorkflowResult::[S,X,D,N].Complete(move value));
+        }
+        var info = Suspension::[D,N] { failed: self.failed,..default };
+        if let Some(node) = self.cause {
+            info.cause = Some(None);
+            if self.doc.kind(node) != JSON_NULL {
+                info.cause = Some(Some(try read_cause::[(),D,N](self.doc,node)));
+            }
+        }
+        return Ok(WorkflowResult::[S,X,D,N].Suspended(info));
+    }
+}
+
+/// A Complete-only codec. The service-dependent transforms apply to
+/// successes and typed failures. Defects and interruptors bypass both.
+pub struct CompleteSchema[linear S,X,Enc,Dec] { pub exit: ExitSchema[S,X,Enc,Dec] }
+
+impl[linear S,X,Enc,Dec] CompleteSchema[S,X,Enc,Dec] {
+    pub fn encode[D,const N:usize](self, writer: Enc, value: Exit[S,X,D,N]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        let body = try self.exit.serialize::[D,N](writer,value);
+        defer (move body).dispose();
+        return complete_json(body.as_slice());
+    }
+
+    pub fn decode[D,const N:usize](self, reader: Dec, encoded: ResultEncoded) -> Result[Exit[S,X,D,N],SqlError] can(Alloc,Block,Ffi) {
+        let bytes = try encoded.exit_json();
+        defer (move bytes).dispose();
+        return self.exit.deserialize::[D,N](reader,bytes.as_slice());
+    }
+}
+
+pub fn complete_json(exit: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    out.append("{\"_tag\":\"Complete\",\"exit\":");
+    out.append(exit);
+    out.write_byte('}');
+    ensure(!out.failed(),SqlError.OutOfMemory);
+    return Ok(move out);
+}
+
+// A turn can join children with unrelated defect schemas. Compare the
+// encoded reasons only when combining two nonempty causes, preserving the
+// exact order and multiplicity of a lone cause.
+pub fn merge_cause(prior: StrBuf, doc: JsonDoc, list: u32) -> Result[StrBuf,SqlError] can(Alloc) {
+    if prior.len() <= 2 { return json_field(doc,list); }
+    let old = try parse(prior.as_slice());
+    defer (move old).dispose();
+    var seen = StrSet.new();
+    defer (move seen).dispose();
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    out.write_byte('[');
+    for first in [true,false] {
+        var current = if first { old.array_first_child(old.root()) } else { doc.array_first_child(list) };
+        while let Some(node) = current {
+            let item = if first { try json_field(old,node) } else { try json_field(doc,node) };
+            defer (move item).dispose();
+            let fresh = try seen.insert(item.as_slice()) else |e| return Err(SqlError.OutOfMemory);
+            if fresh {
+                if out.len() > 1 { out.write_byte(','); }
+                out.append(item.as_slice());
+            }
+            current = if first { old.node_next_sibling(node) } else { doc.node_next_sibling(node) };
+        }
+    }
+    out.write_byte(']');
+    ensure(!out.failed(),SqlError.OutOfMemory);
+    return Ok(move out);
+}
+
+fn store_cause(slot: LinearCell[StrBuf], own value: StrBuf) can(Alloc) {
+    let old = slot.replace(move value);
+    (move old).dispose();
+}
+
+impl Instance {
+    /// Read the current turn's cause independently of the workflow error
+    /// codec. A failed projection leaves the encoded reasons intact.
+    pub fn suspension_cause[D,const N:usize](self) -> Result[Option[Cause[(),D,N]],SqlError] can(Alloc) {
+        let slots = self.turn_cause ?? return Ok(None);
+        let prior = slots[0].replace(StrBuf.new());
+        defer store_cause(slots[0],move prior);
+        if prior.len() == 0 { return Ok(None); }
+        let doc = try parse(prior.as_slice());
+        defer (move doc).dispose();
+        return Ok(Some(try read_cause::[(),D,N](doc,doc.root())));
+    }
+
+    fn inherit_result(self, result: ResultEncoded) -> Result[(),SqlError] can(Alloc) {
+        let node = result.cause ?? return Ok(());
+        if result.doc.kind(node) == JSON_NULL { return Ok(()); }
+        let slots = self.turn_cause ?? return Err(SqlError.Invalid);
+        let prior = slots[0].replace(StrBuf.new());
+        errdefer store_cause(slots[0],move prior);
+        if result.doc.array_len(node) == 0 && prior.len() > 0 {
+            store_cause(slots[0],move prior);
+            return Ok(());
+        }
+        let merged = try merge_cause(prior,result.doc,node);
+        (move prior).dispose();
+        store_cause(slots[0],move merged);
+        return Ok(());
+    }
+
+    /// Dispatch an encoded backend reply through the ordinary activity
+    /// protocol. A completed exit remains encoded for the registered reader.
+    pub fn activity_reply(inout self, result: ResultEncoded) -> Result[StepStatus[StrBuf],SqlError] can(Alloc) {
+        ensure(self.epoch == 0,SqlError.Invalid);
+        if result.complete() { return Ok(StepStatus::[StrBuf].Ready(try result.exit_json())); }
+        try self.inherit_result(result);
+        if result.failed == Some(Some(true)) { self.failed = true; }
+        return Ok(StepStatus::[StrBuf].Waiting);
+    }
+
+    fn suspended_json(self) -> Result[StrBuf,SqlError] can(Alloc) {
+        let slots = self.turn_cause ?? return Err(SqlError.Invalid);
+        let prior = slots[0].replace(StrBuf.new());
+        defer store_cause(slots[0],move prior);
+        var out = StrBuf.new();
+        errdefer (move out).dispose();
+        out.append("{\"_tag\":\"Suspended\",\"cause\":");
+        if prior.len() == 0 { out.append("null"); } else { out.append(prior.as_slice()); }
+        if self.failed { out.append(",\"failed\":true"); }
+        out.write_byte('}');
+        ensure(!out.failed(),SqlError.OutOfMemory);
+        return Ok(move out);
+    }
+}
+
+impl Instance {
+    // An activity has its own suspension state. Only a returned suspension
+    // crosses into the caller, including through nested activity dispatch.
+    fn activity_turn[cap E](self, run: scoped fn(inout Instance) -> Result[StepStatus[StrBuf],SqlError] can(E))
+        -> Result[StrBuf,SqlError] can(Database,ExecutionDriver,Alloc,Ffi,Block,Panic,E) {
+        ensure(self.epoch == 0,SqlError.Invalid);
+        try self.cancellation.check() else |e| return Err(SqlError.Aborted);
+        let causes = [LinearCell::[StrBuf].new(StrBuf.new())];
+        defer { for entry in move causes { (move entry).dispose(); } }
+        let waits = [DeferredState.new()];
+        defer { for state in move waits { (move state).dispose(); } }
+        let group = [InFlight.new()];
+        defer { for state in move group { (move state).dispose(); } }
+        var local = self;
+        let scope = [Owner.new()];
+        defer { for owner in move scope { (move owner).dispose(); } }
+        let parent = self.turn ?? return Err(SqlError.Invalid);
+        errdefer scope[0].forward_fault(self);
+        local.turn = Some(Turn { owners: scope[..], request: parent.request, abandoned: parent.abandoned,
+            interrupted: self.interrupted(), memory: parent.memory, signal: parent.signal, ..default });
+        local.in_activity = true;
+        local.operations = group[..];
+        local.pending = None;
+        local.deferreds = waits[..];
+        local.turn_cause = Some(causes[..]);
+        local.failed = false;
+        let step = try run(inout local) else |e| {
+            if e == SqlError.Aborted {
+                if let Some(fault) = try scope[0].escaped_exit() {
+                    defer (move fault).dispose();
+                    return local.finish_turn(try complete_json(fault.as_slice()));
+                }
+                if self.cancellation.check() != Ok(()) { try local.cancel_activity(); }
+            }
+            return Err(e);
+        };
+        let StepStatus.Ready(bytes) = move step else { return local.suspended_json(); };
+        defer (move bytes).dispose();
+        try self.cancellation.check() else |e| {
+            try local.cancel_activity();
+            return Err(SqlError.Aborted);
+        };
+        let doc = try parse(bytes.as_slice());
+        defer (move doc).dispose();
+        let root = doc.root();
+        try validate_exit(doc,root);
+        if let Some(list) = doc.obj_get(root,"cause") {
+            var current = doc.array_first_child(list);
+            var defect: Option[u32] = None;
+            var failure: Option[u32] = None;
+            while let Some(node) = current {
+                let tag = doc.obj_get(node,"_tag") ?? return Err(SqlError.InvalidPayload);
+                if doc.str_eq(tag,"Fail") && failure == None { failure = doc.obj_get(node,"error"); }
+                if doc.str_eq(tag,"Die") && defect == None { defect = doc.obj_get(node,"defect"); }
+                current = doc.node_next_sibling(node);
+            }
+            if self.suspend_on_failure {
+                let selected = failure ?? (defect ?? return local.suspended_json());
+                var out = StrBuf.new();
+                errdefer (move out).dispose();
+                out.append("{\"_tag\":\"Suspended\",\"cause\":[{\"_tag\":\"Die\",\"defect\":");
+                try doc.serialize(selected,inout out) else |e| return Err(SqlError.OutOfMemory);
+                out.append("}],\"failed\":true}");
+                ensure(!out.failed(),SqlError.OutOfMemory);
+                return Ok(move out);
+            }
+        }
+        return local.finish_turn(try complete_json(bytes.as_slice()));
+    }
+
+    // Cancellation still closes the activity scope. The interruption is
+    // external and never becomes a completed activity checkpoint.
+    fn cancel_activity(self) -> Result[(),SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        var local = self;
+        local.cancellation = Cancellation.none();
+        let reply = try local.finish_turn(try complete_json("{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Interrupt\",\"fiberId\":null}]}"));
+        (move reply).dispose();
+        return Ok(());
+    }
+}

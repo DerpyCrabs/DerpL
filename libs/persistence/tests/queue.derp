@@ -1,0 +1,775 @@
+import tests.queue_supervision;
+import postgres.{PgParam};
+import sql.{Database, Client, SqlError, exec, find_one, column_exists, update_journal};
+import persistence.{
+    Persistence, PersistenceLayer, BackingPersistence, SqlPersistence,
+    StoreId, JobState, install_queue, offer, claim, claim_batch, status, requeue_dead, NamedQueue,
+    PersistedQueue, OfferOptions, Deduplicate, TakeOptions, TakeError, ProcessError, install_store,
+    Store, ExitSchema, ExitStore, Retention, JobFailure, last_failure, Consumers,
+};
+import std.alloc.str.{StrBuf};
+import std.core.effect.{Clock, Rng, FixedClock, SeededRng};
+import std.core.time.{WallTime, Duration};
+import std.linux.proc.{getenv_str};
+import std.linux.reactor.{Cancellation, CancelToken, WaitError, Selector, Selection, Interest, wait_for};
+import std.linux.time.{deadline_after_ms, sleep};
+import std.core.retry.{Schedule};
+import std.linux.effect.{SystemClock};
+import std.core.cause.{Exit};
+import std.linux.fs.{write_bytes, exists};
+import std.linux.fd.{Event};
+
+pub struct QueueTask { pub task: i64 }
+pub struct Count { pub n: i64 }
+
+effect Uploads = PersistedQueue[QueueTask];
+effect Audits = PersistedQueue[QueueTask];
+
+fn publish() -> Result[(), SqlError] can(Uploads, Audits, Alloc, Ffi, Block) {
+    ensure(try Uploads.publish("key", QueueTask { task: 1 }, 0), SqlError.Duplicate);
+    ensure(try Audits.publish("key", QueueTask { task: 2 }, 0), SqlError.Duplicate);
+    return Ok(());
+}
+
+@test
+fn distinct_queue_effects() can(Alloc, Ffi, Block, Panic) {
+    let db = match Client.memory() { Ok(d) => move d, Err(_) => panic("open") };
+    {
+        with Database = db;
+        assert(install_queue() == Ok(()));
+        let uploads = NamedQueue::[QueueTask] { name: "uploads", max_attempts: 2 };
+        let audits = NamedQueue::[QueueTask] { name: "audits", max_attempts: 3 };
+        with Uploads = uploads, Audits = audits;
+        assert(publish() == Ok(()));
+        let audit = match Audits.take(0, 10) { Ok(Some(j)) => move j, Ok(None) => panic("missing"), Err(_) => panic("take") };
+        assert(audit.item.task == 2);
+        assert(audit.matches("uploads") == Ok(false));
+        assert(audit.matches("audits") == Ok(true));
+        assert((move audit).ack(1) == Ok(()));
+        assert(status("uploads", "key") == Ok(Some(JobState.Pending)));
+    }
+    assert((move db).close() == Ok(()));
+}
+
+@test
+fn rolled_back_attempt_cannot_ack_reissued_job() can(Alloc, Ffi, Block, Panic) {
+    let db = match Client.memory() { Ok(d) => move d, Err(_) => panic("open") };
+    {
+        with Database = db;
+        assert(install_queue() == Ok(()));
+        assert(offer::[QueueTask]("jobs", "id", QueueTask { task: 3 }, 0, 3) == Ok(true));
+        assert(Database.begin() == Ok(()));
+        let stale = match claim::[QueueTask]("jobs", 0, 10) { Ok(Some(j)) => move j, Ok(None) => panic("missing"), Err(_) => panic("claim") };
+        assert(Database.finish(false) == Ok(()));
+        let live = match claim::[QueueTask]("jobs", 0, 10) { Ok(Some(j)) => move j, Ok(None) => panic("missing"), Err(_) => panic("claim") };
+        assert(live.attempts == stale.attempts);
+        assert((move stale).ack(1) == Err(SqlError.LostLease));
+        assert((move live).ack(1) == Ok(()));
+    }
+    assert((move db).close() == Ok(()));
+}
+
+pub fn verify_reopen() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    with Clock = FixedClock.new(0, WallTime.from_unix(0,0) ?? panic("wall"));
+    let q = NamedQueue::[i64] { name: "reopen", max_attempts: 1 };
+    let again = OfferOptions { id: Some("key"), delay_ms: Some(5), deduplicate: Deduplicate.UntilExecuted };
+    let untouched = try q.enqueue(42, OfferOptions { id: Some("key"), delay_ms: None, deduplicate: Deduplicate.UntilRemoved });
+    assert(!untouched.inserted && untouched.id.eq_slice("key"));
+    (move untouched).dispose();
+    let first = try q.enqueue(1, again);
+    assert(first.inserted);
+    (move first).dispose();
+    let early = try q.enqueue(2, again);
+    assert(!early.inserted);
+    (move early).dispose();
+    let a = (try claim::[i64]("reopen", 5, 50)) ?? return Err(SqlError.Invalid);
+    errdefer (move a).abandon();
+    let running = try q.enqueue(2, again);
+    assert(!running.inserted && a.item == 1);
+    (move running).dispose();
+    try (move a).ack(6);
+    let another = try q.enqueue(2, OfferOptions { delay_ms: Some(5), deduplicate: Deduplicate.UntilRemoved, ..default });
+    assert(another.inserted && another.id.len() >= 32);
+    (move another).dispose();
+    let reopened = try q.enqueue(3, again);
+    assert(reopened.inserted);
+    (move reopened).dispose();
+    let one = (try claim::[i64]("reopen", 7, 50)) ?? return Err(SqlError.Invalid);
+    assert(one.item == 2);
+    try (move one).ack(8);
+    let two = (try claim::[i64]("reopen", 8, 50)) ?? return Err(SqlError.Invalid);
+    assert(two.item == 3 && two.attempts == 1);
+    try (move two).retry(9, 1000, 502i32);
+    assert(status("reopen", "key") == Ok(Some(JobState.Dead)));
+    assert(q.cleanup(10, None, 1) == Ok(1));
+    assert(q.cleanup(10, Some(10), 1) == Ok(1));
+    assert(status("reopen", "key") == Ok(None));
+    return Ok(());
+}
+
+@test
+fn scoped_take() can(Alloc, Block, Ffi, Panic) {
+    let c = try Client.memory() else |e| panic("memory");
+    defer { assert((move c).close() == Ok(())); }
+    var rng = SeededRng.new(7);
+    with Rng = inout rng;
+    with Database = c, Clock = FixedClock.new(0, WallTime.from_unix(0,0) ?? panic("wall"));
+    let q = NamedQueue::[i64] { name: "work", max_attempts: 2 };
+    assert(install_queue() == Ok(()));
+    assert(offer::[bool]("work", "malformed", true, 0, 3) == Ok(true));
+    assert(offer::[i64]("work", "job", 4, 0, 2) == Ok(true));
+    let token = try CancelToken.new() else |e| panic("cancel");
+    let opts = TakeOptions { poll_ms: 2, ..default };
+    let attempts = [AtomicU64.new(0), AtomicU64.new(0), AtomicU64.new(0)];
+    let interrupted = q.process::[i64, i32,1](opts, token.watch(), Schedule::[1].spaced(0), |d, stopped| {
+        attempts[0].store(d.attempts as u64, Ordering.Release);
+        ensure(d.item == 4 && d.attempts == 1, 99i32);
+        try token.cancel();
+        return Err(7i32);
+    });
+    assert(interrupted == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled))));
+    assert(status("work", "malformed") == Ok(Some(JobState.Dead)));
+    assert(q.process::[i64,i32,1](opts, token.watch(), Schedule::[1].spaced(0), |d, stopped| Ok(42)) == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled))));
+    assert((move token).close() == Ok(()));
+    assert(q.process::[i64,i32,1](opts, Cancellation.none(), Schedule::[1].spaced(0), |d, stopped| {
+        attempts[1].store(d.attempts as u64, Ordering.Release);
+        ensure(d.attempts == 1, 99i32);
+        return Err(8i32);
+    }) == Err(ProcessError::[i32].Handler(8)));
+    assert(q.process::[i64,i32,1](opts, Cancellation.none(), Schedule::[1].spaced(0), |d, stopped| {
+        attempts[2].store(d.attempts as u64, Ordering.Release);
+        ensure(d.attempts == 2, 99i32);
+        return Ok(d.item * 2i64);
+    }) == Ok(8));
+    if let Some(expected) = try getenv_str(c_literal("DERP_EFFECT_ATTEMPTS")) else |e| panic("env") {
+        defer (move expected).dispose();
+        var trace = StrBuf.new();
+        defer (move trace).dispose();
+        for i in 0usize..3usize {
+            if i > 0 { trace.write_byte(','); }
+            trace.write_u64(attempts[i].load(Ordering.Acquire));
+        }
+        assert(!trace.failed() && trace.eq_slice(expected.as_slice()));
+    }
+    assert(offer::[i64]("work", "unit", 1, 0, 1) == Ok(true));
+    assert(q.process::[(),i32,1](opts, Cancellation.none(), Schedule::[1].spaced(0), |d, stopped| Ok(())) == Ok(()));
+    let deadline = try deadline_after_ms(5) else |e| panic("clock");
+    let timed = TakeOptions { deadline: Some(deadline), ..default };
+    match q.take_until(timed, Cancellation.none()) {
+        Err(TakeError.Wait(WaitError.Timeout)) => {},
+        Ok(d) => panic("unexpected"),
+        Err(_) => panic("timeout"),
+    }
+    assert(status("work", "job") == Ok(Some(JobState.Completed)));
+}
+
+@test
+fn renewable_delivery() can(Alloc, Block, Ffi, Panic) {
+    let c = try Client.memory() else |e| panic("memory");
+    defer { assert((move c).close() == Ok(())); }
+    with Database = c, Clock = SystemClock {};
+    assert(install_queue() == Ok(()));
+    let q = NamedQueue::[i64] { name: "work", max_attempts: 2 };
+    let opts = TakeOptions { lease_ms: 100, ..default };
+    assert(offer::[i64]("work", "job", 4, 0, 2) == Ok(true));
+    let d = try q.take_until(opts, Cancellation.none()) else |e| panic("claim");
+    let result = d.run_renewing::[i64, i32](100, None, Cancellation.none(), |delivery, stop| {
+        var selector = Selector::[1].new();
+        let end = try deadline_after_ms(230u64);
+        ensure(try selector.wait([], Some(end), stop) == Selection.Timer, -1i32);
+        return Ok(delivery.item);
+    });
+    assert(result == Ok(4i64));
+    if let Some(expected) = try getenv_str(c_literal("DERP_EFFECT_HELD")) else |e| panic("env") {
+        defer (move expected).dispose();
+        var trace = StrBuf.new();
+        defer (move trace).dispose();
+        trace.write_i64(try result else |e| panic("handler"));
+        trace.write_byte(',');
+        trace.write_u64(d.attempts as u64);
+        assert(!trace.failed() && trace.eq_slice(expected.as_slice()));
+    }
+    let now = (try Clock.wall_time() else |e| panic("clock")).unix_ms() ?? panic("time");
+    assert((move d).ack(now) == Ok(()));
+}
+
+pub fn wait_cancelled(stop: Cancellation) -> Result[bool, i32] can(Block, Ffi) {
+    var selector = Selector::[1].new();
+    let end = try deadline_after_ms(2000u64);
+    return Ok(try selector.wait([], Some(end), stop) == Selection.Cancelled);
+}
+
+@test
+fn cancellation_during_processing() can(Alloc, Block, Ffi, Panic) {
+    let c = try Client.memory() else |e| panic("memory");
+    defer { assert((move c).close() == Ok(())); }
+    var rng = SeededRng.new(7);
+    with Rng = inout rng;
+    with Database = c, Clock = SystemClock {};
+    assert(install_queue() == Ok(()));
+    let q = NamedQueue::[i64] { name: "work", max_attempts: 1 };
+    let deadline = try deadline_after_ms(120u64) else |e| panic("deadline");
+    let opts = TakeOptions { lease_ms: 300, deadline: Some(deadline), ..default };
+    assert(offer::[i64]("work", "job", 4, 0, 1) == Ok(true));
+    let woke = AtomicBool.new(false);
+    let timed = q.process::[i64, i32,1](opts, Cancellation.none(), Schedule::[1].spaced(0), |d, stop| {
+        woke.store(try wait_cancelled(stop), Ordering.Release);
+        return Ok(1i64);
+    });
+    assert(timed == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Timeout))));
+    assert(woke.load(Ordering.Acquire));
+    assert(status("work", "job") == Ok(Some(JobState.Pending)));
+    let token = try CancelToken.new() else |e| panic("token");
+    defer { assert((move token).close() == Ok(())); }
+    let untimed = TakeOptions { lease_ms: 300, ..default };
+    let cancelled = q.process::[i64,i32,1](untimed, token.watch(), Schedule::[1].spaced(0), |d, stop| {
+        try token.cancel();
+        ensure(try wait_cancelled(stop), 1i32);
+        return Ok(d.item);
+    });
+    assert(cancelled == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled))));
+    let success = q.process::[StrBuf,i32,1](untimed, Cancellation.none(), Schedule::[1].spaced(0), |d, stop| {
+        ensure(d.attempts == 1, 2i32);
+        let value = try StrBuf.from_slice("done") else |e| return Err(12i32);
+        return Ok(move value);
+    });
+    let text = match move success { Ok(value) => move value, Err(_) => panic("attempt was charged") };
+    assert(text.eq_slice("done"));
+    (move text).dispose();
+    assert(status("work", "job") == Ok(Some(JobState.Completed)));
+}
+
+@test
+fn postgres_refresh_and_revoke() can(Alloc, Block, Ffi, Panic) {
+    let source = match getenv_str(c_literal("DERP_TEST_PG")) { Ok(Some(v)) => move v, Ok(None) => return, Err(_) => panic("env") };
+    defer (move source).dispose();
+    let c = try Client.postgres(source.as_slice()) else |e| panic("connect");
+    defer { assert((move c).close() == Ok(())); }
+    var rng = SeededRng.new(7);
+    with Rng = inout rng;
+    with Database = c, Clock = SystemClock {};
+    assert(install_queue() == Ok(()));
+    let q = NamedQueue::[i64] { name: "renewal_test", max_attempts: 2 };
+    let opts = TakeOptions { lease_ms: 300, ..default };
+    assert(offer::[i64]("renewal_test", "protected", 4, 0, 2) == Ok(true));
+    let result = q.process::[i64,i32,1](opts, Cancellation.none(), Schedule::[1].spaced(0), |d, stop| {
+        var selector = Selector::[1].new();
+        let end = try deadline_after_ms(500u64);
+        ensure(try selector.wait([], Some(end), stop) == Selection.Timer, -1i32);
+        let other = try Client.postgres(source.as_slice()) else |e| return Err(-2i32);
+        defer { let _ = (move other).close(); }
+        with Database = other;
+        let now = (try Clock.wall_time()).unix_ms() ?? return Err(-3i32);
+        let attempt = try claim::[i64]("renewal_test", now, 1000) else |e| return Err(-4i32);
+        if let Some(extra) = move attempt { (move extra).abandon(); return Err(-5i32); }
+        return Ok(d.item);
+    });
+    assert(result == Ok(4i64));
+    assert(offer::[i64]("renewal_test", "revoked", 5, 0, 2) == Ok(true));
+    let interrupted = AtomicBool.new(false);
+    let lost = q.process::[i64,i32,1](opts, Cancellation.none(), Schedule::[1].spaced(0), |d, stop| {
+        let other = try Client.postgres(source.as_slice()) else |e| return Err(-2i32);
+        defer { let _ = (move other).close(); }
+        with Database = other;
+        let n = try exec("UPDATE derp_jobs SET lease='replacement' WHERE queue='renewal_test' AND id='revoked' AND state=1", []) else |e| return Err(-3i32);
+        ensure(n == 1, -4i32);
+        interrupted.store(try wait_cancelled(stop), Ordering.Release);
+        return Ok(1i64);
+    });
+    assert(lost == Err(ProcessError::[i32].Lease(TakeError.Storage(SqlError.LostLease))));
+    assert(interrupted.load(Ordering.Acquire));
+    assert(exec("DELETE FROM derp_jobs WHERE queue='renewal_test' AND (state=2 OR lease='replacement')", []) == Ok(2));
+}
+
+fn repeated_delays() -> Result[(),SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    var rng = SeededRng.new(14);
+    with Rng = inout rng;
+    let q = NamedQueue::[i64] { name: "delays", ..default };
+    let schedule = Schedule::[1].exponential(3000000, 2.0f64, u64.MAX).up_to(5000000);
+    try install_queue();
+    assert(q.outbox("event", 7, 0, || Err(SqlError.NoRows)) == Err(SqlError.NoRows));
+    assert(status("delays","event") == Ok(None));
+    assert(q.outbox("event", 7, 0, || Ok(())) == Ok(true));
+    assert(q.outbox("event", 9, 0, || Err(SqlError.Invalid)) == Ok(false));
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    var now = 0i64;
+    let end = try deadline_after_ms(3000) else |e| return Err(SqlError.System(e));
+    for n in 1i64..5i64 {
+        with Clock = FixedClock.new(0, WallTime.from_unix(0, (now * 1000000) as u32) ?? panic("wall"));
+        let options = TakeOptions { deadline: Some(end), ..default };
+        let outcome = q.process::[i64,i64,1](options, Cancellation.none(), schedule, |d,stop| {
+            ensure(d.item == 7, -1i64);
+            return Err(d.attempts);
+        });
+        ensure(outcome == Err(ProcessError::[i64].Handler(n)), SqlError.Invalid);
+        let row = (try find_one::[Count]("SELECT visible_ms AS n FROM derp_jobs WHERE queue='delays' AND id='event'", [])) ?? return Err(SqlError.Invalid);
+        if n > 1 { trace.write_byte(','); }
+        trace.write_i64(row.n - now);
+        now = row.n;
+        if let Some(early) = try q.take(now - 1, 15) { (move early).abandon(); return Err(SqlError.Invalid); }
+    }
+    assert(trace.eq_slice("3,6,6,6"));
+    if let Some(expected) = try getenv_str(c_literal("DERP_QUEUE_POLICY")) else |e| panic("env") {
+        defer (move expected).dispose();
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+    let job = (try q.take(now, 10)) ?? return Err(SqlError.Invalid);
+    assert(job.attempts == 5);
+    assert((move job).ack_with(now, |d| Err(SqlError.NoRows)) == Err(SqlError.NoRows));
+    assert(status("delays", "event") == Ok(Some(JobState.Running)));
+    let next = (try q.take(now + 10, 10)) ?? return Err(SqlError.Invalid);
+    try (move next).ack_with(now + 10, |d| {
+        ensure(d.attempts == 6, SqlError.Invalid);
+        return Ok(());
+    });
+    let _ = try q.publish("dead", 3, 0);
+    let expired = (try q.take(0, 100)) ?? return Err(SqlError.Invalid);
+    try (move expired).dead_letter(0, "Rejected");
+    with Clock = FixedClock.new(0, WallTime.from_unix(1,0) ?? panic("time"));
+    var sweeps = 0i32;
+    let policy = Retention { completed_ms: 1000 - now - 10, batch_size: 1, interval_ms: 1, deadline: Some(end), ..default };
+    assert(q.run_cleanup(policy, Cancellation.none(), |result| {
+        sweeps += 1;
+        assert(result == Ok(if sweeps == 1 { 1i64 } else { 0i64 }));
+        return sweeps < 3;
+    }) == Ok(()));
+    assert(sweeps == 3 && status("delays","event") == Ok(None));
+    assert(status("delays","dead") == Ok(Some(JobState.Dead)));
+    let token = try CancelToken.new() else |e| return Err(SqlError.System(e));
+    defer { assert((move token).close() == Ok(())); }
+    let failed = Retention { failed_ms: Some(1000), deadline: Some(end), ..default };
+    assert(q.run_cleanup(failed, token.watch(), |result| {
+        assert(result == Ok(1));
+        assert(token.cancel() == Ok(()));
+        return true;
+    }) == Err(TakeError.Wait(WaitError.Cancelled)));
+    assert(status("delays","dead") == Ok(None));
+    return Ok(());
+}
+
+@test
+fn persistence_schedule() can(Alloc, Block, Ffi, Panic) {
+    let c = try Client.memory() else |e| panic("open");
+    defer { assert((move c).close() == Ok(())); }
+    with Database = c;
+    assert(repeated_delays() == Ok(()));
+}
+
+// A separate process controls the ordering through files. The wall timestamps
+// are logical so that a suspended worker cannot turn this into a timing test.
+fn checkpoint(marker: Slice[u8], release: Slice[u8]) -> Result[(),SqlError] can(Alloc, Ffi, Block) {
+    try write_bytes(marker, "ready") else |e| return Err(SqlError.System(e));
+    for i in 0usize..1500usize {
+        if exists(release) { return Ok(()); }
+        try sleep(Duration.from_ns(10000000)) else |e| return Err(SqlError.System(e));
+    }
+    return Err(SqlError.Invalid);
+}
+
+fn cleanup_after_crash(now: u32) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+    with Clock = FixedClock.new(0,WallTime.from_unix(0,now * 1000000) ?? panic("wall"));
+    let queue = NamedQueue::[i64] { name: "exhausted", max_attempts: 1 };
+    var sweep: Result[i64,SqlError] = Err(SqlError.Invalid);
+    try queue.run_cleanup(Retention { ..default },Cancellation.none(),|result| {
+        sweep = result;
+        return false;
+    }) else |e| return Err(SqlError.Invalid);
+    ensure(try sweep == 0,SqlError.Invalid);
+    return Ok(());
+}
+
+fn outbox_step(role: Slice[u8]) -> Result[(),SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    with BackingPersistence = SqlPersistence {}, Persistence = PersistenceLayer {};
+    let q = NamedQueue::[QueueTask] { name: "outbox", max_attempts: 5 };
+    let receipts = ExitStore::[i64,i32,u32,(),(),1] { id: StoreId.Shared("receipts"), schema: ExitSchema::[i64,i32,(),()] { ..default } };
+    let counters = Store::[i64] { id: StoreId.Shared("business") };
+    let success = Exit::[i64,i32,u32,1].Success(12);
+    if slice_eq(role,"previous") { return old_queue(); }
+    if slice_eq(role,"upgrade") { return upgraded_queue(); }
+    if slice_eq(role,"settlements") { return failure_cycle(); }
+    if slice_eq(role,"reopen") {
+        try install_queue();
+        let failure = (try last_failure::[i32]("journal","held")) ?? return Err(SqlError.Invalid);
+        defer (move failure).dispose();
+        if let JobFailure.Handler(code) = failure { ensure(code == 503, SqlError.Invalid); } else { return Err(SqlError.Invalid); }
+        let completed = (try last_failure::[StrBuf]("journal","invalid")) ?? return Err(SqlError.Invalid);
+        defer (move completed).dispose();
+        if let JobFailure.Handler(text) = completed { ensure(text.eq_slice("retryable"), SqlError.Invalid); } else { return Err(SqlError.Invalid); }
+        return Ok(());
+    }
+    if slice_eq(role,"setup") {
+        try install_queue();
+        try install_store();
+        return Ok(());
+    }
+    if slice_eq(role,"uncommitted") {
+        let _ = try q.outbox("invoice", QueueTask { task: 1 }, 0, || {
+            try counters.put("count", 99, None);
+            return checkpoint("inserting", "never");
+        });
+        return Err(SqlError.Invalid);
+    }
+    if slice_eq(role,"hidden") {
+        ensure(try status("outbox","invoice") == None, SqlError.Invalid);
+        ensure(try counters.get("count",0) == None, SqlError.Invalid);
+        return Ok(());
+    }
+    if slice_eq(role,"publish") {
+        let inserted = try q.outbox("invoice", QueueTask { task: 6 }, 0, || {
+            let count = (try counters.get("count",0)) ?? 0i64;
+            return counters.put("count",count + 1, None);
+        });
+        try write_bytes(if inserted { "inserted" } else { "duplicate" }, "ready") else |e| return Err(SqlError.System(e));
+        return Ok(());
+    }
+    if slice_eq(role,"owner") {
+        let old = (try q.take(0, 10)) ?? return Err(SqlError.Invalid);
+        errdefer (move old).abandon();
+        ensure(old.item.task == 6 && old.attempts == 1, SqlError.Invalid);
+        try checkpoint("held","replaced");
+        var called = false;
+        assert((move old).ack_with(1, |d| {
+            called = true;
+            return receipts.put((),"invoice", success, 1, None);
+        }) == Err(SqlError.LostLease));
+        ensure(!called, SqlError.Invalid);
+        return Ok(());
+    }
+    if slice_eq(role,"replace") {
+        if let Some(early) = try q.take(9,10) { (move early).abandon(); return Err(SqlError.Invalid); }
+        let job = (try q.take(10,10)) ?? return Err(SqlError.Invalid);
+        assert(job.attempts == 2 && job.item.task == 6);
+        var rng = SeededRng.new(5);
+        with Rng = inout rng;
+        try (move job).retry_scheduled(10, Schedule::[1].exponential(3000000, 2.0f64, u64.MAX).up_to(5000000), 503i32);
+        try write_bytes("replaced","1") else |e| return Err(SqlError.System(e));
+        return Ok(());
+    }
+    if slice_eq(role,"settling") {
+        ensure(try offer::[i64]("exhausted","final",5,0,1),SqlError.Invalid);
+        let final_job = (try claim::[i64]("exhausted",16,10)) ?? return Err(SqlError.Invalid);
+        defer (move final_job).abandon();
+        if let Some(early) = try q.take(15,10) { (move early).abandon(); return Err(SqlError.Invalid); }
+        let job = (try q.take(16,10)) ?? return Err(SqlError.Invalid);
+        assert(job.attempts == 3);
+        return (move job).ack_with(17, |entry| {
+            try receipts.put((),entry.id.as_slice(), success, 17, None);
+            return checkpoint("settling", "never");
+        });
+    }
+    if slice_eq(role,"running") {
+        ensure(try status("outbox","invoice") == Some(JobState.Running), SqlError.Invalid);
+        ensure(try receipts.get((),"invoice",20) == None, SqlError.Invalid);
+        return Ok(());
+    }
+    if slice_eq(role,"recover") {
+        // No taker runs on the exhausted queue after the worker dies.
+        try cleanup_after_crash(25);
+        ensure(try status("exhausted","final") == Some(JobState.Running),SqlError.Invalid);
+        try cleanup_after_crash(26);
+        ensure(try status("exhausted","final") == Some(JobState.Dead),SqlError.Invalid);
+        let job = (try q.take(26,10)) ?? return Err(SqlError.Invalid);
+        assert(job.attempts == 4);
+        return (move job).ack_with(27, |entry| {
+            let output = Exit::[i64,i32,u32,1].Success(entry.item.task * 2);
+            return receipts.put((),entry.id.as_slice(), output, 27, None);
+        });
+    }
+    ensure(slice_eq(role,"verify"), SqlError.Invalid);
+    let expired = (try last_failure::[i32]("exhausted","final")) ?? return Err(SqlError.Invalid);
+    defer (move expired).dispose();
+    if let JobFailure.Expired = expired {} else { return Err(SqlError.Invalid); }
+    ensure(try counters.get("count",30) == Some(1), SqlError.Invalid);
+    ensure(try status("outbox","invoice") == Some(JobState.Completed), SqlError.Invalid);
+    ensure(try receipts.get((),"invoice",30) == Some(success), SqlError.Invalid);
+    if let Some(extra) = try q.take(100,10) { (move extra).abandon(); return Err(SqlError.Invalid); }
+    return Ok(());
+}
+
+@test
+fn outbox_recovery() can(Alloc, Block, Ffi, Panic) {
+    let role = match getenv_str(c_literal("DERP_OUTBOX_ROLE")) { Ok(Some(v)) => move v, Ok(None) => return, Err(_) => panic("env") };
+    defer (move role).dispose();
+    let db = match try getenv_str(c_literal("DERP_TEST_PG")) else |e| panic("env") {
+        Some(source) => {
+            defer (move source).dispose();
+            try Client.postgres(source.as_slice()) else |e| panic("postgres")
+        }
+        None => try Client.sqlite("outbox.sqlite") else |e| panic("sqlite"),
+    };
+    defer { assert((move db).close() == Ok(())); }
+    with Database = db;
+    assert(outbox_step(role.as_slice()) == Ok(()));
+}
+
+fn old_queue() -> Result[(),SqlError] can(Database,Alloc,Ffi,Block) {
+    try install_queue();
+    let _ = try exec("ALTER TABLE derp_jobs DROP COLUMN failure_kind", []);
+    let _ = try exec("ALTER TABLE derp_jobs DROP COLUMN last_failure", []);
+    let _ = try exec("INSERT INTO derp_jobs(queue,id,payload,visible_ms,max_attempts,state,attempts,lease) VALUES('journal','held','41',10,3,1,1,'active')", []);
+    return Ok(());
+}
+
+fn upgraded_queue() -> Result[(),SqlError] can(Database,Alloc,Ffi,Block,Panic) {
+    try install_queue();
+    assert(try column_exists("derp_jobs","last_failure"));
+    assert(try column_exists("derp_jobs","failure_kind"));
+    let held = (try find_one::[Count]("SELECT count(*) AS n FROM derp_jobs WHERE queue='journal' AND lease='active' AND state=1 AND attempts=1 AND visible_ms=10", [])) ?? return Err(SqlError.Invalid);
+    ensure(held.n == 1, SqlError.Invalid);
+    return Ok(());
+}
+
+fn failure_cycle() -> Result[(),SqlError] can(Database,Alloc,Ffi,Block,Panic) {
+    let q = NamedQueue::[i64] { name: "journal", max_attempts: 3 };
+    let stale = (try q.take(10, 4)) ?? return Err(SqlError.Invalid);
+    errdefer (move stale).abandon();
+    assert(stale.item == 41 && stale.attempts == 2);
+    let next = (try q.take(14, 4)) ?? return Err(SqlError.Invalid);
+    try (move next).retry(14, 100000, 503i32);
+    assert((move stale).retry(15, 0, 504i32) == Err(SqlError.LostLease));
+    assert(status("journal","held") == Ok(Some(JobState.Dead)));
+    try install_queue();
+    let reason = (try last_failure::[i32]("journal","held")) ?? return Err(SqlError.Invalid);
+    defer (move reason).dispose();
+    if let JobFailure.Handler(error) = reason { assert(error == 503); } else { return Err(SqlError.Invalid); }
+    assert(!reason.is_dead_letter());
+    assert(try requeue_dead("journal","held",20,1));
+    let interrupted = (try claim::[i64]("journal",20,4)) ?? return Err(SqlError.Invalid);
+    try (move interrupted).interrupt(20);
+    let lost = (try claim::[i64]("journal",20,4)) ?? return Err(SqlError.Invalid);
+    (move lost).abandon();
+    if let Some(unexpected) = try claim::[i64]("journal",24,4) { (move unexpected).abandon(); return Err(SqlError.Invalid); }
+    let previous = (try last_failure::[i32]("journal","held")) ?? return Err(SqlError.Invalid);
+    defer (move previous).dispose();
+    if let JobFailure.Handler(error) = previous { assert(error == 503); } else { return Err(SqlError.Invalid); }
+    assert(try offer::[i64]("journal","expired",1,25,1));
+    let owner = (try claim::[i64]("journal",25,1)) ?? return Err(SqlError.Invalid);
+    (move owner).abandon();
+    assert(try offer::[bool]("journal","invalid",false,26,10));
+    if let Some(unexpected) = try claim::[i64]("journal",26,4) { (move unexpected).abandon(); return Err(SqlError.Invalid); }
+    let expired = (try last_failure::[i32]("journal","expired")) ?? return Err(SqlError.Invalid);
+    defer (move expired).dispose();
+    assert(!expired.is_dead_letter());
+    if let JobFailure.Expired = expired {} else { return Err(SqlError.Invalid); }
+    let invalid = (try last_failure::[i32]("journal","invalid")) ?? return Err(SqlError.Invalid);
+    defer (move invalid).dispose();
+    assert(invalid.is_dead_letter());
+    let clock = FixedClock.new(0, WallTime.from_unix(0,0) ?? panic("clock"));
+    with Clock = clock;
+    let replacement = try q.enqueue(42, OfferOptions { id: Some("invalid"), delay_ms: Some(0), deduplicate: Deduplicate.UntilExecuted });
+    assert(replacement.inserted);
+    (move replacement).dispose();
+    if let Some(e) = try last_failure::[i32]("journal","invalid") { (move e).dispose(); return Err(SqlError.Invalid); }
+    let item = (try q.take(27,4)) ?? return Err(SqlError.Invalid);
+    errdefer (move item).abandon();
+    assert(item.item == 42 && item.attempts == 1);
+    let msg = try StrBuf.from_slice("retryable") else |e| return Err(SqlError.OutOfMemory);
+    defer (move msg).dispose();
+    try (move item).retry(27,0,msg);
+    let retry = (try q.take(27,4)) ?? return Err(SqlError.Invalid);
+    try (move retry).ack(28);
+    let detail = (try last_failure::[StrBuf]("journal","invalid")) ?? return Err(SqlError.Invalid);
+    defer (move detail).dispose();
+    if let JobFailure.Handler(text) = detail {
+        assert(text.eq_slice("retryable"));
+        if let Some(expected) = try getenv_str(c_literal("DERP_EFFECT_QUEUE_FAILURES")) else |e| panic("env") {
+            defer (move expected).dispose();
+            var trace = StrBuf.new();
+            defer (move trace).dispose();
+            if let JobFailure.Handler(code) = previous { trace.write_i64(code as i64); }
+            trace.write_byte(',');
+            trace.append(text.as_slice());
+            assert(!trace.failed() && trace.eq_slice(expected.as_slice()));
+        }
+    } else { return Err(SqlError.Invalid); }
+    match move last_failure::[i32]("journal","invalid") {
+        Ok(Some(e)) => { (move e).dispose(); return Err(SqlError.Invalid); }
+        Ok(None) => return Err(SqlError.Invalid),
+        Err(e) => { assert(e == SqlError.InvalidPayload); }
+    }
+    return Ok(());
+}
+
+fn check_queue_upgrade() can(Database,Alloc,Ffi,Block,Panic) {
+    assert(old_queue() == Ok(()));
+    assert(update_journal(|| {
+        try upgraded_queue();
+        return Err(SqlError.Aborted);
+    }) == Err(SqlError.Aborted));
+    assert(column_exists("derp_jobs","last_failure") == Ok(false));
+    assert(upgraded_queue() == Ok(()));
+    assert(failure_cycle() == Ok(()));
+}
+
+@test
+fn queue_journal() can(Alloc,Ffi,Block,Panic) {
+    let db = try Client.memory() else |e| panic("memory");
+    { with Database = db; check_queue_upgrade(); }
+    assert((move db).close() == Ok(()));
+    if let Some(source) = try getenv_str(c_literal("DERP_TEST_PG")) else |e| panic("env") {
+        defer (move source).dispose();
+        let pg = try Client.postgres(source.as_slice()) else |e| panic("connect");
+        defer { assert((move pg).close() == Ok(())); }
+        with Database = pg;
+        let _ = try exec("SET search_path TO pg_temp", []) else |e| panic("schema");
+        check_queue_upgrade();
+    }
+}
+
+fn pool_scenarios() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+    with Clock = SystemClock {};
+    try install_queue();
+    let queue = NamedQueue::[i64] { name: "pool", max_attempts: 2 };
+    let deadline = try deadline_after_ms(5000) else |e| return Err(SqlError.System(e));
+    let take = TakeOptions { lease_ms: 300, poll_ms: 5, deadline: Some(deadline) };
+    let options = Consumers { take: take, concurrency: 2, limit: Some(4usize), ..default };
+    let stop = Cancellation.none();
+    let _ = try exec("CREATE TEMP TABLE effects (value BIGINT PRIMARY KEY)",[]);
+    for id in ["one","two","three"] {
+        let n = if id.len() == 5 { 3i64 } else { 1i64 };
+        assert(try offer::[i64]("pool",id,n,0,2));
+    }
+    let started = try Event.new() else |e| return Err(SqlError.System(e));
+    defer { let _ = (move started).close(); }
+    let replaced = try Event.new() else |e| return Err(SqlError.System(e));
+    defer { let _ = (move replaced).close(); }
+    var claimed = 0usize;
+    assert(queue.consume::[i64,i32](options,stop,|job| {
+        claimed += 1;
+        if claimed == 1 {
+            let count = (try find_one::[Count]("SELECT count(*) AS n FROM derp_jobs WHERE queue='pool' AND state=1",[])) ?? return Err(SqlError.Invalid);
+            ensure(count.n == 2,SqlError.Invalid);
+        }
+        return Ok(());
+    },|job,cancel| {
+        if job.id.eq_slice("one") {
+            try started.signal();
+            try wait_for(Interest.read(replaced.borrow()),cancel,Some(deadline)) else |e| return Err(-1i32);
+            // Keep the first delivery alive past its original lease.
+            var selector = Selector::[1].new();
+            let finish = try deadline_after_ms(410);
+            ensure(try selector.wait([],Some(finish),cancel) == Selection.Timer,-2i32);
+            return Ok(1i64);
+        }
+        if job.id.eq_slice("two") {
+            try wait_for(Interest.read(started.borrow()),cancel,Some(deadline)) else |e| return Err(-3i32);
+            if job.attempts == 1 { return Err(503i32); }
+            return Ok(2i64);
+        }
+        try replaced.signal();
+        return Ok(3i64);
+    },|job,answer| {
+        let _ = try exec(if answer == 1 { "INSERT INTO effects VALUES (1)" } else if answer == 2 {
+            "INSERT INTO effects VALUES (2)"
+        } else { "INSERT INTO effects VALUES (3)" },[]);
+        return Ok(());
+    }) == Ok(()));
+    assert(claimed == 4);
+    let count = (try find_one::[Count]("SELECT sum(value) AS n FROM effects",[])) ?? return Err(SqlError.Invalid);
+    assert(count.n == 6);
+    for id in ["one","two","three"] { assert((try status("pool",id)) == Some(JobState.Completed)); }
+    assert(try offer::[i64]("pool","bad",4,0,1));
+    assert(try offer::[i64]("pool","rollback",5,0,1));
+    let failed = queue.consume::[(),i32](Consumers { take: take, concurrency: 2, limit: Some(2usize), ..default },stop,|job| {
+        ensure(job.item != 4,SqlError.InvalidPayload);
+        return Ok(());
+    },|job,cancel| {
+        ensure(job.item == 5, -4i32);
+        return Ok(());
+    },|job,value| {
+        let _ = try exec("INSERT INTO effects VALUES (4)",[]);
+        return Err(SqlError.Duplicate);
+    });
+    assert(failed == Err(ProcessError::[i32].Lease(TakeError.Storage(SqlError.Duplicate))));
+    assert((try status("pool","bad")) == Some(JobState.Dead));
+    assert((try status("pool","rollback")) == Some(JobState.Running));
+    let rolled = (try find_one::[Count]("SELECT count(*) AS n FROM effects",[])) ?? return Err(SqlError.Invalid);
+    assert(rolled.n == 3);
+
+    let waiting = NamedQueue::[i64] { name: "waiting", max_attempts: 1 };
+    for key in ["a","b"] { assert(try offer::[i64]("waiting",key,1,0,1)); }
+    let entered = AtomicUsize.new(0usize);
+    let exited = AtomicUsize.new(0usize);
+    let cancel = try CancelToken.new() else |e| return Err(SqlError.System(e));
+    defer { let _ = (move cancel).close(); }
+    let interrupted = waiting.consume::[StrBuf,i32](options,cancel.watch(),|job| Ok(()),|job,signal| {
+        if entered.fetch_add(1usize,Ordering.AcqRel) == 1usize { try cancel.cancel(); }
+        ensure(try wait_cancelled(signal),-9i32);
+        let _ = exited.fetch_add(1usize,Ordering.Release);
+        return Ok(try StrBuf.from_slice("ignored") else |e| return Err(-12i32));
+    },|job,answer| Err(SqlError.Invalid));
+    assert(interrupted == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled))));
+    assert(exited.load(Ordering.Acquire) == 2usize);
+    let now = (try Clock.wall_time() else |e| return Err(SqlError.System(e))).unix_ms() ?? return Err(SqlError.Invalid);
+    var refunded = try claim_batch::[i64]("waiting",now,3000,2);
+    defer (move refunded).into_each(|own job| (move job).abandon());
+    assert(refunded.len() == 2);
+    while let Some(job) = refunded.pop() {
+        assert(job.attempts == 1);
+        try (move job).ack(now);
+    }
+    // Revoke the first row while validating the second. The next heartbeat
+    // fails for one row, cancels both callbacks and refunds just the sibling.
+    let stolen = NamedQueue::[i64] { name: "stolen", max_attempts: 1 };
+    for key in ["revoked","live"] { assert(try offer::[i64]("stolen",key,1,0,1)); }
+    let aborted = AtomicUsize.new(0usize);
+    var routed = 0usize;
+    var revoked_first = false;
+    let loss = stolen.consume::[(),i32](options,stop,|job| {
+        routed += 1;
+        if routed == 1 { revoked_first = job.id.eq_slice("revoked"); }
+        if routed == 2 {
+            let replaced = try exec("UPDATE derp_jobs SET lease='replacement' WHERE queue='stolen' AND id<>$1 AND state=1",[PgParam.Text(job.id.as_slice())]);
+            ensure(replaced == 1,SqlError.Invalid);
+        }
+        return Ok(());
+    },|job,signal| {
+        ensure(try wait_cancelled(signal),-9i32);
+        let _ = aborted.fetch_add(1usize,Ordering.Release);
+        return Ok(());
+    },|job,answer| Err(SqlError.Invalid));
+    assert(loss == Err(ProcessError::[i32].Lease(TakeError.Storage(SqlError.LostLease))));
+    assert(aborted.load(Ordering.Acquire) == 2usize);
+    let kept = (try find_one::[Count]("SELECT count(*) AS n FROM derp_jobs WHERE queue='stolen' AND state=1 AND attempts=1 AND lease='replacement'",[])) ?? return Err(SqlError.Invalid);
+    assert(kept.n == 1);
+    let again = (try Clock.wall_time() else |e| return Err(SqlError.System(e))).unix_ms() ?? return Err(SqlError.Invalid);
+    let sibling = (try claim::[i64]("stolen",again,3000)) ?? return Err(SqlError.Invalid);
+    assert(sibling.attempts == 1 && sibling.id.eq_slice(if revoked_first { "live" } else { "revoked" }));
+    try (move sibling).ack(again);
+
+    // Replacing a sibling's lease while persisting a failed result must
+    // never erase the typed handler error returned to the caller.
+    let broken = NamedQueue::[i64] { name: "broken", max_attempts: 1 };
+    for key in ["a","b","c"] { assert(try offer::[i64]("broken",key,1,0,1)); }
+    routed = 0;
+    let three = Consumers { take, concurrency: 3, limit: Some(3usize), ..default };
+    let failure = broken.consume::[(),i32](three,stop,|job| {
+        routed += 1;
+        if routed == 3 {
+            // Both submitted workers lose ownership before the coordinator
+            // collects either result. The third route itself is malformed.
+            let n = try exec("UPDATE derp_jobs SET lease='replacement' WHERE queue='broken' AND id<>$1",[PgParam.Text(job.id.as_slice())]);
+            ensure(n == 2,SqlError.Invalid);
+            return Err(SqlError.InvalidPayload);
+        }
+        return Ok(());
+    },|job,signal| Err(502i32),|job,answer| Err(SqlError.Invalid));
+    assert(failure == Err(ProcessError::[i32].Settlement(502i32,TakeError.Storage(SqlError.LostLease))));
+    return Ok(());
+}
+
+@test
+fn queue_consumers() can(Alloc,Block,Ffi,Panic) {
+    let sqlite = try Client.memory() else |e| panic("memory");
+    { with Database = sqlite; assert(pool_scenarios() == Ok(())); }
+    assert((move sqlite).close() == Ok(()));
+    if let Some(source) = try getenv_str(c_literal("DERP_TEST_PG")) else |e| panic("env") {
+        defer (move source).dispose();
+        let pg = try Client.postgres(source.as_slice()) else |e| panic("connect");
+        defer { assert((move pg).close() == Ok(())); }
+        with Database = pg;
+        let _ = try exec("SET search_path TO pg_temp",[]) else |e| panic("schema");
+        assert(pool_scenarios() == Ok(()));
+    }
+}

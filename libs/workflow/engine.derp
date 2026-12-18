@@ -1,0 +1,1428 @@
+import owner.{Turn, Owner};
+import attempt.{InterruptMode};
+import std.core.sync.{Cell};
+import registry.{WorkflowSchema};
+import sql.{Database, Client, Dialect, SqlError, exec, find_one, transaction};
+import std.core.effect.{Clock, Rng};
+import std.core.cause.{Exit as EffectExit};
+import std.core.telemetry.{Attributes, Value};
+import postgres.{PgParam, PgErr};
+import sqlite.{SqliteDb};
+import std.linux.rand.{hex_token};
+import std.alloc.str.{StrBuf};
+import std.core.text.{is_valid_utf8, slice_contains};
+import std.codec.json_dom.{json_quote};
+import std.codec.json.{json_parse, json_stringify, json_dispose_value};
+import std.linux.task.{concurrent, TaskError};
+import std.linux.mutex.{Mutex, OnceLock};
+import std.linux.fd.{Event};
+import std.linux.reactor.{Interest, CancelToken, Cancellation, Selector, Selection, WaitError, timeout_ms};
+import std.linux.time.{wall_clock, deadline_after_ms};
+import std.core.time.{Instant};
+import std.alloc.vec.{LinearVec};
+import std.core.storage.{Unstored};
+import std.core.retry.{RetryState, Schedule};
+import std.linux.effect.{SystemClock, SystemRng};
+import journal.{
+    install, Step, Payload, Claim, wake, digest, ExecutionControl, control_execution, StopMode,
+    cancel_tree, suspend_run, SavedRun, RunState, valid_execution_id,
+};
+import execution.{
+    Decision, RunStatus, Exit, Instance, ChildLink, add_annotation, merge_annotations, joined_threads,
+};
+import results.{
+    Terminal, terminal, RunSnapshot, result_snapshot, encode_snapshot, poll_result, WorkflowResult, DriverOperation, ExecutionDriver,
+    check_observer, observation_delay, observation_policy, scheduled_observation, CompletionWatch, driver_wait,
+};
+import registry.{Definition, ActivityRegistry};
+import deferred.{DeferredToken, DeferredKey};
+import journal.{StepStatus};
+import execution.{DurableClock};
+
+pub fn execution_digest(name: Slice[u8], key: Slice[u8]) -> Result[StrBuf, SqlError] can(Alloc) {
+    ensure(is_valid_utf8(name) && is_valid_utf8(key), SqlError.Invalid);
+    // Effect prefixes the name with its length in JavaScript UTF-16
+    // code units. A four-byte UTF-8 scalar contributes a surrogate pair.
+    var units = 0u64;
+    for b in name {
+        if b >= 240u8 { units = units + 2u64; }
+        else if b < 128u8 || b >= 192u8 { units = units + 1u64; }
+    }
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    text.write_u64(units);
+    text.write_byte(':');
+    text.append(name);
+    text.write_byte(':');
+    text.append(key);
+    return digest(text);
+}
+
+@view
+pub struct Workflow[linear P, linear S, linear X] {
+    pub name: Slice[u8],
+    pub lease_ms: i64 = 30000i64,
+    pub annotations: Option[Attributes] = None,
+}
+
+impl[linear P, linear S, linear X] Workflow[P, S, X] {
+    pub fn annotate(self, own key: Slice[u8], own value: Value) -> Result[Workflow[P,S,X],SqlError] {
+        var updated = self;
+        updated.annotations = Some(try add_annotation(self.annotations,key,value));
+        return Ok(updated);
+    }
+
+    pub fn annotate_merge(self, own fields: Attributes) -> Result[Workflow[P,S,X],SqlError] {
+        var updated = self;
+        updated.annotations = Some(try merge_annotations(self.annotations,fields));
+        return Ok(updated);
+    }
+
+    pub fn execution_id(self, key: Slice[u8]) -> Result[StrBuf, SqlError] can(Alloc) {
+        return execution_digest(self.name,key);
+    }
+
+    // Submit without waiting. The encoded id separates workflows even when
+    // names or idempotency keys contain delimiters.
+    pub fn submit(self, key: Slice[u8], input: P, now_ms: i64) -> Result[bool, SqlError] can(Database, Alloc, Ffi, Block) {
+        let id = try self.execution_id(key);
+        defer (move id).dispose();
+        return self.submit_id(id.as_slice(), key, input, now_ms);
+    }
+
+    fn admit(self, key: Slice[u8], input: P, expected: Option[Slice[u8]], now_ms: i64)
+        -> Result[StrBuf,SqlError] can(Database,Alloc,Block,Ffi) {
+        let id = try self.execution_id(key);
+        errdefer (move id).dispose();
+        if let Some(address) = expected { ensure(id.eq_slice(address),SqlError.Invalid); }
+        let _ = try self.submit_id(id.as_slice(),key,input,now_ms);
+        return Ok(move id);
+    }
+
+    fn submit_id(self, id: Slice[u8], key: Slice[u8], input: P, now_ms: i64)
+        -> Result[bool, SqlError] can(Database, Alloc, Ffi, Block) {
+        ensure(now_ms >= 0i64 && self.lease_ms > 0i64 && self.name.len() > 0usize, SqlError.Invalid);
+        ensure(!slice_contains(self.name, "\0") && !slice_contains(key, "\0"), SqlError.Invalid);
+        let data = try json_stringify::[P](input) else |e| return Err(SqlError.InvalidPayload);
+        defer (move data).dispose();
+        let n = try exec("INSERT INTO derp_runs(run_id,workflow,run_key,input,state,due) VALUES ($1,$2,$3,$4,0,$5) ON CONFLICT DO NOTHING",
+            [PgParam.Text(id), PgParam.Text(self.name), PgParam.Text(key), PgParam.Text(data.as_slice()), PgParam.Int64(now_ms)]);
+        if n == 1i64 { return Ok(true); }
+        // Only the first admission supplies the payload. Still check the
+        // full address before joining a row with the same digest.
+        let prior = try find_one::[Claim]("SELECT epoch FROM derp_runs WHERE run_id=$1 AND workflow=$2 AND run_key=$3",
+            [PgParam.Text(id),PgParam.Text(self.name),PgParam.Text(key)]);
+        ensure(prior != None, SqlError.Duplicate);
+        return Ok(false);
+    }
+
+    pub fn poll(self, key: Slice[u8]) -> Result[Option[RunStatus[S, X]], SqlError] can(Database, Alloc, Ffi, Block) {
+        let id = try self.execution_id(key);
+        defer (move id).dispose();
+        var next: Option[i64] = None;
+        return self.poll_id(id.as_slice(), inout next);
+    }
+
+    /// An activity failure need not use the enclosing workflow's X. Decode
+    /// the cause with the schema of the failing operation, only while paused.
+    pub fn suspended_cause[linear F](self, key: Slice[u8]) -> Result[Option[F], SqlError] can(Database, Alloc, Ffi, Block) {
+        let id = try self.execution_id(key);
+        defer (move id).dispose();
+        let found = try find_one::[Payload]("SELECT output AS payload FROM derp_runs WHERE run_id=$1 AND state=6", [PgParam.Text(id.as_slice())]);
+        let row = (move found) ?? return Ok(None);
+        let Payload { payload } = move row;
+        let data = (move payload) ?? return Err(SqlError.InvalidPayload);
+        defer (move data).dispose();
+        let reason = try json_parse::[F](data.as_slice()) else |err| return Err(SqlError.InvalidPayload);
+        return Ok(Some(move reason));
+    }
+
+    // A child's result and its next runnable time come from one snapshot.
+    fn poll_id(self, id: Slice[u8], inout next: Option[i64])
+        -> Result[Option[RunStatus[S, X]], SqlError] can(Database, Alloc, Ffi, Block) {
+        let found = try find_one::[SavedRun]("SELECT state,due,CASE WHEN state IN (3,4,7) THEN output END AS output FROM derp_runs WHERE run_id=$1", [PgParam.Text(id)]);
+        let row = (move found) ?? return Ok(None);
+        let SavedRun { state, due, output } = move row;
+        if state == 0 || state == 1 { next = Some(min(due, next ?? i64.MAX)); }
+        if let Some(data) = move output {
+            defer (move data).dispose();
+            if state == 3i32 {
+                let v = try json_parse::[S](data.as_slice()) else |e| return Err(SqlError.InvalidPayload);
+                return Ok(Some(RunStatus::[S, X].Succeeded(move v)));
+            }
+            if state == 7i32 {
+                let defect = try json_parse::[X](data.as_slice()) else |err| return Err(SqlError.InvalidPayload);
+                return Ok(Some(RunStatus::[S,X].Defected(move defect)));
+            }
+            ensure(state == 4i32, SqlError.Invalid);
+            let e = try json_parse::[X](data.as_slice()) else |err| return Err(SqlError.InvalidPayload);
+            return Ok(Some(RunStatus::[S, X].Failed(move e)));
+        }
+        return Ok(Some(match state {
+            0 => RunStatus::[S, X].Queued, 1 => RunStatus::[S, X].Running,
+            2 => RunStatus::[S, X].Suspended, 5 => RunStatus::[S, X].Interrupted,
+            6 => RunStatus::[S,X].SuspendedFailure,
+            _ => return Err(SqlError.Invalid),
+        }));
+    }
+
+    pub fn resume(self, key: Slice[u8]) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        let id = try self.execution_id(key);
+        defer (move id).dispose();
+        return wake(id.as_slice(), true);
+    }
+
+    /// External clients receive the execution ID, never the business key.
+    /// A valid address for a different workflow cannot wake that workflow.
+    pub fn resume_execution(self, id: Slice[u8]) -> Result[(),SqlError] can(Database, Alloc, Ffi, Block) {
+        return control_execution(self.name,id,ExecutionControl.Resume);
+    }
+
+    /// Finish the running operation and apply the request at suspension.
+    pub fn request_interrupt(self, key: Slice[u8]) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        let id = try self.execution_id(key);
+        defer (move id).dispose();
+        return cancel_tree(id.as_slice(), StopMode.Request);
+    }
+
+    /// Revoke the current epoch and schedule any registered cleanup.
+    pub fn interrupt(self, key: Slice[u8]) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        let id = try self.execution_id(key);
+        defer (move id).dispose();
+        return cancel_tree(id.as_slice(), StopMode.Immediate);
+    }
+
+    /// Abandon pending cleanups. External operations may still be running.
+    pub fn abandon(self, key: Slice[u8]) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        let id = try self.execution_id(key);
+        defer (move id).dispose();
+        return cancel_tree(id.as_slice(), StopMode.Abandon);
+    }
+
+    pub fn signal[linear T](self, key: Slice[u8], name: Slice[u8], value: T)
+        -> Result[bool, SqlError] can(Database, Alloc, Ffi, Block) {
+        let id = try self.execution_id(key);
+        defer (move id).dispose();
+        let checkpoint = Step { run: id.as_slice(), name: name };
+        return checkpoint.signal::[T](value);
+    }
+}
+
+pub enum EngineError { Store(SqlError), Wait(WaitError), Unregistered, ScheduleExhausted }
+@view
+pub struct WorkerOptions {
+    /// SQLite file, named in-process SQLite database or libpq source.
+    pub source: Slice[u8],
+    /// Use the same name as SqliteDb.open_shared_memory on the primary.
+    pub shared_memory: bool = false,
+    pub deadline: Option[Instant] = None,
+    pub poll_ms: u64 = 100u64,
+    /// Set zero on workers which must release their lease for every sleep.
+    pub in_memory_threshold_ms: i64 = 60000,
+    /// Opt in to rebuilding disconnected PostgreSQL sessions. Each retry
+    /// starts with an idempotent journal read or submission.
+    pub reconnect: Option[Schedule[3]] = None,
+}
+
+@view
+pub struct Supervisor { pub parent: Cancellation, pub options: WorkerOptions }
+
+impl Supervisor {
+    fn check(self) -> Result[(),SqlError] can(Ffi) {
+        try self.parent.check() else |e| return Err(SqlError.Aborted);
+        let remain = try timeout_ms(self.options.deadline) else |e| return Err(SqlError.System(e));
+        ensure(remain != 0, SqlError.Aborted);
+        return Ok(());
+    }
+}
+
+impl Instance {
+    pub fn in_memory_threshold(self) -> i64 {
+        if self.epoch == 0 { return self.clock_threshold ?? 60000i64; }
+        return match self.supervisor { Some(worker) => self.clock_threshold ?? worker.options.in_memory_threshold_ms, None => 0i64 };
+    }
+
+    fn worker_deadline(self) -> Option[Instant] {
+        return match self.supervisor { Some(worker) => worker.options.deadline, None => None };
+    }
+}
+
+struct NextWake { pub next_due: Option[i64] }
+
+pub fn wall_ms() -> Result[i64, SqlError] can(Ffi) {
+    let now = try wall_clock() else |e| return Err(SqlError.System(e));
+    return Ok(now.unix_ms() ?? return Err(SqlError.Invalid));
+}
+
+fn current_ms() -> Result[i64, EngineError] can(Ffi) {
+    return Ok(try wall_ms() else |e| return Err(EngineError.Store(e)));
+}
+
+fn check_stop(options: WorkerOptions, stop: Cancellation) -> Result[(), EngineError] can(Ffi) {
+    ensure(options.poll_ms > 0u64 && options.in_memory_threshold_ms >= 0, EngineError.Store(SqlError.Invalid));
+    try stop.check() else |e| return Err(EngineError.Wait(e));
+    let remain = try timeout_ms(options.deadline) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+    ensure(remain != 0i32, EngineError.Wait(WaitError.Timeout));
+    return Ok(());
+}
+
+pub fn wait_cycle(inout selector: Selector[1], delay: u64, deadline: Option[Instant], stop: Cancellation)
+    -> Result[(), EngineError] can(Ffi, Block) {
+    var end = try deadline_after_ms(delay) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+    if let Some(limit) = deadline { if limit.before(end) { end = limit; } }
+    let event = try selector.wait([], Some(end), stop) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+    ensure(event != Selection.Cancelled, EngineError.Wait(WaitError.Cancelled));
+    return Ok(());
+}
+
+// A worker may restart only at a journal boundary after both branches
+// have joined. Re-entering an arbitrary interrupted SQL command could
+// duplicate a successful commit whose acknowledgement never arrived.
+fn supervise[linear A,cap E](options: WorkerOptions, stop: Cancellation,
+    run: inout scoped fn() -> Result[A,EngineError] can(E))
+    -> Result[A,EngineError] can(Database,Alloc,Block,Ffi,E) {
+    if Database.dialect() != Dialect.Postgres { return run(); }
+    let schedule = options.reconnect ?? return run();
+    var retries: Option[RetryState[3]] = None;
+    var selector = Selector::[1].new();
+    loop {
+        try check_stop(options,stop);
+        let failure = match run() {
+            Ok(value) => return Ok(move value),
+            Err(EngineError.Store(e)) => e,
+            Err(e) => return Err(e),
+        };
+        ensure(Database.depth() == 0,EngineError.Store(failure));
+        let broken = try Database.disconnected() else |e| return Err(EngineError.Store(e));
+        // A failed monitor connection belongs to the finished session.
+        // Leave an unaffected primary connection and its context alone.
+        ensure(broken || failure == SqlError.Postgres(PgErr.ConnectFailed),EngineError.Store(failure));
+        with Clock = SystemClock {};
+        var rng = SystemRng {};
+        with Rng = inout rng;
+        var driver = retries ?? (try RetryState::[3].new(schedule) else |e| return Err(EngineError.Wait(WaitError.System(e))));
+        var error = failure;
+        loop {
+            try check_stop(options,stop);
+            let ns = (try driver.next_delay_ns() else |e| return Err(EngineError.Wait(WaitError.System(e))))
+                ?? return Err(EngineError.Store(error));
+            let ms = ns / 1000000u64 + (if ns % 1000000u64 == 0 { 0u64 } else { 1u64 });
+            if ms > 0 { try wait_cycle(inout selector,ms,options.deadline,stop); }
+            try check_stop(options,stop);
+            ensure(try driver.in_budget() else |e| return Err(EngineError.Wait(WaitError.System(e))),EngineError.Store(error));
+            if !broken { break; }
+            match Database.reconnect() {
+                Ok(_) => break,
+                Err(e) => {
+                    ensure(e == SqlError.Postgres(PgErr.ConnectFailed),EngineError.Store(e));
+                    error = e;
+                }
+            }
+        }
+        retries = Some(driver);
+    }
+    return Err(EngineError.Store(SqlError.Invalid));
+}
+
+// The monitor never borrows the caller's connection or its scoped instance.
+// The lock protects only the current (execution id, epoch) and its renewal.
+struct Held { id: [u8;32], epoch: i64, lease_ms: i64, next_renewal: i64, active: bool, replay: bool }
+
+impl Held {
+    fn new(ctx: Instance, lease_ms: i64) -> Result[Held, SqlError] {
+        ensure(ctx.id.len() == 32, SqlError.Invalid);
+        var id = [0u8;32];
+        for i in 0usize..32usize { id[i] = ctx.id[i]; }
+        // The claim already granted a full lease. Poll watches immediately
+        // without contending with the handler for the first journal write.
+        let renew = saturating_add(ctx.now_ms,lease_ms / 3i64);
+        return Ok(Held { id: id, epoch: ctx.epoch, lease_ms: lease_ms, next_renewal: renew, active: true, replay: false });
+    }
+
+    fn heartbeat(inout self) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+        let now = try wall_ms();
+        // A live watch is keyed by the exact run epoch. Reads and renewals
+        // inspect the same committed snapshot, including timer deadlines.
+        let row = if now < self.next_renewal {
+            try find_one::[Claim]("SELECT CASE WHEN EXISTS(SELECT 1 FROM derp_deferreds d WHERE d.run_id=$1 AND d.workflow=derp_runs.workflow AND d.preempt=$2 AND (d.payload IS NOT NULL OR d.fire_at<=$3)) OR EXISTS(SELECT 1 FROM derp_steps WHERE run_id=$1 AND owner_epoch=$2 AND kind='signal' AND payload IS NOT NULL) OR EXISTS(SELECT 1 FROM derp_arm_scopes a WHERE a.run_id=$1 AND a.epoch=$2 AND ((a.kind=0 AND EXISTS(SELECT 1 FROM derp_deferreds d WHERE d.run_id=a.run_id AND d.name=a.name AND d.workflow=derp_runs.workflow AND (d.payload IS NOT NULL OR d.fire_at<=$3))) OR (a.kind=1 AND EXISTS(SELECT 1 FROM derp_steps s WHERE s.run_id=a.run_id AND s.step_id=a.name AND s.kind='signal' AND s.payload IS NOT NULL)) OR (a.kind IN (3,4) AND EXISTS(SELECT 1 FROM derp_runs child WHERE child.run_id=a.name AND (child.state IN (3,4,5,7) OR (a.kind=3 AND child.state IN (0,1) AND child.due<=$3)))) OR (a.kind=5 AND a.lease<=$3))) THEN 1 ELSE 0 END AS epoch FROM derp_runs WHERE run_id=$1 AND state=1 AND epoch=$2 AND due>$3",
+                [PgParam.Text(self.id[..]),PgParam.Int64(self.epoch),PgParam.Int64(now)])
+        } else {
+            let until = checked_add(now,self.lease_ms) ?? return Err(SqlError.Invalid);
+            self.next_renewal = saturating_add(now, self.lease_ms / 3i64);
+            try find_one::[Claim]("UPDATE derp_runs SET due=CASE WHEN due<$4 THEN $4 ELSE due END WHERE run_id=$1 AND state=1 AND epoch=$2 AND due>$3 RETURNING CASE WHEN EXISTS(SELECT 1 FROM derp_deferreds d WHERE d.run_id=$1 AND d.workflow=derp_runs.workflow AND d.preempt=$2 AND (d.payload IS NOT NULL OR d.fire_at<=$3)) OR EXISTS(SELECT 1 FROM derp_steps WHERE run_id=$1 AND owner_epoch=$2 AND kind='signal' AND payload IS NOT NULL) OR EXISTS(SELECT 1 FROM derp_arm_scopes a WHERE a.run_id=$1 AND a.epoch=$2 AND ((a.kind=0 AND EXISTS(SELECT 1 FROM derp_deferreds d WHERE d.run_id=a.run_id AND d.name=a.name AND d.workflow=derp_runs.workflow AND (d.payload IS NOT NULL OR d.fire_at<=$3))) OR (a.kind=1 AND EXISTS(SELECT 1 FROM derp_steps s WHERE s.run_id=a.run_id AND s.step_id=a.name AND s.kind='signal' AND s.payload IS NOT NULL)) OR (a.kind IN (3,4) AND EXISTS(SELECT 1 FROM derp_runs child WHERE child.run_id=a.name AND (child.state IN (3,4,5,7) OR (a.kind=3 AND child.state IN (0,1) AND child.due<=$3)))) OR (a.kind=5 AND a.lease<=$3))) THEN 1 ELSE 0 END AS epoch",
+                [PgParam.Text(self.id[..]),PgParam.Int64(self.epoch),PgParam.Int64(now),PgParam.Int64(until)])
+        };
+        let outcome = row ?? return Err(SqlError.LostLease);
+        self.replay = outcome.epoch != 0;
+        return Ok(());
+    }
+}
+
+pub fn verify_epoch(id: Slice[u8], epoch: i64, now: i64) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    let row = try find_one::[Claim]("SELECT epoch FROM derp_runs WHERE run_id=$1 AND state=1 AND epoch=$2 AND due>$3",
+        [PgParam.Text(id), PgParam.Int64(epoch), PgParam.Int64(now)]);
+    ensure(row != None, SqlError.LostLease);
+    return Ok(());
+}
+
+pub fn extend(id: Slice[u8], epoch: i64, now: i64, duration: i64) -> Result[(), SqlError] can(Database, Alloc, Ffi, Block) {
+    let until = checked_add(now, duration) ?? return Err(SqlError.Invalid);
+    let n = try exec("UPDATE derp_runs SET due=CASE WHEN due<$1 THEN $1 ELSE due END WHERE run_id=$2 AND state=1 AND epoch=$3 AND due>$4",
+        [PgParam.Int64(until), PgParam.Text(id), PgParam.Int64(epoch), PgParam.Int64(now)]);
+    ensure(n == 1, SqlError.LostLease);
+    return Ok(());
+}
+
+fn monitor(active: Mutex[Option[Held]], lease_ms: i64, options: WorkerOptions, stop: Cancellation, done: Interest)
+    -> Result[(), EngineError] can(Database, Alloc, Ffi, Block) {
+    var selector = Selector::[2].new();
+    let period = min(options.poll_ms, max(1i64, lease_ms / 3i64) as u64);
+    loop {
+        var next = try deadline_after_ms(period) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+        if let Some(end) = options.deadline { if end.before(next) { next = end; } }
+        let event = try selector.wait([done], Some(next), stop) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+        try check_stop(options, stop);
+        if event == Selection.Source(0) { return Ok(()); }
+        try active.with::[Result[(), SqlError]](|inout slot| {
+            if let Some(job) = slot {
+                if !job.active { return Ok(()); }
+                var current = job;
+                try current.heartbeat();
+                slot = Some(current);
+                ensure(!current.replay,SqlError.Aborted);
+            }
+            return Ok(());
+        }) else |e| return Err(EngineError.Store(e));
+    }
+}
+
+pub fn worker_client(kind: Dialect, source: Slice[u8], shared_memory: bool) -> Result[Client,EngineError] can(Alloc,Ffi,Block) {
+    if shared_memory {
+        ensure(kind == Dialect.Sqlite,EngineError.Store(SqlError.Invalid));
+        let db = try SqliteDb.open_shared_memory(source) else |e| return Err(EngineError.Store(SqlError.Sqlite(e)));
+        return Ok(Client.from_sqlite(move db));
+    }
+    let client = try match kind {
+        Dialect.Sqlite => Client.sqlite(source),
+        Dialect.Postgres => Client.postgres(source),
+    } else |e| return Err(EngineError.Store(e));
+    return Ok(move client);
+}
+
+impl Supervisor {
+    fn arm_client(self, kind: Dialect) -> Result[Client,SqlError] can(Alloc,Ffi,Block) {
+        let client = try worker_client(kind,self.options.source,self.options.shared_memory) else |e| {
+            if let EngineError.Store(err) = e { return Err(err); }
+            return Err(SqlError.Aborted);
+        };
+        return Ok(move client);
+    }
+}
+
+fn observer_client(kind: Dialect, source: Slice[u8], shared_memory: bool, deadline: Option[Instant], stop: Cancellation)
+    -> Result[Client,EngineError] can(Alloc,Ffi,Block) {
+    if !shared_memory { return worker_client(kind,source,false); }
+    ensure(kind == Dialect.Sqlite,EngineError.Store(SqlError.Invalid));
+    return Ok(try Client.sqlite_shared_memory(source,deadline,stop) else |e| return Err(EngineError.Store(e)));
+}
+
+fn monitor_failure(error: SqlError) -> EngineError can(Database,Alloc,Block,Ffi) {
+    if Database.disconnected() == Ok(true) { return EngineError.Store(SqlError.Postgres(PgErr.ConnectFailed)); }
+    return EngineError.Store(error);
+}
+
+fn session[cap E](target: Slice[u8], inline_driver: bool, lease: i64, options: WorkerOptions, stop: Cancellation,
+    work: inout scoped fn(Cancellation, Mutex[Option[Held]]) -> Result[(), EngineError] can(E))
+    -> Result[bool, EngineError] can(Database, Alloc, Block, Ffi, Panic, E) {
+    let active = try Mutex::[Option[Held]].new(None) else |e| return Err(EngineError.Wait(WaitError.System(e.code)));
+    defer (move active).dispose();
+    let done = try Event.new() else |e| return Err(EngineError.Wait(WaitError.System(e)));
+    defer { let _ = (move done).close(); }
+    let ready = try Event.new() else |e| return Err(EngineError.Wait(WaitError.System(e)));
+    defer { let _ = (move ready).close(); }
+    let kind = Database.dialect();
+    let source = try StrBuf.from_slice(options.source) else |e| return Err(EngineError.Store(SqlError.OutOfMemory));
+    defer (move source).dispose();
+    let expected = try StrBuf.from_slice(target) else |e| return Err(EngineError.Store(SqlError.OutOfMemory));
+    defer (move expected).dispose();
+    let subscription = try stop.duplicate() else |e| return Err(EngineError.Wait(WaitError.System(e)));
+    defer { let _ = (move subscription).close(); }
+    let poll_ms = options.poll_ms;
+    let shared_memory = options.shared_memory;
+    let deadline = options.deadline;
+    let result = concurrent::[(), (), EngineError](|cancel| {
+        let config = WorkerOptions { source: source.as_slice(), shared_memory: shared_memory, poll_ms: poll_ms, deadline: deadline, ..default };
+        let parent = subscription.watch();
+        let client = try observer_client(kind,config.source,shared_memory,deadline,parent);
+        defer { let _ = (move client).close(); }
+        with Database = client;
+        // Do not invoke user code if the second connection cannot see the
+        // journal or the execution just submitted on the primary client.
+        let row = try find_one::[Claim]("SELECT epoch FROM derp_runs WHERE run_id=$1", [PgParam.Text(expected.as_slice())])
+            else |e| return Err(monitor_failure(e));
+        ensure(expected.len() == 0 || row != None, EngineError.Store(SqlError.Invalid));
+        try check_stop(config, parent);
+        try ready.signal() else |e| return Err(EngineError.Wait(WaitError.System(e)));
+        try monitor(active, lease, config, parent, Interest.read(done.borrow())) else |e| {
+            if let EngineError.Store(error) = e { return Err(monitor_failure(error)); }
+            return Err(e);
+        };
+        return Ok(());
+    }, |cancel| {
+        defer { let _ = done.signal(); }
+        var selector = Selector::[2].new();
+        let event = try selector.wait([Interest.read(ready.borrow())], options.deadline, cancel)
+            else |e| return Err(EngineError.Wait(WaitError.System(e)));
+        if event == Selection.Timer { return Err(EngineError.Wait(WaitError.Timeout)); }
+        return work(cancel, active);
+    });
+    // Both branches joined. A replacement can now take the execution
+    // without overlapping the old callback. Watch preemption and inline
+    // cancellation also release step leases without advancing attempts.
+    let replay = active.with::[Option[Held]](|inout slot| slot);
+    let stopped = check_stop(options,stop);
+    if let Some(prior) = replay {
+        // Losing an inline driver stops this local attempt. The child
+        // remains linked and independently recoverable, including by a
+        // second caller in this same parent turn. Never revoke a successor.
+        let retiring = stopped == Err(EngineError.Wait(WaitError.Cancelled))
+            || stopped == Err(EngineError.Wait(WaitError.Timeout));
+        let cancelled = inline_driver && retiring;
+        if prior.replay || cancelled {
+            try transaction(|| {
+                // Replay and inline release must lock the parent before
+                // its steps, just like acquisition and publication. Taking
+                // it only in suspend_run would reverse the lock order.
+                if cancelled || Database.dialect() == Dialect.Postgres {
+                    let held = try exec("UPDATE derp_runs SET notified=notified WHERE run_id=$1 AND epoch=$2 AND state=1",
+                        [PgParam.Text(prior.id[..]),PgParam.Int64(prior.epoch)]);
+                    if held == 0 { return Ok(()); }
+                }
+                let _ = try exec("UPDATE derp_steps SET owner_epoch=0,due=0 WHERE run_id=$1 AND owner_epoch=$2 AND payload IS NULL",
+                    [PgParam.Text(prior.id[..]),PgParam.Int64(prior.epoch)]);
+                return suspend_run(prior.id[..],prior.epoch,Some(0i64),"");
+            }) else |e| return Err(EngineError.Store(e));
+            return Ok(true);
+        }
+        // A stopped worker has joined the handler. Hand the unfinished run
+        // back without applying a pending workflow interrupt as a suspension.
+        // A normal decision, revocation or takeover already changed the row.
+        if retiring {
+            let _ = try exec("UPDATE derp_runs SET state=0,due=0,notified=0 WHERE run_id=$1 AND epoch=$2 AND state=1",
+                [PgParam.Text(prior.id[..]),PgParam.Int64(prior.epoch)]) else |e| return Err(EngineError.Store(e));
+        }
+    }
+    try stopped;
+    if result == Err(TaskError::[EngineError].Failed(EngineError.Store(SqlError.LostLease))) {
+        let last = active.with::[Option[Held]](|inout slot| slot);
+        if let Some(prior) = last {
+            let revoked = try find_one::[Claim]("SELECT epoch FROM derp_runs WHERE run_id=$1 AND exit_state=5 AND (epoch<>$2 OR state<>1)",
+                [PgParam.Text(prior.id[..]), PgParam.Int64(prior.epoch)]) else |e| return Err(EngineError.Store(e));
+            if revoked != None { return Ok(true); }
+        }
+    }
+    return match result {
+        Ok(_) => Ok(false),
+        Err(TaskError.Wait(e)) => Err(EngineError.Wait(e)),
+        Err(TaskError.Failed(e)) => Err(e),
+    };
+}
+
+// Keep the name and deadline policy with each registration. Only dispatch is
+// erased. The original claim, payload codec and exit codec stay monomorphic.
+interface Runner {
+    fn tick(self, name: Slice[u8], id: Slice[u8], lease_ms: i64, now: i64)
+        -> Result[bool,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic);
+    fn execute(self, name: Slice[u8], id: Slice[u8], key: Slice[u8], bytes: Slice[u8], now_ms: i64, stop: Cancellation, turn: Turn)
+        -> Result[StrBuf,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic);
+    fn describe(self, name: Slice[u8]) -> Result[Definition,SqlError] can(Alloc);
+    fn schedule(self) -> Option[Schedule[3]];
+    fn project(self, bytes: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi);
+    fn submit(self, name: Slice[u8], key: Option[Slice[u8]], bytes: Slice[u8], expected: Option[Slice[u8]], now_ms: i64)
+        -> Result[StrBuf,SqlError] can(Database,Alloc,Block,Ffi);
+    fn encode(self, row: RunSnapshot) -> Result[StrBuf,SqlError] can(Alloc);
+    fn invoke(self, name: Slice[u8], lease_ms: i64, run: Slice[u8], now: i64,
+        supervisor: Supervisor, cancel: Cancellation, active: Mutex[Option[Held]])
+        -> Result[bool, SqlError] can(Database, ExecutionDriver, Alloc, Block, Ffi, Panic);
+}
+
+linear struct Binding[linear P,linear S,linear X,linear R] {
+    annotations: Option[Attributes],
+    schema: WorkflowSchema,
+    services: R,
+    projection: Option[fn(R,P) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi)],
+    handler: fn(R,inout Instance,P) -> Result[Decision[S,X],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic),
+}
+
+impl[linear P,linear S,linear X,linear R] Binding[P,S,X,R] {
+    pub fn dispose(own self) can(Alloc,R.dispose) {
+        let Binding { annotations: _,schema: _,services,projection: _,handler: _ } = move self;
+        (move services).dispose();
+    }
+}
+
+fn invoke_function[linear P,linear S,linear X](
+    handler: fn(inout Instance,P) -> Result[Decision[S,X],SqlError] can(Database,Alloc,Block,Ffi,Panic),
+    inout ctx: Instance, payload: P) -> Result[Decision[S,X],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+    return handler(inout ctx,payload);
+}
+
+impl[linear P,linear S,linear X,linear R] Runner for Binding[P,S,X,R] {
+    fn tick(self, name: Slice[u8], id: Slice[u8], lease_ms: i64, now: i64)
+        -> Result[bool,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        let flow = Workflow::[P,S,X] { name, lease_ms, annotations: self.annotations };
+        let handler = self.handler;
+        return flow.claim(now,id,None,Cancellation.none(),|inout ctx,payload| {
+            ctx.set_schedule(self.schema.schedule);
+            return handler(self.services,inout ctx,payload);
+        });
+    }
+
+    fn execute(self, name: Slice[u8], id: Slice[u8], key: Slice[u8], bytes: Slice[u8], now_ms: i64, stop: Cancellation, turn: Turn)
+        -> Result[StrBuf,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        let input = try json_parse::[P](bytes) else |e| return Err(SqlError.InvalidPayload);
+        defer json_dispose_value::[P](move input);
+        let handler = self.handler;
+        return Instance.external(name,id,key,now_ms,stop,self.annotations,self.schema,turn,|inout ctx| {
+            let result = try handler(self.services,inout ctx,input);
+            defer (move result).dispose();
+            return result.envelope(ctx);
+        });
+    }
+
+    fn describe(self, name: Slice[u8]) -> Result[Definition,SqlError] can(Alloc) {
+        return self.schema.describe(name,self.annotations);
+    }
+
+    fn schedule(self) -> Option[Schedule[3]] { return self.schema.schedule; }
+
+    fn project(self, bytes: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi) {
+        let derive = self.projection ?? return Err(SqlError.Invalid);
+        let input = try json_parse::[P](bytes) else |e| return Err(SqlError.InvalidPayload);
+        defer json_dispose_value::[P](move input);
+        return derive(self.services,input);
+    }
+
+    fn submit(self, name: Slice[u8], key: Option[Slice[u8]], bytes: Slice[u8], expected: Option[Slice[u8]], now_ms: i64)
+        -> Result[StrBuf,SqlError] can(Database,Alloc,Block,Ffi) {
+        let flow = Workflow::[P,S,X] { name: name, annotations: self.annotations, ..default };
+        let input = try json_parse::[P](bytes) else |e| return Err(SqlError.InvalidPayload);
+        defer json_dispose_value::[P](move input);
+        if let Some(derive) = self.projection {
+            let value = try derive(self.services,input);
+            defer (move value).dispose();
+            if let Some(given) = key { ensure(value.eq_slice(given),SqlError.Invalid); }
+            return flow.admit(value.as_slice(),input,expected,now_ms);
+        }
+        return flow.admit(key ?? return Err(SqlError.Invalid),input,expected,now_ms);
+    }
+
+    fn encode(self, row: RunSnapshot) -> Result[StrBuf,SqlError] can(Alloc) {
+        return encode_snapshot::[S,X](row,self.projection != None);
+    }
+
+    fn invoke(self, name: Slice[u8], lease_ms: i64, run: Slice[u8], now: i64,
+        supervisor: Supervisor, cancel: Cancellation, active: Mutex[Option[Held]])
+        -> Result[bool, SqlError] can(Database, ExecutionDriver, Alloc, Block, Ffi, Panic) {
+        let flow = Workflow::[P,S,X] { name: name, lease_ms: lease_ms, annotations: self.annotations };
+        let handler = self.handler;
+        return flow.managed_turn(now, run, supervisor, cancel, active, |inout ctx, payload| {
+            ctx.set_schedule(self.schema.schedule);
+            return handler(self.services,inout ctx,payload);
+        });
+    }
+}
+
+pub linear struct WorkflowRegistration { name: StrBuf, lease_ms: i64, runner: Box[dyn Runner] }
+impl WorkflowRegistration {
+    pub fn name(self) -> Slice[u8] { return self.name.as_slice(); }
+
+    pub fn describe(self) -> Result[Definition,SqlError] can(Alloc) {
+        return self.runner.describe(self.name());
+    }
+
+    /// The backend supplies the original, admitted payload every turn.
+    pub fn execute(self, id: Slice[u8], key: Slice[u8], payload: Slice[u8], now_ms: i64, stop: Cancellation)
+        -> Result[StrBuf,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        ensure(now_ms >= 0 && !slice_contains(key,"\0"),SqlError.Invalid);
+        let expected = try execution_digest(self.name(),key);
+        defer (move expected).dispose();
+        ensure(expected.eq_slice(id),SqlError.Invalid);
+        let owner = [Owner.new()];
+        defer { for item in move owner { (move item).dispose(); } }
+        let request = [Cell::[Option[InterruptMode]].new(None)];
+        let abandoned = [Cell::[bool].new(false)];
+        let turn = Turn { owners: owner[..], request: request[..], abandoned: abandoned[..], ..default };
+        return self.run_turn(id,key,payload,now_ms,stop,turn);
+    }
+
+    fn validate_key(self, payload: Slice[u8], key: Slice[u8]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let projected = try self.runner.project(payload);
+        defer (move projected).dispose();
+        ensure(projected.eq_slice(key),SqlError.Invalid);
+        return Ok(());
+    }
+
+    fn run_turn(self, id: Slice[u8], key: Slice[u8], payload: Slice[u8], now_ms: i64, stop: Cancellation, turn: Turn)
+        -> Result[StrBuf,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        return self.runner.execute(self.name(),id,key,payload,now_ms,stop,turn);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let WorkflowRegistration { name, lease_ms: _, runner } = move self;
+        (move name).dispose();
+        (move runner).dispose();
+    }
+}
+
+linear struct ScheduledRun { pub workflow: StrBuf, pub run_id: StrBuf, pub due: Option[i64] }
+
+/// A process-local, typed registry over the shared execution journal.
+pub linear struct WorkflowEngine { entries: LinearVec[WorkflowRegistration], min_lease: i64 }
+
+impl WorkflowEngine {
+    pub fn new() -> WorkflowEngine {
+        return WorkflowEngine { entries: LinearVec::[WorkflowRegistration].new(), min_lease: i64.MAX };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let WorkflowEngine { entries, min_lease: _ } = move self;
+        (move entries).dispose();
+    }
+
+    fn find(self, name: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.entries.len() {
+            if self.entries.with::[bool](i, |entry| entry.name.eq_slice(name)) ?? false { return Some(i); }
+        }
+        return None;
+    }
+
+    fn registration_name[linear P,linear S,linear X](flow: Workflow[P,S,X]) -> Result[StrBuf,SqlError] can(Alloc) {
+        ensure(flow.name.len() > 0 && !slice_contains(flow.name, "\0") && is_valid_utf8(flow.name) && flow.lease_ms >= 3, SqlError.Invalid);
+        let name = try StrBuf.from_slice(flow.name) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(move name);
+    }
+
+    pub fn register[linear P, linear S, linear X](inout self, flow: Workflow[P,S,X],
+        handler: fn(inout Instance, P) -> Result[Decision[S,X], SqlError] can(Database, Alloc, Block, Ffi, Panic))
+        -> Result[(), SqlError] can(Alloc) {
+        return self.register_with(flow,handler,invoke_function::[P,S,X]);
+    }
+
+    /// The registry consumes the service record on every path. Each
+    /// replay borrows the same record until the joined engine is disposed.
+    pub fn register_with[linear P,linear S,linear X,linear R: Send + Sync](inout self,
+        flow: Workflow[P,S,X], own services: R,
+        handler: fn(R,inout Instance,P) -> Result[Decision[S,X],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic))
+        -> Result[(),SqlError] can(Alloc,R.dispose) {
+        let entry = try WorkflowEngine.bind(flow,move services,None,None,handler);
+        return self.install_registration(move entry);
+    }
+
+    fn bind[linear P,linear S,linear X,linear R: Send + Sync](
+        flow: Workflow[P,S,X], own services: R,
+        schedule: Option[Schedule[3]],
+        projection: Option[fn(R,P) -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi)],
+        handler: fn(R,inout Instance,P) -> Result[Decision[S,X],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic))
+        -> Result[WorkflowRegistration,SqlError] can(Alloc,R.dispose) {
+        let name = try WorkflowEngine.registration_name::[P,S,X](flow) else |e| {
+            (move services).dispose();
+            return Err(e);
+        };
+        errdefer (move name).dispose();
+        let code = Binding::[P,S,X,R] { annotations: flow.annotations, schema: WorkflowSchema.of::[P,S,X](schedule), services: move services, projection, handler };
+        let runner = try box_dyn::[Runner](move code) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(WorkflowRegistration { name: move name, lease_ms: flow.lease_ms, runner: move runner });
+    }
+
+    pub fn install_registration(inout self, own entry: WorkflowRegistration) -> Result[(),SqlError] can(Alloc) {
+        if let Some(index) = self.find(entry.name()) {
+            let previous = try self.entries.replace(index,move entry) else |rejected| {
+                (move rejected).dispose();
+                return Err(SqlError.Invalid);
+            };
+            (move previous).dispose();
+            self.min_lease = i64.MAX;
+            for i in 0usize..self.entries.len() { self.min_lease = min(self.min_lease,self.entries.at[i].lease_ms); }
+            return Ok(());
+        }
+        let lease = entry.lease_ms;
+        try self.entries.push_or_dispose(move entry) else |e| return Err(SqlError.OutOfMemory);
+        self.min_lease = min(self.min_lease, lease);
+        return Ok(());
+    }
+
+    /// Claim at most one due turn for this exact registration and id.
+    /// The caller drives time and renewal, as with Workflow.tick.
+    pub fn tick(self, name: Slice[u8], id: Slice[u8], now_ms: i64)
+        -> Result[bool,EngineError] can(Database,Alloc,Block,Ffi,Panic) {
+        ensure(valid_execution_id(id),EngineError.Store(SqlError.Invalid));
+        let index = self.find(name) ?? return Err(EngineError.Unregistered);
+        with ExecutionDriver = self;
+        let worked = try self.entries.at[index].runner.tick(name,id,self.entries.at[index].lease_ms,now_ms)
+            else |e| return Err(EngineError.Store(e));
+        return Ok(worked);
+    }
+
+    /// Drive every registered name until stopped. Unregistered work belongs
+    /// to another service and is never claimed by this worker.
+    pub fn run(self, options: WorkerOptions, stop: Cancellation)
+        -> Result[(), EngineError] can(Database, Alloc, Ffi, Block, Panic) {
+        return self.registered(options,stop,|| Ok(()));
+    }
+
+    /// Allocate an isolated process-local execution journal for one program.
+    /// The client and every dispatcher and heartbeat use separate connections.
+    /// Join all work before releasing the SQLite memdb keeper.
+    pub fn memory[linear A: Send,linear C: Sync](self, deadline: Option[Instant], poll_ms: u64, concurrency: usize,
+        services: C, program: fn(C,Cancellation) -> Result[A,EngineError] can(Database,ExecutionDriver,Alloc,Block,Ffi,LockLevel <= 65535))
+        -> Result[A,EngineError] can(Alloc,Block,Ffi,Panic,A.dispose) {
+        var name = StrBuf.new();
+        defer (move name).dispose();
+        try hex_token(16,inout name) else |e| return Err(EngineError.Store(SqlError.System(e)));
+        let options = WorkerOptions { source: name.as_slice(), shared_memory: true, deadline: deadline, poll_ms: poll_ms, ..default };
+        try check_stop(options,Cancellation.none());
+        let client = try worker_client(Dialect.Sqlite,options.source,true);
+        defer { let _ = (move client).close(); }
+        with Database = client;
+        try install() else |e| return Err(EngineError.Store(e));
+        return self.scoped::[A,C](options,concurrency,services,program);
+    }
+
+    /// Drive registered workflows while a client uses its own SQL connection.
+    /// A worker fault wakes the client. Client exit stops the group.
+    /// All handlers and heartbeats join before this scope returns.
+    pub fn scoped[linear A: Send,linear C: Sync](self, options: WorkerOptions, concurrency: usize,
+        services: C, program: fn(C,Cancellation) -> Result[A,EngineError] can(Database,ExecutionDriver,Alloc,Block,Ffi,LockLevel <= 65535))
+        -> Result[A,EngineError] can(Database,Alloc,Block,Ffi,Panic,A.dispose) {
+        ensure(concurrency > 0 && self.entries.len() > 0,EngineError.Store(SqlError.Invalid));
+        try validate_worker(self.min_lease,options,Cancellation.none());
+        let kind = Database.dialect();
+        let source = try StrBuf.from_slice(options.source) else |e| return Err(EngineError.Store(SqlError.OutOfMemory));
+        defer (move source).dispose();
+        let ready = try Event.new() else |e| return Err(EngineError.Wait(WaitError.System(e)));
+        defer { let _ = (move ready).close(); }
+        let close = try CancelToken.new() else |e| return Err(EngineError.Wait(WaitError.System(e)));
+        defer { let _ = (move close).close(); }
+        let deadline = options.deadline;
+        let shared_memory = options.shared_memory;
+        let result = concurrent::[A,(),EngineError](|cancel| {
+            defer { let _ = close.cancel(); }
+            var selector = Selector::[2].new();
+            let start = try selector.wait([Interest.read(ready.borrow())],deadline,cancel)
+                else |e| return Err(EngineError.Wait(WaitError.System(e)));
+            ensure(start != Selection.Cancelled,EngineError.Wait(WaitError.Cancelled));
+            ensure(start != Selection.Timer,EngineError.Wait(WaitError.Timeout));
+            let client = try observer_client(kind,source.as_slice(),shared_memory,deadline,cancel);
+            defer { let _ = (move client).close(); }
+            try cancel.check() else |e| return Err(EngineError.Wait(e));
+            with Database = client, ExecutionDriver = self;
+            return program(services,cancel);
+        }, |cancel| {
+            let status = self.dispatch_group(options,source,concurrency,kind,close,ready);
+            if status == Err(EngineError.Wait(WaitError.Cancelled)) && close.watch().check() == Err(WaitError.Cancelled) {
+                return Ok(());
+            }
+            return status;
+        });
+        let (value, _) = try move result else |e| return Err(match e {
+            TaskError.Failed(err) => err, TaskError.Wait(err) => EngineError.Wait(err),
+        });
+        return Ok(move value);
+    }
+
+    // The calling thread owns one dispatcher. Extra dispatchers borrow
+    // the same registrations, each under a separate database and monitor.
+    fn dispatch_group(self, options: WorkerOptions, source: StrBuf, concurrency: usize, kind: Dialect,
+        close: CancelToken, ready: Event) -> Result[(),EngineError] can(Database,Alloc,Block,Ffi,Panic) {
+        let start: scoped fn() -> Result[(),EngineError] can(Ffi) = || {
+            try ready.signal() else |e| return Err(EngineError.Wait(WaitError.System(e)));
+            return Ok(());
+        };
+        if concurrency == 1 { return self.registered(options,close.watch(),start); }
+        let deadline = options.deadline;
+        let poll_ms = options.poll_ms;
+        let memory = options.shared_memory;
+        let threshold = options.in_memory_threshold_ms;
+        let reconnect = options.reconnect;
+        let failure = OnceLock::[EngineError].new();
+        let group = joined_threads::[Result[(),EngineError]](concurrency-1,Cancellation.none(),close,|| {
+            // Handoff writes must stay usable after the client requests stop.
+            let client = try worker_client(kind,source.as_slice(),memory) else |e| {
+                let _ = failure.set(e);
+                let _ = close.cancel();
+                return;
+            };
+            defer { let _ = (move client).close(); }
+            let worker = WorkerOptions { source: source.as_slice(),shared_memory: memory,deadline,
+                poll_ms,in_memory_threshold_ms: threshold,reconnect };
+            with Database = client;
+            if let Err(e) = self.registered(worker,close.watch(),|| Ok(())) {
+                if e == EngineError.Wait(WaitError.Cancelled) && close.watch().check() == Err(WaitError.Cancelled) { return; }
+                let _ = failure.set(e);
+                let _ = close.cancel();
+            }
+        },|| self.registered(options,close.watch(),start));
+        let error = (move failure).into_inner();
+        let primary = try group else |e| return Err(EngineError.Store(e));
+        if let Some(e) = error { return Err(e); }
+        return primary;
+    }
+
+    fn registered(self, options: WorkerOptions, stop: Cancellation, ready: scoped fn() -> Result[(),EngineError] can(Ffi))
+        -> Result[(),EngineError] can(Database,Alloc,Block,Ffi,Panic) {
+        ensure(self.entries.len() > 0, EngineError.Store(SqlError.Invalid));
+        var names = StrBuf.new();
+        defer (move names).dispose();
+        names.write_byte('[');
+        for i in 0usize..self.entries.len() {
+            if i != 0 { names.write_byte(','); }
+            let result = self.entries.with::[Result[(), SqlError]](i, |entry| {
+                try json_quote(entry.name.as_slice(), inout names) else |e| return Err(SqlError.InvalidPayload);
+                return Ok(());
+            }) ?? return Err(EngineError.Store(SqlError.Invalid));
+            try result else |e| return Err(EngineError.Store(e));
+        }
+        names.write_byte(']');
+        ensure(!names.failed(), EngineError.Store(SqlError.OutOfMemory));
+        return self.serve("", names.as_slice(), options, stop,ready);
+    }
+
+    /// Drive an existing execution and its entire linked graph, through
+    /// terminal intermediates. Suspended work waits for a signal or resume.
+    pub fn recover(self, root_id: Slice[u8], options: WorkerOptions, stop: Cancellation)
+        -> Result[(), EngineError] can(Database, Alloc, Ffi, Block, Panic) {
+        ensure(valid_execution_id(root_id), EngineError.Store(SqlError.Invalid));
+        return self.serve(root_id, "", options, stop,|| Ok(()));
+    }
+
+    fn serve(self, root: Slice[u8], names: Slice[u8], options: WorkerOptions, stop: Cancellation,
+        ready: scoped fn() -> Result[(),EngineError] can(Ffi))
+        -> Result[(), EngineError] can(Database, Alloc, Ffi, Block, Panic) {
+        try validate_worker(self.min_lease, options, stop);
+        var started = false;
+        return supervise::[()](options,stop,|| {
+            loop {
+                let interrupted = try session(root, false, self.min_lease, options, stop,|cancel,active| {
+                    if !started { try ready(); started = true; }
+                    return self.work(root,names,options,stop,cancel,active);
+                });
+                if !interrupted { return Ok(()); }
+                try check_stop(options, stop);
+            }
+            return Err(EngineError.Store(SqlError.Invalid));
+        });
+    }
+
+    fn work(self, root: Slice[u8], names: Slice[u8], options: WorkerOptions, stop: Cancellation,
+        cancel: Cancellation, active: Mutex[Option[Held]]) -> Result[(), EngineError] can(Database, Alloc, Ffi, Block, Panic) {
+        var selector = Selector::[1].new();
+        let targeted = root.len() > 0;
+        let postgres = Database.dialect() == Dialect.Postgres;
+        let query = if targeted {
+            "WITH RECURSIVE linked(id) AS (SELECT run_id FROM derp_runs WHERE run_id=$1 UNION SELECT c.child FROM derp_children c JOIN linked l ON l.id=c.parent) SELECT workflow,run_id,CASE WHEN state IN (0,1) THEN due ELSE NULL END AS due FROM derp_runs WHERE run_id IN (SELECT id FROM linked) AND state IN (0,1,2,6) ORDER BY CASE WHEN state IN (0,1) THEN 0 ELSE 1 END,due,run_id LIMIT 1"
+        } else if postgres {
+            "SELECT workflow,run_id,due FROM derp_runs WHERE workflow IN (SELECT json_array_elements_text($1::json)) AND state IN (0,1) ORDER BY due,run_id LIMIT 1"
+        } else {
+            "SELECT workflow,run_id,due FROM derp_runs WHERE workflow IN (SELECT value FROM json_each($1)) AND state IN (0,1) ORDER BY due,run_id LIMIT 1"
+        };
+        // After losing a claim, bypass busy rows on the next scan. Keep
+        // ordinary scheduling reads lock-free, including future leases.
+        var contended = false;
+        let available = if targeted {
+            "WITH RECURSIVE linked(id) AS (SELECT run_id FROM derp_runs WHERE run_id=$1 UNION SELECT c.child FROM derp_children c JOIN linked l ON l.id=c.parent) SELECT workflow,run_id,due FROM derp_runs WHERE run_id IN (SELECT id FROM linked) AND state IN (0,1) AND due<=$2 ORDER BY due,run_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED"
+        } else {
+            "SELECT workflow,run_id,due FROM derp_runs WHERE workflow IN (SELECT json_array_elements_text($1::json)) AND state IN (0,1) AND due<=$2 ORDER BY due,run_id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED"
+        };
+        let supervisor = Supervisor { parent: stop, options: options };
+        loop {
+            // A handler can request shutdown and queue a replay in the
+            // same turn. Do not claim it before the monitor observes stop.
+            try check_stop(options, stop);
+            try check_stop(options, cancel);
+            let key = PgParam.Text(if targeted { root } else { names });
+            let row = if contended {
+                let now = try current_ms();
+                try find_one::[ScheduledRun](available,[key,PgParam.Int64(now)])
+                    else |e| return Err(EngineError.Store(e))
+            } else {
+                try find_one::[ScheduledRun](query,[key]) else |e| return Err(EngineError.Store(e))
+            };
+            var delay = options.poll_ms;
+            if let Some(task) = move row {
+                defer json_dispose_value::[ScheduledRun](move task);
+                if let Some(due) = task.due {
+                    let now = try current_ms();
+                    if due <= now {
+                        let index = self.find(task.workflow.as_slice()) ?? return Err(EngineError.Unregistered);
+                        // Selection never grants ownership. A competing worker
+                        // may already have taken or settled this exact row.
+                        with ExecutionDriver = self;
+                        let attempt = self.entries.with::[Result[bool, SqlError]](index, |entry|
+                            entry.runner.invoke(entry.name.as_slice(), entry.lease_ms, task.run_id.as_slice(), now, supervisor, cancel, active)
+                        ) ?? return Err(EngineError.Unregistered);
+                        let claimed = try attempt else |e| return Err(EngineError.Store(e));
+                        contended = postgres && !claimed;
+                        continue;
+                    }
+                    delay = min(delay, (due - now) as u64);
+                }
+            } else if targeted {
+                if !contended { return Ok(()); }
+                // A skipped row may be locked or already complete. Read the
+                // graph without locks before spending another poll interval.
+                let pending = try find_one::[ScheduledRun](query,[key]) else |e| return Err(EngineError.Store(e));
+                let Some(task) = move pending else { return Ok(()); };
+                json_dispose_value::[ScheduledRun](move task);
+            }
+            contended = false;
+            try wait_cycle(inout selector, delay, options.deadline, cancel);
+        }
+    }
+}
+
+fn validate_worker(lease: i64, options: WorkerOptions, stop: Cancellation) -> Result[(), EngineError] can(Database, Ffi) {
+    try check_stop(options, stop);
+    ensure(lease >= 3 && Database.depth() == 0, EngineError.Store(SqlError.Invalid));
+    ensure(!options.shared_memory || Database.dialect() == Dialect.Sqlite, EngineError.Store(SqlError.Invalid));
+    if Database.dialect() == Dialect.Sqlite {
+        ensure(options.source.len() > 0 && options.source != ":memory:", EngineError.Store(SqlError.Invalid));
+    }
+    return Ok(());
+}
+
+enum DriveMode { Shared, Child, Target }
+
+impl[linear P, linear S, linear X] Workflow[P, S, X] {
+    fn drive_child[cap E](self, id: Slice[u8], control: Supervisor, stop: Cancellation,
+        handler: inout scoped fn(inout Instance, P) -> Result[Decision[S, X], SqlError] can(E))
+        -> Result[(), SqlError] can(Database, Alloc, Block, Ffi, Panic, E) {
+        ensure(self.lease_ms >= 3, SqlError.Invalid);
+        try self.drive(id, DriveMode.Child, control.options, stop, handler) else |e| {
+            return Err(match e { EngineError.Store(err) => err, EngineError.Wait(_) => SqlError.Aborted, EngineError.Unregistered => SqlError.Invalid, EngineError.ScheduleExhausted => SqlError.Aborted });
+        };
+        return Ok(());
+    }
+
+    fn drive[cap E](self, target: Slice[u8], mode: DriveMode, options: WorkerOptions, stop: Cancellation,
+        handler: inout scoped fn(inout Instance, P) -> Result[Decision[S, X], SqlError] can(E))
+        -> Result[(), EngineError] can(Database, Alloc, Block, Ffi, Panic, E) {
+        // A persisted interrupt revokes the active epoch. Start a fresh scope
+        // for its compensations without turning a normal interrupt into a
+        // storage failure. Other lease losses must reach the supervisor.
+        loop {
+            try check_stop(options, stop);
+            let interrupted = try session(target, mode == DriveMode.Child, self.lease_ms, options, stop,
+                |cancel,active| self.work(target, mode, options, stop, cancel, active, handler));
+            if !interrupted { return Ok(()); }
+        }
+        return Err(EngineError.Store(SqlError.Invalid));
+    }
+
+    fn managed_turn[cap E](self, now: i64, target: Slice[u8], supervisor: Supervisor,
+        cancel: Cancellation, active: Mutex[Option[Held]],
+        handler: inout scoped fn(inout Instance, P) -> Result[Decision[S, X], SqlError] can(E))
+        -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi, E) {
+        return self.claim(now, target, Some(supervisor), cancel, |inout ctx, input| {
+            let held = try Held.new(ctx, self.lease_ms);
+            active.with::[()](|inout slot| { slot = Some(held); });
+            errdefer {
+                active.with::[()](|inout slot| {
+                    var last = slot ?? held;
+                    last.active = false;
+                    slot = Some(last);
+                });
+            }
+            try ctx.check();
+            let decision = try handler(inout ctx, input);
+            // A worker stop is graceful for the current ordinary handler.
+            // Interrupted activities have already rejected their result.
+            errdefer (move decision).dispose();
+            try ctx.verify_lease();
+            let interrupted = active.with::[bool](|inout slot| {
+                var last = slot ?? held;
+                last.active = false;
+                slot = Some(last);
+                return last.replay;
+            });
+            ensure(!interrupted,SqlError.Aborted);
+            return Ok(move decision);
+        });
+    }
+
+    fn work[cap E](self, target: Slice[u8], mode: DriveMode, options: WorkerOptions, stop: Cancellation, cancel: Cancellation, active: Mutex[Option[Held]],
+        handler: inout scoped fn(inout Instance, P) -> Result[Decision[S, X], SqlError] can(E))
+        -> Result[(), EngineError] can(Database, Alloc, Block, Ffi, E) {
+        var selector = Selector::[1].new();
+        loop {
+            // A handler can request shutdown and queue a replay in the
+            // same turn. Do not claim it before the monitor observes stop.
+            try check_stop(options, stop);
+            try check_stop(options, cancel);
+            if target.len() != 0usize {
+                let found = try find_one::[RunState]("SELECT state FROM derp_runs WHERE run_id=$1", [PgParam.Text(target)])
+                    else |e| return Err(EngineError.Store(e));
+                let row = found ?? return Err(EngineError.Store(SqlError.Invalid));
+                if (row.state >= 3i32 && row.state <= 5i32) || row.state == 7 { return Ok(()); }
+            }
+            let now = try current_ms();
+            let supervisor = Supervisor { parent: stop, options: options };
+            let progress = try self.managed_turn(now, if mode == DriveMode.Shared { "" } else { target }, supervisor, cancel, active, handler)
+                else |e| return Err(EngineError.Store(e));
+            if mode == DriveMode.Child { return Ok(()); }
+            if progress { continue; }
+            let next = try (if mode == DriveMode.Target {
+                find_one::[NextWake]("SELECT due AS next_due FROM derp_runs WHERE run_id=$1 AND state IN (0,1)",[PgParam.Text(target)])
+            } else {
+                find_one::[NextWake]("SELECT MIN(due) AS next_due FROM derp_runs WHERE workflow=$1 AND state IN (0,1)",[PgParam.Text(self.name)])
+            }) else |e| return Err(EngineError.Store(e));
+            var delay = options.poll_ms;
+            if let Some(record) = next {
+                if let Some(due) = record.next_due {
+                    let clock = try current_ms();
+                    // A different transaction may have locked an overdue run.
+                    delay = if due <= clock { 1u64 } else { min(delay, (due - clock) as u64) };
+                }
+            }
+            try wait_cycle(inout selector, delay, options.deadline, cancel);
+        }
+    }
+
+    /// Observe external work without claiming it. A timeout or cancel affects
+    /// only this waiter. An absent key can be submitted by another worker.
+    pub fn await_complete[const N: usize](self, key: Slice[u8], policy: Schedule[N], deadline: Option[Instant], stop: Cancellation)
+        -> Result[RunStatus[S, X], EngineError] can(Database, Alloc, Ffi, Block) {
+        let result = try self.await_terminal(key,policy,deadline,stop);
+        return Ok(try (move result).into_status() else |e| return Err(EngineError.Store(e)));
+    }
+
+    /// Observe the full exit without a compile-time reason limit. Read the
+    /// outcome and the compound cause atomically, after durable cleanup.
+    pub fn await_terminal[const N: usize](self, key: Slice[u8], policy: Schedule[N], deadline: Option[Instant], stop: Cancellation)
+        -> Result[Terminal[S,X],EngineError] can(Database,Alloc,Ffi,Block) {
+        ensure(Database.depth() == 0, EngineError.Store(SqlError.Invalid));
+        let id = try self.execution_id(key) else |e| return Err(EngineError.Store(e));
+        defer (move id).dispose();
+        with Clock = SystemClock {};
+        var rng = SystemRng {};
+        with Rng = inout rng;
+        var retries: Option[RetryState[N]] = None;
+        // Subscribe before the first read to close the read / sleep race.
+        // The channel is derived exclusively from a lower-case hex digest.
+        let pg = Database.dialect() == Dialect.Postgres;
+        try check_observer(deadline,stop);
+        let watch = if pg { Some(try CompletionWatch.listen(id.as_slice())) } else { None };
+        defer { if let Some(listener) = watch { listener.close(); } }
+        var selector = Selector::[1].new();
+        loop {
+            try check_observer(deadline,stop);
+            let found = try find_one::[RunSnapshot]("SELECT state,output,cause FROM derp_runs WHERE workflow=$1 AND run_id=$2 AND state IN (3,4,5,7)",
+                [PgParam.Text(self.name),PgParam.Text(id.as_slice())]) else |e| return Err(EngineError.Store(e));
+            if let Some(row) = move found {
+                defer json_dispose_value::[RunSnapshot](move row);
+                return Ok(try terminal::[S,X](row) else |e| return Err(EngineError.Store(e)));
+            }
+            // The first observation is free, even with an empty schedule.
+            // Start the elapsed-time budget only when waiting becomes necessary.
+            let ms = try observation_delay(inout retries,policy);
+            if ms == 0 { continue; }
+            if !pg { try wait_cycle(inout selector, ms, deadline, stop); continue; }
+            var until = try deadline_after_ms(ms) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+            if let Some(limit) = deadline { if limit.before(until) { until = limit; } }
+            if let Some(listener) = watch { try listener.wait(Some(until),stop); }
+        }
+    }
+
+    /// Register a handler for this worker's lifetime. Graceful cancellation
+    /// leaves queued and suspended runs available to the next worker.
+    pub fn run[cap E](self, options: WorkerOptions, stop: Cancellation,
+        handler: inout scoped fn(inout Instance, P) -> Result[Decision[S, X], SqlError] can(E))
+        -> Result[(), EngineError] can(Database, Alloc, Block, Ffi, Panic, E) {
+        try validate_worker(self.lease_ms, options, stop);
+        return supervise::[()](options,stop,|| self.drive("", DriveMode.Shared, options, stop, handler));
+    }
+
+    /// Submit and drive this workflow until the execution reaches a terminal
+    /// state. Cancellation stops waiting. Interrupt explicitly to stop a run.
+    pub fn execute[cap E](self, key: Slice[u8], input: P, options: WorkerOptions, stop: Cancellation,
+        handler: inout scoped fn(inout Instance, P) -> Result[Decision[S, X], SqlError] can(E))
+        -> Result[RunStatus[S, X], EngineError] can(Database, Alloc, Block, Ffi, Panic, E) {
+        return self.submitted::[RunStatus[S,X]](key,input,options,stop,|id| {
+            try self.drive(id,DriveMode.Shared,options,stop,handler);
+            return self.terminal(id);
+        });
+    }
+
+    fn submitted[linear A,cap E](self, key: Slice[u8], input: P, options: WorkerOptions, stop: Cancellation,
+        body: inout scoped fn(Slice[u8]) -> Result[A,EngineError] can(E))
+        -> Result[A,EngineError] can(Database,Alloc,Block,Ffi,E) {
+        try validate_worker(self.lease_ms, options, stop);
+        let id = try self.execution_id(key) else |e| return Err(EngineError.Store(e));
+        defer (move id).dispose();
+        return supervise::[A](options,stop,|| {
+            let _ = try self.submit_id(id.as_slice(), key, input, try current_ms()) else |e| return Err(EngineError.Store(e));
+            return body(id.as_slice());
+        });
+    }
+
+    fn terminal(self, id: Slice[u8]) -> Result[RunStatus[S,X],EngineError] can(Database,Alloc,Block,Ffi) {
+        var next: Option[i64] = None;
+        let found = try self.poll_id(id, inout next) else |e| return Err(EngineError.Store(e));
+        let result = (move found) ?? return Err(EngineError.Store(SqlError.Invalid));
+        return Ok(move result);
+    }
+
+    /// Keep owner-local resources across suspension. This driver claims only
+    /// the requested key. A restart releases its old scope before reconnect.
+    pub fn provide_scope[linear R,cap E](self, key: Slice[u8], input: P, options: WorkerOptions, stop: Cancellation,
+        release: inout scoped fn(own R,ScopeExit) can(E),
+        handler: inout scoped fn(inout Instance,P,inout WorkflowScope[R]) -> Result[Decision[S,X],SqlError] can(E))
+        -> Result[RunStatus[S,X],EngineError] can(Database,Alloc,Block,Ffi,Panic,E) {
+        return self.submitted::[RunStatus[S,X]](key,input,options,stop,|id| {
+            var scope = WorkflowScope::[R].new();
+            var outcome = ScopeExit.Abandoned;
+            defer (move scope).close(outcome,release);
+            try self.drive(id,DriveMode.Target,options,stop,|inout ctx,payload| {
+                // Journaled cleanup belongs to the last body, not a replay.
+                if ctx.finalizer == None { scope.begin(); }
+                return handler(inout ctx,payload,inout scope);
+            });
+            let status = try self.terminal(id);
+            outcome = match status {
+                RunStatus.Succeeded(_) => ScopeExit.Terminal(Exit.Success),
+                RunStatus.Failed(_) => ScopeExit.Terminal(Exit.Failure),
+                RunStatus.Defected(_) => ScopeExit.Terminal(Exit.Defect),
+                RunStatus.Interrupted => ScopeExit.Terminal(Exit.Interrupted),
+                _ => ScopeExit.Abandoned,
+            };
+            return Ok(move status);
+        });
+    }
+}
+
+pub enum ScopeExit { Terminal(Exit), Abandoned }
+
+/// Retained values are local to the driving invocation and never encoded.
+/// A linear enum lets one workflow keep different kinds of resources.
+pub linear struct WorkflowScope[linear R] {
+    entries: LinearVec[R], mark: usize,
+}
+
+impl[linear R] WorkflowScope[R] {
+    fn new() -> WorkflowScope[R] { return WorkflowScope::[R] { entries: LinearVec::[R].new(), mark: 0 }; }
+    fn begin(inout self) { self.mark = self.entries.len(); }
+    pub fn len(self) -> usize { return self.entries.len(); }
+
+    /// The caller retains the owner on allocation failure.
+    pub fn hold(inout self, own resource: R) -> Result[usize,Unstored[R]] can(Alloc) {
+        let slot = self.entries.len();
+        try self.entries.push(move resource);
+        return Ok(slot);
+    }
+
+    pub fn with[linear A,cap E](self, slot: usize, use_resource: inout scoped fn(R) -> A can(E))
+        -> Option[A] can(E) {
+        return self.entries.with::[A](slot,use_resource);
+    }
+
+    fn close[cap E](own self, outcome: ScopeExit, release: inout scoped fn(own R,ScopeExit) can(E))
+        can(Alloc,E) {
+        let WorkflowScope { entries,mark } = move self;
+        var current = move entries;
+        let _ = current.drain_from(mark,|own value| release(move value,outcome));
+        // Superseded runs close with success, so their compensations do not
+        // run twice. Lost ownership abandons the entire local scope instead.
+        let prior = if outcome == ScopeExit.Abandoned { outcome } else { ScopeExit.Terminal(Exit.Success) };
+        (move current).into_each(|own value| release(move value,prior));
+    }
+}
+
+impl WorkflowEngine {
+    pub fn describe(self, name: Slice[u8]) -> Result[Definition,EngineError] can(Alloc) {
+        let i = self.find(name) ?? return Err(EngineError.Unregistered);
+        let item = try self.entries.at[i].runner.describe(name) else |e| return Err(EngineError.Store(e));
+        return Ok(move item);
+    }
+
+    pub fn execution_id(self, name: Slice[u8], key: Slice[u8]) -> Result[StrBuf,EngineError] can(Alloc) {
+        let _ = self.find(name) ?? return Err(EngineError.Unregistered);
+        let id = try execution_digest(name,key) else |e| return Err(EngineError.Store(e));
+        return Ok(move id);
+    }
+
+    /// Emit the Workflow.Result JSON envelope, or None while queued or running.
+    pub fn poll_encoded(self, name: Slice[u8], id: Slice[u8]) -> Result[Option[StrBuf],EngineError] can(Database,Alloc,Block,Ffi) {
+        let i = self.find(name) ?? return Err(EngineError.Unregistered);
+        let row = (try result_snapshot(name,id) else |e| return Err(EngineError.Store(e))) ?? return Ok(None);
+        defer json_dispose_value::[RunSnapshot](move row);
+        let result = try self.entries.at[i].runner.encode(row) else |e| return Err(EngineError.Store(e));
+        return Ok(Some(move result));
+    }
+
+    pub fn control(self, name: Slice[u8], id: Slice[u8], command: ExecutionControl)
+        -> Result[(),EngineError] can(Database,Alloc,Block,Ffi) {
+        let _ = self.find(name) ?? return Err(EngineError.Unregistered);
+        try control_execution(name,id,command) else |e| return Err(EngineError.Store(e));
+        return Ok(());
+    }
+
+    /// Reconstruct the application payload with the registered decoder.
+    pub fn idempotency_key(self, name: Slice[u8], bytes: Slice[u8])
+        -> Result[StrBuf,EngineError] can(Alloc,Block,Ffi) {
+        let i = self.find(name) ?? return Err(EngineError.Unregistered);
+        let key = try self.entries.at[i].runner.project(bytes) else |e| return Err(EngineError.Store(e));
+        return Ok(move key);
+    }
+
+    pub fn execution_id_from_payload(self, name: Slice[u8], bytes: Slice[u8])
+        -> Result[StrBuf,EngineError] can(Alloc,Block,Ffi) {
+        let key = try self.idempotency_key(name,bytes);
+        defer (move key).dispose();
+        let id = try execution_digest(name,key.as_slice()) else |e| return Err(EngineError.Store(e));
+        return Ok(move id);
+    }
+
+    pub fn submit_payload(self, name: Slice[u8], bytes: Slice[u8], now_ms: i64)
+        -> Result[StrBuf,EngineError] can(Database,Alloc,Block,Ffi) {
+        let i = self.find(name) ?? return Err(EngineError.Unregistered);
+        let id = try self.entries.at[i].runner.submit(name,None,bytes,None,now_ms) else |e| return Err(EngineError.Store(e));
+        return Ok(move id);
+    }
+
+    /// Join the first admitted payload. A separate dispatcher runs the
+    /// handler. Repeated observations neither project nor admit the input.
+    pub fn execute_payload(self, name: Slice[u8], bytes: Slice[u8], deadline: Option[Instant], stop: Cancellation)
+        -> Result[StrBuf,EngineError] can(Database,Alloc,Block,Ffi) {
+        try check_observer(deadline,stop);
+        ensure(Database.depth() == 0,EngineError.Store(SqlError.WrongTransaction));
+        let id = try self.submit_payload(name,bytes,try current_ms());
+        defer (move id).dispose();
+        let i = self.find(name) ?? return Err(EngineError.Unregistered);
+        let policy = observation_policy(self.entries.at[i].runner.schedule());
+        with ExecutionDriver = self;
+        return scheduled_observation::[StrBuf,3](name,id.as_slice(),policy,deadline,stop,|repeated| {
+            let row = (try result_snapshot(name,id.as_slice()) else |e| return Err(EngineError.Store(e))) ?? return Ok(None);
+            defer json_dispose_value::[RunSnapshot](move row);
+            if row.state == 2 || row.state == 6 { return Ok(Some(StepStatus::[StrBuf].Waiting)); }
+            let reply = try self.entries.at[i].runner.encode(row) else |e| return Err(EngineError.Store(e));
+            return Ok(Some(StepStatus::[StrBuf].Ready(move reply)));
+        });
+    }
+
+    /// Check the root before claiming any member of its linked graph.
+    /// No constructor or payload is needed, including after a restart.
+    pub fn recover_encoded(self, name: Slice[u8], id: Slice[u8], options: WorkerOptions, stop: Cancellation)
+        -> Result[StrBuf,EngineError] can(Database,Alloc,Block,Ffi,Panic) {
+        try check_observer(options.deadline,stop);
+        ensure(valid_execution_id(id),EngineError.Store(SqlError.Invalid));
+        let _ = self.find(name) ?? return Err(EngineError.Unregistered);
+        let root = try find_one::[RunState]("SELECT state FROM derp_runs WHERE workflow=$1 AND run_id=$2",
+            [PgParam.Text(name),PgParam.Text(id)]) else |e| return Err(EngineError.Store(e));
+        ensure(root != None,EngineError.Store(SqlError.NoRows));
+        try self.recover(id,options,stop);
+        let wire = (try self.poll_encoded(name,id)) ?? return Err(EngineError.Store(SqlError.NoRows));
+        return Ok(move wire);
+    }
+
+    /// Decode against the registered input type before submitting. Workers
+    /// consume the same canonical payload as a statically submitted request.
+    pub fn submit_encoded(self, name: Slice[u8], key: Slice[u8], bytes: Slice[u8], now_ms: i64)
+        -> Result[StrBuf,EngineError] can(Database,Alloc,Block,Ffi) {
+        let i = self.find(name) ?? return Err(EngineError.Unregistered);
+        let id = try self.entries.at[i].runner.submit(name,Some(key),bytes,None,now_ms) else |e| return Err(EngineError.Store(e));
+        return Ok(move id);
+    }
+}
+
+impl ExecutionDriver for WorkflowEngine {
+    fn activity_execute(self, catalog: ActivityRegistry, name: Slice[u8], attempt: i64, inout ctx: Instance)
+        -> Result[StepStatus[StrBuf],SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+        with ExecutionDriver = self;
+        return catalog.journal(name,attempt,inout ctx);
+    }
+
+    fn deferred_result(self, ctx: Instance, name: Slice[u8], wait: bool)
+        -> Result[Option[StrBuf],SqlError] can(Database,Alloc,Block,Ffi) {
+        let gate = DeferredKey { name };
+        if wait {
+            try ctx.check();
+            return gate.read_wait(ctx);
+        }
+        return gate.result(ctx);
+    }
+
+    fn deferred_done(self, address: DeferredToken, payload: Slice[u8]) -> Result[bool,SqlError] can(Database,Alloc,Block,Ffi) {
+        let gate = DeferredKey { name: address.name() };
+        return gate.record_json(address.workflow(),address.execution_id(),payload,0);
+    }
+
+    fn schedule_clock(self, workflow: Slice[u8], id: Slice[u8], clock: DurableClock, threshold: Option[i64]) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        ensure(valid_execution_id(id),SqlError.Invalid);
+        return clock.arm(workflow,id,try wall_ms(),0);
+    }
+
+    fn child(self, parent: Instance, name: Slice[u8], id: Slice[u8], key: Slice[u8],
+        payload: Slice[u8], discard: Option[ChildLink]) -> Result[Option[StrBuf],SqlError] can(Database,Alloc,Block,Ffi) {
+        let index = self.find(name) ?? return Err(SqlError.NoRows);
+        ensure(valid_execution_id(id),SqlError.Invalid);
+        try parent.link_child(id,discard ?? ChildLink.Linked,false,discard == None,|| {
+            let stored = try self.entries.at[index].runner.submit(name,Some(key),payload,Some(id),parent.now_ms);
+            (move stored).dispose();
+            return Ok(());
+        });
+        if discard != None { return Ok(None); }
+        if let Some(row) = move try result_snapshot(name,id) {
+            defer json_dispose_value::[RunSnapshot](move row);
+            if row.state != 2 && row.state != 6 {
+                return Ok(Some(try self.entries.at[index].runner.encode(row)));
+            }
+        }
+        try parent.watch_child(id,false);
+        return Ok(None);
+    }
+
+    fn dispatch(self, name: Slice[u8], id: Slice[u8], operation: DriverOperation,
+        deadline: Option[Instant], stop: Cancellation) -> Result[Option[StrBuf],EngineError] can(Database,Alloc,Block,Ffi) {
+        try check_observer(deadline,stop);
+        let index = self.find(name) ?? return Err(EngineError.Unregistered);
+        ensure(valid_execution_id(id),EngineError.Store(SqlError.Invalid));
+        match operation {
+            DriverOperation.Control(action) => { try self.control(name,id,action); return Ok(None); }
+            DriverOperation.Wait => { try driver_wait(name,id,deadline,stop); return Ok(None); }
+            DriverOperation.Poll => return self.poll_encoded(name,id),
+            DriverOperation.Submit(key,payload) => {
+                try self.admit(index,name,id,key,payload);
+                return Ok(None);
+            }
+            DriverOperation.Execute(key,payload,repeated) => {
+                ensure(Database.depth() == 0,EngineError.Store(SqlError.WrongTransaction));
+                if !repeated { try self.admit(index,name,id,key,payload); }
+                return self.poll_encoded(name,id);
+            }
+        }
+    }
+}
+
+impl WorkflowEngine {
+    fn admit(self, index: usize, name: Slice[u8], id: Slice[u8], key: Slice[u8], payload: Slice[u8])
+        -> Result[(),EngineError] can(Database,Alloc,Block,Ffi) {
+        let stored = try self.entries.at[index].runner.submit(name,Some(key),payload,Some(id),try current_ms())
+            else |e| return Err(EngineError.Store(e));
+        (move stored).dispose();
+        return Ok(());
+    }
+}
+
+impl[linear P,linear S,X] Workflow[P,S,X] {
+    /// Drive the same managed worker as execute and read the complete Exit.
+    pub fn execute_exit[const N: usize,cap E](self, key: Slice[u8], input: P, options: WorkerOptions, stop: Cancellation,
+        handler: inout scoped fn(inout Instance,P) -> Result[Decision[S,X],SqlError] can(E))
+        -> Result[EffectExit[S,X,X,N],EngineError] can(Database,Alloc,Block,Ffi,Panic,E) {
+        return self.submitted::[EffectExit[S,X,X,N]](key,input,options,stop,|id| {
+            try self.drive(id,DriveMode.Shared,options,stop,handler);
+            let found = try poll_result::[P,S,X,X,N](self,id) else |e| return Err(EngineError.Store(e));
+            if let Some(WorkflowResult.Complete(exit)) = move found { return Ok(move exit); }
+            return Err(EngineError.Store(SqlError.Invalid));
+        });
+    }
+}

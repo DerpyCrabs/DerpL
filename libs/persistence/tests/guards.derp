@@ -1,0 +1,756 @@
+import std.core.cause.{Exit,Reason};
+import tests.circuit_upstream.{call_ok,call_fail,decide};
+import std.core.text.{slice_eq, SmallStr};
+import std.core.math.{ceil_f64};
+import std.core.float.{is_infinite};
+import sql.{Database, Client, SqlError, exec};
+import persistence.{
+    RateLimiter, RateLimiterStore, RateLayer, SqlRateStore, RateError, execute_rate, sleep_rate,
+    FailureSource, TakeError, ProcessError, install_store, OpenOptions, CircuitReport, RatePolicy, Algorithm,
+    Overflow, RateDecision, TripPolicy, SharedBreaker, Permit, CircuitState, CircuitAdmission,
+    AdaptiveDecision, AdaptivePhase, Consumption, GuardError, RateLimitExceeded, RateOptions,
+    RateFeedback, CircuitOptions, CircuitDefect, CircuitRefusal, Classification, CircuitBreaker, CircuitEvent, CircuitLayer, CircuitBreakerStore, SqlCircuitStore, CircuitStage, CircuitTransition, execute_circuit, MemoryRateStore,
+};
+import std.alloc.str.{StrBuf};
+import std.core.effect.{Clock, Rng, FixedClock, SeededRng};
+import std.core.time.{WallTime};
+import std.linux.proc.{getenv_str};
+import std.linux.reactor.{Cancellation, CancelToken, WaitError, Selector, Selection};
+import std.linux.time.{deadline_after_ms};
+import std.core.retry.{Schedule,PolicyDuration};
+import std.core.resilience.{Outcome};
+import std.linux.effect.{SystemClock};
+import std.linux.task.{parallel_map};
+import tests.queue.{wait_cancelled};
+
+fn permit(breaker: SharedBreaker, key: Slice[u8], now_ms: i64) -> Result[Permit, SqlError] can(Database, Alloc, Block, Ffi) {
+    return match try breaker.admit(key, now_ms) {
+        CircuitAdmission.Run(p) => Ok(move p),
+        CircuitAdmission.Blocked(_) => Err(SqlError.Invalid),
+    };
+}
+
+pub fn verify_guardrails() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    try adaptive_trace();
+    let fixed = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 3.0, window_ms: 10.0 };
+    let bucket = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 3.0, window_ms: 10.0 };
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    for limiter in [fixed, bucket] {
+        let single = limiter.algorithm == Algorithm.FixedWindow;
+        let key = if single { "fixed" } else { "tokens" };
+        let times = if single { [0i64,5i64,5i64,9i64,10i64,20i64,30i64] } else { [0i64,0i64,3i64,4i64,5i64,5i64,20i64] };
+        let costs = if single { [1i64,3i64,2i64,1i64,2i64,3i64,7i64] } else { [4i64,3i64,1i64,1i64,1i64,1i64,3i64] };
+        for i in 0usize..times.len() {
+            let reserve = if single { i == 3 || i == 6 } else { i == 4 || i == 5 };
+            let mode = if reserve { Overflow.Reserve } else { Overflow.Reject };
+            let response = try limiter.consume(key, costs[i] as f64, times[i], mode);
+            match response {
+                RateDecision.Admitted(value) => {
+                    trace.write_f64(value.remaining);
+                    trace.write_byte('/');
+                    trace.write_i64(ceil_f64(value.delay_ms) as i64);
+                    trace.write_byte('/');
+                    trace.write_i64(ceil_f64(value.reset_ms) as i64);
+                }
+                RateDecision.Rejected(delay) => { trace.write_byte('!'); trace.write_i64(ceil_f64(delay) as i64); }
+            }
+            trace.write_byte(',');
+        }
+    }
+    assert(trace.eq_slice("2/0/10,!5,0/0/5,-1/1/5,!4,0/0/10,-4/20/24,!10,0/0/10,!1,0/0/10,-1/2/12,-2/5/15,0/0/10,"));
+    if let Some(expected) = try getenv_str(c_literal("DERP_EFFECT_QUOTA")) else |e| panic("env") {
+        defer (move expected).dispose();
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+    assert(bucket.consume("tokens", i64.MAX as f64, 30, Overflow.Reserve) == Err(SqlError.Invalid));
+    let huge = try bucket.consume("tokens", 7.0, 30, Overflow.Reserve);
+    assert(huge == RateDecision.Admitted(Consumption { limit: 3.0, remaining: -4.0, delay_ms: 13.333332, reset_ms: 23.333331 }));
+    let breaker = SharedBreaker { policy: TripPolicy.Consecutive(1), open_ms: 10.0, max_open_ms: 30.0, probe_ms: 4 };
+    let plain = OpenOptions { ..default };
+    {
+        let old = try permit(breaker, "remote", 0);
+        errdefer { let _ = (move old).report(Outcome.Ignored, 0, plain); }
+        let first = try permit(breaker, "remote", 0);
+        assert(!first.probe && !first.entered_half_open && first.openings == 0);
+        assert((move first).report(Outcome.Failure(None), 1, plain) == Ok(CircuitReport.Tripped(10.0, 1)));
+        assert((move old).report(Outcome.Success, 1, plain) == Ok(CircuitReport.Stale));
+    }
+    assert(breaker.state("remote", 2) == Ok(CircuitState.Open(9.0, 1)));
+    assert(breaker.state("remote", 11) == Ok(CircuitState.Open(0.0, 1)));
+    {
+        let probe = try permit(breaker, "remote", 11);
+        errdefer { let _ = (move probe).report(Outcome.Ignored, 11, plain); }
+        assert(probe.probe && probe.entered_half_open && probe.openings == 1);
+        match try breaker.admit("remote", 12) {
+            CircuitAdmission.Blocked(CircuitState.Probing(Some(3), 1)) => {},
+            CircuitAdmission.Run(p) => panic("only one probe"),
+            CircuitAdmission.Blocked(_) => panic("expected probe"),
+        }
+        let replacement = try permit(breaker, "remote", 15);
+        assert(!replacement.entered_half_open && replacement.probe);
+        assert(probe.renew(15) == Ok(false));
+        assert((move probe).report(Outcome.Success, 15, plain) == Ok(CircuitReport.Stale));
+        assert((move replacement).report(Outcome.Ignored, 16, plain) == Ok(CircuitReport.Recorded));
+    }
+    assert(breaker.state("remote", 16) == Ok(CircuitState.HalfOpen(1)));
+    let rejected = try permit(breaker, "remote", 16);
+    assert(rejected.probe && !rejected.entered_half_open);
+    assert((move rejected).report(Outcome.Failure(None), 17, plain) == Ok(CircuitReport.Reopened(20.0, 2)));
+    assert(breaker.state("remote", 17) == Ok(CircuitState.Open(20.0, 2)));
+    let success = try permit(breaker, "remote", 37);
+    assert((move success).report(Outcome.Success, 37, plain) == Ok(CircuitReport.Closed));
+    assert(breaker.state("remote", 37) == Ok(CircuitState.Closed));
+    {
+        let slow = try permit(breaker, "remote", 56);
+        errdefer { let _ = (move slow).report(Outcome.Ignored, 56, plain); }
+        let fresh = try permit(breaker, "remote", 57);
+        assert(slow.openings == 2 && fresh.openings == 0);
+        assert((move slow).report(Outcome.Failure(None), 58, plain) == Ok(CircuitReport.Tripped(30.0, 1)));
+        assert((move fresh).report(Outcome.Success, 59, plain) == Ok(CircuitReport.Stale));
+    }
+    let rolling = SharedBreaker { policy: TripPolicy.Rolling(3,3,0.6), open_ms: 1.0, max_open_ms: 1.0, probe_ms: 2 };
+    var reported = CircuitReport.Stale;
+    for outcome in [Outcome.Failure(None),Outcome.Success,Outcome.Success,Outcome.Failure(None),Outcome.Failure(None)] {
+        let p = try permit(rolling, "rolling", 100);
+        reported = try (move p).report(outcome, 100, plain);
+    }
+    assert(reported == CircuitReport.Tripped(1.0, 1));
+    assert(rolling.state("rolling", 100) == Ok(CircuitState.Open(1.0, 1)));
+    let large = SharedBreaker { policy: TripPolicy.Rolling(100, 100, 0.0), open_ms: 10.0, max_open_ms: 10.0, probe_ms: 10 };
+    for i in 0i64..101i64 {
+        let p = try permit(large, "large", i);
+        let outcome = if i == 100 { Outcome.Failure(None) } else { Outcome.Success };
+        let report = try (move p).report(outcome, i, plain);
+        assert(report == if i == 100 { CircuitReport.Tripped(10.0, 1) } else { CircuitReport.Recorded });
+    }
+    var rng = SeededRng.new(1);
+    with Rng = inout rng;
+    let schedule = Schedule::[1].exponential(3000000u64, 2.0f64, u64.MAX).up_to(5000000u64);
+    var trace_open = StrBuf.new();
+    defer (move trace_open).dispose();
+    var now = 0i64;
+    for i in 0i64..4i64 {
+        let active = try permit(breaker, "planned", now);
+        let delay = try active.scheduled::[1](schedule) else |e| panic("schedule");
+        let hint = if i == 0 { Some(PolicyDuration.Positive(50000000)) } else { None };
+        let options = OpenOptions { delay_ms: Some(delay), max_hint_ms: 5.0 };
+        let opened = try (move active).report(Outcome.Failure(hint), now, options);
+        let ms = if i == 0 { 5i64 } else { 6i64 };
+        assert(opened == if i == 0 { CircuitReport.Tripped(ms as f64, 1) } else { CircuitReport.Reopened(ms as f64, i + 1i64) });
+        match try breaker.state("planned", now) {
+            CircuitState.Open(wait, count) => { trace_open.write_f64(wait); trace_open.write_byte('/'); trace_open.write_i64(count); }
+            _ => panic("expected open"),
+        }
+        now += ms;
+    }
+    assert(trace_open.eq_slice("5/16/26/36/4"));
+    if let Some(expected) = try getenv_str(c_literal("DERP_EFFECT_OPEN")) else |e| panic("env") {
+        defer (move expected).dispose();
+        assert(trace_open.eq_slice(expected.as_slice()));
+    }
+    return Ok(());
+}
+
+fn sample_adaptive(limiter: RatePolicy, inout trace: StrBuf, now: i64, tokens: i64)
+    -> Result[AdaptiveDecision, SqlError] can(Database, Alloc, Block, Ffi) {
+    let v = try limiter.adaptive_consume("adapter", tokens as f64, now);
+    trace.append(match v.phase {
+        AdaptivePhase.Inactive => "i", AdaptivePhase.Cooldown => "c",
+        AdaptivePhase.Learning => "l", AdaptivePhase.Learned => "r",
+    });
+    trace.write_i64(v.epoch);
+    trace.write_byte('/');
+    trace.write_i64(ceil_f64(v.delay_ms) as i64);
+    return Ok(v);
+}
+
+fn adaptive_trace() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    let limiter = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 3.0, window_ms: 10.0 };
+    let key = "adapter";
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    let first = try sample_adaptive(limiter, inout trace, 0, 1);
+    try first.feedback(key, 200u16, Some(99.0), 0);
+    try first.feedback(key, 429u16, None, 0);
+    let initial = try sample_adaptive(limiter, inout trace, 0, 1);
+    try first.feedback(key, 429u16, Some(10.0), 0);
+    let pending = try sample_adaptive(limiter, inout trace, 1, 1);
+    try initial.feedback(key, 429u16, Some(15.0), 2);
+    let _ = try sample_adaptive(limiter, inout trace, 16, 1);
+    let stale = try sample_adaptive(limiter, inout trace, 17, 2);
+    try pending.feedback(key, 429u16, Some(99.0), 18);
+    let _ = try sample_adaptive(limiter, inout trace, 18, 1);
+    let rejected = try sample_adaptive(limiter, inout trace, 19, 1);
+    try rejected.feedback(key, 429u16, Some(8.0), 19);
+    let _ = try sample_adaptive(limiter, inout trace, 20, 1);
+    try stale.feedback(key, 429u16, Some(99.0), 21);
+    let _ = try sample_adaptive(limiter, inout trace, 21, 3);
+    let reset = try sample_adaptive(limiter, inout trace, 41, 1);
+    try reset.feedback(key, 429u16, Some(9.0), 41);
+    let _ = try sample_adaptive(limiter, inout trace, 42, 1);
+    let probe = try sample_adaptive(limiter, inout trace, 50, 1);
+    try probe.feedback(key, 429u16, Some(0.0), 50);
+    let _ = try sample_adaptive(limiter, inout trace, 50, 1);
+    let last = try sample_adaptive(limiter, inout trace, 51, 1);
+    let _ = try sample_adaptive(limiter, inout trace, 60060, 1);
+    try last.feedback(key, 429u16, Some(200.0), 60061);
+    let _ = try sample_adaptive(limiter, inout trace, 60061, 1);
+    assert(trace.eq_slice("i0/0i0/0c0/9c0/1l1/0l1/0l1/0r2/7r2/16r2/0c2/8l3/0c3/1l4/0l4/0i0/0"));
+    if let Some(expected) = try getenv_str(c_literal("DERP_EFFECT_ADAPTIVE")) else |e| panic("env") {
+        defer (move expected).dispose();
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+    assert(limiter.adaptive_consume(key, -1.0, 60061) == Err(SqlError.Invalid));
+    let idle = try limiter.adaptive_consume("long", 1.0, 1);
+    assert(idle.feedback("long", 429u16, Some(1.0), i64.MAX - 1) == Err(SqlError.Invalid));
+    try idle.feedback("long", 429u16, Some(i64.MAX as f64), 1);
+    assert((try limiter.adaptive_consume("long", 1.0, 1)).delay_ms == 3600000.0);
+    assert((try limiter.adaptive_consume("other", 1.0, 1)).phase == AdaptivePhase.Inactive);
+    return Ok(());
+}
+
+@test
+fn waiting_for_quota() can(Alloc, Block, Ffi, Panic) {
+    let c = try Client.memory() else |e| panic("memory");
+    defer { assert((move c).close() == Ok(())); }
+    with Database = c, Clock = FixedClock.new(0, WallTime.from_unix(0,0) ?? panic("wall"));
+    assert(install_store() == Ok(()));
+    with RateLimiterStore = SqlRateStore {}, RateLimiter = RateLayer {};
+    let rate = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 1.0, window_ms: 10000.0 };
+    let token = try CancelToken.new() else |e| panic("token");
+    defer { assert((move token).close() == Ok(())); }
+    assert(token.cancel() == Ok(()));
+    assert(sleep_rate(rate,"window", 1.0, None, token.watch()) == Err(RateError.Wait(WaitError.Cancelled)));
+    let stop = Cancellation.none();
+    let first = try sleep_rate(rate,"window", 1.0, None, stop) else |e| panic("admit");
+    assert(first.limit == 1.0 && first.delay_ms == 0.0 && first.remaining == 0.0 && first.reset_ms == 10000.0);
+    let deadline = try deadline_after_ms(50u64) else |e| panic("deadline");
+    assert(sleep_rate(rate,"window", 1.0, Some(deadline), stop) == Err(RateError.Wait(WaitError.Timeout)));
+    assert(Database.depth() == 0);
+    assert(rate.consume("window", 1.0, 0, Overflow.Reject) == Ok(RateDecision.Rejected(20000.0)));
+    let short = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 1.0, window_ms: 0.0 };
+    let delayed = try sleep_rate(short,"short", 3.0, None, stop) else |e| panic("wait");
+    assert(delayed.delay_ms == 2.0 && delayed.remaining == -2.0 && delayed.reset_ms == 3.0);
+    let off = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 0.0, window_ms: 1.0 };
+    match try off.consume("off", 1.0, 0, Overflow.Reserve) else |e| panic("disabled") {
+        RateDecision.Admitted(c) => assert(c.remaining == -1.0 && is_infinite(c.delay_ms) && is_infinite(c.reset_ms)),
+        RateDecision.Rejected(_) => panic("expected infinite reservation"),
+    }
+    let end = try deadline_after_ms(5u64) else |e| panic("deadline");
+    assert(sleep_rate(off,"off", 1.0, Some(end), stop) == Err(RateError.Wait(WaitError.Timeout)));
+    let empty = try sleep_rate(off,"off", 0.0, None, stop) else |e| panic("empty");
+    assert(empty.delay_ms == 0.0 && empty.reset_ms == 0.0);
+}
+
+@test
+fn renewable_probe() can(Alloc, Block, Ffi, Panic) {
+    let c = try Client.memory() else |e| panic("memory");
+    defer { assert((move c).close() == Ok(())); }
+    with Database = c, Clock = SystemClock {};
+    assert(install_store() == Ok(()));
+    let breaker = SharedBreaker { policy: TripPolicy.Consecutive(1), open_ms: 10.0, max_open_ms: 30.0, probe_ms: 120 };
+    let plain = OpenOptions { ..default };
+    let first = try permit(breaker, "slow", 0) else |e| panic("first");
+    assert((move first).report(Outcome.Failure(None), 1, plain) == Ok(CircuitReport.Tripped(10.0, 1)));
+    let probe = try permit(breaker, "slow", 11) else |e| panic("probe");
+    let completed = probe.run_renewing::[i64, i32](None, Cancellation.none(), |call, stop| {
+        var selector = Selector::[1].new();
+        let end = try deadline_after_ms(280u64);
+        ensure(try selector.wait([], Some(end), stop) == Selection.Timer, -1i32);
+        return Ok(call.openings);
+    });
+    assert(completed == Ok(1i64));
+    let now = (try Clock.wall_time() else |e| panic("clock")).unix_ms() ?? panic("time");
+    match try breaker.state("slow", now) else |e| panic("state") {
+        CircuitState.Probing(Some(left), count) => { assert(left > 0 && count == 1); }
+        _ => panic("ownership expired"),
+    }
+    assert((move probe).report(Outcome.Success, now, plain) == Ok(CircuitReport.Closed));
+    let old = try permit(breaker, "lost", 0) else |e| panic("first");
+    assert((move old).report(Outcome.Failure(None), 0, plain) == Ok(CircuitReport.Tripped(10.0, 1)));
+    let expired = try permit(breaker, "lost", 10) else |e| panic("old probe");
+    let replacement = try permit(breaker, "lost", 130) else |e| panic("replacement");
+    assert(expired.run_renewing::[i64,i32](None, Cancellation.none(), |call, stop| Ok(42)) ==
+        Err(ProcessError::[i32].Lease(TakeError.Storage(SqlError.LostLease))));
+    assert((move expired).report(Outcome.Success, 131, plain) == Ok(CircuitReport.Stale));
+    let deadline = try deadline_after_ms(80u64) else |e| panic("deadline");
+    let interrupted = AtomicBool.new(false);
+    let timed = replacement.run_renewing::[i64, i32](Some(deadline), Cancellation.none(), |call, stop| {
+        interrupted.store(try wait_cancelled(stop), Ordering.Release);
+        return Ok(0i64);
+    });
+    assert(timed == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Timeout))));
+    assert(interrupted.load(Ordering.Acquire));
+    assert((move replacement).report(Outcome.Ignored, now, plain) == Ok(CircuitReport.Recorded));
+}
+
+fn inspect_rate(result: Result[i32,i32]) -> RateFeedback {
+    return match result {
+        Err(429) => RateFeedback { status: 429, retry_after_ms: Some(10000.0) },
+        Ok(429) => RateFeedback { status: 429, retry_after_ms: Some(1.0) },
+        _ => RateFeedback { status: 200, ..default },
+    };
+}
+
+fn check_rate_calls() -> Result[(),SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    with RateLimiterStore = SqlRateStore {}, RateLimiter = RateLayer {};
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    let stop = Cancellation.none();
+    let fixed = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 2.0, window_ms: 20.0 };
+    let options = RateOptions { overflow: Overflow.Reject, ..default };
+    let reserve = RateOptions { overflow: Overflow.Reserve, ..default };
+    let clock = FixedClock.new(0, WallTime.from_unix(0,0) ?? panic("clock"));
+    {
+        with Clock = clock;
+        var issued = 0i32;
+        for i in 0i32..3i32 {
+            let result = execute_rate::[i32,i32](fixed,"fixed-call", options, stop, None, |charge, decision, cancel| {
+                issued += 1;
+                assert(charge.remaining == 2.0 - (issued as f64) && decision == None);
+                if issued == 1 { return Ok(21); }
+                return Err(8);
+            });
+            match result {
+                Ok(value) => { trace.write_i64(value as i64); trace.write_byte(','); }
+                Err(GuardError.Call(code)) => { trace.write_i64(code as i64); trace.write_byte(','); }
+                Err(GuardError.Rate(RateError.Exceeded(info))) => {
+                    assert(info == RateLimitExceeded { key: SmallStr::[256].from_slice("fixed-call") ?? panic("key"), limit: 2.0, remaining: 0.0, retry_after_ms: 20.0 });
+                    let error = GuardError::[i32].Rate(RateError.Exceeded(info));
+                    assert(error.source() == Some(FailureSource.RateLimiter));
+                    assert(slice_eq(error.reason() ?? "","RateLimitExceeded"));
+                    assert(error.store_failure() == None);
+                    let _ = trace.write_slice(error.message());
+                    trace.write_byte(',');
+                    trace.write_f64(info.retry_after_ms);
+                }
+                Err(_) => panic("unexpected denial"),
+            }
+        }
+        assert(issued == 2);
+        let delayed = execute_rate::[i32,i32](fixed,"fixed-call",reserve,stop,None,|c, decision, cancel| {
+            assert(c.remaining == -1.0 && c.delay_ms == 20.0);
+            return Ok(1);
+        });
+        assert(delayed == Ok(1));
+        assert(trace.eq_slice("21,8,Rate limit exceeded,20"));
+        if let Some(expected) = try getenv_str(c_literal("DERP_RATE_EXECUTE")) else |e| panic("env") {
+            defer (move expected).dispose();
+            assert(trace.eq_slice(expected.as_slice()));
+        }
+        let cancel = try CancelToken.new() else |e| panic("token");
+        defer { assert((move cancel).close() == Ok(())); }
+        assert(cancel.cancel() == Ok(()));
+        assert(execute_rate::[i32,i32](fixed,"before",options,cancel.watch(),None,|c,d,s| Ok(1)) == Err(GuardError::[i32].Wait(WaitError.Cancelled)));
+        assert(execute_rate::[i32,i32](fixed,"before",options,stop,None,|c,d,s| Ok(c.remaining as i32)) == Ok(1));
+    }
+    {
+        with Clock = SystemClock {};
+        let rate = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 8.0, window_ms: 60000.0 };
+        let first = execute_rate::[i32,i32](rate,"adaptive-call", options, stop, Some(inspect_rate), |c,d,s| {
+            assert((d ?? panic("missing decision")).phase == AdaptivePhase.Inactive);
+            return Ok(429);
+        });
+        assert(first == Ok(429));
+        let next = execute_rate::[i32,i32](rate,"adaptive-call", options, stop, Some(inspect_rate), |c,d,s| {
+            assert((d ?? panic("missing decision")).phase == AdaptivePhase.Learning);
+            return Err(429);
+        });
+        assert(next == Err(GuardError::[i32].Call(429)));
+        let until = try deadline_after_ms(25u64) else |e| panic("timer");
+        let bounded = RateOptions { overflow: Overflow.Reject, deadline: Some(until), ..default };
+        let timed = execute_rate::[i32,i32](rate,"adaptive-call", bounded, stop, Some(inspect_rate), |c,d,s| panic("cooldown"));
+        assert(timed == Err(GuardError::[i32].Wait(WaitError.Timeout)));
+        assert(Database.depth() == 0);
+    }
+    return Ok(());
+}
+
+fn check_breaker_calls() -> Result[(),SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    let stop = Cancellation.none();
+    let config = SharedBreaker { policy: TripPolicy.Consecutive(1), open_ms: 20.0, max_open_ms: 20.0, probe_ms: 300 };
+    let b = try CircuitLayer::[2].new(config,false);
+    let key = SmallStr::[256].from_slice("request") ?? panic("key");
+    defer (move b).dispose();
+    with CircuitBreakerStore = SqlCircuitStore {}, CircuitBreaker = b;
+    let sub = try b.transitions() else |e| panic("subscription");
+    defer (move sub).unsubscribe();
+    let second = try b.transitions() else |e| panic("second");
+    defer (move second).unsubscribe();
+    let options = CircuitOptions { ..default };
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    var clock = FixedClock.new(0, WallTime.from_unix(0,0) ?? panic("clock"));
+    {
+        with Clock = clock;
+        let failure = execute_circuit::[i32,i32,1]("request",options, stop, |p,c| call_fail(12), |r,probe| Exit::[Option[Classification],i32,CircuitDefect,2].fail(31));
+        let combined = failure.cause() ?? panic("lost causes");
+        assert(combined.len() == 2 && combined.find_error() == Some(GuardError::[i32].Call(12)));
+        assert(combined.reasons()[1] == Reason::[GuardError[i32],CircuitDefect].Fail(GuardError::[i32].Classifier(31)));
+        assert(CircuitBreaker.state("request") == Ok(CircuitState.Closed));
+        assert(sub.try_recv() == Err(WaitError.WouldBlock));
+        let call = execute_circuit::[i32,i32,1]("request",options, stop, |p,c| call_ok(503), |r,probe| {
+            assert(!probe && r == call_ok(503));
+            let hints = OpenOptions { max_hint_ms: 30.0, ..default };
+            return decide(Some(Classification { outcome: Outcome.Failure(Some(PolicyDuration.Positive(60000000))), options: hints }));
+        });
+        assert(call == Exit::[i32,GuardError[i32],CircuitDefect,3].Success(503));
+        assert(CircuitBreaker.state("request") == Ok(CircuitState.Open(30.0,1)));
+        assert(sub.try_recv() == Ok(CircuitTransition { key,event: CircuitEvent.Tripped(30.0,1) }));
+        assert(second.try_recv() == Ok(CircuitTransition { key,event: CircuitEvent.Tripped(30.0,1) }));
+        let _ = trace.write_slice("O30,");
+        let denied = execute_circuit::[i32,i32,1]("request",options, stop, |p,c| call_fail(-1), |r,probe| panic("denied"));
+        assert(denied == Exit::[i32,GuardError[i32],CircuitDefect,3].fail(GuardError::[i32].Open(key,30.0)));
+        if let Ok(e) = denied.find_error() { let _ = trace.write_slice(e.message()); trace.write_byte(','); }
+        let bypass = CircuitOptions { allow_rejected: true, ..default };
+        assert(execute_circuit::[i32,i32,1]("request",bypass,stop,|p,c| {
+            if let Some(_) = p { return call_fail(1); }
+            return call_ok(9);
+        }, |r,probe| panic("bypass")) == Exit::[i32,GuardError[i32],CircuitDefect,3].Success(9));
+        assert(CircuitBreaker.state("request") == Ok(CircuitState.Open(30.0,1)));
+    }
+    clock.advance_ns(30000000u64);
+    {
+        with Clock = clock;
+        let cancel = try CancelToken.new() else |e| panic("token");
+        defer { assert((move cancel).close() == Ok(())); }
+        let cancelled = execute_circuit::[i32,i32,1]("request",options, cancel.watch(), |p,c| {
+            try cancel.cancel() else |e| return call_fail(e);
+            return call_fail(4);
+        }, |r,probe| panic("cancelled"));
+        assert(cancelled == Exit::[i32,GuardError[i32],CircuitDefect,3].fail(GuardError::[i32].Wait(WaitError.Cancelled)));
+        assert(CircuitBreaker.state("request") == Ok(CircuitState.HalfOpen(1)));
+        assert(sub.try_recv() == Ok(CircuitTransition { key,event: CircuitEvent.HalfOpen }));
+        let _ = trace.write_slice("H,");
+        let held = try permit(config,"request",30);
+        let denied = execute_circuit::[i32,i32,1]("request",options,stop,|p,c| call_ok(1),|r,probe| decide(None));
+        assert(denied == Exit::[i32,GuardError[i32],CircuitDefect,3].fail(GuardError::[i32].HalfOpen(key)));
+        if let Ok(e) = denied.find_error() { let _ = trace.write_slice(e.message()); trace.write_byte(','); }
+        assert((move held).report(Outcome.Ignored,30,OpenOptions { ..default }) == Ok(CircuitReport.Recorded));
+        let failed = execute_circuit::[i32,i32,1]("request",options,stop,|p,c| call_fail(7),|r,probe| {
+            assert(probe && r == call_fail(7));
+            return decide(None);
+        });
+        assert(failed == Exit::[i32,GuardError[i32],CircuitDefect,3].fail(GuardError::[i32].Call(7)));
+        assert(sub.try_recv() == Ok(CircuitTransition { key,event: CircuitEvent.Reopened(20.0,2) }));
+        let _ = trace.write_slice("O20,");
+    }
+    clock.advance_ns(20000000u64);
+    {
+        with Clock = clock;
+        let result = execute_circuit::[StrBuf,i32,1]("request",options,stop,|p,c| {
+            let value = try StrBuf.from_slice("complete") else |e| return Exit::[StrBuf,i32,CircuitDefect,1].fail(6);
+            return Exit::[StrBuf,i32,CircuitDefect,1].Success(move value);
+        }, |r,probe| { assert(probe); return decide(None); });
+        let value = try (move result).filter_value() else |e| panic("probe failed");
+        assert(value.eq_slice("complete"));
+        (move value).dispose();
+        assert(CircuitBreaker.state("request") == Ok(CircuitState.Closed));
+        assert(sub.try_recv() == Ok(CircuitTransition { key,event: CircuitEvent.HalfOpen }));
+        assert(sub.try_recv() == Ok(CircuitTransition { key,event: CircuitEvent.Closed }));
+        assert(sub.try_recv() == Err(WaitError.WouldBlock));
+        assert(second.remaining() == Some(4usize));
+        let _ = trace.write_slice("H,C");
+        assert(trace.eq_slice("O30,Circuit open,H,Circuit half-open,O20,H,C"));
+        if let Some(expected) = try getenv_str(c_literal("DERP_CIRCUIT_EXECUTE")) else |e| panic("env") {
+            defer (move expected).dispose();
+            assert(trace.eq_slice(expected.as_slice()));
+        }
+        let deadline = try deadline_after_ms(80u64) else |e| panic("timer");
+        let timed = CircuitOptions { deadline: Some(deadline), ..default };
+        let woke = AtomicBool.new(false);
+        let expired = execute_circuit::[i32,i32,1]("request",timed, stop, |p,c| {
+            woke.store(try wait_cancelled(c) else |e| return call_fail(e), Ordering.Release);
+            return call_ok(0);
+        }, |r,probe| panic("deadline"));
+        assert(woke.load(Ordering.Acquire) && expired == Exit::[i32,GuardError[i32],CircuitDefect,3].fail(GuardError::[i32].Wait(WaitError.Timeout)));
+        assert(CircuitBreaker.state("request") == Ok(CircuitState.Closed));
+    }
+    return Ok(());
+}
+
+fn check_guard_store_failure() -> Result[(),SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    with RateLimiterStore = SqlRateStore {}, RateLimiter = RateLayer {};
+    let stop = Cancellation.none();
+    let config = SharedBreaker { policy: TripPolicy.Consecutive(1), open_ms: 20.0, max_open_ms: 20.0, probe_ms: 300 };
+    let b = try CircuitLayer::[1].new(config,false);
+    let key = SmallStr::[256].from_slice("record") ?? panic("key");
+    defer (move b).dispose();
+    with CircuitBreakerStore = SqlCircuitStore {}, CircuitBreaker = b;
+    let sub = try b.transitions() else |e| panic("subscription");
+    defer (move sub).unsubscribe();
+    let options = CircuitOptions { ..default };
+    with Clock = SystemClock {};
+    let errors = try b.diagnostics() else |e| panic("diagnostics");
+    defer (move errors).unsubscribe();
+    let response = execute_circuit::[i32,i32,1]("record",options,stop,|p,c| call_ok(10),|r,probe| {
+        let _ = try exec("ALTER TABLE derp_store RENAME TO inaccessible",[]) else |e| return Exit::[Option[Classification],i32,CircuitDefect,2].fail(-1);
+        return decide(None);
+    });
+    assert(response == Exit::[i32,GuardError[i32],CircuitDefect,3].Success(10));
+    let recording = try errors.try_recv() else |e| panic("missing diagnostic");
+    assert(recording.key == key && recording.stage == CircuitStage.Record && recording.cause.find_error() != Some(CircuitRefusal.Store(TakeError.Storage(SqlError.Invalid))));
+    assert(sub.try_recv() == Err(WaitError.WouldBlock));
+    assert(execute_circuit::[i32,i32,1]("record",options,stop,|p,c| call_ok(11),|r,probe| panic("bypass")) == Exit::[i32,GuardError[i32],CircuitDefect,3].Success(11));
+    let admission = try errors.try_recv() else |e| panic("missing diagnostic");
+    assert(admission.key == key && admission.stage == CircuitStage.Admit && admission.cause.find_error() != Some(CircuitRefusal.Store(TakeError.Storage(SqlError.Invalid))));
+    assert(sub.try_recv() == Err(WaitError.WouldBlock));
+    var logs = StrBuf.new();
+    defer (move logs).dispose();
+    logs.append(recording.message());
+    logs.write_byte(',');
+    logs.append(admission.message());
+    if let Some(expected) = try getenv_str(c_literal("DERP_CIRCUIT_DIAGNOSTICS")) else |e| panic("env") {
+        defer (move expected).dispose();
+        assert(logs.eq_slice(expected.as_slice()));
+    }
+    match CircuitBreaker.state("record") {
+        Err(GuardError.Store(failure)) => assert(failure.source == FailureSource.CircuitBreaker),
+        _ => panic("state must propagate an outage"),
+    }
+    assert(slice_eq(b.type_id(),"~effect/persistence/CircuitBreaker"));
+    let strict = try CircuitLayer::[1].new(config,true);
+    defer (move strict).dispose();
+    with CircuitBreaker = strict;
+    match execute_circuit::[i32,i32,1]("record",options,stop,|p,c| call_ok(12),|r,probe| panic("store")).find_error() {
+        Ok(GuardError.Store(failure)) => {
+            assert(failure.source == FailureSource.CircuitBreaker);
+            assert(slice_eq(failure.source.error_type_id(),"~effect/persistence/CircuitBreaker/CircuitBreakerError"));
+            assert(slice_eq(failure.source.tag(),"CircuitBreakerError"));
+            assert(slice_eq(failure.reason(),"CircuitBreakerStoreError"));
+            assert(failure.cause != TakeError.Storage(SqlError.Invalid));
+        }
+        _ => panic("expected rejection"),
+    }
+    let r = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 2.0, window_ms: 10.0 };
+    let reject = RateOptions { overflow: Overflow.Reject, ..default };
+    assert(slice_eq(RateLimiter.type_id(),"~effect/persistence/RateLimiter"));
+    assert(GuardError::[i32].Call(1).source() == None);
+    assert(GuardError::[i32].Wait(WaitError.Cancelled).source() == None);
+    assert(slice_eq(GuardError::[i32].Open(key,50.0).reason() ?? "","CircuitOpen"));
+    assert(slice_eq(GuardError::[i32].HalfOpen(key).reason() ?? "","CircuitHalfOpen"));
+    match execute_rate::[i32,i32](r,"store", reject, stop, None, |c,d,s| panic("store")) {
+        Err(GuardError.Rate(error)) => {
+            let failure = error.store_failure() ?? panic("store");
+            assert(failure.source == FailureSource.RateLimiter);
+            assert(slice_eq(failure.source.error_type_id(),"~effect/persistence/RateLimiter/RateLimiterError"));
+            assert(slice_eq(failure.source.tag(),"RateLimiterError"));
+            assert(slice_eq(failure.reason(),"RateLimitStoreError"));
+            assert(failure.cause != TakeError.Storage(SqlError.Invalid));
+        }
+        _ => panic("expected store failure"),
+    }
+    let _ = try exec("ALTER TABLE inaccessible RENAME TO derp_store",[]);
+    return Ok(());
+}
+
+fn check_guard_calls() -> Result[(),SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    let _ = try exec("CREATE TEMP TABLE derp_store(ns TEXT NOT NULL,entry TEXT NOT NULL,payload TEXT NOT NULL,expires_ms BIGINT,PRIMARY KEY(ns,entry))", []);
+    try check_rate_calls();
+    try check_breaker_calls();
+    try check_guard_store_failure();
+    return Ok(());
+}
+
+@test
+fn guard_execution() can(Alloc, Block, Ffi, Panic) {
+    let c = try Client.memory() else |e| panic("open");
+    defer { assert((move c).close() == Ok(())); }
+    { with Database = c; assert(check_guard_calls() == Ok(())); }
+    if let Some(source) = try getenv_str(c_literal("DERP_TEST_PG")) else |e| panic("env") {
+        defer (move source).dispose();
+        let db = try Client.postgres(source.as_slice()) else |e| panic("postgres");
+        defer { assert((move db).close() == Ok(())); }
+        with Database = db;
+        assert(exec("SET search_path TO pg_temp", []) == Ok(0));
+        assert(check_guard_calls() == Ok(()));
+    }
+}
+
+fn local_charge(inout trace: StrBuf, decision: RateDecision) can(Alloc) {
+    match decision {
+        RateDecision.Admitted(c) => {
+            trace.write_f64(c.remaining);
+            trace.write_byte('/');
+            trace.write_i64(ceil_f64(c.delay_ms) as i64);
+            trace.write_byte('/');
+            trace.write_i64(ceil_f64(c.reset_ms) as i64);
+        }
+        RateDecision.Rejected(delay) => { trace.write_byte('!'); trace.write_i64(ceil_f64(delay) as i64); }
+    }
+    trace.write_byte(',');
+}
+
+fn local_probe(store: MemoryRateStore, policy: RatePolicy, inout trace: StrBuf, n: i64, now: i64)
+    -> Result[AdaptiveDecision,SqlError] can(Alloc,Block) {
+    let v = try store.adaptive_consume(policy,"shared",n as f64,now);
+    trace.append(match v.phase {
+        AdaptivePhase.Inactive => "inactive", AdaptivePhase.Cooldown => "cooldown",
+        AdaptivePhase.Learning => "learning", AdaptivePhase.Learned => "learned",
+    });
+    trace.write_byte('/');
+    trace.write_i64(v.epoch);
+    trace.write_byte('/');
+    trace.write_i64(ceil_f64(v.delay_ms) as i64);
+    trace.write_byte(',');
+    return Ok(v);
+}
+
+fn local_budgets() -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic) {
+    let store = try MemoryRateStore.new();
+    defer (move store).dispose();
+    let fixed = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 3.0, window_ms: 10.0 };
+    let bucket = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 3.0, window_ms: 10.0 };
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    local_charge(inout trace,try store.consume(fixed,"shared",3.0,0,Overflow.Reject));
+    local_charge(inout trace,try store.consume(bucket,"shared",3.0,0,Overflow.Reject));
+    let initial = try local_probe(store,fixed,inout trace,1,0);
+    try store.feedback(initial,"shared",429,Some(10.0),0);
+    trace.write_u64(store.size() as u64);
+    trace.write_byte(',');
+    local_charge(inout trace,try store.consume(fixed,"shared",1.0,3,Overflow.Reject));
+    local_charge(inout trace,try store.consume(bucket,"shared",1.0,3,Overflow.Reject));
+    local_charge(inout trace,try store.consume(bucket,"shared",2.0,3,Overflow.Reserve));
+    let _ = try local_probe(store,fixed,inout trace,1,3);
+    let stale = try local_probe(store,fixed,inout trace,2,10);
+    let denied = try local_probe(store,fixed,inout trace,1,10);
+    try store.feedback(denied,"shared",429,Some(10.0),10);
+    try store.feedback(stale,"shared",429,Some(20.0),10);
+    let _ = try local_probe(store,fixed,inout trace,1,10);
+    assert(store.sweep(60000) == 2);
+    trace.write_u64(store.size() as u64);
+    trace.write_byte(',');
+    assert(store.sweep(120000) == 1);
+    trace.write_u64(store.size() as u64);
+    assert(trace.eq_slice("0/0/10,0/0/10,inactive/0/0,3,!7,!1,-2/4/14,cooldown/0/7,learning/1/0,learning/1/0,learned/2/10,1,0"));
+    if let Some(expected) = try getenv_str(c_literal("DERP_EFFECT_MEMORY_RATE")) else |e| return Err(SqlError.Invalid) {
+        defer (move expected).dispose();
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+    let accepted = AtomicUsize.new(0usize);
+    let requests = [1i64;32];
+    let results = try parallel_map::[i64,(),SqlError](requests,8,None,Cancellation.none(),|tokens,stop| {
+        let reply = try store.consume(bucket,"hot",tokens as f64,100,Overflow.Reject);
+        if let RateDecision.Admitted(_) = reply { let _ = accepted.fetch_add(1usize,Ordering.AcqRel); }
+        return Ok(());
+    }) else |e| return Err(SqlError.Invalid);
+    (move results).dispose();
+    assert(accepted.load(Ordering.Acquire) == 3 && store.size() == 1);
+    assert((try store.consume(bucket,"hot",1.0,109,Overflow.Reject)) == RateDecision.Admitted(Consumption {
+        limit: 3.0, remaining: 1.0, delay_ms: 0.0, reset_ms: 4.333332 }));
+    assert(store.consume(bucket,"hot",i64.MAX as f64,110,Overflow.Reserve) == Err(SqlError.Invalid));
+    assert(store.sweep(113) == 0 && store.sweep(114) == 1);
+    with Clock = FixedClock.new(0,WallTime.from_unix(0,0) ?? panic("clock"));
+    let token = try CancelToken.new() else |e| return Err(SqlError.System(e));
+    defer { let _ = (move token).close(); }
+    try token.cancel() else |e| return Err(SqlError.System(e));
+    with RateLimiterStore = store, RateLimiter = RateLayer {};
+    assert(sleep_rate(fixed,"call",1.0,None,token.watch()) == Err(RateError.Wait(WaitError.Cancelled)));
+    assert(store.size() == 0);
+    let initial_charge = try sleep_rate(fixed,"call",1.0,None,Cancellation.none()) else |e| return Err(SqlError.Invalid);
+    assert(initial_charge.remaining == 2.0);
+    let options = RateOptions { overflow: Overflow.Reject, ..default };
+    let result = execute_rate::[i32,i32](fixed,"call",options,Cancellation.none(),Some(inspect_rate),|charge,adaptive,stop| {
+        assert(charge.remaining == 1.0 && (adaptive ?? panic("receipt")).phase == AdaptivePhase.Inactive);
+        // Application code can re-enter the store without holding its lock.
+        assert(store.size() == 1);
+        return Err(429);
+    });
+    assert(result == Err(GuardError::[i32].Call(429)));
+    assert((try store.adaptive_consume(fixed,"call",1.0,5)).delay_ms == 9995.0);
+    return Ok(());
+}
+
+@test
+fn memory_rate() can(Alloc,Block,Ffi,Panic) {
+    assert(local_budgets() == Ok(()));
+    let scoped = MemoryRateStore.scoped::[i64](Some(2),|store,stop| {
+        with Clock = SystemClock {}, RateLimiterStore = store, RateLimiter = RateLayer {};
+        let policy = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 3.0, window_ms: 10.0 };
+        let receipt = try RateLimiter.consume(policy,"expired",RateOptions { ..default },stop) else |e| return Err(SqlError.Invalid);
+        ensure(receipt.remaining == 2.0,SqlError.Invalid);
+        let deadline = try deadline_after_ms(2000) else |e| return Err(SqlError.System(e));
+        var selector = Selector::[1].new();
+        while store.size() != 0 {
+            let at = try deadline_after_ms(1) else |e| return Err(SqlError.System(e));
+            ensure(at.before(deadline),SqlError.Aborted);
+            let event = try selector.wait([],Some(at),stop) else |e| return Err(SqlError.System(e));
+            ensure(event == Selection.Timer,SqlError.Aborted);
+        }
+        return Ok(42i64);
+    });
+    assert(scoped == Ok(42i64));
+    assert(MemoryRateStore.scoped::[()](None,|store,stop| Err(SqlError.Aborted)) == Err(SqlError.Aborted));
+}
+
+@test
+fn guard_provider() can(Alloc,Block,Ffi,Panic) {
+    let store = try MemoryRateStore.new() else |e| panic("store");
+    defer (move store).dispose();
+    let other = try MemoryRateStore.new() else |e| panic("other");
+    defer (move other).dispose();
+    let policy = RatePolicy { window_ms: 10.0, limit: 1.5, ..default };
+    let options = RateOptions { ..default };
+    let stop = Cancellation.none();
+    let key = "budget";
+    var clock = FixedClock.new(0,WallTime.from_unix(0,0) ?? panic("wall"));
+    with RateLimiterStore = store, RateLimiter = RateLayer {};
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    {
+        with Clock = clock;
+        let c = try RateLimiter.consume(policy,key,options,stop) else |e| panic("charge");
+        trace.write_f64(c.remaining);
+        with RateLimiterStore = other, RateLimiter = RateLayer {} {
+            assert(RateLimiter.consume(policy,key,options,stop) == Ok(c));
+        }
+        with RateLimiter = RateLayer {} {
+            match RateLimiter.consume(policy,key,options,stop) {
+                Err(RateError.Exceeded(info)) => {
+                    trace.append(info.key.as_slice());
+                    trace.write_f64(info.retry_after_ms);
+                }
+                _ => panic("missing denial"),
+            }
+        }
+        let first = try RateLimiter.adaptive_consume(policy,key,options,stop) else |e| panic("adaptive");
+        assert(first.phase == AdaptivePhase.Inactive);
+        assert(RateLimiter.feedback(first,key,RateFeedback { status: 429, retry_after_ms: Some(0.625) }) == Ok(()));
+        let next = try RateLimiter.adaptive_consume(policy,key,options,stop) else |e| panic("cooldown");
+        trace.write_byte('/');
+        trace.write_f64(next.delay_ms);
+        let token = try CancelToken.new() else |e| panic("token");
+        defer { let _ = (move token).close(); }
+        let cancelled = execute_rate::[i32,i32](policy,"cancel",options,token.watch(),Some(inspect_rate),|c,d,signal| {
+            try token.cancel();
+            return Err(429);
+        });
+        assert(cancelled == Err(GuardError::[i32].Wait(WaitError.Cancelled)));
+        let untouched = try RateLimiter.adaptive_consume(policy,"cancel",options,stop) else |e| panic("cancel");
+        assert(untouched.phase == AdaptivePhase.Inactive);
+        assert(store.size() == 3 && other.size() == 1);
+    }
+    clock.set_fail(5);
+    {
+        with Clock = clock;
+        let large = RateOptions { tokens: 2.0, ..default };
+        match RateLimiter.consume(policy,"oversize",large,stop) {
+            Err(RateError.Exceeded(info)) => assert(info.retry_after_ms == 10.0),
+            _ => panic("unexpected read"),
+        }
+        assert(store.size() == 3);
+    }
+    let live = MemoryRateStore.scoped::[i32](None,|scope,signal| {
+        with Clock = SystemClock {}, RateLimiterStore = scope, RateLimiter = RateLayer {};
+        let c = try RateLimiter.consume(policy,"scoped",options,signal) else |e| return Err(SqlError.Invalid);
+        ensure(c.remaining == 0.5 && scope.size() == 1,SqlError.Invalid);
+        return Ok(17);
+    });
+    assert(live == Ok(17));
+    if let Some(expected) = try getenv_str(c_literal("DERP_RATE_LAYER")) else |e| panic("env") {
+        defer (move expected).dispose();
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+}

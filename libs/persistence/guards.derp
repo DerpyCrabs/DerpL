@@ -1,0 +1,1623 @@
+import std.core.cause.{Cause,Reason,Exit};
+import std.core.log.{Level};
+import std.linux.log.{LogRecord,LogScope,LogMessage,LogError};
+import std.core.text.{SmallStr};
+import std.core.identity.{OwnerKey};
+import failure.{StorageFailure, FailureSource};
+import std.alloc.str.{StrBuf};
+import std.core.effect.{Clock, Rng};
+import std.core.time.{Instant, Duration};
+import std.core.float.{f64_from_bits, is_finite};
+import std.core.math.{ceil_f64, floor_f64, abs_f64, min_f64, max_f64};
+import std.linux.reactor.{Cancellation, Selector, Selection, WaitError, CancelToken, wait_for};
+import std.linux.time.{deadline_after_ms, monotonic};
+import std.core.retry.{Schedule};
+import std.codec.json.{json_dispose_value};
+import sql.{Database, SqlError, Dialect, exec, transaction};
+import postgres.{PgParam};
+import std.linux.posix.{Rejected};
+import std.core.resilience.{Outcome};
+import std.linux.task.{concurrent, TaskError};
+import std.linux.coordination.{PubSub, Subscription};
+import std.core.stream.{Overflow as BusOverflow};
+import std.alloc.map.{StrMap, LinearStrMap};
+import std.alloc.arc.{Arc};
+import std.core.storage.{Unstored};
+import std.linux.mutex.{Mutex};
+import std.linux.effect.{SystemClock};
+import leases.{current_ms, replay_ns, TakeError, ProcessError, wait_check, supervise, monitored, monitor_lease, BorrowedHandler};
+import store.{StoreId, Store};
+
+// Serialize read/modify/write even when the key is absent. SQLite already
+// holds a write reservation. On PostgreSQL, hash collisions only add waiting.
+enum Change { Keep, Save(Option[i64]) }
+fn change[linear T](ns: Slice[u8], key: Slice[u8], now_ms: i64, initial: scoped fn() -> T,
+    update: inout scoped fn(inout T) -> Result[Change, SqlError] can(Alloc))
+    -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+    ensure(now_ms >= 0 && key.len() != 0 && Database.depth() == 0, SqlError.Invalid);
+    let store = Store::[T] { id: StoreId.Shared(ns) };
+    return transaction(|| {
+        if Database.dialect() == Dialect.Postgres {
+            let _ = try exec("SELECT pg_advisory_xact_lock(1146245201, hashtext($1))", [PgParam.Text(key)]);
+        }
+        var state = (try store.get(key, now_ms)) ?? initial();
+        defer json_dispose_value::[T](move state);
+        let action = try update(inout state);
+        if let Change.Save(end) = action { try store.put(key, state, end); }
+        return Ok(());
+    });
+}
+
+pub enum Algorithm { FixedWindow, TokenBucket }
+pub enum Overflow { Reject, Reserve }
+pub struct Consumption { pub limit: f64, pub remaining: f64, pub delay_ms: f64, pub reset_ms: f64 }
+pub enum RateDecision { Admitted(Consumption), Rejected(f64) }
+pub struct RatePolicy { pub algorithm: Algorithm = Algorithm.FixedWindow, pub limit: f64, pub window_ms: f64 }
+
+// For fixed windows these are the count and expiry. For buckets they are
+// the stored balance and the last whole-token refill timestamp.
+struct Quota {
+    pub policy: RatePolicy,
+    pub value: f64,
+    pub at: f64,
+}
+
+const RATE_MAX: f64 = 9007199254740991.0;
+
+fn rounded_ns(ms: f64) -> f64 {
+    // Adding 0.5 before flooring rounds odd integers above 2^52 up by
+    // one and can turn the value just below a half into an exact tie.
+    let ns = abs_f64(ms) * 1000000.0;
+    let whole = floor_f64(ns);
+    let rounded = if ns - whole >= 0.5 { whole + 1.0 } else { whole };
+    return if ms < 0.0 { -rounded } else { rounded };
+}
+
+pub fn duration_ms(ms: f64) -> f64 {
+    if ms == floor_f64(ms) { return ms; }
+    return rounded_ns(ms) / 1000000.0;
+}
+
+fn expiry_ms(at: f64) -> Result[i64,SqlError] {
+    ensure(at >= 0.0 && at <= RATE_MAX,SqlError.Invalid);
+    return Ok(ceil_f64(at) as i64);
+}
+
+fn window_delay(count: f64, limit: f64, window: f64, refill: f64, ttl: f64) -> f64 {
+    let elapsed = count * refill - ttl;
+    let windows = floor_f64((count - 1.0) / limit);
+    return duration_ms(max_f64(0.0,windows * duration_ms(window) - elapsed));
+}
+
+impl RatePolicy {
+    fn normalized(self) -> Result[RatePolicy,SqlError] {
+        ensure(abs_f64(self.limit) <= RATE_MAX && abs_f64(self.window_ms) <= RATE_MAX,SqlError.Invalid);
+        return Ok(RatePolicy { algorithm: self.algorithm, limit: self.limit, window_ms: max_f64(1.0,self.window_ms) });
+    }
+
+    // Duration.divideUnsafe rounds a millisecond input to the nearest
+    // nanosecond. A fractional window is already nanos and divides as bigint.
+    pub fn refill(self) -> f64 {
+        if self.window_ms == floor_f64(self.window_ms) { return duration_ms(self.window_ms / self.limit); }
+        // Duration.divideUnsafe returns zero when a nanosecond duration
+        // has a non-integral divisor that cannot be represented as BigInt.
+        if self.limit != floor_f64(self.limit) { return 0.0; }
+        return floor_f64(rounded_ns(self.window_ms) / self.limit) / 1000000.0;
+    }
+
+    fn immediate(self, key: Slice[u8], tokens: f64, now_ms: i64, overflow: Overflow)
+        -> Result[Option[RateDecision],SqlError] {
+        ensure(tokens >= 0.0 && tokens <= RATE_MAX && now_ms >= 0 && (now_ms as f64) <= RATE_MAX && key.len() != 0,SqlError.Invalid);
+        if overflow == Overflow.Reject && tokens > self.limit { return Ok(Some(RateDecision.Rejected(duration_ms(self.window_ms)))); }
+        if self.limit <= 0.0 {
+            let wait = if tokens > self.limit { f64_from_bits(0x7ff0000000000000u64) } else { 0.0f64 };
+            return Ok(Some(RateDecision.Admitted(Consumption {
+                limit: self.limit, remaining: self.limit - tokens, delay_ms: wait, reset_ms: wait })));
+        }
+        ensure(self.refill() <= RATE_MAX,SqlError.Invalid);
+        return Ok(None);
+    }
+
+    // Redis returns the same pair as the in-process store. Keep duration
+    // rounding and the interpretation of a rejected candidate in one place.
+    fn decision(self, value: f64, time: f64, overflow: Overflow) -> RateDecision {
+        let refill = self.refill();
+        if self.algorithm == Algorithm.FixedWindow {
+            let remaining = self.limit - value;
+            let ttl = duration_ms(time);
+            if overflow == Overflow.Reject && remaining < 0.0 { return RateDecision.Rejected(ttl); }
+            let delay = if overflow == Overflow.Reserve { window_delay(value,self.limit,self.window_ms,refill,time) } else { 0.0f64 };
+            return RateDecision.Admitted(Consumption { limit: self.limit, remaining, delay_ms: delay, reset_ms: ttl });
+        }
+        let delay = duration_ms(max_f64(0.0,ceil_f64(-value) * refill - time));
+        if overflow == Overflow.Reject && value < 0.0 { return RateDecision.Rejected(delay); }
+        let reset = duration_ms(max_f64(0.0,ceil_f64(self.limit - value) * refill - time));
+        return RateDecision.Admitted(Consumption { limit: self.limit, remaining: value, delay_ms: delay, reset_ms: reset });
+    }
+
+    fn initial(self, now_ms: i64) -> Quota {
+        let value = if self.algorithm == Algorithm.FixedWindow { 0.0f64 } else { self.limit };
+        return Quota { policy: self, value, at: now_ms as f64 };
+    }
+
+    fn apply(self, inout q: Quota, tokens: f64, now_ms: i64, overflow: Overflow, inout result: (f64,f64))
+        -> Result[Change,SqlError] {
+        ensure(q.policy == self && q.at >= 0.0 && q.at <= RATE_MAX && abs_f64(q.value) <= RATE_MAX,SqlError.Invalid);
+        let now = now_ms as f64;
+        let refill = self.refill();
+        if self.algorithm == Algorithm.FixedWindow {
+            ensure(q.value >= 0.0,SqlError.InvalidPayload);
+            let count = q.value + tokens;
+            if overflow == Overflow.Reject && count > self.limit {
+                result = (count,q.at - now);
+                return Ok(Change.Keep);
+            }
+            ensure(count <= RATE_MAX,SqlError.Invalid);
+            q.value = count;
+            if overflow == Overflow.Reserve { q.at += refill * tokens; }
+            else if q.at == now && tokens > 0.0 { q.at = now + refill * self.limit; }
+            result = (count,q.at - now);
+            return Ok(Change.Save(Some(try expiry_ms(q.at))));
+        }
+        ensure(q.value <= self.limit,SqlError.InvalidPayload);
+        // Zero refill expires the bucket at the time of this operation.
+        // Never divide by zero, even on successive calls in the same tick.
+        let added = if refill == 0.0 { 0.0f64 } else { floor_f64((now - q.at) / refill) };
+        if added > 0.0 {
+            q.value = min_f64(self.limit,q.value + added);
+            q.at += added * refill;
+        }
+        if q.value >= self.limit { q.at = now; }
+        let next = q.value - tokens;
+        ensure(next >= -RATE_MAX,SqlError.Invalid);
+        if next >= 0.0 || overflow == Overflow.Reserve { q.value = next; }
+        result = (next,max_f64(0.0,now - q.at));
+        let expires = q.at + ceil_f64(self.limit - q.value) * refill;
+        return Ok(Change.Save(Some(try expiry_ms(expires))));
+    }
+
+    pub fn consume(self, key: Slice[u8], tokens: f64, now_ms: i64, overflow: Overflow)
+        -> Result[RateDecision, SqlError] can(Database, Alloc, Block, Ffi) {
+        let policy = try self.normalized();
+        if let Some(value) = try policy.immediate(key,tokens,now_ms,overflow) { return Ok(value); }
+        let (value,time) = try policy.charge_sql(key,tokens,now_ms,overflow);
+        return Ok(policy.decision(value,time,overflow));
+    }
+
+    fn charge_sql(self, key: Slice[u8], tokens: f64, now_ms: i64, overflow: Overflow)
+        -> Result[(f64,f64),SqlError] can(Database,Alloc,Block,Ffi) {
+        var result = (0.0f64,0.0f64);
+        let ns = if self.algorithm == Algorithm.FixedWindow { "derp.rate.fixed" } else { "derp.rate" };
+        try change::[Quota](ns,key,now_ms,|| self.initial(now_ms),|inout q| {
+            return self.apply(inout q,tokens,now_ms,overflow,inout result);
+        });
+        return Ok(result);
+    }
+}
+
+pub enum AdaptivePhase { Inactive, Cooldown, Learning, Learned }
+
+pub struct AdaptiveDecision {
+    tokens: f64,
+    pub phase: AdaptivePhase, pub epoch: i64, pub delay_ms: f64,
+}
+
+pub const GRACE_MS: i64 = 60000i64;
+pub const MAX_WINDOW_MS: i64 = 3600000i64;
+
+pub fn adaptive_window(ms: f64) -> f64 {
+    if !(ms > 0.0) { return 1.0; }
+    return min_f64(MAX_WINDOW_MS as f64,ms);
+}
+
+struct Adaptive {
+    pub phase: AdaptivePhase,
+    pub epoch: i64 = 0i64,
+    pub until: f64 = 0.0,
+    pub start: f64 = 0.0,
+    pub observed: f64 = 0.0,
+    pub limit: f64 = 0.0,
+    pub window: f64 = 0.0,
+    pub expires: i64 = 0i64,
+}
+
+impl Adaptive {
+    fn valid(self) -> bool {
+        return self.epoch >= 0 && self.start >= 0.0 && self.until >= 0.0 && self.observed >= 0.0 &&
+            (self.phase != AdaptivePhase.Learned || (self.limit > 0.0 && self.window > 0.0 && self.window <= (MAX_WINDOW_MS as f64)));
+    }
+
+    fn expire(inout self, end: f64) -> Result[Change, SqlError] {
+        self.expires = try expiry_ms(end + (GRACE_MS as f64));
+        return Ok(Change.Save(Some(self.expires)));
+    }
+
+    fn feedback(inout self, now_ms: i64, tokens: f64, retry_ms: f64) -> Result[Change, SqlError] {
+        let now = now_ms as f64;
+        let retry = adaptive_window(duration_ms(retry_ms));
+        let until = now + retry;
+        if self.phase == AdaptivePhase.Cooldown {
+            self.until = max_f64(self.until, until);
+            return self.expire(self.until);
+        }
+        if self.phase == AdaptivePhase.Learning && self.observed > tokens {
+            let window = adaptive_window((now - self.start) + retry);
+            self.phase = AdaptivePhase.Learned;
+            self.epoch = checked_add(self.epoch, 1i64) ?? return Err(SqlError.Invalid);
+            self.limit = self.observed - tokens;
+            self.observed = self.limit;
+            self.window = window;
+            self.until = self.start + window;
+            return self.expire(now + window);
+        }
+        self = Adaptive { phase: AdaptivePhase.Cooldown, epoch: self.epoch, until, ..default };
+        return self.expire(until);
+    }
+
+    fn consume(inout self, now_ms: i64, tokens: f64, fallback: f64, inout delay: f64) -> Result[Change, SqlError] {
+        let now = now_ms as f64;
+        match self.phase {
+            AdaptivePhase.Inactive => return Ok(Change.Keep),
+            AdaptivePhase.Cooldown => {
+                if self.until > now { delay = duration_ms(self.until - now); return Ok(Change.Keep); }
+                self.phase = AdaptivePhase.Learning;
+                self.epoch = checked_add(self.epoch, 1i64) ?? return Err(SqlError.Invalid);
+                self.start = now;
+                self.observed = tokens;
+                return self.expire(now + duration_ms(fallback));
+            }
+            AdaptivePhase.Learning => { self.observed += tokens; }
+            AdaptivePhase.Learned => {
+                let refill = self.window / self.limit;
+                if self.until <= now { self.until = now; self.observed = 0.0; }
+                self.observed += tokens;
+                self.until += refill * tokens;
+                ensure(self.until <= RATE_MAX,SqlError.Invalid);
+                delay = window_delay(self.observed,self.limit,self.window,refill,self.until - now);
+            }
+        }
+        ensure(self.observed <= RATE_MAX,SqlError.Invalid);
+        return Ok(Change.Save(Some(self.expires)));
+    }
+}
+
+impl RatePolicy {
+    fn adaptive_inputs(self, tokens: f64) -> bool {
+        return tokens >= 0.0 && tokens <= RATE_MAX && self.window_ms >= 0.0 && self.window_ms <= RATE_MAX;
+    }
+
+    /// A separate adaptive budget. Inactive keys leave fallback enforcement
+    /// to the caller. Use the same key for response feedback.
+    pub fn adaptive_consume(self, key: Slice[u8], tokens: f64, now_ms: i64)
+        -> Result[AdaptiveDecision, SqlError] can(Database, Alloc, Block, Ffi) {
+        ensure(self.adaptive_inputs(tokens), SqlError.Invalid);
+        var phase = AdaptivePhase.Inactive;
+        var epoch = 0i64;
+        var delay = 0.0f64;
+        try change::[Adaptive]("derp.adaptive", key, now_ms, || Adaptive { phase: AdaptivePhase.Inactive, ..default }, |inout state| {
+            ensure(state.valid(), SqlError.InvalidPayload);
+            let result = try state.consume(now_ms, tokens, self.window_ms, inout delay);
+            phase = state.phase;
+            epoch = state.epoch;
+            return Ok(result);
+        });
+        return Ok(AdaptiveDecision.new(tokens,phase,epoch,delay));
+    }
+}
+
+impl AdaptiveDecision {
+    pub fn new(tokens: f64, phase: AdaptivePhase, epoch: i64, delay_ms: f64) -> AdaptiveDecision {
+        return AdaptiveDecision { tokens, phase, epoch, delay_ms };
+    }
+
+    pub fn charge(self) -> f64 { return self.tokens; }
+
+    pub fn feedback(self, key: Slice[u8], status: u16, retry_after_ms: Option[f64], now_ms: i64)
+        -> Result[(), SqlError] can(Database, Alloc, Block, Ffi) {
+        if status != 429u16 { return Ok(()); }
+        let delay = retry_after_ms ?? return Ok(());
+        return change::[Adaptive]("derp.adaptive", key, now_ms, || Adaptive { phase: AdaptivePhase.Inactive, ..default }, |inout state| {
+            ensure(state.valid(), SqlError.InvalidPayload);
+            if state.epoch != self.epoch { return Ok(Change.Keep); }
+            return state.feedback(now_ms, self.tokens, delay);
+        });
+    }
+}
+
+pub enum TripPolicy { Consecutive(i64), Rolling(i64, i64, f64) }
+
+impl TripPolicy {
+    pub fn consecutive(failures: i64) -> Result[TripPolicy,SqlError] {
+        ensure(failures > 0,SqlError.Invalid);
+        return Ok(TripPolicy.Consecutive(failures));
+    }
+
+    pub fn rate(size: Option[i64], minimum_calls: Option[i64], threshold: Option[f64]) -> Result[TripPolicy,SqlError] {
+        let n = size ?? 100i64;
+        let minimum = minimum_calls ?? n;
+        let fraction = threshold ?? 0.5;
+        ensure(minimum > 0 && minimum <= n && fraction >= 0.0 && fraction <= 1.0,SqlError.Invalid);
+        return Ok(TripPolicy.Rolling(n,minimum,fraction));
+    }
+}
+pub struct SharedBreaker {
+    pub policy: TripPolicy,
+    pub open_ms: f64,
+    pub max_open_ms: f64,
+    pub probe_ms: i64,
+}
+pub enum CircuitState { Closed, Open(f64, i64), HalfOpen(i64), Probing(Option[i64], i64) }
+pub enum CircuitReport { Stale, Recorded, Tripped(f64, i64), Reopened(f64, i64), Closed }
+pub struct OpenOptions {
+    pub delay_ms: Option[f64] = None,
+    pub max_hint_ms: f64 = 3600000.0,
+}
+pub linear struct Permit {
+    key: StrBuf, config: SharedBreaker, epoch: i64,
+    pub openings: i64, pub probe: bool, pub entered_half_open: bool,
+}
+pub enum CircuitAdmission { Run(Permit), Blocked(CircuitState) }
+
+enum CircuitMode { Closed, Open, HalfOpen }
+linear struct Circuit {
+    pub config: SharedBreaker,
+    pub mode: CircuitMode,
+    pub epoch: i64,
+    pub streak: i64,
+    pub history: StrBuf,
+    pub cursor: usize,
+    pub failures: i64,
+    pub openings: i64,
+    pub open_until: f64,
+    pub probe_until: i64,
+    pub previous_ms: f64,
+    pub reset_ms: f64,
+}
+
+impl Circuit {
+    fn fresh(config: SharedBreaker) -> Circuit {
+        return Circuit { config: config, mode: CircuitMode.Closed, epoch: 0, streak: 0, history: StrBuf.new(), cursor: 0,
+            failures: 0, openings: 0, open_until: 0.0, probe_until: 0, previous_ms: 0.0, reset_ms: 0.0 };
+    }
+
+    fn state(self, now_ms: i64) -> CircuitState {
+        if self.mode == CircuitMode.Closed { return CircuitState.Closed; }
+        if self.mode == CircuitMode.Open { return CircuitState.Open(duration_ms(max_f64(0.0,self.open_until - (now_ms as f64))), self.openings); }
+        if self.probe_until > now_ms { return CircuitState.Probing(Some(self.probe_until - now_ms), self.openings); }
+        return CircuitState.HalfOpen(self.openings);
+    }
+
+    fn trips(inout self, failed: bool) -> Result[bool, SqlError] can(Alloc) {
+        match self.config.policy {
+            TripPolicy.Consecutive(n) => {
+                self.streak = if failed { saturating_add(self.streak, 1i64) } else { 0i64 };
+                return Ok(self.streak >= n);
+            }
+            TripPolicy.Rolling(window, minimum, threshold) => {
+                let size = window as usize;
+                let mark = if failed { '1' } else { '0' };
+                ensure(self.history.len() <= size && self.cursor < size, SqlError.InvalidPayload);
+                if self.history.len() == size {
+                    if self.history.as_slice()[self.cursor] == '1' { self.failures -= 1i64; }
+                    ensure(self.history.set_byte(self.cursor, mark), SqlError.InvalidPayload);
+                    self.cursor = (self.cursor + 1usize) % size;
+                } else {
+                    try self.history.push_byte(mark) else |e| return Err(SqlError.OutOfMemory);
+                }
+                if failed { self.failures += 1i64; }
+                let calls = self.history.len() as i64;
+                return Ok(calls >= minimum && self.failures > 0 && (self.failures as f64) / (calls as f64) >= threshold);
+            }
+        }
+        return Err(SqlError.Invalid);
+    }
+
+    fn advance(inout self) -> Result[(), SqlError] {
+        self.epoch = checked_add(self.epoch, 1i64) ?? return Err(SqlError.Invalid);
+        return Ok(());
+    }
+
+    fn record(inout self, outcome: Outcome, now_ms: i64, delay: f64, inout result: CircuitReport) -> Result[Change, SqlError] can(Alloc) {
+        let testing = self.mode == CircuitMode.HalfOpen;
+        result = CircuitReport.Recorded;
+        if !testing && outcome == Outcome.Ignored { return Ok(Change.Keep); }
+        if !testing && !(try self.trips(outcome.is_failure())) { return Ok(Change.Save(None)); }
+        try self.advance();
+        self.probe_until = 0;
+        self.streak = 0;
+        self.history.clear();
+        self.cursor = 0;
+        self.failures = 0;
+        if testing && outcome == Outcome.Ignored { return Ok(Change.Save(None)); }
+        if testing && outcome == Outcome.Success {
+            result = CircuitReport.Closed;
+            self.mode = CircuitMode.Closed;
+            self.open_until = 0.0;
+            self.reset_ms = (now_ms as f64) + self.previous_ms;
+        } else {
+            self.mode = CircuitMode.Open;
+            self.openings = checked_add(self.openings, 1i64) ?? return Err(SqlError.Invalid);
+            self.previous_ms = delay;
+            self.open_until = (now_ms as f64) + delay;
+            ensure(self.open_until <= RATE_MAX,SqlError.Invalid);
+            result = if testing { CircuitReport.Reopened(delay, self.openings) } else { CircuitReport.Tripped(delay, self.openings) };
+        }
+        return Ok(Change.Save(None));
+    }
+}
+
+impl SharedBreaker {
+    fn rolling(self) -> bool {
+        if let TripPolicy.Rolling(_,_,_) = self.policy { return true; }
+        return false;
+    }
+
+    pub fn state(self, key: Slice[u8], now_ms: i64) -> Result[CircuitState, SqlError] can(Database, Alloc, Block, Ffi) {
+        let store = Store::[Circuit] { id: StoreId.Shared("derp.circuit") };
+        let row = (try store.get(key, now_ms)) ?? return Ok(CircuitState.Closed);
+        defer json_dispose_value::[Circuit](move row);
+        ensure(row.config == self, SqlError.Invalid);
+        return Ok(row.state(now_ms));
+    }
+
+    fn validate(self) -> Result[(),SqlError] {
+        ensure(self.open_ms >= 0.0 && self.max_open_ms >= self.open_ms && self.max_open_ms <= RATE_MAX && self.probe_ms > 0, SqlError.Invalid);
+        match self.policy {
+            TripPolicy.Consecutive(n) => { let _ = try TripPolicy.consecutive(n); }
+            TripPolicy.Rolling(window, minimum, threshold) => {
+                let _ = try TripPolicy.rate(Some(window),Some(minimum),Some(threshold));
+            }
+        }
+        return Ok(());
+    }
+
+    pub fn admit(self, key: Slice[u8], now_ms: i64) -> Result[CircuitAdmission, SqlError] can(Database, Alloc, Block, Ffi) {
+        try self.validate();
+        let name = try StrBuf.from_slice(key) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move name).dispose();
+        var epoch = 0i64;
+        var openings = 0i64;
+        var probe = false;
+        var entered = false;
+        var block: Option[CircuitState] = None;
+        try change::[Circuit]("derp.circuit", key, now_ms, || Circuit.fresh(self), |inout c| {
+            ensure(c.config == self && c.openings >= 0, SqlError.Invalid);
+            let current = c.state(now_ms);
+            if current == CircuitState.Closed {
+                if (now_ms as f64) >= c.reset_ms { c.openings = 0; }
+            } else {
+                if c.open_until > (now_ms as f64) || c.probe_until > now_ms { block = Some(current); return Ok(Change.Keep); }
+                entered = c.mode == CircuitMode.Open;
+                probe = true;
+                c.mode = CircuitMode.HalfOpen;
+                try c.advance();
+                c.probe_until = checked_add(now_ms, self.probe_ms) ?? return Err(SqlError.Invalid);
+            }
+            epoch = c.epoch;
+            openings = c.openings;
+            return Ok(Change.Save(None));
+        });
+        if let Some(state) = block { (move name).dispose(); return Ok(CircuitAdmission.Blocked(state)); }
+        return Ok(CircuitAdmission.Run(Permit { key: move name, config: self, epoch: epoch,
+            openings: openings, probe: probe, entered_half_open: entered }));
+    }
+}
+
+pub fn opening_delay(config: SharedBreaker, openings: i64, outcome: Outcome, options: OpenOptions) -> Result[f64,SqlError] {
+    if outcome == Outcome.Ignored || (outcome == Outcome.Success && !config.rolling()) { return Ok(0.0); }
+    ensure(options.max_hint_ms >= 0.0 && (options.delay_ms ?? 0.0) >= 0.0,SqlError.Invalid);
+    var delay = config.open_ms;
+    if let Some(value) = options.delay_ms { delay = value; }
+    else {
+        var n = openings;
+        while n > 0 && delay > 0.0 && delay < config.max_open_ms {
+            delay = min_f64(config.max_open_ms,delay + delay);
+            n -= 1i64;
+        }
+    }
+    if let Outcome.Failure(Some(hint)) = outcome {
+        delay = max_f64(delay,min_f64((hint.wait_ns() as f64) / 1000000.0,options.max_hint_ms));
+    }
+    ensure(delay <= RATE_MAX,SqlError.Invalid);
+    return Ok(duration_ms(delay));
+}
+
+impl Permit {
+    /// Count only time spent open. Once a finite schedule ends its last delay repeats.
+    pub fn scheduled[const N: usize](self, policy: Schedule[N]) -> Result[f64,i32] can(Rng) {
+        return Ok(((try replay_ns(policy,self.openings)) as f64) / 1000000.0);
+    }
+
+    /// The generation fences a late renewal after a replacement was admitted.
+    pub fn renew(self, now_ms: i64) -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi) {
+        if !self.probe { return Ok(false); }
+        return renew_sql(self.key.as_slice(),self.config,self.epoch,now_ms);
+    }
+
+    /// A slow call retains the backoff count from admission. A new admission
+    /// may have reset the stored count while the call was running.
+    pub fn report(own self, outcome: Outcome, now_ms: i64, options: OpenOptions)
+        -> Result[CircuitReport, SqlError] can(Database, Alloc, Block, Ffi) {
+        let Permit { key, config, epoch, openings, probe, entered_half_open: _ } = move self;
+        defer (move key).dispose();
+        return record_sql(key.as_slice(),config,epoch,openings,probe,outcome,now_ms,options);
+    }
+
+    pub fn generation(self) -> u64 { return self.epoch as u64; }
+}
+
+fn renew_sql(key: Slice[u8], config: SharedBreaker, epoch: i64, now_ms: i64)
+    -> Result[bool,SqlError] can(Database,Alloc,Block,Ffi) {
+    var renewed = false;
+    try change::[Circuit]("derp.circuit", key, now_ms, || Circuit.fresh(config), |inout c| {
+        ensure(c.config == config, SqlError.Invalid);
+        if c.epoch != epoch || c.mode != CircuitMode.HalfOpen { return Ok(Change.Keep); }
+        c.probe_until = checked_add(now_ms, config.probe_ms) ?? return Err(SqlError.Invalid);
+        renewed = true;
+        return Ok(Change.Save(None));
+    });
+    return Ok(renewed);
+}
+
+fn record_sql(key: Slice[u8], config: SharedBreaker, epoch: i64, openings: i64, probe: bool,
+    outcome: Outcome, now_ms: i64, options: OpenOptions) -> Result[CircuitReport,SqlError] can(Database,Alloc,Block,Ffi) {
+    let delay = try opening_delay(config,openings,outcome,options);
+    var result = CircuitReport.Stale;
+    try change::[Circuit]("derp.circuit", key, now_ms, || Circuit.fresh(config), |inout c| {
+        ensure(c.config == config && c.failures >= 0 && c.failures <= (c.history.len() as i64), SqlError.Invalid);
+        if c.epoch != epoch || c.mode == CircuitMode.Open || (c.mode == CircuitMode.HalfOpen) != probe { return Ok(Change.Keep); }
+        return c.record(outcome, now_ms, delay, inout result);
+    });
+    return Ok(result);
+}
+
+impl Permit {
+    /// The caller retains the permit to classify and record the result.
+    pub fn run_renewing[linear A: Send, E: Send + Sync](self, deadline: Option[Instant], stop: Cancellation,
+        handler: sync scoped fn(Permit, Cancellation) -> Result[A, E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+        -> Result[A, ProcessError[E]] can(Database, Clock, Alloc, Block, Ffi, Panic, A.dispose) {
+        return supervise::[Permit, A, E](self, self.config.probe_ms, deadline, stop, |at| {
+            if self.probe { ensure(try self.renew(at), SqlError.LostLease); }
+            return Ok(());
+        }, handler);
+    }
+}
+
+pub struct RateLimitExceeded {
+    pub key: SmallStr[256],
+    pub limit: f64, pub remaining: f64, pub retry_after_ms: f64,
+}
+pub enum GuardError[E] {
+    Store(StorageFailure[TakeError]), Wait(WaitError), Rate(RateError),
+    Open(SmallStr[256],f64), HalfOpen(SmallStr[256]), Call(E), Classifier(E), Feedback(RateError, Option[E]),
+}
+impl[E] GuardError[E] {
+    pub fn circuit_key(self) -> Option[SmallStr[256]] {
+        return match self {
+            GuardError.Open(key,_) => Some(key),
+            GuardError.HalfOpen(key) => Some(key),
+            _ => None,
+        };
+    }
+
+    pub fn message(self) -> Slice[u8] {
+        return match self {
+            GuardError.Rate(error) => error.message(),
+            GuardError.Open(_,_) => "Circuit open",
+            GuardError.HalfOpen(_) => "Circuit half-open",
+            GuardError.Store(_) => "Guard store unavailable",
+            GuardError.Feedback(error,_) => error.message(),
+            GuardError.Wait(_) => "Guard wait interrupted",
+            GuardError.Call(_) => "Call failed",
+            GuardError.Classifier(_) => "Classifier failed",
+        };
+    }
+
+    pub fn source(self) -> Option[FailureSource] {
+        return match self {
+            GuardError.Rate(error) => error.source(),
+            GuardError.Feedback(error,_) => error.source(),
+            GuardError.Open(_,_) => Some(FailureSource.CircuitBreaker),
+            GuardError.HalfOpen(_) => Some(FailureSource.CircuitBreaker),
+            GuardError.Store(failure) => Some(failure.source),
+            _ => None,
+        };
+    }
+
+    pub fn store_failure(self) -> Option[StorageFailure[TakeError]] {
+        return match self {
+            GuardError.Store(failure) => Some(failure),
+            GuardError.Rate(error) => error.store_failure(),
+            GuardError.Feedback(error,_) => error.store_failure(),
+            _ => None,
+        };
+    }
+
+    pub fn reason(self) -> Option[Slice[u8]] {
+        if let Some(failure) = self.store_failure() { return Some(failure.reason()); }
+        return match self {
+            GuardError.Rate(error) => error.reason(),
+            GuardError.Open(_,_) => Some("CircuitOpen"),
+            GuardError.HalfOpen(_) => Some("CircuitHalfOpen"),
+            _ => None,
+        };
+    }
+
+    fn rate(error: RateError) -> GuardError[E] {
+        if let RateError.Wait(wait) = error { return GuardError::[E].Wait(wait); }
+        return GuardError::[E].Rate(error);
+    }
+
+    fn store(source: FailureSource, cause: SqlError) -> GuardError[E] {
+        return GuardError::[E].Store(StorageFailure::[TakeError] { source,cause: TakeError.Storage(cause) });
+    }
+
+    fn from_wait(source: FailureSource,e: TakeError) -> GuardError[E] {
+        return match e {
+            TakeError.Wait(w) => GuardError::[E].Wait(w),
+            TakeError.Storage(SqlError.Interrupted(wait,None)) => GuardError::[E].Wait(wait),
+            TakeError.Storage(s) => GuardError::[E].store(source,s),
+            TakeError.Redis(_) => GuardError::[E].Store(StorageFailure::[TakeError] { source,cause: e }),
+        };
+    }
+}
+
+pub struct RateOptions {
+    pub tokens: f64 = 1.0,
+    pub overflow: Overflow = Overflow.Reject,
+    pub deadline: Option[Instant] = None,
+}
+pub struct RateFeedback { pub status: u16, pub retry_after_ms: Option[f64] = None }
+
+fn wait_charge(delay: f64, deadline: Option[Instant], stop: Cancellation)
+    -> Result[(), TakeError] can(Ffi, Block) {
+    if delay == 0.0 { return wait_check(deadline, stop); }
+    var end = deadline;
+    if is_finite(delay) {
+        let now = try monotonic() else |e| return Err(TakeError.Wait(WaitError.System(e)));
+        let ns = rounded_ns(delay);
+        if ns < (u64.MAX as f64) {
+            if let Some(wake) = now.after(Duration.from_ns(ns as u64)) {
+                if deadline == None || wake.before(deadline ?? wake) { end = Some(wake); }
+            } else { ensure(deadline != None,TakeError.Storage(SqlError.Invalid)); }
+        } else { ensure(deadline != None,TakeError.Storage(SqlError.Invalid)); }
+    }
+    var selector = Selector::[1].new();
+    let event = try selector.wait([], end, stop) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+    ensure(event != Selection.Cancelled, TakeError.Wait(WaitError.Cancelled));
+    return wait_check(deadline, stop);
+}
+
+pub enum RateOperation { FixedWindow, TokenBucket, AdaptiveConsume, AdaptiveFeedback }
+pub enum RateError { Exceeded(RateLimitExceeded), Store(RateOperation,TakeError), Wait(WaitError) }
+
+impl RateError {
+    fn failed(op: RateOperation, error: TakeError) -> RateError {
+        if let TakeError.Wait(w) = error { return RateError.Wait(w); }
+        if let TakeError.Storage(SqlError.Interrupted(w,None)) = error { return RateError.Wait(w); }
+        return RateError.Store(op,error);
+    }
+
+    pub fn source(self) -> Option[FailureSource] {
+        if let RateError.Wait(_) = self { return None; }
+        return Some(FailureSource.RateLimiter);
+    }
+
+    pub fn store_failure(self) -> Option[StorageFailure[TakeError]] {
+        if let RateError.Store(_,cause) = self {
+            return Some(StorageFailure::[TakeError] { source: FailureSource.RateLimiter,cause });
+        }
+        return None;
+    }
+
+    pub fn reason(self) -> Option[Slice[u8]] {
+        return match self {
+            RateError.Exceeded(_) => Some("RateLimitExceeded"),
+            RateError.Store(_,_) => Some("RateLimitStoreError"),
+            RateError.Wait(_) => None,
+        };
+    }
+
+    pub fn message(self) -> Slice[u8] {
+        return match self {
+            RateError.Exceeded(_) => "Rate limit exceeded",
+            RateError.Wait(_) => "Guard wait interrupted",
+            RateError.Store(op,_) => match op {
+                RateOperation.FixedWindow => "Failed to execute fixedWindow rate limiting command",
+                RateOperation.TokenBucket => "Failed to execute tokenBucket rate limiting command",
+                RateOperation.AdaptiveConsume => "Failed to execute adaptiveConsume rate limiting command",
+                RateOperation.AdaptiveFeedback => "Failed to execute adaptiveFeedback rate limiting command",
+            },
+        };
+    }
+}
+
+// One atomic update returns (candidate count, TTL) for a window or
+// (candidate balance, elapsed time) for a bucket, even on refusal.
+pub interface RateLimiterStore {
+    fn charge(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, now: i64, stop: Cancellation)
+        -> Result[(f64,f64),TakeError];
+    fn learn(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, now: i64, stop: Cancellation)
+        -> Result[AdaptiveDecision,TakeError];
+    fn report(self, receipt: AdaptiveDecision, key: Slice[u8], hint: RateFeedback, now: i64)
+        -> Result[(),TakeError];
+}
+
+pub struct SqlRateStore {}
+impl RateLimiterStore for SqlRateStore {
+    fn charge(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, now: i64, stop: Cancellation)
+        -> Result[(f64,f64),TakeError] can(Database,Alloc,Block,Ffi) {
+        return Ok(try policy.charge_sql(key,options.tokens,now,options.overflow) else |e| return Err(TakeError.Storage(e)));
+    }
+
+    fn learn(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, now: i64, stop: Cancellation)
+        -> Result[AdaptiveDecision,TakeError] can(Database,Alloc,Block,Ffi) {
+        return Ok(try policy.adaptive_consume(key,options.tokens,now) else |e| return Err(TakeError.Storage(e)));
+    }
+
+    fn report(self, receipt: AdaptiveDecision, key: Slice[u8], hint: RateFeedback, now: i64)
+        -> Result[(),TakeError] can(Database,Alloc,Block,Ffi) {
+        try receipt.feedback(key,hint.status,hint.retry_after_ms,now) else |e| return Err(TakeError.Storage(e));
+        return Ok(());
+    }
+}
+
+impl RateLimiterStore for MemoryRateStore {
+    fn charge(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, now: i64, stop: Cancellation)
+        -> Result[(f64,f64),TakeError] can(Alloc,Block) {
+        return Ok(try self.charge_local(policy,key,options.tokens,now,options.overflow) else |e| return Err(TakeError.Storage(e)));
+    }
+
+    fn learn(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, now: i64, stop: Cancellation)
+        -> Result[AdaptiveDecision,TakeError] can(Alloc,Block) {
+        return Ok(try self.adaptive_consume(policy,key,options.tokens,now) else |e| return Err(TakeError.Storage(e)));
+    }
+
+    fn report(self, receipt: AdaptiveDecision, key: Slice[u8], hint: RateFeedback, now: i64)
+        -> Result[(),TakeError] can(Alloc,Block) {
+        try self.feedback(receipt,key,hint.status,hint.retry_after_ms,now) else |e| return Err(TakeError.Storage(e));
+        return Ok(());
+    }
+}
+
+pub interface RateLimiter {
+    fn type_id(self) -> Slice[u8];
+    fn consume(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, stop: Cancellation)
+        -> Result[Consumption,RateError] can(Clock);
+    fn adaptive_consume(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, stop: Cancellation)
+        -> Result[AdaptiveDecision,RateError] can(Clock);
+    fn feedback(self, receipt: AdaptiveDecision, key: Slice[u8], hint: RateFeedback)
+        -> Result[(),RateError] can(Clock);
+}
+
+pub struct RateLayer {}
+
+impl RateLayer {
+    fn now(op: RateOperation) -> Result[i64,RateError] can(Clock) {
+        return Ok(try current_ms() else |e| return Err(RateError.Store(op,TakeError.Storage(e))));
+    }
+}
+
+impl RateLimiter for RateLayer {
+    fn type_id(self) -> Slice[u8] { return "~effect/persistence/RateLimiter"; }
+
+    fn consume(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, stop: Cancellation)
+        -> Result[Consumption,RateError] can(RateLimiterStore,Clock,Ffi) {
+        let op = if policy.algorithm == Algorithm.FixedWindow { RateOperation.FixedWindow } else { RateOperation.TokenBucket };
+        try wait_check(options.deadline,stop) else |e| return Err(RateError.failed(op,e));
+        let name = SmallStr::[256].from_slice(key) ?? return Err(RateError.Store(op,TakeError.Storage(SqlError.Invalid)));
+        let rate = try policy.normalized() else |e| return Err(RateError.Store(op,TakeError.Storage(e)));
+        // A disabled budget or oversized charge needs neither clock nor store.
+        let early = try rate.immediate(key,options.tokens,0,options.overflow) else |e| return Err(RateError.Store(op,TakeError.Storage(e)));
+        let decision = if let Some(value) = early { value } else {
+            let at = try RateLayer.now(op);
+            ensure(at >= 0 && (at as f64) <= RATE_MAX,RateError.Store(op,TakeError.Storage(SqlError.Invalid)));
+            let (value,time) = try RateLimiterStore.charge(rate,key,options,at,stop) else |e| return Err(RateError.failed(op,e));
+            rate.decision(value,time,options.overflow)
+        };
+        return match decision {
+            RateDecision.Admitted(c) => Ok(c),
+            RateDecision.Rejected(retry) => Err(RateError.Exceeded(RateLimitExceeded {
+                key: name, limit: rate.limit, remaining: 0.0, retry_after_ms: retry })),
+        };
+    }
+
+    fn adaptive_consume(self, policy: RatePolicy, key: Slice[u8], options: RateOptions, stop: Cancellation)
+        -> Result[AdaptiveDecision,RateError] can(RateLimiterStore,Clock,Ffi) {
+        let op = RateOperation.AdaptiveConsume;
+        try wait_check(options.deadline,stop) else |e| return Err(RateError.failed(op,e));
+        ensure(policy.adaptive_inputs(options.tokens),RateError.Store(op,TakeError.Storage(SqlError.Invalid)));
+        let now = try RateLayer.now(op);
+        return Ok(try RateLimiterStore.learn(policy,key,options,now,stop) else |e| return Err(RateError.failed(op,e)));
+    }
+
+    fn feedback(self, receipt: AdaptiveDecision, key: Slice[u8], hint: RateFeedback)
+        -> Result[(),RateError] can(RateLimiterStore,Clock) {
+        if hint.status != 429 || hint.retry_after_ms == None { return Ok(()); }
+        let op = RateOperation.AdaptiveFeedback;
+        let now = try RateLayer.now(op);
+        try RateLimiterStore.report(receipt,key,hint,now) else |e| return Err(RateError.failed(op,e));
+        return Ok(());
+    }
+}
+
+/// Capture this limiter for a scoped sequence of reservations. Each call
+/// receives its own deadline and cancellation handle.
+pub fn with_rate_sleep[linear A,cap C](use: inout scoped fn(
+    scoped fn(RatePolicy,Slice[u8],f64,Option[Instant],Cancellation) -> Result[Consumption,RateError] can(Block,Ffi)
+) -> A can(C)) -> A can(RateLimiter,Clock,C) {
+    return use(|policy,key,tokens,deadline,stop| sleep_rate(policy,key,tokens,deadline,stop));
+}
+
+pub fn sleep_rate(policy: RatePolicy, key: Slice[u8], tokens: f64, deadline: Option[Instant], stop: Cancellation)
+    -> Result[Consumption,RateError] can(RateLimiter,Clock,Block,Ffi) {
+    let c = try RateLimiter.consume(policy,key,RateOptions { tokens, deadline, overflow: Overflow.Reserve },stop);
+    let op = if policy.algorithm == Algorithm.FixedWindow { RateOperation.FixedWindow } else { RateOperation.TokenBucket };
+    try wait_charge(c.delay_ms,deadline,stop) else |e| return Err(RateError.failed(op,e));
+    return Ok(c);
+}
+
+/// Pay once for a learned delay. A cooldown is a barrier, so read the
+/// current epoch again after it ends. No provider lock spans the call.
+pub fn execute_rate[linear A,E,cap F](policy: RatePolicy, key: Slice[u8], options: RateOptions, stop: Cancellation,
+    inspect: Option[fn(Result[A,E]) -> RateFeedback],
+    call: inout scoped fn(Consumption,Option[AdaptiveDecision],Cancellation) -> Result[A,E] can(F))
+    -> Result[A,GuardError[E]] can(RateLimiter,Clock,Alloc,Block,Ffi,F,A.dispose) {
+    if let Some(_) = inspect {
+        ensure(policy.adaptive_inputs(options.tokens),GuardError::[E].store(FailureSource.RateLimiter,SqlError.Invalid));
+    }
+    let receipt = try RateLimiter.consume(policy,key,options,stop) else |e| return Err(GuardError::[E].rate(e));
+    try wait_charge(receipt.delay_ms,options.deadline,stop) else |e| return Err(GuardError::[E].from_wait(FailureSource.RateLimiter,e));
+    var adaptive: Option[AdaptiveDecision] = None;
+    if let Some(_) = inspect {
+        loop {
+            let d = try RateLimiter.adaptive_consume(policy,key,options,stop) else |e| return Err(GuardError::[E].rate(e));
+            try wait_charge(d.delay_ms,options.deadline,stop) else |e| return Err(GuardError::[E].from_wait(FailureSource.RateLimiter,e));
+            if d.phase == AdaptivePhase.Cooldown && d.delay_ms > 0.0 { continue; }
+            adaptive = Some(d);
+            break;
+        }
+    }
+    let result = call(receipt,adaptive,stop);
+    if let Err(wait) = stop.check() {
+        if let Ok(value) = move result { (move value).dispose(); }
+        return Err(GuardError::[E].Wait(wait));
+    }
+    comptime if is_instance_of::[E,Cause]() {
+        if let Err(cause) = result {
+            if cause.interrupts_only() {
+                return match move result { Err(e) => Err(GuardError::[E].Call(e)), Ok(v) => Ok(move v) };
+            }
+        }
+    }
+    if let Some(read) = inspect {
+        if let Some(d) = adaptive {
+            let hint = read(result);
+            if let Err(error) = RateLimiter.feedback(d,key,hint) {
+                let original: Option[E] = match move result {
+                    Ok(value) => { (move value).dispose(); None }
+                    Err(e) => Some(e),
+                };
+                return Err(GuardError::[E].Feedback(error,original));
+            }
+        }
+    }
+    return match move result { Ok(value) => Ok(move value), Err(e) => Err(GuardError::[E].Call(e)) };
+}
+
+fn store_fault(failure: TakeError) -> bool {
+    if let TakeError.Redis(_) = failure { return true; }
+    let error = match failure { TakeError.Storage(e) => e, _ => return false };
+    return match error {
+        SqlError.Sqlite(_) => true, SqlError.Postgres(_) => true,
+        SqlError.Aborted => true, SqlError.RecoveryFailed(_,_) => true,
+        _ => false,
+    };
+}
+
+pub struct CircuitOptions {
+    pub deadline: Option[Instant] = None,
+    pub allow_rejected: bool = false,
+    pub unhandled_log_level: Level = Level.Error,
+    pub logger: Option[fn(LogRecord,CircuitDiagnostic) -> Result[(),LogError] can(Alloc,Block,Ffi)] = None,
+}
+pub struct Classification { pub outcome: Outcome, pub options: OpenOptions }
+
+pub enum CircuitEvent { Tripped(f64,i64), HalfOpen, Reopened(f64,i64), Closed }
+pub struct CircuitTransition { pub key: SmallStr[256], pub event: CircuitEvent }
+pub enum CircuitStage { Admit, Record, Renew }
+pub struct CircuitDiagnostic { pub key: SmallStr[256], pub stage: CircuitStage, pub cause: Cause[CircuitRefusal,CircuitDefect,2] }
+
+impl CircuitDiagnostic {
+    pub fn message(self) -> Slice[u8] {
+        return match self.stage {
+            CircuitStage.Admit => "CircuitBreaker store unavailable, running the call unrecorded",
+            CircuitStage.Record => "CircuitBreaker failed to record an outcome",
+            CircuitStage.Renew => "CircuitBreaker failed to renew a probe lease, retrying",
+        };
+    }
+}
+
+// The key travels with the linear admission. A store receives the exact
+// timestamp, policy and generation that the breaker used to admit the call.
+pub linear struct Admission {
+    pub key: SmallStr[256], pub config: SharedBreaker, pub began: i64,
+    pub generation: u64, pub openings: i64, pub probe: bool, pub entered_half_open: bool,
+    pub lease_ms: Option[i64] = None,
+}
+impl Admission {
+    pub fn scheduled[const N: usize](self, policy: Schedule[N]) -> Result[f64,i32] can(Rng) {
+        return Ok(((try replay_ns(policy,self.openings)) as f64) / 1000000.0);
+    }
+}
+
+/// A mixed recording cause promotes store failures to defects without
+/// losing their original driver payload.
+pub enum CircuitDefect { Message(SmallStr[256]), Store(TakeError) }
+pub enum CircuitRefusal { Open(f64), HalfOpen, Store(TakeError) }
+
+pub fn refusal(state: CircuitState) -> CircuitRefusal {
+    return match state {
+        CircuitState.Open(ms,_) => CircuitRefusal.Open(ms),
+        CircuitState.Probing(_,_) => CircuitRefusal.HalfOpen,
+        _ => CircuitRefusal.Store(TakeError.Storage(SqlError.Invalid)),
+    };
+}
+
+pub interface CircuitBreakerStore {
+    fn admit(self, config: SharedBreaker, key: SmallStr[256], now: i64) -> Exit[Admission,CircuitRefusal,CircuitDefect,2];
+    fn record(self, own call: Admission, now: i64, decision: Classification) -> Exit[CircuitReport,TakeError,CircuitDefect,2];
+    fn renew(self, call: Admission, now: i64) -> Result[bool,TakeError];
+    fn state(self, config: SharedBreaker, key: Slice[u8], now: i64) -> Result[CircuitState,TakeError];
+}
+
+pub struct SqlCircuitStore {}
+impl CircuitBreakerStore for SqlCircuitStore {
+    fn admit(self, config: SharedBreaker, key: SmallStr[256], now: i64)
+        -> Exit[Admission,CircuitRefusal,CircuitDefect,2] can(Database,Alloc,Block,Ffi) {
+        let admission = try config.admit(key.as_slice(),now) else |e| {
+            return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(CircuitRefusal.Store(TakeError.Storage(e)));
+        };
+        match move admission {
+            CircuitAdmission.Blocked(state) => return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(refusal(state)),
+            CircuitAdmission.Run(p) => {
+                let Permit { key: name, config: _, epoch, openings, probe, entered_half_open } = move p;
+                (move name).dispose();
+                return Exit::[Admission,CircuitRefusal,CircuitDefect,2].Success(Admission { key, config, began: now, generation: epoch as u64,
+                    openings, probe, entered_half_open, lease_ms: if probe { Some(config.probe_ms) } else { None } });
+            }
+        }
+        return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(CircuitRefusal.Store(TakeError.Storage(SqlError.Invalid)));
+    }
+
+    fn record(self, own call: Admission, now: i64, decision: Classification)
+        -> Exit[CircuitReport,TakeError,CircuitDefect,2] can(Database,Alloc,Block,Ffi) {
+        let Admission { key, config, began: _, generation, openings, probe, entered_half_open: _, lease_ms: _ } = move call;
+        let result = try record_sql(key.as_slice(),config,generation as i64,openings,probe,
+            decision.outcome,now,decision.options) else |e| return Exit::[CircuitReport,TakeError,CircuitDefect,2].fail(TakeError.Storage(e));
+        return Exit::[CircuitReport,TakeError,CircuitDefect,2].Success(result);
+    }
+
+    fn renew(self, call: Admission, now: i64) -> Result[bool,TakeError] can(Database,Alloc,Block,Ffi) {
+        if !call.probe { return Ok(false); }
+        return Ok(try renew_sql(call.key.as_slice(),call.config,call.generation as i64,now) else |e| return Err(TakeError.Storage(e)));
+    }
+
+    fn state(self, config: SharedBreaker, key: Slice[u8], now: i64) -> Result[CircuitState,TakeError] can(Database,Alloc,Block,Ffi) {
+        return Ok(try config.state(key,now) else |e| return Err(TakeError.Storage(e)));
+    }
+}
+
+impl CircuitBreakerStore for MemoryCircuitStore {
+    fn admit(self, config: SharedBreaker, key: SmallStr[256], now: i64)
+        -> Exit[Admission,CircuitRefusal,CircuitDefect,2] can(Alloc,Block) {
+        let admission = try self.admit_at(config,key.as_slice(),now) else |e| {
+            return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(CircuitRefusal.Store(TakeError.Storage(e)));
+        };
+        match move admission {
+            MemoryAdmission.Blocked(state) => return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(refusal(state)),
+            MemoryAdmission.Run(p) => {
+                let MemoryPermit { inner, name, generation, config: _, openings, probe, entered_half_open } = move p;
+                (move inner).dispose();
+                (move name).dispose();
+                return Exit::[Admission,CircuitRefusal,CircuitDefect,2].Success(Admission { key, config, began: now, generation: generation.serial(),
+                    openings, probe, entered_half_open, ..default });
+            }
+        }
+        return Exit::[Admission,CircuitRefusal,CircuitDefect,2].fail(CircuitRefusal.Store(TakeError.Storage(SqlError.Invalid)));
+    }
+
+    fn record(self, own call: Admission, now: i64, decision: Classification)
+        -> Exit[CircuitReport,TakeError,CircuitDefect,2] can(Alloc,Block) {
+        let Admission { key, config, began: _, generation, openings, probe, entered_half_open: _, lease_ms: _ } = move call;
+        let result = try record_local(self.inner,key.as_slice(),generation,probe,config,openings,
+            decision.outcome,now,decision.options) else |e| return Exit::[CircuitReport,TakeError,CircuitDefect,2].fail(TakeError.Storage(e));
+        return Exit::[CircuitReport,TakeError,CircuitDefect,2].Success(result);
+    }
+
+    fn renew(self, call: Admission, now: i64) -> Result[bool,TakeError] { return Ok(false); }
+
+    fn state(self, config: SharedBreaker, key: Slice[u8], now: i64) -> Result[CircuitState,TakeError] can(Block) {
+        return Ok(try self.state_at(key,now) else |e| return Err(TakeError.Storage(e)));
+    }
+}
+
+pub interface CircuitBreaker {
+    fn state(self, key: Slice[u8]) -> Result[CircuitState,GuardError[()]] can(Clock);
+    fn begin(self, key: SmallStr[256], options: CircuitOptions) -> Result[Option[Admission],Cause[CircuitRefusal,CircuitDefect,2]] can(Clock);
+    fn finish(self, own call: Admission, decision: Classification, options: CircuitOptions)
+        -> Result[(),Cause[TakeError,CircuitDefect,2]] can(Clock);
+    fn renew(self, call: Admission, options: CircuitOptions) -> Result[bool,TakeError] can(Clock);
+}
+
+pub linear struct CircuitLayer[const S: usize] {
+    config: SharedBreaker, strict: bool,
+    bus: PubSub[CircuitTransition,128,S], errors: PubSub[CircuitDiagnostic,128,S],
+}
+
+impl[const S: usize] CircuitLayer[S] {
+    pub fn type_id(self) -> Slice[u8] { return "~effect/persistence/CircuitBreaker"; }
+
+    pub fn new(config: SharedBreaker, fail_on_store_error: bool) -> Result[CircuitLayer[S],SqlError] can(Alloc) {
+        try config.validate();
+        let bus = try PubSub::[CircuitTransition,128,S].new(BusOverflow.Sliding,0) else |e| return Err(SqlError.System(e));
+        errdefer (move bus).dispose();
+        let errors = try PubSub::[CircuitDiagnostic,128,S].new(BusOverflow.Sliding,0) else |e| return Err(SqlError.System(e));
+        return Ok(CircuitLayer::[S] { config, strict: fail_on_store_error, bus: move bus, errors: move errors });
+    }
+
+    pub fn transitions(self) -> Result[Subscription[CircuitTransition,128,S],WaitError] can(Block) {
+        return self.bus.subscribe();
+    }
+
+    pub fn diagnostics(self) -> Result[Subscription[CircuitDiagnostic,128,S],WaitError] can(Block) {
+        return self.errors.subscribe();
+    }
+
+    fn emit(self, key: SmallStr[256], event: CircuitEvent) can(Alloc,Block,Ffi) {
+        let _ = self.bus.publish(CircuitTransition { key,event },None,Cancellation.none());
+    }
+
+    fn report(self, key: SmallStr[256], stage: CircuitStage, cause: Cause[CircuitRefusal,CircuitDefect,2],
+        options: CircuitOptions) can(Alloc,Block,Ffi) {
+        let event = CircuitDiagnostic { key,stage,cause };
+        let _ = self.errors.publish(event,None,Cancellation.none());
+        if let Some(write) = options.logger {
+            let scope = LogScope::[1].new(0,Level.Trace);
+            let _ = scope.log::[Result[(),LogError]](options.unhandled_log_level,
+                [LogMessage.Text(event.message())],None,|entry| write(entry,event));
+        }
+    }
+
+    pub fn close(self) can(Block) {
+        self.bus.close();
+        self.errors.close();
+    }
+
+    pub fn dispose(own self) can(Alloc,Block) {
+        self.close();
+        let CircuitLayer { config: _, strict: _, bus, errors } = move self;
+        (move bus).dispose();
+        (move errors).dispose();
+    }
+}
+
+impl[const S: usize] CircuitBreaker for CircuitLayer[S] {
+    fn state(self, key: Slice[u8]) -> Result[CircuitState,GuardError[()]] can(CircuitBreakerStore,Clock) {
+        ensure(key.len() <= 256,GuardError::[()].store(FailureSource.CircuitBreaker,SqlError.Invalid));
+        let now = try current_ms() else |e| return Err(GuardError::[()].store(FailureSource.CircuitBreaker,e));
+        return Ok(try CircuitBreakerStore.state(self.config,key,now) else |e| {
+            return Err(GuardError::[()].from_wait(FailureSource.CircuitBreaker,e));
+        });
+    }
+
+    fn begin(self, key: SmallStr[256], options: CircuitOptions)
+        -> Result[Option[Admission],Cause[CircuitRefusal,CircuitDefect,2]] can(CircuitBreakerStore,Clock,Alloc,Block,Ffi) {
+        let now = try current_ms() else |e| return Err(store_cause(TakeError.Storage(e)));
+        match CircuitBreakerStore.admit(self.config,key,now) {
+            Exit.Failure(cause) => {
+                let reason = cause.find_error() ?? return Err(cause);
+                if let CircuitRefusal.Store(e) = reason {
+                    ensure(!self.strict && store_fault(e),cause);
+                    self.report(key,CircuitStage.Admit,cause,options);
+                } else {
+                    ensure(options.allow_rejected && cause.find_defect() == None,cause);
+                }
+                return Ok(None);
+            }
+            Exit.Success(call) => {
+                if call.entered_half_open { self.emit(key,CircuitEvent.HalfOpen); }
+                return Ok(Some(move call));
+            }
+        }
+        return Err(store_cause(TakeError.Storage(SqlError.Invalid)));
+    }
+
+    fn renew(self, call: Admission, options: CircuitOptions) -> Result[bool,TakeError] can(CircuitBreakerStore,Clock,Alloc,Block,Ffi) {
+        let now = try current_ms() else |e| return Err(TakeError.Storage(e));
+        return match CircuitBreakerStore.renew(call,now) {
+            Err(e) => {
+                ensure(store_fault(e),e);
+                self.report(call.key,CircuitStage.Renew,store_cause(e),options);
+                Ok(true)
+            }
+            Ok(live) => Ok(live),
+        };
+    }
+
+    fn finish(self, own call: Admission, decision: Classification, options: CircuitOptions)
+        -> Result[(),Cause[TakeError,CircuitDefect,2]] can(CircuitBreakerStore,Clock,Alloc,Block,Ffi) {
+        let key = call.key;
+        let (now,choice) = match current_ms() {
+            Ok(ms) => (ms,decision),
+            Err(e) => {
+                self.report(key,CircuitStage.Record,store_cause(TakeError.Storage(e)),options);
+                (call.began,ignored())
+            }
+        };
+        match CircuitBreakerStore.record(move call,now,choice) {
+            Exit.Success(CircuitReport.Stale) => {},
+            Exit.Success(CircuitReport.Recorded) => {},
+            Exit.Success(CircuitReport.Closed) => self.emit(key,CircuitEvent.Closed),
+            Exit.Success(CircuitReport.Tripped(ms,n)) => self.emit(key,CircuitEvent.Tripped(ms,n)),
+            Exit.Success(CircuitReport.Reopened(ms,n)) => self.emit(key,CircuitEvent.Reopened(ms,n)),
+            Exit.Failure(raw) => {
+                let cause: Cause[TakeError,CircuitDefect,2] = raw;
+                let _ = try cause.recoverable::[TakeError](|e| CircuitDefect.Store(e));
+                self.report(key,CircuitStage.Record,cause.map::[CircuitRefusal](|e| CircuitRefusal.Store(e)),options);
+            }
+        }
+        return Ok(());
+    }
+}
+
+fn store_cause(e: TakeError) -> Cause[CircuitRefusal,CircuitDefect,2] {
+    return Cause::[CircuitRefusal,CircuitDefect,2].one(Reason::[CircuitRefusal,CircuitDefect].Fail(CircuitRefusal.Store(e)));
+}
+
+fn ignored() -> Classification {
+    return Classification { outcome: Outcome.Ignored, options: OpenOptions { ..default } };
+}
+
+/// The call and classifier own separate reason budgets. A classifier
+/// failure settles the linear admission as ignored before combining causes.
+pub fn execute_circuit[linear A: Send,E: Send + Sync,const N: usize,cap F](key: Slice[u8], options: CircuitOptions, stop: Cancellation,
+    call: sync scoped fn(Option[Admission],Cancellation) -> Exit[A,E,CircuitDefect,N] can(Block,Alloc,Ffi),
+    classify: inout scoped fn(Exit[A,E,CircuitDefect,N],bool) -> Exit[Option[Classification],E,CircuitDefect,2] can(F))
+    -> Exit[A,GuardError[E],CircuitDefect,N+2] can(CircuitBreaker,Clock,Alloc,Block,Ffi,Panic,F,A.dispose) {
+    try wait_check(options.deadline,stop) else |e| {
+        return Exit::[A,GuardError[E],CircuitDefect,N+2].fail(GuardError::[E].from_wait(FailureSource.CircuitBreaker,e));
+    };
+    let name = SmallStr::[256].from_slice(key) ?? return Exit::[A,GuardError[E],CircuitDefect,N+2].fail(
+        GuardError::[E].store(FailureSource.CircuitBreaker,SqlError.Invalid));
+    let lease = try CircuitBreaker.begin(name,options) else |cause| {
+        let mapped = cause.map::[GuardError[E]](|e| match e {
+            CircuitRefusal.Open(ms) => GuardError::[E].Open(name,ms),
+            CircuitRefusal.HalfOpen => GuardError::[E].HalfOpen(name),
+            CircuitRefusal.Store(error) => GuardError::[E].from_wait(FailureSource.CircuitBreaker,error),
+        });
+        return Exit::[A,GuardError[E],CircuitDefect,N+2].Failure(mapped.widen::[N+2]());
+    };
+    let period = match lease { Some(p) => p.lease_ms, None => None };
+    let run: Result[Exit[A,E,CircuitDefect,N],ProcessError[()]] = if let Err(e) = wait_check(options.deadline,stop) {
+        Err(ProcessError::[()].Lease(e))
+    } else if period != None || options.deadline != None {
+        // The Sync callback is borrowed only until monitored joins its worker.
+        let work = BorrowedHandler.new(trust(RawPtr) { raw_ptr(call) as *u8 });
+        monitored::[Option[Admission],Exit[A,E,CircuitDefect,N],()](lease,options.deadline,stop,|finish| {
+            if let Some(ms) = period {
+                let renewal = monitor_lease(ms,options.deadline,stop,finish,|| {
+                    if let Some(p) = lease {
+                        let live = try CircuitBreaker.renew(p,options);
+                        ensure(live,TakeError.Storage(SqlError.LostLease));
+                    }
+                    return Ok(());
+                });
+                // Losing the lease fences recording, but the operation keeps
+                // its own cancellation and deadline until the worker joins.
+                if renewal != Err(TakeError.Storage(SqlError.LostLease)) { return renewal; }
+            }
+            try wait_for(finish,stop,options.deadline) else |e| return Err(TakeError.Wait(e));
+            return Ok(());
+        },|p,c| {
+            let handler = work.raw() as *sync scoped fn(Option[Admission],Cancellation) -> Exit[A,E,CircuitDefect,N] can(Block,Alloc,Ffi);
+            return Ok(trust(RawPtr) { (*handler)(p,c) });
+        })
+    } else {
+        Ok(call(lease,stop))
+    };
+    let result: Exit[A,E,CircuitDefect,N] = match move run {
+        Ok(v) => move v,
+        Err(e) => {
+            if let Some(p) = move lease {
+                if let Err(cause) = CircuitBreaker.finish(move p,ignored(),options) {
+                    return record_failure::[A,E,N](cause);
+                }
+            }
+            let error = match e {
+                ProcessError.Lease(fault) => fault,
+                ProcessError.Settlement(_,fault) => fault,
+                ProcessError.Handler(_) => panic("worker returned no exit"),
+            };
+            return Exit::[A,GuardError[E],CircuitDefect,N+2].fail(GuardError::[E].from_wait(FailureSource.CircuitBreaker,error));
+        }
+    };
+    var stopped = wait_check(options.deadline,stop);
+    var classification = Exit::[Option[Classification],E,CircuitDefect,2].Success(Some(ignored()));
+    if let Some(p) = move lease {
+        let interrupted = match result { Exit.Failure(c) => c.interrupts_only(), Exit.Success(_) => false };
+        if !interrupted && stopped == Ok(()) {
+            classification = classify(result,p.probe);
+            stopped = wait_check(options.deadline,stop);
+        }
+        let assessment = if stopped != Ok(()) { ignored() } else { match classification {
+            Exit.Failure(_) => ignored(),
+            Exit.Success(Some(choice)) => choice,
+            Exit.Success(None) => {
+                let outcome = match result { Exit.Failure(_) => Outcome.Failure(None), Exit.Success(_) => Outcome.Success };
+                Classification { outcome,options: OpenOptions { ..default } }
+            }
+        } };
+        if let Err(cause) = CircuitBreaker.finish(move p,assessment,options) {
+            (move result).dispose();
+            return record_failure::[A,E,N](cause);
+        }
+    }
+    if let Err(e) = stopped {
+        (move result).dispose();
+        return Exit::[A,GuardError[E],CircuitDefect,N+2].fail(GuardError::[E].from_wait(FailureSource.CircuitBreaker,e));
+    }
+    let mapped = (move result).map_error::[GuardError[E]](|e| GuardError::[E].Call(e));
+    if let Exit.Failure(raw) = classification {
+        let cause: Cause[E,CircuitDefect,2] = raw;
+        let classified = cause.map::[GuardError[E]](|e| GuardError::[E].Classifier(e));
+        let original = mapped.cause() ?? Cause::[GuardError[E],CircuitDefect,N].empty();
+        (move mapped).dispose();
+        return Exit::[A,GuardError[E],CircuitDefect,N+2].Failure(original.combine::[2](classified));
+    }
+    return match move mapped {
+        Exit.Success(v) => Exit::[A,GuardError[E],CircuitDefect,N+2].Success(move v),
+        Exit.Failure(raw) => {
+            let c: Cause[GuardError[E],CircuitDefect,N] = raw;
+            Exit::[A,GuardError[E],CircuitDefect,N+2].Failure(c.widen::[N+2]())
+        }
+    };
+}
+
+fn record_failure[linear A,E,const N: usize](cause: Cause[TakeError,CircuitDefect,2])
+    -> Exit[A,GuardError[E],CircuitDefect,N+2] {
+    let mapped = cause.map::[GuardError[E]](|e| GuardError::[E].from_wait(FailureSource.CircuitBreaker,e));
+    return Exit::[A,GuardError[E],CircuitDefect,N+2].Failure(mapped.widen::[N+2]());
+}
+
+struct TimedQuota { quota: Quota, expires: i64 }
+linear struct RateMaps {
+    fixed: StrMap[TimedQuota],
+    buckets: StrMap[TimedQuota],
+    adaptive: StrMap[Adaptive],
+}
+
+impl RateMaps {
+    pub fn dispose(own self) can(Alloc) {
+        let RateMaps { fixed, buckets, adaptive } = move self;
+        (move fixed).dispose();
+        (move buckets).dispose();
+        (move adaptive).dispose();
+    }
+
+    fn lookup(inout self, key: Slice[u8], now_ms: i64) -> Adaptive can(Alloc) {
+        if let Some(state) = self.adaptive.get(key) {
+            if state.expires > now_ms { return state; }
+            let _ = self.adaptive.remove(key);
+        }
+        return Adaptive { phase: AdaptivePhase.Inactive, ..default };
+    }
+}
+
+fn memory_charge(inout table: StrMap[TimedQuota], policy: RatePolicy, key: Slice[u8], tokens: f64,
+    now_ms: i64, overflow: Overflow) -> Result[(f64,f64),SqlError] can(Alloc) {
+    var current = policy.initial(now_ms);
+    if let Some(slot) = table.get(key) {
+        if slot.expires > now_ms { current = slot.quota; }
+        else { let _ = table.remove(key); }
+    }
+    var result = (0.0f64,0.0f64);
+    if let Change.Save(Some(until)) = try policy.apply(inout current,tokens,now_ms,overflow,inout result) {
+        let _ = try table.insert(key,TimedQuota { quota: current, expires: until }) else |e| return Err(SqlError.OutOfMemory);
+    }
+    return Ok(result);
+}
+
+/// A process-local, shareable budget. No SQL or JSON is involved in admission.
+/// Sweep explicitly with a logical clock or use scoped with live Unix time.
+pub linear struct MemoryRateStore { inner: Mutex[RateMaps] }
+
+impl MemoryRateStore {
+    pub fn new() -> Result[MemoryRateStore,SqlError] can(Alloc) {
+        let state = RateMaps { fixed: StrMap::[TimedQuota].new(), buckets: StrMap::[TimedQuota].new(),
+            adaptive: StrMap::[Adaptive].new() };
+        let inner = try Mutex::[RateMaps].new(move state) else |e| {
+            let Rejected { code, item } = move e;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        return Ok(MemoryRateStore { inner: move inner });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let MemoryRateStore { inner } = move self;
+        (move inner).dispose();
+    }
+
+    pub fn size(self) -> usize can(Block) {
+        return self.inner.with::[usize](|inout state| state.fixed.len() + state.buckets.len() + state.adaptive.len());
+    }
+
+    /// Remove entries that are indistinguishable from an untouched budget.
+    pub fn sweep(self, now_ms: i64) -> usize can(Alloc,Block) {
+        return self.inner.with::[usize](|inout state| {
+            let fixed = state.fixed.retain(|key,slot| slot.expires > now_ms);
+            let buckets = state.buckets.retain(|key,slot| slot.expires > now_ms);
+            let adaptive = state.adaptive.retain(|key,slot| slot.expires > now_ms);
+            return fixed + buckets + adaptive;
+        });
+    }
+
+    /// One joined sweeper releases idle keys even if the caller stops charging.
+    /// Use None for the one-minute sweep period.
+    pub fn scoped[linear A,cap C](interval_ms: Option[u64],
+        use: inout scoped fn(MemoryRateStore,Cancellation) -> Result[A,SqlError] can(C))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,Panic,C,A.dispose) {
+        let interval = interval_ms ?? 60000u64;
+        ensure(interval > 0,SqlError.Invalid);
+        let store = try MemoryRateStore.new();
+        defer (move store).dispose();
+        let done = try CancelToken.new() else |e| return Err(SqlError.System(e));
+        defer { let _ = (move done).close(); }
+        let pair = concurrent::[(),A,SqlError](|stop| {
+            with Clock = SystemClock {};
+            var selector = Selector::[1].new();
+            loop {
+                let next = try deadline_after_ms(interval) else |e| return Err(SqlError.System(e));
+                let event = try selector.wait([],Some(next),done.watch()) else |e| return Err(SqlError.System(e));
+                if event == Selection.Cancelled { break; }
+                let _ = store.sweep(try current_ms());
+            }
+            return Ok(());
+        },|stop| {
+            defer { let _ = done.cancel(); }
+            return use(store,stop);
+        });
+        let (_,output) = try move pair else |e| return Err(match e {
+            TaskError.Failed(error) => error,
+            TaskError.Wait(WaitError.System(code)) => SqlError.System(code),
+            _ => SqlError.Aborted,
+        });
+        return Ok(move output);
+    }
+
+    pub fn consume(self, policy: RatePolicy, key: Slice[u8], tokens: f64, now_ms: i64, overflow: Overflow)
+        -> Result[RateDecision,SqlError] can(Alloc,Block) {
+        let rate = try policy.normalized();
+        if let Some(value) = try rate.immediate(key,tokens,now_ms,overflow) { return Ok(value); }
+        let (value,time) = try self.charge_local(rate,key,tokens,now_ms,overflow);
+        return Ok(rate.decision(value,time,overflow));
+    }
+
+    fn charge_local(self, rate: RatePolicy, key: Slice[u8], tokens: f64, now_ms: i64, overflow: Overflow)
+        -> Result[(f64,f64),SqlError] can(Alloc,Block) {
+        return self.inner.with::[Result[(f64,f64),SqlError]](|inout state| {
+            if rate.algorithm == Algorithm.FixedWindow {
+                return memory_charge(inout state.fixed,rate,key,tokens,now_ms,overflow);
+            }
+            return memory_charge(inout state.buckets,rate,key,tokens,now_ms,overflow);
+        });
+    }
+
+    pub fn adaptive_consume(self, policy: RatePolicy, key: Slice[u8], tokens: f64, now_ms: i64)
+        -> Result[AdaptiveDecision,SqlError] can(Alloc,Block) {
+        ensure(policy.adaptive_inputs(tokens) && now_ms >= 0 && key.len() > 0,SqlError.Invalid);
+        return self.inner.with::[Result[AdaptiveDecision,SqlError]](|inout maps| {
+            var state = maps.lookup(key,now_ms);
+            var delay = 0.0f64;
+            if let Change.Save(_) = try state.consume(now_ms,tokens,policy.window_ms,inout delay) {
+                let _ = try maps.adaptive.insert(key,state) else |e| return Err(SqlError.OutOfMemory);
+            }
+            return Ok(AdaptiveDecision.new(tokens,state.phase,state.epoch,delay));
+        });
+    }
+
+    pub fn feedback(self, receipt: AdaptiveDecision, key: Slice[u8], status: u16, retry_after_ms: Option[f64], now_ms: i64)
+        -> Result[(),SqlError] can(Alloc,Block) {
+        if status != 429u16 { return Ok(()); }
+        let delay = retry_after_ms ?? return Ok(());
+        ensure(now_ms >= 0 && key.len() > 0,SqlError.Invalid);
+        return self.inner.with::[Result[(),SqlError]](|inout maps| {
+            var state = maps.lookup(key,now_ms);
+            if state.epoch != receipt.epoch { return Ok(()); }
+            let _ = try state.feedback(now_ms,receipt.tokens,delay);
+            let _ = try maps.adaptive.insert(key,state) else |e| return Err(SqlError.OutOfMemory);
+            return Ok(());
+        });
+    }
+
+}
+
+/// The key allocation identifies one incarnation of the entry. A slow caller
+/// keeps it alive even if the table evicts the entry and reuses the same key.
+linear struct LocalCircuit {
+    name: Arc[StrBuf], value: Circuit, activity: i64, busy: bool, generation: OwnerKey,
+}
+impl LocalCircuit {
+    pub fn dispose(own self) can(Alloc) {
+        let LocalCircuit { name, value, activity: _, busy: _, generation: _ } = move self;
+        (move name).dispose();
+        json_dispose_value::[Circuit](move value);
+    }
+
+    fn expired(self, now: i64, idle: i64) -> bool {
+        if self.busy { return false; }
+        let base = if self.value.mode == CircuitMode.Open { max_f64(self.activity as f64,self.value.open_until) } else { self.activity as f64 };
+        return (now as f64) - base >= (idle as f64);
+    }
+
+    fn state(self, now: i64) -> CircuitState {
+        if self.busy { return CircuitState.Probing(None,self.value.openings); }
+        return self.value.state(now);
+    }
+}
+
+linear struct LocalCircuits {
+    entries: LinearStrMap[LocalCircuit], idle: i64, last_sweep: i64,
+}
+impl LocalCircuits {
+    pub fn dispose(own self) can(Alloc) {
+        let LocalCircuits { entries, idle: _, last_sweep: _ } = move self;
+        (move entries).dispose();
+    }
+
+    fn prepare(inout self, key: Slice[u8], config: SharedBreaker, now: i64) -> Result[(),SqlError] can(Alloc) {
+        let idle = self.idle;
+        if now >= self.last_sweep && now - self.last_sweep >= idle {
+            self.last_sweep = now;
+            let _ = self.entries.retain(|name,entry| !entry.expired(now,idle));
+        }
+        if self.entries.with::[bool](key, |entry| !entry.expired(now,idle)) ?? false { return Ok(()); }
+        let generation = OwnerKey.fresh() ?? return Err(SqlError.Invalid);
+        let bytes = try StrBuf.from_slice(key) else |e| return Err(SqlError.OutOfMemory);
+        let name = try Arc::[StrBuf].new(move bytes) else |e| {
+            let Unstored { item, reason: _ } = move e;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        let fresh = LocalCircuit { generation, name: move name, value: Circuit.fresh(config), activity: now, busy: false };
+        let old = try self.entries.insert(key,move fresh) else |e| {
+            let Unstored { item, reason: _ } = move e;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        if let Some(previous) = move old { (move previous).dispose(); }
+        return Ok(());
+    }
+}
+
+pub linear struct MemoryCircuitStore { inner: Arc[Mutex[LocalCircuits]] }
+pub enum MemoryAdmission { Run(MemoryPermit), Blocked(CircuitState) }
+pub linear struct MemoryPermit {
+    inner: Arc[Mutex[LocalCircuits]], name: Arc[StrBuf], generation: OwnerKey, config: SharedBreaker,
+    pub openings: i64, pub probe: bool, pub entered_half_open: bool,
+}
+
+impl MemoryCircuitStore {
+    pub fn new(idle_ms: Option[i64]) -> Result[MemoryCircuitStore,SqlError] can(Alloc) {
+        let idle = idle_ms ?? 3600000i64;
+        ensure(idle >= 0,SqlError.Invalid);
+        let state = LocalCircuits { entries: LinearStrMap::[LocalCircuit].new(), idle: idle, last_sweep: 0 };
+        let lock = try Mutex::[LocalCircuits].new(move state) else |e| {
+            let Rejected { code, item } = move e;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        let inner = try Arc::[Mutex[LocalCircuits]].new(move lock) else |e| {
+            let Unstored { item, reason: _ } = move e;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        return Ok(MemoryCircuitStore { inner: move inner });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let MemoryCircuitStore { inner } = move self;
+        (move inner).dispose();
+    }
+
+    pub fn size(self) -> usize can(Block) {
+        return self.inner.with::[usize](|lock| lock.with::[usize](|inout s| s.entries.len()));
+    }
+
+    pub fn state_at(self, key: Slice[u8], now: i64) -> Result[CircuitState,SqlError] can(Block) {
+        ensure(now >= 0,SqlError.Invalid);
+        return Ok(self.inner.with::[CircuitState](|lock| lock.with::[CircuitState](|inout s| {
+            let idle = s.idle;
+            return s.entries.with::[CircuitState](key, |entry| {
+                if entry.expired(now,idle) { return CircuitState.Closed; }
+                return entry.state(now);
+            }) ?? CircuitState.Closed;
+        })));
+    }
+
+    pub fn admit_at(self, config: SharedBreaker, key: Slice[u8], now: i64)
+        -> Result[MemoryAdmission,SqlError] can(Alloc,Block) {
+        try config.validate();
+        ensure(now >= 0,SqlError.Invalid);
+        return self.inner.with::[Result[MemoryAdmission,SqlError]](|lock| {
+            return lock.with::[Result[MemoryAdmission,SqlError]](|inout s| {
+                try s.prepare(key,config,now);
+                return s.entries.with_mut::[Result[MemoryAdmission,SqlError]](key, |inout entry| {
+                    ensure(config == entry.value.config, SqlError.Invalid);
+                    let probe = entry.value.mode != CircuitMode.Closed;
+                    let entered = entry.value.mode == CircuitMode.Open;
+                    if entry.busy || (entered && (now as f64) < entry.value.open_until) {
+                        return Ok(MemoryAdmission.Blocked(entry.state(now)));
+                    }
+                    let name = entry.name.clone() ?? return Err(SqlError.Invalid);
+                    errdefer (move name).dispose();
+                    let inner = self.inner.clone() ?? return Err(SqlError.Invalid);
+                    errdefer (move inner).dispose();
+                    if probe {
+                        entry.generation = OwnerKey.fresh() ?? return Err(SqlError.Invalid);
+                        entry.value.mode = CircuitMode.HalfOpen;
+                        entry.busy = true;
+                    } else if (now as f64) >= entry.value.reset_ms { entry.value.openings = 0; }
+                    entry.activity = now;
+                    return Ok(MemoryAdmission.Run(MemoryPermit { inner: move inner, name: move name,
+                        config: config, generation: entry.generation, openings: entry.value.openings,
+                        probe: probe, entered_half_open: entered }));
+                }) ?? Err(SqlError.Invalid);
+            });
+        });
+    }
+}
+
+impl MemoryPermit {
+    pub fn generation(self) -> u64 { return self.generation.serial(); }
+
+    pub fn report(own self, outcome: Outcome, now: i64, options: OpenOptions)
+        -> Result[CircuitReport,SqlError] can(Alloc,Block) {
+        let MemoryPermit { inner, name, generation, config, openings, probe, entered_half_open: _ } = move self;
+        defer (move inner).dispose();
+        defer (move name).dispose();
+        return name.with::[Result[CircuitReport,SqlError]](|bytes| {
+            return record_local(inner,bytes.as_slice(),generation.serial(),probe,config,openings,outcome,now,options);
+        });
+    }
+}
+
+fn record_local(inner: Arc[Mutex[LocalCircuits]], key: Slice[u8], generation: u64, probe: bool,
+    config: SharedBreaker, openings: i64, outcome: Outcome, now: i64, options: OpenOptions)
+    -> Result[CircuitReport,SqlError] can(Alloc,Block) {
+    let delay = opening_delay(config,openings,outcome,options);
+    return inner.with::[Result[CircuitReport,SqlError]](|lock| {
+        return lock.with::[Result[CircuitReport,SqlError]](|inout s| {
+            let idle = s.idle;
+            return s.entries.with_mut::[Result[CircuitReport,SqlError]](key, |inout entry| {
+                if entry.generation.serial() != generation || entry.busy != probe ||
+                    entry.value.mode == CircuitMode.Open || entry.expired(now,idle) { return Ok(CircuitReport.Stale); }
+                // Failed settlement must also free a probe for the next caller.
+                entry.busy = false;
+                ensure(now >= 0,SqlError.Invalid);
+                let ms = try delay;
+                if outcome.is_failure() || (outcome == Outcome.Success && !probe && config.rolling()) {
+                    ensure((now as f64) + ms <= RATE_MAX,SqlError.Invalid);
+                }
+                if probe && outcome == Outcome.Success {
+                    entry.generation = OwnerKey.fresh() ?? return Err(SqlError.Invalid);
+                }
+                var result = CircuitReport.Recorded;
+                let _ = try entry.value.record(outcome,now,ms,inout result);
+                entry.activity = now;
+                return Ok(result);
+            }) ?? Ok(CircuitReport.Stale);
+        });
+    });
+}

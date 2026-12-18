@@ -1,0 +1,395 @@
+import engine.{wall_ms};
+import sql.{Database, SqlError};
+import std.alloc.str.{StrBuf};
+import std.core.cause.{Exit};
+import std.core.effect.{Rng};
+import std.core.retry.{Progress, Recurrence};
+import std.core.schedule.{StepSchedule, ScheduleScope, apply_options};
+import std.core.sync.{Cell};
+import results.{ExecutionDriver};
+import registry.{ActivityRegistry};
+import std.core.text.{is_valid_utf8, slice_contains, slice_starts_with};
+import std.linux.reactor.{Cancellation};
+import journal.{StepStatus, qualified};
+import execution.{Instance, Activity, DurableClock};
+import deferred.{Outcome};
+
+/// Time belongs to the failed attempt. Each invocation of the policy gets
+/// the same initial random stream, even after an unrelated replay.
+pub struct RetryMetadata {
+    pub attempt: i64, pub start_ms: i64, pub now_ms: i64,
+    pub elapsed_ms: i64, pub since_previous_ms: i64,
+    pub delay_ms: i64,
+    state: RetryRandom,
+}
+
+impl RetryMetadata {
+    /// Mulberry32, matching Activity.retry's per-step Random service.
+    pub fn random(inout self) -> f64 {
+        return (self.state.next() as f64) / 4294967296.0f64;
+    }
+}
+
+struct RetryRandom { state: u32 }
+
+impl RetryRandom {
+    fn next(inout self) -> u32 {
+        self.state = self.state +% 0x6d2b79f5u32;
+        var t = (self.state ^ (self.state >> 15u32)) *% (1u32 | self.state);
+        t = (t +% ((t ^ (t >> 7u32)) *% (61u32 | t))) ^ t;
+        return t ^ (t >> 14u32);
+    }
+}
+
+impl Rng for RetryRandom {
+    fn fill_bytes(inout self, inout dst: MutSlice[u8]) -> Result[(),i32] {
+        var bits = 0u32;
+        for i in 0usize..dst.len() {
+            if i % 4usize == 0 { bits = self.next(); }
+            dst[i] = bits as u8;
+            bits = bits >> 8u32;
+        }
+        return Ok(());
+    }
+}
+
+// Hash.string walks UTF-16 code units backwards. Names are validated before
+// entering the loop. A supplementary scalar contributes the low surrogate first.
+fn hash_suffix(hash: u32, text: Slice[u8]) -> u32 {
+    var h = hash;
+    var i = text.len();
+    while i > 0usize {
+        i -= 1usize;
+        var lead = text[i] as u32;
+        var bits = 0u32;
+        var code = 0u32;
+        while (lead & 192u32) == 128u32 {
+            code = code | ((lead & 63u32) << bits);
+            bits += 6u32;
+            i -= 1usize;
+            lead = text[i] as u32;
+        }
+        let mask = if bits == 0 { 127u32 } else { 63u32 >> (bits / 6u32) };
+        code = code | ((lead & mask) << bits);
+        if code >= 65536u32 {
+            code -= 65536u32;
+            h = (h *% 33u32) ^ (0xdc00u32 | (code & 1023u32));
+            code = 0xd800u32 | (code >> 10u32);
+        }
+        h = (h *% 33u32) ^ code;
+    }
+    return h;
+}
+
+fn step_seed(id: Slice[u8], key: Slice[u8]) -> RetryRandom {
+    let h = hash_suffix(hash_suffix(hash_suffix(5381u32,key),"/"),id);
+    return RetryRandom { state: (h & 0xbfffffffu32) | ((h >> 1u32) & 0x40000000u32) };
+}
+
+enum RetryChoice[linear T] { Stop, Delay(i64), Replace(T) }
+
+fn delay_choice[linear T](delay: Option[i64]) -> RetryChoice[T] {
+    return match delay { Some(ms) => RetryChoice::[T].Delay(ms),None => RetryChoice::[T].Stop };
+}
+
+fn save_time(inout ctx: Instance, key: Slice[u8]) -> Result[StepStatus[i64],SqlError] can(Database,Alloc,Block,Ffi) {
+    try ctx.refresh();
+    let at = ctx.now_ms;
+    return ctx.activity::[i64](key,30000,|epoch,stop| Ok(at));
+}
+
+fn read_time(inout ctx: Instance) -> Result[StepStatus[Exit[i64,(),(),1]],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+    return Ok(StepStatus::[Exit[i64,(),(),1]].Ready(Exit::[i64,(),(),1].Success(try wall_ms())));
+}
+
+fn unit(value: ()) -> () { return (); }
+
+fn retry_time(inout ctx: Instance, key: Slice[u8]) -> Result[StepStatus[i64],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+    if ctx.epoch != 0 { return save_time(inout ctx,key); }
+    var catalog = ActivityRegistry.new();
+    defer (move catalog).dispose();
+    try catalog.register::[i64,(),(),1](Activity::[i64,()] { name: key,..default },(),unit,read_time);
+    let attempt = ctx.current_attempt();
+    return match try ctx.activity_execute::[i64,(),(),1](catalog,key,attempt) {
+        StepStatus.Waiting => Ok(StepStatus::[i64].Waiting),
+        StepStatus.Ready(Exit.Success(ms)) => Ok(StepStatus::[i64].Ready(ms)),
+        StepStatus.Ready(_) => Err(SqlError.InvalidPayload),
+    };
+}
+
+impl Instance {
+    pub fn retry_metadata(self) -> Option[RetryMetadata] { return self.previous_retry; }
+
+    pub fn current_attempt(self) -> i64 {
+        if let Some(meta) = self.previous_retry { return meta.attempt + 1i64; }
+        return 1i64;
+    }
+
+    // Keep the first attempt addressable by the ordinary activity name.
+    // Escape the prefix itself so that no two user names can alias.
+    fn activity_key(self, name: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+        return Instance.attempt_key(name,self.current_attempt());
+    }
+
+    fn attempt_key(name: Slice[u8], attempt: i64) -> Result[StrBuf,SqlError] can(Alloc) {
+        ensure(attempt > 0 && name.len() > 0 && !slice_contains(name,"\0") && is_valid_utf8(name),SqlError.Invalid);
+        var key = StrBuf.new();
+        errdefer (move key).dispose();
+        if attempt != 1 || slice_starts_with(name,"Activity.attempt/") {
+            key.append("Activity.attempt/");
+            key.write_i64(attempt);
+            key.write_byte('/');
+        }
+        key.append(name);
+        ensure(!key.failed(),SqlError.OutOfMemory);
+        return Ok(move key);
+    }
+
+    // The policy runs outside the retry region. Only the body inherits the
+    // new CurrentAttempt and suppresses SuspendOnFailure for this execution.
+    fn retry_loop[linear T,cap P,cap E,cap C](inout self, name: Slice[u8],
+        recoverable: scoped fn(T) -> bool,
+        timestamp: scoped fn(inout Instance,Slice[u8]) -> Result[StepStatus[i64],SqlError] can(C),
+        sleep: scoped fn(inout Instance,DurableClock) -> Result[bool,SqlError] can(C),
+        policy: inout scoped fn(RetryMetadata,T) -> Result[RetryChoice[T],SqlError] can(P),
+        body: inout scoped fn(inout Instance) -> Result[StepStatus[T],SqlError] can(E))
+        -> Result[StepStatus[T],SqlError] can(Database,Alloc,Block,Ffi,P,E,C,T.dispose) {
+        ensure(name.len() > 0 && !slice_contains(name,"\0") && is_valid_utf8(name),SqlError.Invalid);
+        var previous: Option[RetryMetadata] = None;
+        loop {
+            if self.epoch != 0 { try self.check(); }
+            else { try self.cancellation.check() else |e| return Err(SqlError.Aborted); }
+            if self.failed { return Ok(StepStatus::[T].Waiting); }
+            var local = self;
+            local.previous_retry = previous;
+            local.suspend_on_failure = false;
+            let status = try body(inout local);
+            let attempt = local.current_attempt();
+            let deadline = local.next_ms;
+            let failed = local.failed;
+            self.next_ms = deadline;
+            self.failed = failed;
+            let result = match move status {
+                StepStatus.Waiting => return Ok(StepStatus::[T].Waiting),
+                StepStatus.Ready(value) => move value,
+            };
+            errdefer (move result).dispose();
+            try self.cancellation.check() else |e| return Err(SqlError.Aborted);
+            if failed { (move result).dispose(); return Ok(StepStatus::[T].Waiting); }
+            if !recoverable(result) { return Ok(StepStatus::[T].Ready(move result)); }
+            var key = try qualified("Activity.retry",name);
+            defer (move key).dispose();
+            key.write_byte('/');
+            key.write_i64(attempt);
+            ensure(!key.failed(),SqlError.OutOfMemory);
+            let recorded = try timestamp(inout self,key.as_slice());
+            let now = match recorded {
+                StepStatus.Waiting => { (move result).dispose(); return Ok(StepStatus::[T].Waiting); }
+                StepStatus.Ready(ms) => ms,
+            };
+            let start = match previous { Some(meta) => meta.start_ms, None => now };
+            let last = match previous { Some(meta) => meta.now_ms, None => now };
+            ensure(now >= 0,SqlError.InvalidPayload);
+            var meta = RetryMetadata { attempt, start_ms: start, now_ms: now, elapsed_ms: now-start,
+                since_previous_ms: now-last, delay_ms: 0, state: step_seed(self.id,key.as_slice()) };
+            let choice = try policy(meta,result);
+            let delay = match move choice {
+                RetryChoice.Stop => return Ok(StepStatus::[T].Ready(move result)),
+                RetryChoice.Replace(item) => { (move result).dispose(); return Ok(StepStatus::[T].Ready(move item)); }
+                RetryChoice.Delay(ms) => ms,
+            };
+            ensure(delay >= 0 && attempt < i64.MAX,SqlError.Invalid);
+            meta.delay_ms = delay;
+            previous = Some(meta);
+            let ready = try sleep(inout self,DurableClock { name: key.as_slice(), duration_ms: delay, ..default });
+            (move result).dispose();
+            if !ready {
+                return Ok(StepStatus::[T].Waiting);
+            }
+        }
+        return Err(SqlError.Invalid);
+    }
+
+    /// Retry a named composition. The body itself re-enters on replay.
+    /// Each activity it calls journals its own result for the current attempt.
+    pub fn retry_exit[linear V,F,D,const N: usize,cap P,cap E](inout self, name: Slice[u8], elect: fn(F) -> D,
+        policy: inout scoped fn(RetryMetadata,F) -> Option[i64] can(P),
+        body: inout scoped fn(inout Instance) -> Result[StepStatus[Exit[V,F,D,N]],SqlError] can(E))
+        -> Result[StepStatus[Exit[V,F,D,N]],SqlError] can(Database,Alloc,Block,Ffi,P,E,V.dispose) {
+        return self.retry_loop::[Exit[V,F,D,N]](name,|exit| {
+            if let Exit.Failure(cause) = exit { return !cause.has_dies() && cause.find_error() != None; }
+            return false;
+        },|inout ctx,key| save_time(inout ctx,key),|inout ctx,clock| ctx.sleep(clock),|meta,exit| {
+            if let Exit.Failure(cause) = exit {
+                if let Some(reason) = cause.find_error() { return Ok(delay_choice::[Exit[V,F,D,N]](policy(meta,reason))); }
+            }
+            return Ok(RetryChoice::[Exit[V,F,D,N]].Stop);
+        },|inout local| {
+            let status = try body(inout local);
+            if let StepStatus.Ready(Exit.Failure(cause)) = status {
+                if cause.has_dies() {
+                    (move status).dispose();
+                    return Ok(StepStatus::[Exit[V,F,D,N]].Ready(Exit::[V,F,D,N].Failure(cause.elect_defects(elect))));
+                }
+            }
+            return Ok(move status);
+        });
+    }
+
+    pub fn retry[linear V,linear F,cap P,cap E](inout self, name: Slice[u8], lease_ms: i64,
+        policy: inout scoped fn(RetryMetadata,F) -> Option[i64] can(P),
+        op: inout scoped fn(i64,Cancellation) -> Result[Outcome[V,F],SqlError] can(E))
+        -> Result[StepStatus[Outcome[V,F]],SqlError] can(Database,Alloc,Block,Ffi,P,E,V.dispose,F.dispose) {
+        let activity = Activity::[V,F] { name, lease_ms, ..default };
+        return activity.retry(inout self,policy,|inout ctx| {
+            let value = try op(ctx.current_attempt(),ctx.cancellation);
+            return Ok(StepStatus::[Outcome[V,F]].Ready(move value));
+        });
+    }
+}
+
+impl[linear V,linear F] Activity[V,F] {
+    pub fn retry[cap P,cap E](self, inout ctx: Instance,
+        policy: inout scoped fn(RetryMetadata,F) -> Option[i64] can(P),
+        op: inout scoped fn(inout Instance) -> Result[StepStatus[Outcome[V,F]],SqlError] can(E))
+        -> Result[StepStatus[Outcome[V,F]],SqlError] can(Database,Alloc,Block,Ffi,P,E,V.dispose,F.dispose) {
+        return ctx.retry_loop::[Outcome[V,F]](self.name,
+            |value| match value { Outcome.Failure(_) => true, Outcome.Success(_) => false },
+            |inout local,key| save_time(inout local,key),|inout local,clock| local.sleep(clock),
+            |meta,value| Ok(delay_choice::[Outcome[V,F]](match value { Outcome.Failure(reason) => policy(meta,reason), Outcome.Success(_) => None })),
+            |inout local| self.execute(inout local,op));
+    }
+}
+
+/// Predicates see the first recoverable error in the same order as
+/// Schedule.while, Schedule.until and the outer repetition limit.
+pub struct RetryOptions[F] {
+    pub while_error: Option[fn(F) -> bool] = None,
+    pub until_error: Option[fn(F) -> bool] = None,
+    pub times: Option[u32] = None,
+}
+
+impl[F] RetryOptions[F] {
+    pub fn allows(self, attempt: i64, error: F) -> bool {
+        if let Some(keep) = self.while_error { if !keep(error) { return false; } }
+        if let Some(stop) = self.until_error { if stop(error) { return false; } }
+        if let Some(limit) = self.times { return attempt <= limit as i64; }
+        return true;
+    }
+}
+
+impl Instance {
+    /// Unscheduled retries need neither a name nor a timestamp activity.
+    /// The outer attempt and failure policy are restored on every return.
+    pub fn retry_immediate[linear V,F,D,const N:usize,cap E](inout self, options: RetryOptions[F], elect: fn(F) -> D,
+        body: inout scoped fn(inout Instance) -> Result[StepStatus[Exit[V,F,D,N]],SqlError] can(E))
+        -> Result[StepStatus[Exit[V,F,D,N]],SqlError] can(Ffi,E,V.dispose) {
+        return self.retry_immediate_with::[V,F,D,N](options.times,elect,
+            |error| { if let Some(keep) = options.while_error { return Ok(keep(error)); } return Ok(true); },
+            |error| { if let Some(stop) = options.until_error { return Ok(stop(error)); } return Ok(false); },body);
+    }
+
+    /// Effectful predicates run outside the attempt in while, until, limit
+    /// order. A predicate failure replaces the recoverable body error.
+    pub fn retry_immediate_with[linear V,F,D,const N:usize,cap C,cap E](inout self,
+        times: Option[u32], elect: fn(F) -> D,
+        keep: inout scoped fn(F) -> Result[bool,F] can(C), until: inout scoped fn(F) -> Result[bool,F] can(C),
+        body: inout scoped fn(inout Instance) -> Result[StepStatus[Exit[V,F,D,N]],SqlError] can(E))
+        -> Result[StepStatus[Exit[V,F,D,N]],SqlError] can(Ffi,C,E,V.dispose) {
+        var previous: Option[RetryMetadata] = None;
+        loop {
+            try self.cancellation.check() else |e| return Err(SqlError.Aborted);
+            if self.failed { return Ok(StepStatus::[Exit[V,F,D,N]].Waiting); }
+            var local = self;
+            local.previous_retry = previous;
+            local.suspend_on_failure = false;
+            let step = try body(inout local);
+            let attempt = local.current_attempt();
+            let deadline = local.next_ms;
+            let failed = local.failed;
+            self.next_ms = deadline;
+            self.failed = failed;
+            let cancelled = self.cancellation.check() != Ok(());
+            if failed || cancelled {
+                if let StepStatus.Ready(item) = move step { (move item).dispose(); }
+                ensure(!cancelled,SqlError.Aborted);
+                return Ok(StepStatus::[Exit[V,F,D,N]].Waiting);
+            }
+            let cause = match move step {
+                StepStatus.Waiting => return Ok(StepStatus::[Exit[V,F,D,N]].Waiting),
+                StepStatus.Ready(Exit.Success(item)) =>
+                    return Ok(StepStatus::[Exit[V,F,D,N]].Ready(Exit::[V,F,D,N].Success(move item))),
+                StepStatus.Ready(Exit.Failure(reason)) => reason,
+            };
+            if cause.has_dies() {
+                return Ok(StepStatus::[Exit[V,F,D,N]].Ready(Exit::[V,F,D,N].Failure(cause.elect_defects(elect))));
+            }
+            let error = cause.find_error() ?? return Ok(StepStatus::[Exit[V,F,D,N]].Ready(Exit::[V,F,D,N].Failure(cause)));
+            let retry = try keep(error) else |e| return Ok(StepStatus::[Exit[V,F,D,N]].Ready(Exit::[V,F,D,N].fail(e)));
+            let exhausted = if let Some(limit) = times { attempt > limit as i64 } else { false };
+            if !retry || (try until(error) else |e| return Ok(StepStatus::[Exit[V,F,D,N]].Ready(Exit::[V,F,D,N].fail(e)))) ||
+                exhausted {
+                return Ok(StepStatus::[Exit[V,F,D,N]].Ready(Exit::[V,F,D,N].fail(error)));
+            }
+            ensure(attempt < i64.MAX,SqlError.Invalid);
+            let now = try wall_ms();
+            let start = match previous { Some(meta) => meta.start_ms, None => now };
+            let last = match previous { Some(meta) => meta.now_ms, None => now };
+            previous = Some(RetryMetadata { attempt, start_ms: start, now_ms: now, elapsed_ms: now-start,
+                since_previous_ms: now-last, delay_ms: 0, state: step_seed(self.id,"") });
+        }
+        return Err(SqlError.Invalid);
+    }
+}
+
+impl Instance {
+    /// Each replay opens a new schedule and steps it at the checkpointed
+    /// timestamps. The options form passes the input through as the output.
+    pub fn retry_scheduled[linear V,F,D,const N:usize,P,linear S,O,R,cap C,cap E](inout self,
+        name: Slice[u8], elect: fn(F) -> D, schedule: StepSchedule[P,S,F,O,F,R], services: R,
+        scope: ScheduleScope[F,F], times: Option[u32],
+        keep: inout scoped fn(F) -> Result[bool,F] can(C), until: inout scoped fn(F) -> Result[bool,F] can(C),
+        body: inout scoped fn(inout Instance) -> Result[StepStatus[Exit[V,F,D,N]],SqlError] can(E))
+        -> Result[StepStatus[Exit[V,F,D,N]],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic,C,E,V.dispose,S.dispose) {
+        ensure(N > 0 && name.len() > 0 && !slice_contains(name,"\0") && is_valid_utf8(name),SqlError.Invalid);
+        let prefix = try qualified("Activity.retry",name);
+        defer (move prefix).dispose();
+        var driver = {
+            var random = step_seed(self.id,prefix.as_slice());
+            with Rng = inout random;
+            schedule.open(services)
+        };
+        defer (move driver).dispose();
+        let progress = Cell::[Option[Progress[F,F]]].new(None);
+        return self.retry_loop::[Exit[V,F,D,N]](name,|exit| {
+            if let Exit.Failure(cause) = exit { return !cause.has_dies() && cause.find_error() != None; }
+            return false;
+        },|inout ctx,key| retry_time(inout ctx,key),|inout ctx,clock| clock.sleep(inout ctx),|meta,exit| {
+            let Exit.Failure(cause) = exit else { return Err(SqlError.Invalid); };
+            let input = cause.find_error() ?? return Err(SqlError.Invalid);
+            let ns = checked_mul(meta.now_ms as u64,1000000u64) ?? return Err(SqlError.Invalid);
+            var random = meta.state;
+            with Rng = inout random;
+            let decision = try driver.decide_at(ns,input,services) else |error| {
+                return Ok(RetryChoice::[Exit[V,F,D,N]].Replace(Exit::[V,F,D,N].fail(error)));
+            };
+            let checked = try apply_options::[F,O,F](decision.0,input,decision.1.attempt,times,keep,until) else |error| {
+                return Ok(RetryChoice::[Exit[V,F,D,N]].Replace(Exit::[V,F,D,N].fail(error)));
+            };
+            let Recurrence.Next(_,delay) = checked else { return Ok(RetryChoice::[Exit[V,F,D,N]].Stop); };
+            progress.set(Some(Progress::[F,F] { meta: decision.1,input,output: input,delay_ns: delay }));
+            // The journal clock has millisecond resolution. Never wake early.
+            let ms = delay / 1000000u64 + (if delay % 1000000u64 == 0 { 0u64 } else { 1u64 });
+            return Ok(RetryChoice::[Exit[V,F,D,N]].Delay(ms as i64));
+        },|inout local| {
+            let step = try scope.scoped::[Result[StepStatus[Exit[V,F,D,N]],SqlError]](progress.get(),|| body(inout local));
+            if let StepStatus.Ready(Exit.Failure(cause)) = step {
+                if cause.has_dies() {
+                    (move step).dispose();
+                    return Ok(StepStatus::[Exit[V,F,D,N]].Ready(Exit::[V,F,D,N].Failure(cause.elect_defects(elect))));
+                }
+            }
+            return Ok(move step);
+        });
+    }
+}

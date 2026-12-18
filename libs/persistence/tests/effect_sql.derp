@@ -1,0 +1,229 @@
+import tests.sql_upstream;
+import persistence.{
+    EffectQueueStore, QueueSqlSchema, PersistedQueueStore, PersistedQueueFactory, make_factory,
+    QueueOffer, QueueTake, QueueExit, NamedQueue, StoredQueue, Deduplicate, OfferOptions, TakeOptions,
+    ProcessError, TakeError, SqlPersistence, Persistence, BackingPersistence, BackingPersistenceStore,
+    ExitStore, ExitSchema, StoreId,
+};
+import sql.{Database, Client, SqlError, exec, find_one, transaction};
+import std.alloc.str.{StrBuf};
+import std.core.cause.{Exit};
+import std.core.effect.{Clock, Rng, SeededRng};
+import std.core.retry.{Schedule};
+import std.core.text.{slice_eq};
+import std.linux.effect.{SystemClock};
+import std.linux.fs.{println};
+import std.linux.proc.{getenv_str};
+import std.linux.reactor.{Cancellation, CancelToken, WaitError, wait_until};
+import std.linux.time.{deadline_after_ms};
+
+struct Count { pub n: i64 }
+
+fn check(query: Slice[u8], expected: i64) can(Database,Alloc,Block,Ffi,Panic) {
+    let count = (try find_one::[Count](query,[]) else |e| panic("query")) ?? panic("missing");
+    assert(count.n == expected);
+}
+
+fn connect(pg: bool, path: Slice[u8], worker: bool) -> Client can(Alloc,Block,Ffi,Panic) {
+    if !pg { return try Client.sqlite(path) else |e| panic("sqlite"); }
+    return try Client.postgres(if worker { "dbname=postgres user=queue_worker" } else { "dbname=postgres user=queue_owner" })
+        else |e| panic("postgres");
+}
+
+fn stores(id: StoreId) -> Result[(),SqlError] can(Database,BackingPersistence,Persistence,Alloc,Block,Ffi,Panic) {
+    let raw = try BackingPersistenceStore.make(id,1000) else |e| return Err(e.cause);
+    defer (move raw).dispose();
+    let typed = try Persistence.make(id,1000);
+    defer (move typed).dispose();
+    let entries = ExitStore::[i64,i32,u32,(),(),1] { id, schema: ExitSchema::[i64,i32,(),()] { ..default } };
+    let ok = Exit::[i64,i32,u32,1].Success(17);
+    let fail = Exit::[i64,i32,u32,1].fail(9);
+    let incoming = try entries.get_many((),["error","absent","ok","error"],1000);
+    defer (move incoming).dispose();
+    assert(incoming.at[0] == Some(fail) && incoming.at[1] == None && incoming.at[2] == Some(ok) && incoming.at[3] == Some(fail));
+    let payload = (try raw.get("raw",1000) else |e| return Err(e.cause)) ?? return Err(SqlError.NoRows);
+    defer (move payload).dispose();
+    assert(payload.eq_slice("{\"n\":5}"));
+    try raw.set("raw","{\"n\":6}",1000,None) else |e| return Err(e.cause);
+    try entries.put_many((),["ok","error","expired"],[fail,ok,ok],1000,|key,value| {
+        if slice_eq(key,"expired") { return Some(1i64); }
+        return None;
+    });
+    assert(entries.get((),"expired",1001) == Ok(None));
+    let rolled = transaction(|| {
+        try entries.put((),"rolled",ok,1000,None);
+        return Err(SqlError.Invalid);
+    });
+    assert(rolled == Err(SqlError.Invalid));
+    return Ok(());
+}
+
+fn options(ms: u64) -> TakeOptions can(Ffi,Panic) {
+    let end = try deadline_after_ms(ms) else |e| panic("deadline");
+    return TakeOptions { deadline: Some(end), lease_ms: 1000, poll_ms: 10 };
+}
+
+fn publish(jobs: StoredQueue[EffectQueueStore,i64,1], id: Slice[u8], value: i64, delay: i64, reuse: bool)
+    -> bool can(Clock,Alloc,Block,Ffi,Panic) {
+    let receipt = try jobs.offer(value,OfferOptions { id: Some(id),delay_ms: Some(delay),
+        deduplicate: if reuse { Deduplicate.UntilExecuted } else { Deduplicate.UntilRemoved } }) else |e| panic("offer");
+    defer (move receipt).dispose();
+    assert(receipt.id.eq_slice(id));
+    return receipt.inserted;
+}
+
+enum Action { Fail, Cancel, Complete, Slow }
+
+fn receive(jobs: StoredQueue[EffectQueueStore,i64,1], expected: i64, action: Action, inout trace: StrBuf)
+    can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let stop = try CancelToken.new() else |e| panic("cancel");
+    defer { let _ = (move stop).close(); }
+    let opts = options(5000);
+    let seen = AtomicU64.new(0);
+    let joined = AtomicBool.new(false);
+    let result = jobs.take::[i64,i32](opts,stop.watch(),|job,signal| {
+        let n = job.item * 10 + job.attempts;
+        seen.store(n as u64,Ordering.Release);
+        if action == Action.Fail { return Err(503i32); }
+        if action == Action.Slow {
+            let end = try deadline_after_ms(150);
+            try wait_until(Some(end),signal) else |e| return Err(2i32);
+        }
+        if action == Action.Cancel {
+            try stop.cancel();
+            ensure(wait_until(opts.deadline,signal) == Err(WaitError.Cancelled),1i32);
+            joined.store(true,Ordering.Release);
+        }
+        return Ok(n);
+    });
+    let observed = seen.load(Ordering.Acquire) as i64;
+    assert(observed == expected);
+    if trace.len() > 0 { trace.write_byte(','); }
+    trace.write_i64(observed);
+    match action {
+        Action.Fail => assert(result == Err(ProcessError::[i32].Handler(503))),
+        Action.Complete => assert(result == Ok(expected)),
+        Action.Slow => assert(result == Ok(expected)),
+        Action.Cancel => {
+            assert(result == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled))));
+            assert(joined.load(Ordering.Acquire));
+        }
+    }
+}
+
+fn bound(factory: PersistedQueueFactory[EffectQueueStore], n: i64) can(PersistedQueueStore,Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let jobs = StoredQueue::[EffectQueueStore,i64,1] { factory, queue: NamedQueue::[i64] { name: "out", max_attempts: 3 }, policy: Schedule::[1].spaced(1000000) };
+    assert(publish(jobs,"delayed",45,1,false));
+    assert(publish(jobs,"reply",n,0,false));
+    assert(PersistedQueueStore.offer(QueueOffer { name: "out",id: "reply",custom_id: true,payload: "99",
+        delay_ms: 0,deduplicate: Deduplicate.UntilExecuted }) == Ok(false));
+}
+
+fn exchange(layer: EffectQueueStore, peer: Client, pg: bool) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    with Database = peer, PersistedQueueStore = layer;
+    let factory = make_factory::[EffectQueueStore](layer);
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    let incoming = StoredQueue::[EffectQueueStore,i64,1] { factory, queue: NamedQueue::[i64] { name: "in", max_attempts: 3 }, policy: Schedule::[1].spaced(1000000) };
+    assert(!publish(incoming,"job",99,0,true));
+    receive(incoming,72,Action.Cancel,inout trace);
+    check("SELECT COUNT(*) AS n FROM effect_queue WHERE id='job' AND attempts=1 AND acquired_by IS NULL",1);
+    receive(incoming,72,Action.Fail,inout trace);
+    receive(incoming,73,Action.Slow,inout trace);
+    assert(!publish(incoming,"job",99,0,false));
+    check("SELECT COUNT(*) AS n FROM effect_queue WHERE id='job' AND state='completed' AND last_failure='503'",1);
+    check("SELECT COUNT(*) AS n FROM effect_queue WHERE state='failed' AND last_failure IS NOT NULL AND queue_name='in'",2);
+    let replace_job = StoredQueue::[EffectQueueStore,i64,1] { factory, queue: NamedQueue::[i64] { name: "reuse", max_attempts: 3 }, policy: Schedule::[1].spaced(1000000) };
+    assert(publish(replace_job,"retained",8,0,true));
+    receive(replace_job,81,Action.Complete,inout trace);
+    let retry = StoredQueue::[EffectQueueStore,i64,1] { factory, queue: NamedQueue::[i64] { name: "retry", max_attempts: 3 }, policy: Schedule::[1].spaced(1000000) };
+    receive(retry,51,Action.Fail,inout trace);
+    if pg { receive(StoredQueue::[EffectQueueStore,i64,1] { factory, queue: NamedQueue::[i64] { name: "held", max_attempts: 3 }, policy: Schedule::[1].spaced(1000000) },92,Action.Complete,inout trace); }
+    println(trace.as_slice());
+
+    let request = QueueTake { name: "stale", max_attempts: 3, options: options(5000) };
+    let result = PersistedQueueStore.take(request,Cancellation.none(),|job| {
+        assert(job.attempts == 1 && job.token.len() == 36);
+        let _ = try exec("UPDATE effect_queue SET acquired_by='00000000-0000-4000-8000-000000000001' WHERE id='stale'",[])
+            else |e| panic("peer claim");
+        return QueueExit.Completed;
+    });
+    assert(result == Err(TakeError.Storage(SqlError.LostLease)));
+    check("SELECT COUNT(*) AS n FROM effect_queue WHERE id='stale' AND state='pending' AND acquired_by='00000000-0000-4000-8000-000000000001'",1);
+    let rolled = {
+        with Database = layer.client;
+        transaction(|| {
+            assert(publish(incoming,"rolled",77,0,false));
+            return Err(SqlError.Invalid);
+        })
+    };
+    assert(rolled == Err(SqlError.Invalid));
+    factory.provide::[i64,()](27,bound);
+    if pg {
+        // Block the actual UPDATE, then use the same session again.
+        let locked = transaction(|| {
+            let _ = try exec("LOCK TABLE effect_queue IN ACCESS EXCLUSIVE MODE",[]);
+            let wait = QueueTake { name: "out", max_attempts: 3, options: options(150) };
+            assert(PersistedQueueStore.take(wait,Cancellation.none(),|job| panic("locked")) == Err(TakeError.Wait(WaitError.Timeout)));
+            return Ok(());
+        });
+        assert(locked == Ok(()));
+    }
+    let empty = QueueTake { name: "exhausted", max_attempts: 1, options: options(100) };
+    assert(PersistedQueueStore.take(empty,Cancellation.none(),|job| panic("over budget")) == Err(TakeError.Wait(WaitError.Timeout)));
+    check("SELECT COUNT(*) AS n FROM effect_queue WHERE id='exhausted' AND attempts=1 AND state='failed' AND acquired_at IS NULL AND acquired_by IS NULL AND last_failure='Lock expired after final attempt'",1);
+}
+
+fn run(pg: bool, path: Slice[u8]) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let peer = connect(pg,path,false);
+    defer { assert((move peer).close() == Ok(())); }
+    let shadow = try Client.memory() else |e| panic("shadow");
+    defer { assert((move shadow).close() == Ok(())); }
+    with Database = shadow;
+    for id in [StoreId.Effect("a.b:%_"),StoreId.Table("shard-\"2"),StoreId.KeyValue("A:%_")] {
+        assert(SqlPersistence.provide::[StoreId,Result[(),SqlError]](peer,id,stores) == Ok(()));
+    }
+    let legacy = QueueSqlSchema { table: "legacy" };
+    {
+        with Database = peer;
+        assert(legacy.install() == Ok(()));
+        assert(legacy.install() == Ok(()));
+        check("SELECT COUNT(*) AS n FROM legacy WHERE id='prior' AND state='pending' AND attempts=1 AND acquired_by IS NOT NULL AND visible_at=updated_at",1);
+    }
+    let created = try EffectQueueStore.open(connect(pg,path,false),QueueSqlSchema { table: "new-\"jobs" },Some(20))
+        else |e| panic("new schema");
+    {
+        let factory = make_factory::[EffectQueueStore](created);
+        let fresh = StoredQueue::[EffectQueueStore,i64,1] { factory, queue: NamedQueue::[i64] { name: "fresh", max_attempts: 3 }, policy: Schedule::[1].spaced(1000000) };
+        assert(publish(fresh,"fresh",31,0,false));
+        let jobs = StoredQueue::[EffectQueueStore,i64,1] { factory, queue: NamedQueue::[i64] { name: "sweep", max_attempts: 3 }, policy: Schedule::[1].spaced(1000000) };
+        assert(publish(jobs,"done",1,0,false));
+        assert(publish(jobs,"failed",2,0,false));
+        with PersistedQueueStore = created;
+        let req = QueueTake { name: "sweep", max_attempts: 1, options: options(5000) };
+        assert(PersistedQueueStore.take(req,Cancellation.none(),|job| QueueExit.Completed) == Ok(()));
+        assert(PersistedQueueStore.take(req,Cancellation.none(),|job| QueueExit.DeadLetter) == Ok(()));
+        {
+            with Database = peer;
+            let _ = try exec("WITH RECURSIVE items(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM items WHERE n<1000) INSERT INTO \"new-\"\"jobs\"(id,queue_name,element,state,visible_at,created_at,updated_at) SELECT CAST(n AS TEXT),'bulk','1','completed',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM items",[]) else |e| panic("bulk");
+        }
+        assert(created.cleanup_ttl(0,None,Cancellation.none()) == Ok(()));
+        assert(factory.cleanup(i64.MAX,None,1) == Ok(0));
+        assert(factory.cleanup(i64.MAX,Some(i64.MAX),1) == Ok(1));
+    }
+    assert((move created).close() == Ok(()));
+    let layer = try EffectQueueStore.storage(connect(pg,path,true),QueueSqlSchema { ..default },Some(20))
+        else |e| panic("worker");
+    exchange(layer,peer,pg);
+    assert((move layer).close() == Ok(()));
+}
+
+@test
+fn effect_sql_exchange() can(Alloc,Block,Ffi,Panic) {
+    let path = (try getenv_str(c_literal("DERP_QUEUE_EXCHANGE")) else |e| panic("path")) ?? return;
+    defer (move path).dispose();
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    run(false,path.as_slice());
+    run(true,path.as_slice());
+}

@@ -1,0 +1,183 @@
+import persistence.{SqlQueueLayer, EffectQueueStore, QueueSqlSchema, NamedQueue, make_factory,
+    QueueCodec, OfferOptions, TakeOptions, TakeError, ProcessError};
+import sql.{Database, Client, SqlError, exec, find_one};
+import postgres.{PgParam};
+import std.core.cause.{Exit};
+import std.core.effect.{Clock, Rng, SeededRng};
+import std.core.time.{Instant, Duration};
+import std.codec.json_dom.{JsonDoc};
+import std.alloc.str.{StrBuf};
+import std.linux.effect.{SystemClock};
+import std.linux.fd.{Event};
+import std.linux.fs.{println};
+import std.linux.proc.{getenv_str};
+import std.linux.reactor.{Cancellation, CancelToken, Interest, WaitError, wait_for, wait_until};
+import std.linux.task.{concurrent};
+import std.linux.time.{deadline_after_ms, sleep, wall_clock};
+
+enum Scenario { Renew, Takeover, CancelStale, Cancel, CancelRejected }
+struct Count { pub n: i64 }
+
+linear struct Reader { entered: Event, resume: Event, end: Instant, reject: bool, finished: AtomicBool }
+
+fn encode(unit: (), n: i64, inout buf: StrBuf) -> Result[(),SqlError] can(Alloc) {
+    buf.write_i64(n);
+    return Ok(());
+}
+
+fn decode(reader: Reader, doc: JsonDoc, node: u32) -> Exit[i64,SqlError,SqlError,1] can(Alloc,Block,Ffi) {
+    defer { reader.finished.store(true,Ordering.Release); }
+    let n = doc.as_i64(node) ?? return Exit::[i64,SqlError,SqlError,1].fail(SqlError.InvalidPayload);
+    if let Err(e) = reader.entered.signal() { return Exit::[i64,SqlError,SqlError,1].fail(SqlError.System(e)); }
+    if let Err(_) = wait_for(Interest.read(reader.resume.borrow()),Cancellation.none(),Some(reader.end)) {
+        return Exit::[i64,SqlError,SqlError,1].fail(SqlError.Aborted);
+    }
+    if reader.reject { return Exit::[i64,SqlError,SqlError,1].fail(SqlError.InvalidPayload); }
+    return Exit::[i64,SqlError,SqlError,1].Success(n);
+}
+
+// This session observes committed claims only. Neither clock nor token is
+// modified by the fixture. The second worker has to wait for actual expiry.
+fn peer(shared: bool, scenario: Scenario, end: Instant) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+    let name = if scenario == Scenario.CancelStale { "held" } else { "dispatch" };
+    let live = if shared {
+        "SELECT count(*) AS n FROM effect_queue WHERE queue_name=$1 AND state='pending' AND attempts=1 AND acquired_by IS NOT NULL"
+    } else {
+        "SELECT count(*) AS n FROM derp_jobs WHERE queue=$1 AND state=1 AND attempts=1 AND lease IS NOT NULL"
+    };
+    let row = (try find_one::[Count](live,[PgParam.Text(name)])) ?? return Err(SqlError.NoRows);
+    ensure(row.n == 1,SqlError.Invalid);
+    if scenario == Scenario.Cancel || scenario == Scenario.CancelRejected { return Ok(()); }
+    if scenario == Scenario.Renew {
+        // Hold the decoder past its original lease. No pre-dispatch write
+        // can contribute while the reader is still waiting for this session.
+        let until = try deadline_after_ms(1250) else |e| return Err(SqlError.System(e));
+        try wait_until(Some(until),Cancellation.none()) else |e| return Err(SqlError.Aborted);
+        let current = if shared {
+            "SELECT count(*) AS n FROM effect_queue WHERE id='slow' AND attempts=1 AND acquired_by IS NOT NULL AND acquired_at>clock_timestamp()-interval '1 second' AND (SELECT count(*) FROM refreshes WHERE id='slow')>=2"
+        } else {
+            "SELECT count(*) AS n FROM derp_jobs WHERE id='slow' AND attempts=1 AND lease IS NOT NULL AND visible_ms>extract(epoch from clock_timestamp())*1000"
+        };
+        let held = (try find_one::[Count](current,[])) ?? return Err(SqlError.NoRows);
+        ensure(held.n == 1,SqlError.LostLease);
+        return Ok(());
+    }
+    if !shared {
+        // Reject renewal after acquisition. Even after watch fails, the
+        // owner must join this decoder while the next taker waits for expiry.
+        let _ = try exec("CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",[]);
+        let _ = try exec("CREATE TRIGGER refuse BEFORE UPDATE OF visible_ms ON derp_jobs FOR EACH ROW WHEN (OLD.id='job' AND OLD.lease=NEW.lease) EXECUTE FUNCTION refuse()",[]);
+        with Clock = SystemClock {};
+        let q = NamedQueue::[i64] { name, max_attempts: 2 };
+        let next = try q.take_until(TakeOptions { deadline: Some(end), ..default },Cancellation.none())
+            else |e| return Err(SqlError.Aborted);
+        errdefer (move next).abandon();
+        ensure(next.item == 7 && next.attempts == 2 && next.id.eq_slice("job"),SqlError.Invalid);
+        let now = (try wall_clock() else |e| return Err(SqlError.System(e))).unix_ms() ?? return Err(SqlError.Invalid);
+        return (move next).ack(now);
+    }
+    ensure((try exec("INSERT INTO decoding SELECT queue_name,acquired_by FROM effect_queue WHERE queue_name=$1 AND attempts=1 AND acquired_by IS NOT NULL",
+        [PgParam.Text(name)])) == 1,SqlError.Invalid);
+    let observed = if scenario == Scenario.CancelStale {
+        "SELECT count(*) AS n FROM effect_queue JOIN decoding USING(queue_name) WHERE queue_name=$1 AND attempts=2 AND state='pending' AND acquired_by<>token"
+    } else {
+        "SELECT count(*) AS n FROM effect_queue WHERE queue_name=$1 AND attempts=2 AND state='completed' AND acquired_by IS NULL"
+    };
+    for i in 0usize..500usize {
+        let done = (try find_one::[Count](observed,[PgParam.Text(name)])) ?? return Err(SqlError.NoRows);
+        if done.n == 1 { return Ok(()); }
+        try sleep(Duration.from_ns(10000000)) else |e| return Err(SqlError.System(e));
+    }
+    return Err(SqlError.NoRows);
+}
+
+fn check[linear S](store: S, source: StrBuf, shared: bool, scenario: Scenario) can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+    let factory = make_factory::[S](store);
+    let name = if scenario == Scenario.CancelStale { "held" } else { "dispatch" };
+    let id = match scenario {
+        Scenario.Renew => "slow",
+        Scenario.Cancel => "cancel",
+        Scenario.CancelRejected => "reject",
+        _ => "job",
+    };
+    factory.make::[i64,()](NamedQueue::[i64] { name, max_attempts: 2 },|jobs| {
+        let codec = QueueCodec::[S,i64,(),Reader,1,1] { queue: jobs, encode, decode };
+        let sent = try codec.offer((),7,OfferOptions { id: Some(id),delay_ms: Some(0),..default }) else |e| panic("offer");
+        assert(sent.inserted);
+        (move sent).dispose();
+        let entered = try Event.new() else |e| panic("entered");
+        let resume = try Event.new() else |e| { let _ = (move entered).close(); panic("resume"); };
+        let reader = Reader { entered: move entered, resume: move resume, end: try deadline_after_ms(10000) else |e| panic("deadline"),
+            reject: scenario == Scenario.CancelRejected, finished: AtomicBool.new(false) };
+        defer {
+            let Reader { entered: start, resume: finish, end: _, reject: _, finished: _ } = move reader;
+            let _ = (move start).close();
+            let _ = (move finish).close();
+        }
+        let cancel = try CancelToken.new() else |e| panic("token");
+        defer { let _ = (move cancel).close(); }
+        let end = reader.end;
+        let stale = scenario == Scenario.Takeover || scenario == Scenario.CancelStale;
+        let opts = TakeOptions { lease_ms: if stale || scenario == Scenario.Renew { 1000i64 } else { 30000i64 }, deadline: Some(end), ..default };
+        let called = AtomicBool.new(false);
+        let joined = concurrent::[(),(),SqlError](|stop| {
+            defer { let _ = reader.resume.signal(); }
+            try wait_for(Interest.read(reader.entered.borrow()),stop,Some(end)) else |e| return Err(SqlError.Aborted);
+            let db = try Client.postgres(source.as_slice());
+            defer { let _ = (move db).close(); }
+            with Database = db;
+            try peer(shared,scenario,end) else |e| {
+                println(if shared { "shared peer failure" } else { "native peer failure" });
+                if let Ok(msg) = e.message() { println(msg.as_slice()); (move msg).dispose(); }
+                return Err(e);
+            };
+            if scenario != Scenario.Takeover && scenario != Scenario.Renew { try cancel.cancel() else |e| return Err(SqlError.System(e)); }
+            return Ok(());
+        },|stop| {
+            let result = codec.take::[(),i32](reader,opts,cancel.watch(),|job,signal| {
+                ensure(job.item == 7 && job.attempts == 1,1i32);
+                called.store(true,Ordering.Release);
+                return Ok(());
+            });
+            assert(reader.finished.load(Ordering.Acquire));
+            if scenario == Scenario.Renew { assert(result == Ok(())); }
+            else if stale { assert(result == Err(ProcessError::[i32].Lease(TakeError.Storage(SqlError.LostLease)))); }
+            else { assert(result == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled)))); }
+            return Ok(());
+        });
+        if let Err(_) = joined { panic("peer failed"); }
+        if scenario == Scenario.Renew { assert(called.load(Ordering.Acquire)); return; }
+        assert(!called.load(Ordering.Acquire));
+        if !stale {
+            // The very same session must still be usable. A dead letter or
+            // an unrefunded reservation cannot produce this first attempt.
+            let result = jobs.take::[i64,i32](opts,Cancellation.none(),|job,stop| Ok(job.item * 10 + job.attempts));
+            assert(result == Ok(71));
+        }
+    });
+}
+
+@test
+fn queue_dispatch_pg() can(Alloc,Block,Ffi,Panic) {
+    let source = (try getenv_str(c_literal("DERP_QUEUE_DISPATCH_PG")) else |e| panic("env")) ?? panic("run queue_dispatch_pg.mjs");
+    defer (move source).dispose();
+    var rng = SeededRng.new(1);
+    with Clock = SystemClock {}, Rng = inout rng;
+    let db = try Client.postgres(source.as_slice()) else |e| panic("postgres");
+    let store = try EffectQueueStore.storage(move db,QueueSqlSchema { ..default },Some(60000)) else |e| panic("storage");
+    defer { assert((move store).close() == Ok(())); }
+    let other = try Client.postgres(source.as_slice()) else |e| panic("postgres");
+    let native = try SqlQueueLayer.open(move other) else |e| panic("native");
+    defer { assert((move native).close() == Ok(())); }
+    for scenario in [Scenario.Takeover,Scenario.Cancel,Scenario.CancelRejected] {
+        check::[EffectQueueStore](store,source,true,scenario);
+        check::[SqlQueueLayer](native,source,false,scenario);
+    }
+    let fresh = try Client.postgres(source.as_slice()) else |e| panic("postgres");
+    let active = try EffectQueueStore.storage(move fresh,QueueSqlSchema { ..default },Some(100)) else |e| panic("storage");
+    defer { assert((move active).close() == Ok(())); }
+    check::[EffectQueueStore](active,source,true,Scenario.Renew);
+    check::[SqlQueueLayer](native,source,false,Scenario.Renew);
+    check::[EffectQueueStore](store,source,true,Scenario.CancelStale);
+    println("PostgreSQL decode: renewed past expiry, stale dispatch suppressed, cancellations redelivered at attempt one");
+}

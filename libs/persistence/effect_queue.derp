@@ -1,0 +1,379 @@
+import persistence.{Deduplicate, TakeOptions};
+import queue_schema.{QueueSqlSchema, queue_statement};
+import queue_store.{PersistedQueueStore, QueueOffer, QueueTake, QueueElement, QueueExit, PersistedQueueError};
+import queue_retry.{NextPoll, poll_retry, retry_lease};
+import queue_wake.{QueueWake, offered};
+import leases.{TakeError, wait_check};
+import store.{valid_key};
+import sql.{Database, Client, Dialect, SqlError, exec, decode_row, Preparation, transaction};
+import postgres.{PgParam};
+import std.alloc.str.{StrBuf};
+import std.core.effect.{Clock, Rng};
+import std.linux.effect.{SystemRng};
+import std.core.retry.{RetryState, Schedule};
+import backing.{check_json};
+import std.linux.rand.{uuid_v4, UuidFormat};
+import std.linux.reactor.{Cancellation, Selector, Selection, WaitError, Interest, wait_until};
+import std.linux.time.{deadline_after_ms, monotonic};
+import std.core.time.{Duration, Instant};
+import std.linux.posix.{EOVERFLOW};
+
+/// A session for Effect's SQL wire format. The worker supplies the budget,
+/// poll interval and expiration with each take. Refresh is independent.
+pub linear struct EffectQueueStore {
+    pub client: Client,
+    table: StrBuf,
+    refresh_ms: Option[i64],
+    /// Race the relative refresh delay against worker completion and the
+    /// host deadline. A virtual waiter advances the taking thread's Clock.
+    pub refresh_wait: fn(Duration,Interest,Option[Instant],Cancellation) -> Result[Selection,i32] can(Block,Ffi),
+}
+
+fn wait_refresh(delay: Duration, finish: Interest, deadline: Option[Instant], stop: Cancellation)
+    -> Result[Selection,i32] can(Block,Ffi) {
+    var next = (try monotonic()).after(delay) ?? return Err(EOVERFLOW);
+    if let Some(end) = deadline { if end.before(next) { next = end; } }
+    var selector = Selector::[2].new();
+    return selector.wait([finish],Some(next),stop);
+}
+
+linear struct Claim { pub sequence: i64, pub id: StrBuf, pub element: StrBuf, pub attempts: i64 }
+
+impl Claim {
+    pub fn dispose(own self) can(Alloc) {
+        let Claim { sequence: _, id, element, attempts: _ } = move self;
+        (move id).dispose();
+        (move element).dispose();
+    }
+}
+
+fn seconds(ms: i64) -> i64 { return ms / 1000 + if ms % 1000 == 0 { 0i64 } else { 1i64 }; }
+
+impl EffectQueueStore {
+    pub fn open(own client: Client, schema: QueueSqlSchema, refresh_ms: Option[i64])
+        -> Result[EffectQueueStore,SqlError] can(Alloc,Block,Ffi) {
+        let installed = { with Database = client; schema.install() };
+        if let Err(e) = installed {
+            let _ = (move client).close();
+            return Err(e);
+        }
+        return EffectQueueStore.storage(move client,schema,refresh_ms);
+    }
+
+    /// Does not query the schema or the history table. The owner can use
+    /// a worker role with DML and sequence usage privileges only.
+    pub fn storage(own client: Client, schema: QueueSqlSchema, refresh_ms: Option[i64])
+        -> Result[EffectQueueStore,SqlError] can(Alloc,Block,Ffi) {
+        errdefer { let _ = (move client).close(); }
+        ensure((refresh_ms ?? 1) > 0,SqlError.Invalid);
+        let table = try schema.quoted();
+        return Ok(EffectQueueStore { client: move client, table: move table, refresh_ms, refresh_wait: wait_refresh });
+    }
+
+    pub fn close(own self) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let EffectQueueStore { client, table, refresh_ms: _, refresh_wait: _ } = move self;
+        (move table).dispose();
+        return (move client).close();
+    }
+
+    fn write(self, pattern: Slice[u8], params: Slice[PgParam]) -> Result[i64,SqlError] can(Database,Alloc,Block,Ffi) {
+        let query = try queue_statement(pattern,self.table.as_slice(),"");
+        defer (move query).dispose();
+        return exec(query.as_slice(),params);
+    }
+
+    fn insert(self, request: QueueOffer) -> Result[bool,SqlError] can(Database,Alloc,Block,Ffi) {
+        let pattern = if request.delay_ms == 0 {
+            "INSERT INTO @(id,queue_name,element,state,attempts,visible_at,created_at,updated_at) VALUES($1,$2,$3,'pending',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(id,queue_name) DO NOTHING"
+        } else if Database.dialect() == Dialect.Postgres {
+            "INSERT INTO @(id,queue_name,element,state,attempts,visible_at,created_at,updated_at) VALUES($1,$2,$3,'pending',0,clock_timestamp()+$4::bigint*INTERVAL '1 second',NOW(),NOW()) ON CONFLICT(id,queue_name) DO NOTHING"
+        } else {
+            "INSERT INTO @(id,queue_name,element,state,attempts,visible_at,created_at,updated_at) VALUES($1,$2,$3,'pending',0,strftime('%Y-%m-%d %H:%M:%f','now',$4 || ' seconds'),CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(id,queue_name) DO NOTHING"
+        };
+        let params = [PgParam.Text(request.id),PgParam.Text(request.name),PgParam.Text(request.payload),PgParam.Int64(seconds(request.delay_ms))];
+        let count = try self.write(pattern,params[0usize..if request.delay_ms == 0 { 3usize } else { 4usize }]);
+        try offered(request.name);
+        return Ok(count == 1);
+    }
+
+    fn publish(self, request: QueueOffer) -> Result[bool,SqlError] can(Database,Alloc,Block,Ffi) {
+        ensure(request.delay_ms >= 0 && request.name.len() > 0 && request.id.len() > 0 &&
+            valid_key(request.name) && valid_key(request.id),SqlError.Invalid);
+        if !request.custom_id || request.deduplicate != Deduplicate.UntilExecuted { return self.insert(request); }
+        // Replacement allocates a fresh sequence. A pending row, including a
+        // live acquisition, always wins over a duplicate.
+        var inserted = false;
+        try transaction(|| {
+            let _ = try self.write("DELETE FROM @ WHERE id=$1 AND queue_name=$2 AND state IN ('completed','failed')",
+                [PgParam.Text(request.id),PgParam.Text(request.name)]);
+            inserted = try self.insert(request);
+            return Ok(());
+        });
+        return Ok(inserted);
+    }
+
+    // A worker can disappear after charging its last attempt. No handler
+    // remains to settle it. Use the same lease boundary as claim and revoke
+    // ownership in the same write that publishes the terminal state.
+    fn recover_exhausted(self, request: QueueTake, stop: Cancellation)
+        -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        let pattern = match Database.dialect() {
+            Dialect.Postgres => "UPDATE @ SET state='failed',acquired_at=NULL,acquired_by=NULL,updated_at=NOW(),last_failure=COALESCE(last_failure,'Lock expired after final attempt') WHERE queue_name=$1 AND state='pending' AND attempts>=$2::bigint AND (acquired_at IS NULL OR acquired_at<NOW()-$3::bigint*INTERVAL '1 second')",
+            Dialect.Sqlite => "UPDATE @ SET state='failed',acquired_at=NULL,acquired_by=NULL,updated_at=CURRENT_TIMESTAMP,last_failure=COALESCE(last_failure,'Lock expired after final attempt') WHERE queue_name=$1 AND state='pending' AND attempts>=$2 AND (acquired_at IS NULL OR acquired_at<datetime('now','-' || $3 || ' seconds'))",
+        };
+        return self.client.with_execution::[()](request.options.deadline,stop,|| {
+            let _ = try self.write(pattern,[PgParam.Text(request.name),PgParam.Int64(request.max_attempts),
+                PgParam.Int64(seconds(request.options.lease_ms))]);
+            return Ok(());
+        });
+    }
+
+    fn claim(self, request: QueueTake, token: Slice[u8], stop: Cancellation)
+        -> Result[Option[Claim],SqlError] can(Database,Alloc,Block,Ffi) {
+        let pattern = match Database.dialect() {
+            Dialect.Postgres => "UPDATE @ SET acquired_at=NOW(),acquired_by=$1,attempts=attempts+1 WHERE sequence IN (SELECT sequence FROM @ WHERE queue_name=$2 AND state='pending' AND attempts<$3::bigint AND visible_at<=NOW() AND (acquired_at IS NULL OR acquired_at<NOW()-$4::bigint*INTERVAL '1 second') ORDER BY visible_at,sequence LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING sequence,id,element,attempts",
+            Dialect.Sqlite => "UPDATE @ SET acquired_at=CURRENT_TIMESTAMP,acquired_by=$1,attempts=attempts+1 WHERE sequence IN (SELECT sequence FROM @ WHERE queue_name=$2 AND state='pending' AND attempts<$3 AND visible_at<=strftime('%Y-%m-%d %H:%M:%f','now') AND (acquired_at IS NULL OR acquired_at<datetime('now','-' || $4 || ' seconds')) ORDER BY visible_at,sequence LIMIT 1) RETURNING sequence,id,element,attempts",
+        };
+        let query = try queue_statement(pattern,self.table.as_slice(),"");
+        defer (move query).dispose();
+        var found: Option[Claim] = None;
+        errdefer { if let Some(job) = move found { (move job).dispose(); } }
+        // Keep rollback outside the interruptible statement. A failed
+        // projection or cancellation cannot strand an unseen reservation.
+        try transaction(|| {
+            // One interruptible request, with no separate prepare round trip.
+            return self.client.with_execution::[()](request.options.deadline,stop,|| {
+                let _ = try Database.run(query.as_slice(),[PgParam.Text(token),PgParam.Text(request.name),
+                    PgParam.Int64(request.max_attempts),PgParam.Int64(seconds(request.options.lease_ms))],
+                    Preparation.Unprepared,|rows,i| {
+                        ensure(i == 0,SqlError.TooManyRows);
+                        let row = try decode_row::[Claim](rows,i);
+                        if let Some(old) = replace(inout found,Some(move row)) { (move old).dispose(); }
+                        return Ok(());
+                    });
+                return Ok(());
+            });
+        });
+        return Ok(move found);
+    }
+
+    fn guarded(self, pattern: Slice[u8], params: Slice[PgParam]) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        ensure((try self.write(pattern,params)) == 1,SqlError.LostLease);
+        return Ok(());
+    }
+
+    fn settle(self, job: QueueElement, exit: QueueExit) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        let seq = PgParam.Int64(job.sequence);
+        let lock = PgParam.Text(job.token);
+        match exit {
+            QueueExit.Completed => return self.guarded("UPDATE @ SET acquired_at=NULL,acquired_by=NULL,updated_at=CURRENT_TIMESTAMP,state='completed' WHERE sequence=$1 AND acquired_by=$2",[seq,lock]),
+            QueueExit.Interrupted => return self.guarded("UPDATE @ SET acquired_at=NULL,acquired_by=NULL,attempts=attempts-1 WHERE sequence=$1 AND acquired_by=$2",[seq,lock]),
+            QueueExit.Retry(delay,text) => {
+                let retry = match Database.dialect() {
+                    Dialect.Postgres => "UPDATE @ SET acquired_at=NULL,acquired_by=NULL,updated_at=NOW(),last_failure=$3,visible_at=clock_timestamp()+$4::bigint*INTERVAL '1 second' WHERE sequence=$1 AND acquired_by=$2",
+                    Dialect.Sqlite => "UPDATE @ SET acquired_at=NULL,acquired_by=NULL,updated_at=CURRENT_TIMESTAMP,last_failure=$3,visible_at=strftime('%Y-%m-%d %H:%M:%f','now',$4 || ' seconds') WHERE sequence=$1 AND acquired_by=$2",
+                };
+                return self.guarded(retry,[seq,lock,PgParam.Text(text.as_slice()),PgParam.Int64(seconds(max(delay,0i64)))]);
+            }
+            QueueExit.Failed(text) => return self.fail(job,text.as_slice()),
+            QueueExit.DeadLetter => return self.fail(job,"Invalid queue payload"),
+        }
+    }
+
+    fn fail(self, job: QueueElement, message: Slice[u8]) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi) {
+        return self.guarded("UPDATE @ SET acquired_at=NULL,acquired_by=NULL,updated_at=CURRENT_TIMESTAMP,state='failed',last_failure=$3 WHERE sequence=$1 AND acquired_by=$2",
+            [PgParam.Int64(job.sequence),PgParam.Text(job.token),PgParam.Text(message)]);
+    }
+
+    fn finish(self,request: QueueTake,job: QueueElement,own exit: QueueExit)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi) {
+        defer (move exit).dispose();
+        with Database = self.client;
+        return retry_lease(request.options.lease_ms,None,Cancellation.none(),|at| self.settle(job,exit));
+    }
+
+    fn deliver(self, request: QueueTake, stop: Cancellation, job: QueueElement,
+        use: inout scoped fn(QueueElement,(inout scoped fn(own QueueExit) -> Result[(),TakeError] can(Alloc,Block,Ffi)))
+            can(Alloc,Block,Ffi,Panic))
+        -> Result[bool,TakeError] can(Clock,Alloc,Block,Ffi,Panic) {
+        try wait_check(request.options.deadline,stop) else |e| {
+            try self.finish(request,job,QueueExit.Interrupted);
+            return Err(e);
+        };
+        try check_json(job.payload) else |e| {
+            if e != SqlError.InvalidPayload {
+                try self.finish(request,job,QueueExit.Interrupted);
+                return Err(TakeError.Storage(e));
+            }
+            try wait_check(request.options.deadline,stop) else |cancelled| {
+                try self.finish(request,job,QueueExit.Interrupted);
+                return Err(cancelled);
+            };
+            try self.finish(request,job,QueueExit.DeadLetter);
+            return Ok(false);
+        };
+        var settled: Option[Result[(),TakeError]] = None;
+        use(job,|own exit| {
+            if settled != None {
+                (move exit).dispose();
+                return Err(TakeError.Storage(SqlError.LostLease));
+            }
+            let result = self.finish(request,job,move exit);
+            settled = Some(result);
+            return result;
+        });
+        try (settled ?? self.finish(request,job,QueueExit.Interrupted));
+        return Ok(true);
+    }
+
+    /// Release a delivery while a nested claim is still live on this session.
+    /// An unclosed claim is interrupted on return. The first settlement result
+    /// reaches the caller even when the callback handles it locally.
+    pub fn with_claim(self, request: QueueTake, stop: Cancellation,
+        use: inout scoped fn(QueueElement,(inout scoped fn(own QueueExit) -> Result[(),TakeError] can(Alloc,Block,Ffi)))
+            can(Alloc,Block,Ffi,Panic))
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi,Panic) {
+        with Database = self.client;
+        let options = request.options;
+        ensure(Database.depth() == 0 && request.max_attempts > 0 && request.name.len() > 0 &&
+            options.poll_ms > 0 && options.lease_ms > 0,TakeError.Storage(SqlError.Invalid));
+        let wake = try QueueWake.listen(request.name);
+        defer (move wake).dispose();
+        var selector = Selector::[2].new();
+        let refresh = self.refresh_ms ?? max(1i64,options.lease_ms / 3);
+        var sweep = Instant.at_ns(0);
+        loop {
+            try wait_check(options.deadline,stop);
+            let now = try monotonic() else |e| return Err(TakeError.Wait(WaitError.System(e)));
+            if !now.before(sweep) {
+                // Cleanup is best effort. A failed sweep must not suppress a
+                // successful claim or replace the normal poll retry policy.
+                let _ = self.recover_exhausted(request,stop);
+                sweep = try deadline_after_ms(refresh as u64) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+            }
+            try wake.before_poll();
+            var token = StrBuf.new();
+            defer (move token).dispose();
+            try uuid_v4(UuidFormat.Hyphenated,inout token) else |e| return Err(TakeError.Storage(SqlError.System(e)));
+            let poll = match self.claim(request,token.as_slice(),stop) {
+                Ok(Some(row)) => {
+                    defer (move row).dispose();
+                    let job = QueueElement { id: row.id.as_slice(), payload: row.element.as_slice(), attempts: row.attempts,
+                        sequence: row.sequence, token: token.as_slice(), ..default };
+                    if try self.deliver(request,stop,job,use) { return Ok(()); }
+                    continue;
+                }
+                Ok(None) => {
+                    let at = try deadline_after_ms(options.poll_ms) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+                    NextPoll { at, backoff: false }
+                }
+                Err(SqlError.Interrupted(e,_)) => return Err(TakeError.Wait(e)),
+                Err(e) => try poll_retry(e),
+            };
+            var end = poll.at;
+            if let Some(limit) = options.deadline { if limit.before(end) { end = limit; } }
+            loop {
+                // A cleanup tick does not shorten the configured poll interval.
+                let tick = !poll.backoff && sweep.before(end);
+                let event = try (if poll.backoff { selector.wait([],Some(end),stop) }
+                    else { selector.wait([wake.interest()],Some(if tick { sweep } else { end }),stop) })
+                    else |e| return Err(TakeError.Wait(WaitError.System(e)));
+                ensure(event != Selection.Cancelled,TakeError.Wait(WaitError.Cancelled));
+                if !tick || event != Selection.Timer { break; }
+                try wait_check(options.deadline,stop);
+                let _ = self.recover_exhausted(request,stop);
+                sweep = try deadline_after_ms(refresh as u64) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+            }
+        }
+        return Err(TakeError.Storage(SqlError.Invalid));
+    }
+
+    /// Effect's relative TTL uses the server clock. Finish one state before
+    /// starting another and yield between full batches.
+    pub fn cleanup_ttl(self, completed_ms: i64, failed_ms: Option[i64], stop: Cancellation)
+        -> Result[(),PersistedQueueError] can(Alloc,Block,Ffi) {
+        with Database = self.client;
+        ensure(Database.depth() == 0,PersistedQueueError.Cleanup(TakeError.Storage(SqlError.Invalid)));
+        let query = match Database.dialect() {
+            Dialect.Postgres => "DELETE FROM @ WHERE state=$1 AND sequence IN (SELECT sequence FROM @ WHERE state=$1 AND updated_at<=NOW()-$2::bigint*INTERVAL '1 second' LIMIT 1000)",
+            Dialect.Sqlite => "DELETE FROM @ WHERE state=$1 AND sequence IN (SELECT sequence FROM @ WHERE state=$1 AND updated_at<=datetime('now','-' || $2 || ' seconds') LIMIT 1000)",
+        };
+        for failed in [false,true] {
+            let ttl = if failed { failed_ms ?? break } else { completed_ms };
+            let state = if failed { "failed" } else { "completed" };
+            loop {
+                try stop.check() else |e| return Err(PersistedQueueError.Cleanup(TakeError.Wait(e)));
+                let count = try self.write(query,[PgParam.Text(state),PgParam.Int64(seconds(max(ttl,0i64)))])
+                    else |e| return Err(PersistedQueueError.Cleanup(TakeError.Storage(e)));
+                if count < 1000 { break; }
+                let end = try deadline_after_ms(10) else |e| return Err(PersistedQueueError.Cleanup(TakeError.Wait(WaitError.System(e))));
+                try wait_until(Some(end),stop) else |e| return Err(PersistedQueueError.Cleanup(TakeError.Wait(e)));
+            }
+        }
+        return Ok(());
+    }
+}
+
+impl PersistedQueueStore for EffectQueueStore {
+    fn offer(self, request: QueueOffer) -> Result[bool,TakeError] can(Clock,Alloc,Block,Ffi) {
+        with Database = self.client;
+        return Ok(try self.publish(request) else |e| return Err(TakeError.Storage(e)));
+    }
+
+    fn take(self, request: QueueTake, stop: Cancellation,
+        use: inout scoped fn(QueueElement) -> QueueExit can(Alloc,Block,Ffi,Panic))
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi,Panic) {
+        return self.with_claim(request,stop,|job,finish| {
+            let _ = finish(use(job));
+        });
+    }
+
+    fn renew(self, element: QueueElement, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi) {
+        with Database = self.client;
+        return retry_lease(options.lease_ms,options.deadline,stop,|at| {
+            return self.client.with_execution::[()](options.deadline,stop,|| {
+                let query = try queue_statement("UPDATE @ SET acquired_at=CURRENT_TIMESTAMP WHERE sequence=$1 AND acquired_by=$2",
+                    self.table.as_slice(),"");
+                defer (move query).dispose();
+                let n = try Database.run(query.as_slice(),[PgParam.Int64(element.sequence),PgParam.Text(element.token)],
+                    Preparation.Unprepared,|rows,i| Ok(()));
+                ensure(n == 1,SqlError.LostLease);
+                return Ok(());
+            });
+        });
+    }
+
+    fn watch(self, element: QueueElement, finish: Interest, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi) {
+        let period = self.refresh_ms ?? max(1i64,options.lease_ms / 3);
+        let interval = Duration.from_ms(period as u64) ?? return Err(TakeError.Wait(WaitError.System(EOVERFLOW)));
+        // A fixed schedule never samples jitter. Keep the handler's retry
+        // RNG independent of the number of refreshes.
+        var rng = SystemRng {};
+        with PersistedQueueStore = self, Rng = inout rng;
+        var schedule = RetryState::[1].at(Schedule::[1].fixed(interval.as_ns()),0);
+        let wait = self.refresh_wait;
+        loop {
+            let delay = (try schedule.next_delay_ns() else |e| return Err(TakeError.Wait(WaitError.System(e))))
+                ?? return Err(TakeError.Wait(WaitError.System(EOVERFLOW)));
+            let event = try wait(Duration.from_ns(delay),finish,options.deadline,stop)
+                else |e| return Err(TakeError.Wait(WaitError.System(e)));
+            ensure(event != Selection.Cancelled,TakeError.Wait(WaitError.Cancelled));
+            try wait_check(options.deadline,stop);
+            if event == Selection.Source(0) { return Ok(()); }
+            try PersistedQueueStore.renew(element,options,stop);
+        }
+    }
+
+    fn cleanup(self, done: i64, dead: Option[i64], limit: i64) -> Result[i64,TakeError] can(Clock,Alloc,Block,Ffi) {
+        with Database = self.client;
+        ensure(limit > 0 && Database.depth() == 0,TakeError.Storage(SqlError.Invalid));
+        let query = match Database.dialect() {
+            Dialect.Postgres => "DELETE FROM @ WHERE state IN ('completed','failed') AND sequence IN (SELECT sequence FROM @ WHERE (state='completed' AND EXTRACT(EPOCH FROM updated_at AT TIME ZONE current_setting('TimeZone'))*1000<=$1::bigint) OR (state='failed' AND EXTRACT(EPOCH FROM updated_at AT TIME ZONE current_setting('TimeZone'))*1000<=$2::bigint) ORDER BY updated_at,sequence LIMIT $3)",
+            Dialect.Sqlite => "DELETE FROM @ WHERE state IN ('completed','failed') AND sequence IN (SELECT sequence FROM @ WHERE (state='completed' AND unixepoch(updated_at)*1000<=$1) OR (state='failed' AND unixepoch(updated_at)*1000<=$2) ORDER BY updated_at,sequence LIMIT $3)",
+        };
+        let cutoff = if let Some(ms) = dead { PgParam.Int64(ms) } else { PgParam.Null };
+        return Ok(try self.write(query,[PgParam.Int64(done),cutoff,PgParam.Int64(limit)]) else |e| return Err(TakeError.Storage(e)));
+    }
+}

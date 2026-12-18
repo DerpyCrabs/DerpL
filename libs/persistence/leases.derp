@@ -1,0 +1,139 @@
+import redis.{RedisError};
+import failure.{StorageFailure, FailureSource};
+import std.core.effect.{Clock, Rng};
+import std.core.time.{Instant};
+import std.linux.reactor.{Cancellation, Selector, Selection, WaitError, timeout_ms, Interest};
+import std.linux.time.{deadline_after_ms};
+import std.core.retry.{RetryState, Schedule};
+import sql.{Database, SqlError};
+import std.linux.task.{concurrent, TaskError};
+import std.linux.fd.{Event};
+
+pub fn current_ms() -> Result[i64, SqlError] can(Clock) {
+    let wall = try Clock.wall_time() else |e| return Err(SqlError.System(e));
+    return Ok(wall.unix_ms() ?? return Err(SqlError.Invalid));
+}
+
+// Both queue retries and breaker openings reconstruct elapsed time from
+// prior decisions. Round up so storage never permits a premature retry.
+pub fn replay_delay[const N: usize](policy: Schedule[N], index: i64) -> Result[i64, i32] can(Rng) {
+    let delay = try replay_ns(policy,index);
+    return Ok((delay / 1000000u64) as i64 + if delay % 1000000u64 == 0 { 0i64 } else { 1i64 });
+}
+
+pub fn replay_ns[const N: usize](policy: Schedule[N], index: i64) -> Result[u64,i32] can(Rng) {
+    var driver = RetryState::[N].at(policy, 0u64);
+    var now = 0u64;
+    var delay = 0u64;
+    var i = 0i64;
+    loop {
+        let next = (try driver.next_at(now)) ?? break;
+        delay = next.delay_ns;
+        if i == index { break; }
+        i += 1i64;
+        now = saturating_add(now, delay);
+    }
+    return Ok(delay);
+}
+
+pub enum TakeError { Storage(SqlError), Redis(RedisError), Wait(WaitError) }
+pub enum ProcessError[E] { Lease(TakeError), Handler(E), Settlement(E, TakeError) }
+
+impl[E] ProcessError[E] {
+    pub fn store_failure(self) -> Option[StorageFailure[TakeError]] {
+        let cause = match self {
+            ProcessError.Lease(error) => error,
+            ProcessError.Settlement(_,error) => error,
+            _ => return None,
+        };
+        if let TakeError.Wait(_) = cause { return None; }
+        return Some(StorageFailure::[TakeError] { source: FailureSource.PersistedQueue,cause });
+    }
+}
+
+pub fn wait_check(deadline: Option[Instant], stop: Cancellation) -> Result[(), TakeError] can(Ffi) {
+    try stop.check() else |e| return Err(TakeError.Wait(e));
+    let left = try timeout_ms(deadline) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+    ensure(left != 0, TakeError.Wait(WaitError.Timeout));
+    return Ok(());
+}
+
+// Scoped callbacks cannot be captured as views by another worker closure.
+// The pointed-to callback is Sync and scoped() joins before it can expire.
+@trusted_sync
+pub struct BorrowedHandler { entry: *u8 }
+
+impl BorrowedHandler {
+    fn new(entry: *u8) -> BorrowedHandler { return BorrowedHandler { entry }; }
+    fn raw(self) -> *u8 { return self.entry; }
+}
+
+pub fn monitor_lease[cap C](lease_ms: i64, deadline: Option[Instant], stop: Cancellation, finish: Interest,
+    extend: scoped fn() -> Result[(), TakeError] can(C))
+    -> Result[(), TakeError] can(C, Block, Ffi) {
+    return monitor_interval(max(1i64,lease_ms / 3i64),deadline,stop,finish,extend);
+}
+
+pub fn monitor_interval[cap C](period: i64, deadline: Option[Instant], stop: Cancellation, finish: Interest,
+    extend: scoped fn() -> Result[(), TakeError] can(C))
+    -> Result[(), TakeError] can(C, Block, Ffi) {
+    var selector = Selector::[2].new();
+    loop {
+        var next = try deadline_after_ms(period as u64) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+        if let Some(end) = deadline { if end.before(next) { next = end; } }
+        let event = try selector.wait([finish], Some(next), stop) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+        ensure(event != Selection.Cancelled, TakeError.Wait(WaitError.Cancelled));
+        try wait_check(deadline, stop);
+        if event == Selection.Source(0) { return Ok(()); }
+        try extend();
+    }
+}
+
+pub fn supervise[linear L: Sync, linear A: Send, E: Send + Sync](lease: L, lease_ms: i64, deadline: Option[Instant],
+    stop: Cancellation, extend: scoped fn(i64) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi),
+    handler: sync scoped fn(L, Cancellation) -> Result[A, E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+    -> Result[A, ProcessError[E]] can(Database, Clock, Alloc, Block, Ffi, Panic, A.dispose) {
+    return supervise_renewal::[L,A,E](lease,lease_ms,deadline,stop,|| {
+        let now = try current_ms() else |e| return Err(TakeError.Storage(e));
+        try extend(now) else |e| return Err(TakeError.Storage(e));
+        return Ok(());
+    },handler);
+}
+
+pub fn supervise_renewal[linear L: Sync, linear A: Send, E: Send + Sync](lease: L, lease_ms: i64, deadline: Option[Instant],
+    stop: Cancellation, extend: scoped fn() -> Result[(), TakeError] can(Database, Clock, Alloc, Block, Ffi),
+    handler: sync scoped fn(L, Cancellation) -> Result[A, E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+    -> Result[A, ProcessError[E]] can(Database, Clock, Alloc, Block, Ffi, Panic, A.dispose) {
+    ensure(lease_ms > 0 && Database.depth() == 0, ProcessError::[E].Lease(TakeError.Storage(SqlError.Invalid)));
+    try wait_check(deadline, stop) else |e| return Err(ProcessError::[E].Lease(e));
+    try extend() else |e| return Err(ProcessError::[E].Lease(e));
+    try wait_check(deadline, stop) else |e| return Err(ProcessError::[E].Lease(e));
+    return monitored::[L,A,E](lease,deadline,stop,|finish| monitor_lease(lease_ms,deadline,stop,finish,extend),handler);
+}
+
+pub fn monitored[linear L: Sync, linear A: Send, E: Send + Sync, cap C](lease: L,
+    deadline: Option[Instant], stop: Cancellation, watch: scoped fn(Interest) -> Result[(),TakeError] can(C),
+    handler: sync scoped fn(L,Cancellation) -> Result[A,E] can(Block, Alloc, Ffi, LockLevel <= 65535))
+    -> Result[A, ProcessError[E]] can(C, Alloc, Block, Ffi, Panic, A.dispose) {
+    let done = try Event.new() else |e| return Err(ProcessError::[E].Lease(TakeError.Wait(WaitError.System(e))));
+    defer { let _ = (move done).close(); }
+    let work = BorrowedHandler.new(trust(RawPtr) { raw_ptr(handler) as *u8 });
+    let joined = concurrent::[A, (), ProcessError[E]](|cancel| {
+        defer { let _ = done.signal(); }
+        let callback = work.raw() as *sync scoped fn(L, Cancellation) -> Result[A,E] can(Block, Alloc, Ffi, LockLevel <= 65535);
+        let result = trust(RawPtr) { (*callback)(lease, cancel) };
+        return match move result { Ok(value) => Ok(move value), Err(e) => Err(ProcessError::[E].Handler(e)) };
+    }, |cancel| {
+        try watch(Interest.read(done.borrow())) else |e| return Err(ProcessError::[E].Lease(e));
+        return Ok(());
+    });
+    if let Err(stopped) = wait_check(deadline, stop) {
+        if let Ok(pair) = move joined { let (v, _) = move pair; (move v).dispose(); }
+        return Err(ProcessError::[E].Lease(stopped));
+    }
+    return match move joined {
+        Ok(pair) => { let (v, _) = move pair; Ok(move v) }
+        Err(TaskError.Wait(e)) => Err(ProcessError::[E].Lease(TakeError.Wait(e))),
+        Err(TaskError.Failed(e)) => Err(e),
+    };
+}

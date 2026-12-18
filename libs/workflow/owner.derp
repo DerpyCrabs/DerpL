@@ -1,0 +1,389 @@
+import std.core.storage.{Unstored};
+// A registered turn borrows its owner's stack. The owner never stores a
+// borrowed Instance, payload or service reference in the stack.
+import std.core.sync.{LinearCell, Cell};
+import sql.{Database, SqlError};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import tracking.{InFlight, DeferredState};
+import encoded.{ResultEncoded};
+import retry.{RetryMetadata};
+import std.core.telemetry.{Attributes};
+import journal.{StepStatus};
+import std.core.cause.{Exit as EffectExit, Cause, Reason};
+import persistence.{write_cause};
+import execution.{flag};
+import results.{ExecutionDriver};
+import engine.{WorkflowScope, ScopeExit};
+import execution.{Instance, Exit, OnExit};
+import attempt.{InterruptMode};
+import std.alloc.arc.{Arc};
+import runtime.{MemoryStore};
+
+interface Release {
+    fn close(self, exit: ScopeExit) can(Alloc,Block,Ffi);
+    fn finish(self, ctx: Instance, exit: ResultEncoded, inout defects: StrBuf)
+        -> Result[(),SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic);
+}
+
+linear struct Resource[linear R] {
+    item: LinearCell[Option[R]],
+    release: fn(own R,ScopeExit) can(Alloc,Block,Ffi),
+}
+
+impl[linear R] Resource[R] {
+    pub fn dispose(own self) can(R.dispose) {
+        let Resource { item,release: _ } = move self;
+        if let Some(value) = (move item).into_inner() { (move value).dispose(); }
+    }
+}
+
+impl[linear R] Release for Resource[R] {
+    fn close(self, exit: ScopeExit) can(Alloc,Block,Ffi) {
+        let release = self.release;
+        if let Some(value) = self.item.replace(None) { release(move value,exit); }
+    }
+
+    fn finish(self, ctx: Instance, exit: ResultEncoded, inout defects: StrBuf) -> Result[(),SqlError] {
+        return Ok(());
+    }
+}
+
+struct Capture {
+    retry: Option[RetryMetadata],
+    activity: Option[Attributes],
+    threshold: Option[i64],
+    pause: bool,
+}
+
+linear struct Action[linear R,D] {
+    services: R,
+    when: OnExit,
+    capture: Capture,
+    run: fn(R,inout Instance,ResultEncoded) -> Result[Option[D],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic),
+}
+
+impl[linear R,D] Action[R,D] {
+    pub fn dispose(own self) can(R.dispose) {
+        let Action { services,when: _,capture: _,run: _ } = move self;
+        (move services).dispose();
+    }
+}
+
+impl[linear R,D] Release for Action[R,D] {
+    fn close(self, exit: ScopeExit) {}
+
+    fn finish(self, ctx: Instance, exit: ResultEncoded, inout defects: StrBuf)
+        -> Result[(),SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        if self.when == OnExit.Failure && (try exit.outcome()) == Some(Exit.Success) { return Ok(()); }
+        var local = ctx;
+        local.restore_capture(self.capture);
+        let run = self.run;
+        if let Some(code) = try run(self.services,inout local,exit) {
+            var reason = StrBuf.new();
+            defer (move reason).dispose();
+            try write_cause::[(),D,1](Cause::[(),D,1].one(Reason::[(),D].Die(code)),inout reason);
+            if defects.len() > 1 { defects.write_byte(','); }
+            defects.append(reason.as_slice()[1..reason.len()-1]);
+            ensure(!defects.failed(),SqlError.OutOfMemory);
+        }
+        return Ok(());
+    }
+}
+
+linear struct Previous {
+    stack: WorkflowScope[Box[dyn Release]],
+    waits: [DeferredState;1],
+    group: [InFlight;1],
+    cause: [LinearCell[StrBuf];1],
+    failed: bool,
+}
+
+fn abandon(own stack: WorkflowScope[Box[dyn Release]]) can(Alloc,Block,Ffi) {
+    (move stack).close(ScopeExit.Abandoned,|own item,exit| {
+        item.close(exit);
+        (move item).dispose();
+    });
+}
+
+impl Previous {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Previous { stack,waits,group,cause,failed: _ } = move self;
+        for slot in move cause { (move slot).dispose(); }
+        for state in move group { (move state).dispose(); }
+        abandon(move stack);
+        for state in move waits { (move state).dispose(); }
+    }
+}
+
+pub linear struct Owner {
+    previous: LinearCell[LinearVec[Previous]],
+    stack: LinearCell[WorkflowScope[Box[dyn Release]]],
+    fault: LinearCell[StrBuf],
+}
+
+impl Owner {
+    fn new() -> Owner {
+        return Owner { fault: LinearCell::[StrBuf].new(StrBuf.new()),previous: LinearCell::[LinearVec[Previous]].new(LinearVec::[Previous].new()),
+            stack: LinearCell::[WorkflowScope[Box[dyn Release]]].new(WorkflowScope::[Box[dyn Release]].new()) };
+    }
+
+    fn reset_fault(self) can(Alloc) {
+        let old = self.fault.replace(StrBuf.new());
+        (move old).dispose();
+    }
+
+    fn forward_fault(self, parent: Instance) can(Alloc) {
+        let fault = self.fault.replace(StrBuf.new());
+        if fault.is_empty() { (move fault).dispose(); }
+        else { parent.remember_fault(move fault); }
+    }
+
+    fn escaped_exit(self) -> Result[Option[StrBuf],SqlError] can(Alloc) {
+        let fault = self.fault.replace(StrBuf.new());
+        defer { let empty = self.fault.replace(move fault); (move empty).dispose(); }
+        if fault.len() == 0 { return Ok(None); }
+        return Ok(Some(try StrBuf.from_slice(fault.as_slice()) else |e| return Err(SqlError.OutOfMemory)));
+    }
+
+    fn take(self) -> WorkflowScope[Box[dyn Release]] {
+        return self.stack.replace(WorkflowScope::[Box[dyn Release]].new());
+    }
+
+    fn restore(self, own stack: WorkflowScope[Box[dyn Release]]) can(Alloc) {
+        let empty = self.stack.replace(move stack);
+        (move empty).close(ScopeExit.Abandoned,|own item,exit| (move item).dispose());
+    }
+
+    fn history(self) -> LinearVec[Previous] {
+        return self.previous.replace(LinearVec::[Previous].new());
+    }
+
+    fn park(self, state: DeferredState, operations: InFlight, reply: ResultEncoded) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let stack = self.take();
+        if stack.len() == 0 { self.restore(move stack); return Ok(()); }
+        let reason = try reply.saved_cause() else |e| { self.restore(move stack); return Err(e); };
+        var previous = self.history();
+        defer { let empty = self.previous.replace(move previous); (move empty).dispose(); }
+        let saved = Previous { stack: move stack,waits: [state.superseded()],group: [operations.snapshot()],
+            cause: [LinearCell::[StrBuf].new(move reason)],failed: !reply.can_resume(false) };
+        try previous.push_or_dispose(move saved) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+    fn push(self, own item: Box[dyn Release]) -> Result[(),SqlError] can(Alloc) {
+        var stack = self.take();
+        defer self.restore(move stack);
+        let _ = try stack.hold(move item) else |lost| {
+            let Unstored { item,reason: _ } = move lost;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        return Ok(());
+    }
+
+    fn abandon(self) can(Alloc,Block,Ffi) {
+        abandon(self.take());
+        let previous = self.history();
+        (move previous).into_each(|own item| (move item).dispose());
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Owner { stack,previous,fault } = move self;
+        (move fault).dispose();
+        abandon((move stack).into_inner());
+        let remaining = (move previous).into_inner();
+        (move remaining).into_each(|own item| (move item).dispose());
+    }
+}
+
+@view
+pub struct Turn {
+    pub owners: Slice[Owner],
+    pub request: Slice[Cell[Option[InterruptMode]]],
+    pub abandoned: Slice[Cell[bool]],
+    pub threshold: Option[i64] = None,
+    pub memory: Option[Slice[Arc[MemoryStore]]] = None,
+    pub signal: Option[Slice[AtomicUsize]] = None,
+    pub watches: Option[Slice[DeferredState]] = None,
+    pub closing: bool = false,
+    pub interrupted: bool = false,
+    pub suspended: bool = false,
+}
+
+impl Turn {
+    fn preempted(self) -> bool {
+        let signal = self.signal ?? return false;
+        return signal[0].load(Ordering.Acquire) == 4;
+    }
+
+    fn concurrent(self) -> bool {
+        if let Some(_) = self.signal { return true; }
+        return false;
+    }
+}
+
+impl Instance {
+    fn activity_fault(self) -> Result[Option[StrBuf],SqlError] can(Alloc) {
+        let turn = self.turn ?? return Ok(None);
+        return turn.owners[0].escaped_exit();
+    }
+
+    pub fn suspended(self) -> bool {
+        if let Some(turn) = self.turn { return turn.suspended; }
+        return false;
+    }
+
+    pub fn failure_paused(self) -> bool { return self.failed; }
+
+    fn restore_capture(inout self, capture: Capture) {
+        self.previous_retry = capture.retry;
+        self.activity_annotations = capture.activity;
+        self.clock_threshold = capture.threshold;
+        self.suspend_on_failure = capture.pause;
+    }
+
+    // Keep the live driver and wait state in scope until the last release.
+    // The owner retains only owned services between invocations.
+    fn finish_turn(self, own bytes: StrBuf) -> Result[StrBuf,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        errdefer (move bytes).dispose();
+        var turn = self.turn ?? return Err(SqlError.Invalid);
+        if turn.abandoned[0].get() { return Err(SqlError.Aborted); }
+        let reply = try ResultEncoded.decode(bytes.as_slice());
+        defer (move reply).dispose();
+        let kind = (try reply.outcome()) ?? {
+            if !self.in_activity { try turn.owners[0].park(self.deferreds[0],self.operations[0],reply); }
+            return Ok(move bytes);
+        };
+        var defects = StrBuf.new();
+        defer (move defects).dispose();
+        defects.write_byte('[');
+        turn.closing = true;
+        if !self.in_activity { turn.interrupted = self.request() != None; }
+        var local = self;
+        local.turn = Some(turn);
+        var previous = turn.owners[0].history();
+        defer (move previous).dispose();
+        let prior = if previous.len() > 0 {
+            Some(try ResultEncoded.decode("{\"_tag\":\"Complete\",\"exit\":{\"_tag\":\"Success\",\"value\":null}}"))
+        } else { None };
+        defer { if let Some(value) = move prior { (move value).dispose(); } }
+        var failure = local.release_stack(turn.owners[0].take(),kind,reply,inout defects);
+        var superseded_defect = false;
+        if let Some(success) = prior {
+            turn.suspended = true;
+            turn.interrupted = false;
+            local.turn = Some(turn);
+            while let Some(saved) = previous.pop() {
+                let Previous { stack,waits,group,cause,failed } = move saved;
+                defer { for slot in move cause { (move slot).dispose(); } }
+                defer { for state in move group { (move state).dispose(); } }
+                defer { for state in move waits { (move state).dispose(); } }
+                var older = local;
+                older.operations = group[..];
+                older.turn_cause = Some(cause[..]);
+                older.failed = failed;
+                older.deferreds = waits[..];
+                let before = defects.len();
+                let error = older.release_stack(move stack,Exit.Success,success,inout defects);
+                if failure == None { failure = error; }
+                // A superseded scope closes outside the current intoResult.
+                if defects.len() != before { superseded_defect = true; }
+            }
+        }
+        if let Some(e) = failure { return Err(e); }
+        defects.write_byte(']');
+        ensure(!defects.failed(),SqlError.OutOfMemory);
+        let capture = flag(self.annotations,"CaptureDefects",true);
+        if superseded_defect || (!capture && (defects.len() > 2 || reply.has_defect())) {
+            // A failed close replaces a successful conversion. A body
+            // already escaping intoResult instead combines with its close.
+            let escaped = if defects.len() == 2 { try reply.exit_json() }
+                else if !capture && reply.has_defect() {
+                    let combined = try reply.with_cleanup(defects.as_slice());
+                    defer (move combined).dispose();
+                    let failure = try ResultEncoded.decode(combined.as_slice());
+                    defer (move failure).dispose();
+                    try failure.exit_json()
+                } else {
+                    var failure = StrBuf.new();
+                    failure.append("{\"_tag\":\"Failure\",\"cause\":");
+                    failure.append(defects.as_slice());
+                    failure.write_byte('}');
+                    if failure.failed() { (move failure).dispose(); return Err(SqlError.OutOfMemory); }
+                    move failure
+                };
+            let old = turn.owners[0].fault.replace(move escaped);
+            (move old).dispose();
+            return Err(SqlError.Aborted);
+        }
+        if defects.len() == 2 { return Ok(move bytes); }
+        let combined = try reply.with_cleanup(defects.as_slice());
+        (move bytes).dispose();
+        return Ok(move combined);
+    }
+
+    fn release_stack(self, own stack: WorkflowScope[Box[dyn Release]], kind: Exit,
+        reply: ResultEncoded, inout defects: StrBuf) -> Option[SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        var failure: Option[SqlError] = None;
+        (move stack).close(ScopeExit.Terminal(kind),|own item,outcome| {
+            defer (move item).dispose();
+            if let Err(e) = item.finish(self,reply,inout defects) {
+                if failure == None { failure = Some(e); }
+            }
+            item.close(outcome);
+        });
+        return failure;
+    }
+
+    fn remember_fault(self, own fault: StrBuf) can(Alloc) {
+        let turn = self.turn ?? { (move fault).dispose(); return; };
+        let old = turn.owners[0].fault.replace(move fault);
+        (move old).dispose();
+    }
+
+    fn request(self) -> Option[InterruptMode] {
+        let turn = self.turn ?? return None;
+        if let Some(signal) = turn.signal {
+            let code = signal[0].load(Ordering.Acquire);
+            if code == 2 { return Some(InterruptMode.Immediate); }
+            if code == 1 { return Some(InterruptMode.Graceful); }
+        }
+        return turn.request[0].get();
+    }
+
+    /// The release owns the resource on close. Refusal consumes it via
+    /// its ordinary destructor. No callbacks are serialized in the journal.
+    pub fn hold[linear R](self, own resource: R, release: fn(own R,ScopeExit) can(Alloc,Block,Ffi))
+        -> Result[(),SqlError] can(Alloc,R.dispose) {
+        let turn = self.turn ?? { (move resource).dispose(); return Err(SqlError.Invalid); };
+        if turn.closing { (move resource).dispose(); return Err(SqlError.Invalid); }
+        let action = Resource::[R] { item: LinearCell::[Option[R]].new(Some(move resource)),release };
+        let item = try box_dyn::[Release](move action) else |e| return Err(SqlError.OutOfMemory);
+        return turn.owners[0].push(move item);
+    }
+
+    /// A compensation is a failure-only finalizer. Superseded scopes see
+    /// success, while abandoned scopes skip every workflow finalizer.
+    pub fn add_finalizer[linear R,D](self, own services: R, when: OnExit,
+        run: fn(R,inout Instance,ResultEncoded) -> Result[Option[D],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic))
+        -> Result[(),SqlError] can(Alloc,R.dispose) {
+        let turn = self.turn ?? { (move services).dispose(); return Err(SqlError.Invalid); };
+        if turn.closing { (move services).dispose(); return Err(SqlError.Invalid); }
+        let capture = Capture { retry: self.retry_metadata(),activity: self.activity_annotations,
+            threshold: self.clock_threshold,pause: self.suspend_on_failure };
+        let action = Action::[R,D] { services: move services,when,capture,run };
+        let item = try box_dyn::[Release](move action) else |e| return Err(SqlError.OutOfMemory);
+        return turn.owners[0].push(move item);
+    }
+
+    /// Retain the successful value for compensation and forward the step unchanged.
+    pub fn with_compensation[V,F,D,const N:usize](self, step: StepStatus[EffectExit[V,F,D,N]],
+        undo: fn(V,inout Instance,ResultEncoded) -> Result[Option[D],SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic))
+        -> Result[StepStatus[EffectExit[V,F,D,N]],SqlError] can(Alloc) {
+        if let StepStatus.Ready(EffectExit.Success(value)) = step {
+            try self.add_finalizer::[V,D](value,OnExit.Failure,undo);
+        }
+        return Ok(step);
+    }
+}

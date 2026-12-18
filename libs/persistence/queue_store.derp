@@ -1,0 +1,370 @@
+import persistence.{NamedQueue, TakeOptions, OfferOptions, Deduplicate, Offered};
+import failure.{FailureSource};
+import leases.{TakeError, ProcessError, wait_check, replay_delay, monitored};
+import store.{encoded_value, valid_key};
+import queue_string.{encode_job, decode_job};
+import sql.{SqlError};
+import std.core.cause.{Cause, Reason, Exit};
+import std.codec.json_dom.{JsonDoc, JsonErr};
+import std.core.effect.{Clock, Rng};
+import std.core.retry.{Schedule};
+import std.alloc.str.{StrBuf};
+import std.codec.json.{json_dispose_value};
+import std.linux.rand.{uuid_v4, UuidFormat};
+import std.linux.posix.{EOPNOTSUPP};
+import std.linux.reactor.{Cancellation, Interest, WaitError};
+
+@view
+pub struct QueueOffer {
+    pub name: Slice[u8], pub id: Slice[u8], pub custom_id: bool,
+    pub payload: Slice[u8], pub delay_ms: i64, pub deduplicate: Deduplicate,
+}
+
+@view
+pub struct QueueTake { pub name: Slice[u8], pub max_attempts: i64, pub options: TakeOptions }
+
+@view
+pub struct QueueElement {
+    pub id: Slice[u8], pub payload: Slice[u8], pub attempts: i64,
+    pub token: Slice[u8] = "", pub key: Slice[u8] = "", pub sequence: i64 = 0,
+}
+
+/// Keep local validation and schema failures out of the store error.
+pub enum OfferError { Encoding(SqlError), Store(PersistedQueueError) }
+pub enum PersistedQueueError { Offer(TakeError), Cleanup(TakeError) }
+
+impl PersistedQueueError {
+    pub fn tag(self) -> Slice[u8] { return FailureSource.PersistedQueue.tag(); }
+    pub fn type_id(self) -> Slice[u8] { return FailureSource.PersistedQueue.error_type_id(); }
+
+    pub fn cause(self) -> TakeError {
+        return match self { PersistedQueueError.Offer(e) => e, PersistedQueueError.Cleanup(e) => e };
+    }
+
+    pub fn message(self) -> Slice[u8] {
+        return match self {
+            PersistedQueueError.Offer(_) => "Failed to offer element to persisted queue",
+            PersistedQueueError.Cleanup(e) => if e == TakeError.Storage(SqlError.System(EOPNOTSUPP)) {
+                "Persisted queue cleanup is unsupported"
+            } else { "Failed to clean up persisted queue" },
+        };
+    }
+}
+
+pub enum QueueFailure[E] { Handler(E), DeadLetter }
+
+pub fn is_dead_letter_cause[E,D,const M:usize](cause: Cause[QueueFailure[E],D,M]) -> bool {
+    for reason in cause.reasons() {
+        if let Reason.Fail(QueueFailure.DeadLetter) = reason { return true; }
+    }
+    return false;
+}
+
+pub enum QueueExit { Completed, Interrupted, DeadLetter, Retry(i64,StrBuf), Failed(StrBuf) }
+
+impl QueueExit {
+    // The full handler diagnostic stays in the linear exit.
+    pub fn cause(self) -> Option[Cause[QueueFailure[()],(),1]] {
+        let reason = match self {
+            QueueExit.Completed => return None,
+            QueueExit.Interrupted => Reason::[QueueFailure[()],()].Interrupt(None),
+            QueueExit.DeadLetter => Reason::[QueueFailure[()],()].Fail(QueueFailure::[()].DeadLetter),
+            _ => Reason::[QueueFailure[()],()].Fail(QueueFailure::[()].Handler(())),
+        };
+        return Some(Cause::[QueueFailure[()],(),1].one(reason));
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        match move self {
+            QueueExit.Retry(_,error) => (move error).dispose(),
+            QueueExit.Failed(error) => (move error).dispose(),
+            QueueExit.Completed => {},
+            QueueExit.Interrupted => {},
+            QueueExit.DeadLetter => {},
+        }
+    }
+}
+
+// take owns the reservation throughout use and settles its exit exactly
+// once. In particular, interruption cannot cancel the settlement itself.
+pub interface PersistedQueueStore {
+    fn offer(self, request: QueueOffer) -> Result[bool,TakeError] can(Clock,Alloc,Block,Ffi);
+    fn take(self, request: QueueTake, stop: Cancellation,
+        use: inout scoped fn(QueueElement) -> QueueExit can(Alloc,Block,Ffi,Panic))
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi,Panic);
+    // Verify the exact acquisition synchronously before starting user work.
+    // The decode and handler watches cannot guard the dispatch boundary.
+    fn renew(self, element: QueueElement, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi);
+    fn watch(self, element: QueueElement, finish: Interest, options: TakeOptions, stop: Cancellation)
+        -> Result[(),TakeError] can(Clock,Alloc,Block,Ffi);
+    fn cleanup(self, completed_before_ms: i64, failed_before_ms: Option[i64], limit: i64)
+        -> Result[i64,TakeError] can(Clock,Alloc,Block,Ffi);
+}
+
+impl QueueElement {
+    /// Keep the store and clock on the taking thread. The scoped decoder
+    /// borrows only owned bytes and joins before settlement, even on lease loss.
+    /// None is a permanent payload rejection, never a watcher failure.
+    pub fn decode[linear A: Send](self, options: TakeOptions, stop: Cancellation,
+        read: sync scoped fn(StrBuf,Cancellation) -> Result[A,TakeError] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[Option[A],TakeError] can(PersistedQueueStore,Clock,Block,Alloc,Ffi,Panic,A.dispose) {
+        try wait_check(options.deadline,stop);
+        let bytes = try StrBuf.from_slice(self.payload) else |e| return Err(TakeError.Storage(SqlError.OutOfMemory));
+        defer (move bytes).dispose();
+        let result = monitored::[StrBuf,A,TakeError](bytes,options.deadline,stop,
+            |finish| PersistedQueueStore.watch(self,finish,options,stop),read);
+        return match move result {
+            Ok(value) => Ok(Some(move value)),
+            Err(ProcessError.Handler(TakeError.Storage(SqlError.InvalidPayload))) => {
+                try wait_check(options.deadline,stop);
+                Ok(None)
+            }
+            Err(ProcessError.Handler(e)) => Err(e),
+            Err(ProcessError.Lease(e)) => Err(e),
+            Err(ProcessError.Settlement(_,e)) => Err(e),
+        };
+    }
+}
+
+// A watcher failure can discard a successfully decoded JSON owner before
+// it has been assembled into a delivery.
+linear struct Decoded[linear T] { item: T }
+impl[linear T] Decoded[T] {
+    pub fn dispose(own self) can(Alloc) {
+        let Decoded { item } = move self;
+        json_dispose_value::[T](move item);
+    }
+}
+
+pub linear struct QueueDelivery[linear T] { pub id: StrBuf, pub item: T, pub attempts: i64 }
+
+impl[linear T] QueueDelivery[T] {
+    fn dispose(own self) can(Alloc) {
+        let QueueDelivery { id, item, attempts: _ } = move self;
+        (move id).dispose();
+        json_dispose_value::[T](move item);
+    }
+}
+
+/// A factory borrows one concrete provider. Multiple factories can share
+/// the same owner without keeping a global or thread-local binding alive.
+@view
+pub struct PersistedQueueFactory[linear S] { source: Slice[S] }
+
+pub fn make_factory[linear S](store: S) -> PersistedQueueFactory[S] {
+    return PersistedQueueFactory::[S] { source: trust(RawPtr) { slice_from_raw(raw_ptr(store),1usize) } };
+}
+
+impl[linear S] PersistedQueueFactory[S] {
+    /// Supply the low-level service and typed factory from the same owner.
+    /// The named body takes its store binding here, even inside another layer.
+    pub fn provide[linear I,linear R](self, input: I,
+        run: fn(PersistedQueueFactory[S],I) -> R can(PersistedQueueStore,Clock,Rng,Alloc,Block,Ffi,Panic))
+        -> R can(Clock,Rng,Alloc,Block,Ffi,Panic) {
+        with PersistedQueueStore = self.source[0usize];
+        return run(self,input);
+    }
+
+    // The name and provider have independent lifetimes. Keep both borrowed
+    // until the caller finishes using this handle.
+    pub fn make[linear T,linear R,cap C](self, queue: NamedQueue[T],
+        use: inout scoped fn(StoredQueue[S,T,1]) -> R can(C)) -> R can(C) {
+        return use(StoredQueue::[S,T,1] { factory: self, queue,
+            policy: Schedule::[1].exponential(1000000000,2.0f64,300000000000) });
+    }
+
+    pub fn cleanup(self, done: i64, dead: Option[i64], limit: i64)
+        -> Result[i64,PersistedQueueError] can(Clock,Alloc,Block,Ffi) {
+        with PersistedQueueStore = self.source[0usize];
+        return Ok(try PersistedQueueStore.cleanup(done,dead,limit) else |e| return Err(PersistedQueueError.Cleanup(e)));
+    }
+}
+
+@view
+pub struct StoredQueue[linear S,linear T,const N: usize] {
+    pub factory: PersistedQueueFactory[S], pub queue: NamedQueue[T], pub policy: Schedule[N],
+}
+
+impl[linear S,linear T,const N: usize] StoredQueue[S,T,N] {
+    pub fn type_id(self) -> Slice[u8] { return self.queue.type_id(); }
+
+    fn valid(self) -> bool {
+        return self.queue.name.len() > 0 && valid_key(self.queue.name) && self.queue.max_attempts > 0;
+    }
+
+    pub fn offer(self, item: T, options: OfferOptions) -> Result[Offered,OfferError]
+        can(Clock,Alloc,Block,Ffi) {
+        return self.publish(options,|| encode_job::[T](item));
+    }
+
+    fn publish(self, options: OfferOptions, encode: scoped fn() -> Result[StrBuf,SqlError] can(Alloc,Block,Ffi))
+        -> Result[Offered,OfferError] can(Clock,Alloc,Block,Ffi) {
+        ensure(self.valid(),OfferError.Encoding(SqlError.Invalid));
+        var id = StrBuf.new();
+        errdefer (move id).dispose();
+        if let Some(key) = options.id {
+            ensure(key.len() > 0 && valid_key(key),OfferError.Encoding(SqlError.Invalid));
+            try id.push_slice(key) else |e| return Err(OfferError.Encoding(SqlError.OutOfMemory));
+        } else {
+            try uuid_v4(UuidFormat.Hyphenated,inout id) else |e| return Err(OfferError.Encoding(SqlError.System(e)));
+        }
+        let delay = options.delay_ms ?? return Ok(Offered { id: move id, inserted: false });
+        let payload = try encode() else |e| return Err(OfferError.Encoding(e));
+        defer (move payload).dispose();
+        with PersistedQueueStore = self.factory.source[0usize];
+        let inserted = try PersistedQueueStore.offer(QueueOffer {
+            name: self.queue.name, id: id.as_slice(), custom_id: options.id != None,
+            payload: payload.as_slice(), delay_ms: max(delay,0i64), deduplicate: options.deduplicate,
+        }) else |e| return Err(OfferError.Store(PersistedQueueError.Offer(e)));
+        return Ok(Offered { id: move id, inserted });
+    }
+}
+
+impl[linear S,linear T: Send + Sync,const N: usize] StoredQueue[S,T,N] {
+    pub fn take[linear A: Send,E: Send + Sync](self, options: TakeOptions, stop: Cancellation,
+        handler: sync scoped fn(QueueDelivery[T],Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,ProcessError[E]] can(Clock,Rng,Alloc,Block,Ffi,Panic,A.dispose) {
+        return self.consume::[A,E](options,stop,|bytes,cancel| {
+            let item = try decode_job::[T](bytes.as_slice()) else |e| return Err(TakeError.Storage(e));
+            return Ok(Decoded::[T] { item: move item });
+        },handler);
+    }
+
+    fn consume[linear A: Send,E: Send + Sync](self, options: TakeOptions, stop: Cancellation,
+        decode: sync scoped fn(StrBuf,Cancellation) -> Result[Decoded[T],TakeError] can(Block,Alloc,Ffi,LockLevel <= 65535),
+        handler: sync scoped fn(QueueDelivery[T],Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,ProcessError[E]] can(Clock,Rng,Alloc,Block,Ffi,Panic,A.dispose) {
+        let invalid = ProcessError::[E].Lease(TakeError.Storage(SqlError.Invalid));
+        ensure(self.valid() && options.lease_ms > 0 && options.poll_ms > 0,invalid);
+        with PersistedQueueStore = self.factory.source[0usize];
+        let request = QueueTake { name: self.queue.name, max_attempts: self.queue.max_attempts, options };
+        loop {
+            try wait_check(options.deadline,stop) else |e| return Err(ProcessError::[E].Lease(e));
+            var value: Option[A] = None;
+            var failure: Option[ProcessError[E]] = None;
+            var skipped = false;
+            let settled = PersistedQueueStore.take(request,stop,|element: QueueElement| {
+                let decoded = try element.decode::[Decoded[T]](options,stop,decode) else |e| {
+                    failure = Some(ProcessError::[E].Lease(e));
+                    return QueueExit.Interrupted;
+                };
+                let Decoded { item } = (move decoded) ?? {
+                    skipped = true;
+                    return QueueExit.DeadLetter;
+                };
+                let id = try StrBuf.from_slice(element.id) else |e| {
+                    json_dispose_value::[T](move item);
+                    failure = Some(ProcessError::[E].Lease(TakeError.Storage(SqlError.OutOfMemory)));
+                    return QueueExit.Interrupted;
+                };
+                let job = QueueDelivery::[T] { id: move id, item: move item, attempts: element.attempts };
+                defer (move job).dispose();
+                if let Err(e) = wait_check(options.deadline,stop) {
+                    failure = Some(ProcessError::[E].Lease(e));
+                    return QueueExit.Interrupted;
+                }
+                if let Err(e) = PersistedQueueStore.renew(element,options,stop) {
+                    failure = Some(ProcessError::[E].Lease(e));
+                    return QueueExit.Interrupted;
+                }
+                if let Err(e) = wait_check(options.deadline,stop) {
+                    failure = Some(ProcessError::[E].Lease(e));
+                    return QueueExit.Interrupted;
+                }
+                let result = monitored::[QueueDelivery[T],A,E](job,options.deadline,stop,
+                    |finish| PersistedQueueStore.watch(element,finish,options,stop),handler);
+                match move result {
+                    Ok(v) => {
+                        if let Some(old) = replace(inout value,Some(move v)) { (move old).dispose(); }
+                        return QueueExit.Completed;
+                    }
+                    Err(ProcessError.Handler(x)) => {
+                        failure = Some(ProcessError::[E].Handler(x));
+                        // Even a missing diagnostic consumes the attempt.
+                        // Empty bytes cannot be mistaken for a JSON value.
+                        let text = match encoded_value::[E](x) {
+                            Ok(encoded) => move encoded,
+                            Err(e) => {
+                                failure = Some(ProcessError::[E].Settlement(x,TakeError.Storage(e)));
+                                StrBuf.new()
+                            }
+                        };
+                        if element.attempts >= request.max_attempts { return QueueExit.Failed(move text); }
+                        let delay = try replay_delay(self.policy,element.attempts - 1) else |e| {
+                            failure = Some(ProcessError::[E].Settlement(x,TakeError.Storage(SqlError.System(e))));
+                            return QueueExit.Retry(0,move text);
+                        };
+                        return QueueExit.Retry(delay,move text);
+                    }
+                    Err(e) => { failure = Some(e); return QueueExit.Interrupted; }
+                }
+            });
+            if let Some(v) = move value {
+                errdefer (move v).dispose();
+                try settled else |e| return Err(ProcessError::[E].Lease(e));
+                return Ok(move v);
+            }
+            if let Err(e) = settled {
+                if let Some(ProcessError.Handler(x)) = failure { return Err(ProcessError::[E].Settlement(x,e)); }
+                if let Some(ProcessError.Settlement(x,_)) = failure { return Err(ProcessError::[E].Settlement(x,e)); }
+                return Err(ProcessError::[E].Lease(e));
+            }
+            if skipped { continue; }
+            return Err(failure ?? invalid);
+        }
+        return Err(invalid);
+    }
+}
+
+// Encoding and decoding services are supplied independently on each call.
+@view
+pub struct QueueCodec[linear S,linear T,Enc,linear Dec,const N:usize,const M:usize] {
+    pub queue: StoredQueue[S,T,N],
+    pub encode: fn(Enc,T,inout StrBuf) -> Result[(),SqlError] can(Alloc,Block,Ffi),
+    pub decode: fn(Dec,JsonDoc,u32) -> Exit[T,SqlError,SqlError,M] can(Alloc,Block,Ffi),
+}
+
+fn parse_payload(bytes: Slice[u8]) -> Result[JsonDoc,SqlError] can(Alloc) {
+    return Ok(try JsonDoc.parse(bytes) else |e| return Err(if e == JsonErr.OutOfMemory {
+        SqlError.OutOfMemory
+    } else { SqlError.InvalidPayload }));
+}
+
+impl[linear S,linear T,Enc,linear Dec,const N:usize,const M:usize] QueueCodec[S,T,Enc,Dec,N,M] {
+    pub fn type_id(self) -> Slice[u8] { return self.queue.type_id(); }
+
+    pub fn offer(self, services: Enc, item: T, options: OfferOptions) -> Result[Offered,OfferError]
+        can(Clock,Alloc,Block,Ffi) {
+        let encode = self.encode;
+        return self.queue.publish(options,|| {
+            var body = StrBuf.new();
+            errdefer (move body).dispose();
+            try encode(services,item,inout body);
+            ensure(!body.failed(),SqlError.OutOfMemory);
+            let doc = try parse_payload(body.as_slice());
+            (move doc).dispose();
+            return Ok(move body);
+        });
+    }
+}
+
+impl[linear S,linear T: Send + Sync,Enc,linear Dec: Sync,const N:usize,const M:usize] QueueCodec[S,T,Enc,Dec,N,M] {
+    pub fn take[linear A: Send,E: Send + Sync](self, services: Dec, options: TakeOptions, stop: Cancellation,
+        handler: sync scoped fn(QueueDelivery[T],Cancellation) -> Result[A,E] can(Block,Alloc,Ffi,LockLevel <= 65535))
+        -> Result[A,ProcessError[E]] can(Clock,Rng,Alloc,Block,Ffi,Panic,A.dispose) {
+        let decode = self.decode;
+        return self.queue.consume::[A,E](options,stop,|bytes,cancel| {
+            let doc = try parse_payload(bytes.as_slice()) else |e| return Err(TakeError.Storage(e));
+            defer (move doc).dispose();
+            let result = decode(services,doc,doc.root());
+            return match move result {
+                Exit.Success(value) => Ok(Decoded::[T] { item: move value }),
+                Exit.Failure(cause) => {
+                    if cause.interrupts_only() { return Err(TakeError.Wait(WaitError.Cancelled)); }
+                    Err(TakeError.Storage(SqlError.InvalidPayload))
+                }
+            };
+        },handler);
+    }
+}

@@ -1,0 +1,685 @@
+import redis.{RedisClient,RedisIo,RedisError,RedisReply,command,number_arg,bulk,resp_memory,COMMAND_LIMIT};
+import std.alloc.arc.{Arc};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.linux.fd.{OwnedFd};
+import std.linux.net.{shutdown_fd};
+import std.core.cause.{Exit};
+import std.core.identity.{OwnerKey};
+import std.core.storage.{Unstored,replace};
+import std.core.stream.{Overflow};
+import std.core.text.{slice_eq};
+import std.core.time.{Instant,Duration};
+import std.linux.concurrency.{Unsent};
+import std.linux.mutex.{Mutex,OnceLock};
+import std.linux.pool.{Pool,Config,PoolError,TTL,Stats};
+import std.linux.posix.{Rejected};
+import std.linux.queue.{AsyncQueue,Dequeue,ReadError};
+import std.linux.reactor.{WaitError,CancelToken,Cancellation,wait_for};
+import std.linux.thread.{scoped};
+import std.linux.time.{monotonic};
+
+pub struct PoolOptions {
+    pub max_connections: usize = 10usize, pub min_connections: usize = 0usize,
+    pub idle_timeout: Option[Duration] = None, pub acquire_timeout: Option[Duration] = None,
+}
+
+pub linear struct RedisMessage { pub channel: StrBuf, pub message: StrBuf }
+impl RedisMessage {
+    pub fn dispose(own self) can(Alloc) {
+        let RedisMessage { channel,message } = move self;
+        (move channel).dispose();
+        (move message).dispose();
+    }
+}
+
+pub linear struct RedisArguments { payload: StrBuf, count: usize }
+impl RedisArguments {
+    pub fn text(inout self,value: Slice[u8]) can(Alloc) {
+        bulk(inout self.payload,value);
+        self.count += 1;
+    }
+    pub fn integer(inout self,value: i64) can(Alloc) {
+        number_arg(inout self.payload,value);
+        self.count += 1;
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let RedisArguments { payload,count: _ } = move self;
+        (move payload).dispose();
+    }
+}
+
+pub enum ScriptKeys[linear P] { Fixed(usize), Dynamic(fn(P) -> usize) }
+
+@view
+pub struct ScriptOptions[linear P] { pub lua: Slice[u8], pub number_of_keys: ScriptKeys[P] }
+
+@view
+pub struct Script[linear P,linear R,O] {
+    id: OwnerKey, pub options: O,
+    pub params: fn(P,inout RedisArguments) can(Alloc), decode: fn(RedisReply) -> Result[R,RedisError] can(Alloc),
+}
+
+fn no_result(reply: RedisReply) -> Result[(),RedisError] can(Alloc) { return Ok(()); }
+
+/// Keep the entire options record, including application-specific fields.
+pub fn script[linear P,O](params: fn(P,inout RedisArguments) can(Alloc),options: O)
+    -> Result[Script[P,(),O],RedisError] {
+    let _: Slice[u8] = options.lua;
+    let _: ScriptKeys[P] = options.number_of_keys;
+    return Ok(Script::[P,(),O] { id: OwnerKey.fresh() ?? return Err(RedisError.Limit),options,params,decode: no_result });
+}
+
+impl[linear P,linear R,O] Script[P,R,O] {
+    pub fn type_id(self) -> Slice[u8] { return "~effect/persistence/Redis/Script"; }
+    pub fn has_option(self,name: Slice[u8]) -> bool {
+        comptime for f in fields_of::[O]() {
+            if slice_eq(f.name,name) { return true; }
+        }
+        return false;
+    }
+    pub fn number_of_keys(self,input: P) -> usize {
+        return match self.options.number_of_keys { ScriptKeys.Fixed(n) => n, ScriptKeys.Dynamic(count) => count(input) };
+    }
+    pub fn with_return_type[linear T](self,decode: fn(RedisReply) -> Result[T,RedisError] can(Alloc)) -> Script[P,T,O] {
+        return Script::[P,T,O] { id: self.id,options: self.options,params: self.params,decode };
+    }
+}
+
+/// The command is a borrowed RESP array including the operation at index 0.
+/// None selects the primary. A successful connect or subscribe creates one
+/// live handle. close must interrupt a concurrent send on that handle.
+pub interface RedisDriver {
+    fn send(self,handle: Option[u64],command: RedisReply,io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi);
+    fn connect(self,io: RedisIo) -> Result[u64,RedisError] can(Alloc,Block,Ffi);
+    fn subscribe(self,channel: Slice[u8],io: RedisIo) -> Result[u64,RedisError] can(Alloc,Block,Ffi);
+    fn listen(self,handle: u64,io: RedisIo,
+        emit: scoped fn(Slice[u8],Slice[u8]) -> Result[(),RedisError] can(Alloc,Block,Ffi))
+        -> Result[(),RedisError] can(Alloc,Block,Ffi);
+    fn close(self,handle: u64) can(Alloc,Block,Ffi);
+}
+
+// The only constructor requires a Send + Sync driver. Ownership stays in
+// the service and its outstanding loans through their final close calls.
+@trusted_send
+@trusted_sync
+linear struct Driver { inner: Box[dyn RedisDriver] }
+impl Driver {
+    pub fn dispose(own self) can(Alloc) {
+        let Driver { inner } = move self;
+        (move inner).dispose();
+    }
+    fn request(self,id: Option[u64],frame: StrBuf,io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi) {
+        ensure(!frame.failed(),resp_memory());
+        let command = try RedisReply.parse(frame.as_slice());
+        defer (move command).dispose();
+        return self.inner.send(id,command,io);
+    }
+}
+
+fn send_native(client: Mutex[RedisClient],frame: StrBuf,io: RedisIo,primary: bool) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi) {
+    return client.with::[Result[RedisReply,RedisError]](|inout db| {
+        if primary { try db.reopen(io); }
+        return db.request(frame,io);
+    });
+}
+
+fn close_driver(driver: Arc[Driver],id: u64) can(Alloc,Block,Ffi) {
+    driver.with::[()](|d| d.inner.close(id));
+}
+fn send_driver(driver: Arc[Driver],id: Option[u64],frame: StrBuf,io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi) {
+    return driver.with::[Result[RedisReply,RedisError]](|d| d.request(id,frame,io));
+}
+fn open_driver(driver: Arc[Driver],channel: Option[Slice[u8]],io: RedisIo) -> Result[u64,RedisError] can(Alloc,Block,Ffi) {
+    return driver.with::[Result[u64,RedisError]](|d| {
+        if let Some(name) = channel { return d.inner.subscribe(name,io); }
+        return d.inner.connect(io);
+    });
+}
+
+linear struct CachedScript { id: OwnerKey, sha: StrBuf }
+impl CachedScript {
+    pub fn dispose(own self) can(Alloc) {
+        let CachedScript { id: _,sha } = move self;
+        (move sha).dispose();
+    }
+}
+
+enum Backend { Native(StrBuf,u16,Mutex[RedisClient]), Custom(Arc[Driver]) }
+impl Backend {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        match move self {
+            Backend.Native(name,_,db) => { (move db).dispose(); (move name).dispose(); }
+            Backend.Custom(driver) => (move driver).dispose(),
+        }
+    }
+}
+
+// A duplicate descriptor permits full shutdown without waiting for the
+// blocked command's mutex. A handle leaves the registry exactly once.
+enum Interrupt { Socket(OwnedFd), Custom(Arc[Driver],u64) }
+impl Interrupt {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        match move self {
+            Interrupt.Socket(fd) => {
+                let _ = shutdown_fd(fd.borrow(),2);
+                let _ = (move fd).close();
+            }
+            Interrupt.Custom(driver,id) => {
+                close_driver(driver,id);
+                (move driver).dispose();
+            }
+        }
+    }
+}
+linear struct Entry { key: OwnerKey, action: Interrupt }
+impl Entry {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Entry { key: _,action } = move self;
+        (move action).dispose();
+    }
+}
+linear struct Registry { closed: bool, entries: LinearVec[Entry] }
+impl Registry {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Registry { closed: _,entries } = move self;
+        (move entries).dispose();
+    }
+}
+linear struct Shared { backend: Backend,scripts: Mutex[LinearVec[CachedScript]],registry: Mutex[Registry] }
+
+fn system(code: i32) -> RedisError { return RedisError.Wait(WaitError.System(code)); }
+fn pool_error(error: PoolError[RedisError]) -> RedisError {
+    return match error { PoolError.Wait(e) => RedisError.Wait(e), PoolError.Acquire(e) => e };
+}
+fn same_pool(a: (),b: ()) -> bool { return true; }
+
+fn locked[linear T: Send](own item: T) -> Result[Mutex[T],RedisError] can(Alloc,T.dispose) {
+    return Ok(try Mutex::[T].new(move item) else |e| {
+        let Rejected { item: rejected,code } = move e;
+        (move rejected).dispose();
+        return Err(system(code));
+    });
+}
+
+impl Shared {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Shared { backend,scripts,registry } = move self;
+        (move registry).dispose();
+        (move scripts).dispose();
+        (move backend).dispose();
+    }
+
+    fn register(self,own entry: Entry) -> Result[(),RedisError] can(Alloc,Block,Ffi) {
+        let registration = self.registry.apply::[Entry,Result[(),Rejected[Entry]]](move entry,|inout state,own item| {
+            if state.closed { return Err(Rejected::[Entry] { item: move item,code: 0 }); }
+            try state.entries.push(move item) else |e| {
+                let Unstored { item: rejected,reason: _ } = move e;
+                return Err(Rejected::[Entry] { item: move rejected,code: 1 });
+            };
+            return Ok(());
+        });
+        try move registration else |e| {
+            let Rejected { item,code } = move e;
+            (move item).dispose();
+            return Err(if code == 0 { RedisError.Connection } else { resp_memory() });
+        };
+        return Ok(());
+    }
+
+    fn release(self,key: OwnerKey) can(Alloc,Block,Ffi) {
+        let entry = self.registry.with::[Option[Entry]](|inout state| {
+            for i in 0usize..state.entries.len() {
+                if state.entries.with::[bool](i,|entry| entry.key.same(key)) == Some(true) {
+                    return state.entries.swap_remove(i);
+                }
+            }
+            return None;
+        });
+        if let Some(item) = move entry { (move item).dispose(); }
+    }
+
+    fn shutdown(self) can(Alloc,Block,Ffi) {
+        let pending = self.registry.with::[LinearVec[Entry]](|inout state| {
+            state.closed = true;
+            return replace::[LinearVec[Entry]](inout state.entries,LinearVec::[Entry].new());
+        });
+        (move pending).dispose();
+    }
+
+    fn request(self,frame: StrBuf,io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi) {
+        return match self.backend {
+            Backend.Custom(driver) => send_driver(driver,None,frame,io),
+            Backend.Native(_,_,primary) => send_native(primary,frame,io,true),
+        };
+    }
+
+    // The injected driver's script id is opaque. Only successful loads enter the cache.
+    fn load(self,id: OwnerKey,lua: Slice[u8],refresh: bool,io: RedisIo) -> Result[StrBuf,RedisError] can(Alloc,Block,Ffi) {
+        return self.scripts.with::[Result[StrBuf,RedisError]](|inout cache| {
+            for i in 0usize..cache.len() {
+                if cache.with::[bool](i,|item| item.id.same(id)) == Some(true) {
+                    if !refresh {
+                        return cache.with::[Result[StrBuf,RedisError]](i,|item| {
+                            return Ok(try item.sha.clone() else |e| return Err(resp_memory()));
+                        }) ?? return Err(RedisError.Protocol);
+                    }
+                    if let Some(old) = cache.swap_remove(i) { (move old).dispose(); }
+                    break;
+                }
+            }
+            var frame = StrBuf.new();
+            defer (move frame).dispose();
+            command(inout frame,3,"SCRIPT");
+            bulk(inout frame,"LOAD");
+            bulk(inout frame,lua);
+            let result = try self.request(frame,io);
+            defer (move result).dispose();
+            let hash = result.item(0) ?? return Err(RedisError.Protocol);
+            if let Backend.Native(_,_,_) = self.backend { ensure(hash.len() == 40,RedisError.Protocol); }
+            let sha = try StrBuf.from_slice(hash) else |e| return Err(resp_memory());
+            errdefer (move sha).dispose();
+            let copy = try sha.clone() else |e| return Err(resp_memory());
+            try cache.push_or_dispose(CachedScript { id,sha: move copy }) else |e| return Err(resp_memory());
+            return Ok(move sha);
+        });
+    }
+}
+
+enum Target { Primary, Native(Mutex[RedisClient]), Custom(u64) }
+impl Target {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        if let Target.Native(db) = move self { (move db).dispose(); }
+    }
+}
+
+pub linear struct Connection {
+    shared: Arc[Shared], target: Target, key: Option[OwnerKey], failed: AtomicBool,
+}
+
+impl Connection {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Connection { shared,target,key,failed: _ } = move self;
+        if let Some(k) = key { shared.with::[()](|s| s.release(k)); }
+        (move target).dispose();
+        (move shared).dispose();
+    }
+
+    // A command may have a different stop token, or its driver may only
+    // unblock on close. Join the watcher before returning the pool lease.
+    fn borrow[linear R,cap C](self,stop: Cancellation,body: inout scoped fn(Connection) -> Result[R,RedisError] can(C))
+        -> Result[R,RedisError] can(Alloc,Block,Ffi,Panic,C,R.dispose) {
+        if stop.source == None && !stop.signals { return body(self); }
+        let cancel = try stop.duplicate() else |e| return Err(system(e));
+        defer { let _ = (move cancel).close(); }
+        let done = try CancelToken.new() else |e| return Err(system(e));
+        defer { let _ = (move done).close(); }
+        var result: Option[Result[R,RedisError]] = None;
+        let joined = scoped(|| {
+            let finished = done.watch().source ?? return;
+            if let Err(_) = wait_for(finished,cancel.watch(),None) {
+                self.failed.store(true,Ordering.Release);
+                if let Some(key) = self.key { self.shared.with::[()](|s| s.release(key)); }
+            }
+        },|| {
+            if let Some(old) = replace(inout result,Some(body(self))) {
+                if let Ok(value) = move old { (move value).dispose(); }
+            }
+            return done.cancel();
+        });
+        if let Some(value) = move result { return move value; }
+        try joined else |e| return Err(system(e));
+        return Err(RedisError.Connection);
+    }
+
+    fn open(self,io: RedisIo) -> Result[Connection,RedisError] can(Alloc,Block,Ffi) {
+        let key = OwnerKey.fresh() ?? return Err(RedisError.Limit);
+        let shared = self.shared.clone() ?? return Err(RedisError.Limit);
+        errdefer (move shared).dispose();
+        let target = try self.shared.with::[Result[Target,RedisError]](|s| {
+            match s.backend {
+                Backend.Custom(driver) => {
+                    let retained = driver.clone() ?? return Err(RedisError.Limit);
+                    errdefer (move retained).dispose();
+                    let id = try open_driver(driver,None,io);
+                    try s.register(Entry { key,action: Interrupt.Custom(move retained,id) });
+                    return Ok(Target.Custom(id));
+                }
+                Backend.Native(host,port,_) => {
+                    let db = try RedisClient.connect(host.as_slice(),port,io);
+                    let client = try locked::[RedisClient](move db);
+                    errdefer (move client).dispose();
+                    let fd = try client.with::[Result[OwnedFd,i32]](|inout db| db.interrupt_handle())
+                        else |e| return Err(system(e));
+                    try s.register(Entry { key,action: Interrupt.Socket(move fd) });
+                    return Ok(Target.Native(move client));
+                }
+            }
+        });
+        return Ok(Connection { shared: move shared,target: move target,key: Some(key),failed: AtomicBool.new(false) });
+    }
+
+    fn request(self,frame: StrBuf,io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi) {
+        let result = match self.target {
+            Target.Primary => return self.shared.with::[Result[RedisReply,RedisError]](|s| s.request(frame,io)),
+            Target.Native(client) => send_native(client,frame,io,false),
+            Target.Custom(id) => self.shared.with::[Result[RedisReply,RedisError]](|s| {
+                if let Backend.Custom(driver) = s.backend {
+                    return send_driver(driver,Some(id),frame,io);
+                }
+                return Err(RedisError.Connection);
+            }),
+        };
+        if let Err(_) = result { self.failed.store(true,Ordering.Release); }
+        return move result;
+    }
+
+    pub fn send(self,op: Slice[u8],args: Slice[Slice[u8]],io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi) {
+        ensure(args.len() < COMMAND_LIMIT,RedisError.Limit);
+        var frame = StrBuf.new();
+        defer (move frame).dispose();
+        command(inout frame,1+args.len(),op);
+        for arg in args { bulk(inout frame,arg); }
+        return self.request(frame,io);
+    }
+
+    pub fn eval[linear P,linear R,O](self,program: Script[P,R,O],input: P,io: RedisIo) -> Result[R,RedisError] can(Alloc,Block,Ffi) {
+        var refresh = false;
+        loop {
+            let hash = try self.shared.with::[Result[StrBuf,RedisError]](|s| s.load(program.id,program.options.lua,refresh,io)) else |e| {
+                if !refresh && e.missing_script() { refresh = true; continue; }
+                return Err(e);
+            };
+            defer (move hash).dispose();
+            let count = program.number_of_keys(input);
+            var args = RedisArguments { payload: StrBuf.new(),count: 0 };
+            defer (move args).dispose();
+            let map = program.params;
+            map(input,inout args);
+            ensure(!args.payload.failed(),resp_memory());
+            ensure(args.count <= COMMAND_LIMIT-3 && count <= i64.MAX as usize,RedisError.Limit);
+            var frame = StrBuf.new();
+            defer (move frame).dispose();
+            command(inout frame,3+args.count,"EVALSHA");
+            bulk(inout frame,hash.as_slice());
+            number_arg(inout frame,count as i64);
+            frame.append(args.payload.as_slice());
+            let reply = try self.request(frame,io) else |e| {
+                if !refresh && e.missing_script() { refresh = true; continue; }
+                return Err(e);
+            };
+            defer (move reply).dispose();
+            let project_reply = program.decode;
+            return project_reply(reply);
+        }
+        return Err(RedisError.NoScript);
+    }
+}
+
+pub linear struct Redis[const N: usize] {
+    primary: Connection, pool: Pool[(),Connection,RedisError,N], options: PoolOptions,
+}
+
+impl[const N: usize] Redis[N] {
+    fn open(own backend: Backend,options: PoolOptions,io: RedisIo) -> Result[Redis[N],RedisError] can(Alloc,Block,Ffi) {
+        errdefer (move backend).dispose();
+        let config = Config { min: options.min_connections,max: options.max_connections,ttl: Some(TTL.Usage((options.idle_timeout ?? Duration.from_ns(60000000000u64)).as_ns())),..default };
+        let pool = try Pool::[(),Connection,RedisError,N].new(config,same_pool) else |e| return Err(system(e));
+        errdefer (move pool).dispose();
+        let scripts = try locked::[LinearVec[CachedScript]](LinearVec::[CachedScript].new());
+        errdefer (move scripts).dispose();
+        let registry = try locked::[Registry](Registry { closed: false,entries: LinearVec::[Entry].new() });
+        let shared = try Arc::[Shared].new(Shared { backend: move backend,scripts: move scripts,registry: move registry }) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(resp_memory());
+        };
+        let primary = Connection { shared: move shared,target: Target.Primary,key: None,failed: AtomicBool.new(false) };
+        errdefer (move primary).dispose();
+        let _ = try pool.warm((),io.deadline,io.stop,|k,stop| primary.open(io)) else |e| return Err(pool_error(e));
+        return Ok(Redis::[N] { primary: move primary,pool: move pool,options });
+    }
+
+    fn maintain(self,stop: Cancellation) -> Result[(),PoolError[RedisError]] can(Alloc,Block,Ffi) {
+        return self.pool.maintain((),stop,|k,t| self.primary.open(RedisIo { deadline: None,stop: t }));
+    }
+
+    /// The scope owns the minimum-size worker and idle timer. Its last
+    /// action joins both workers before closing the primary connection.
+    pub fn make[cap C](host: Slice[u8],port: u16,options: PoolOptions,io: RedisIo,
+        body: inout scoped fn(Redis[N]) -> Result[(),RedisError] can(C)) -> Result[(),RedisError] can(Alloc,Block,Ffi,Panic,C) {
+        let name = try StrBuf.from_slice(host) else |e| return Err(resp_memory());
+        errdefer (move name).dispose();
+        let db = try locked::[RedisClient](try RedisClient.connect(host,port,io));
+        return Redis::[N].run(Backend.Native(move name,port,move db),options,io,body);
+    }
+
+    pub fn make_with[linear D: RedisDriver + Send + Sync,cap C](own driver: D,options: PoolOptions,io: RedisIo,
+        body: inout scoped fn(Redis[N]) -> Result[(),RedisError] can(C)) -> Result[(),RedisError] can(Alloc,Block,Ffi,Panic,C) {
+        let inner = try box_dyn::[RedisDriver](move driver) else |e| return Err(resp_memory());
+        let shared = try Arc::[Driver].new(Driver { inner: move inner }) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(resp_memory());
+        };
+        return Redis::[N].run(Backend.Custom(move shared),options,io,body);
+    }
+
+    fn run[cap C](own backend: Backend,options: PoolOptions,io: RedisIo,
+        body: inout scoped fn(Redis[N]) -> Result[(),RedisError] can(C)) -> Result[(),RedisError] can(Alloc,Block,Ffi,Panic,C) {
+        let redis = try Redis::[N].open(move backend,options,io);
+        defer (move redis).dispose();
+        let stop = try CancelToken.new() else |e| return Err(system(e));
+        defer { let _ = (move stop).close(); }
+        let failure = OnceLock::[RedisError].new();
+        defer { let _ = (move failure).into_inner(); }
+        var result: Result[(),RedisError] = Ok(());
+        try scoped(|| {
+            if let Err(e) = redis.maintain(stop.watch()) {
+                if stop.watch().check() == Ok(()) {
+                    let _ = failure.set(pool_error(e));
+                    redis.shutdown();
+                }
+            }
+        },|| {
+            result = body(redis);
+            let cancel = stop.cancel();
+            redis.shutdown();
+            return cancel;
+        }) else |e| return Err(system(e));
+        try result;
+        if let Some(e) = failure.project::[RedisError](|e| e) { return Err(e); }
+        return Ok(());
+    }
+
+    fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Redis { primary,pool,options: _ } = move self;
+        (move pool).dispose();
+        (move primary).dispose();
+    }
+
+    pub fn shutdown(self) can(Alloc,Block,Ffi) {
+        self.primary.shared.with::[()](|s| s.shutdown());
+        self.pool.shutdown();
+    }
+
+    pub fn stats(self) -> Stats can(Block) { return self.pool.stats(); }
+
+    pub fn send(self,op: Slice[u8],args: Slice[Slice[u8]],io: RedisIo) -> Result[RedisReply,RedisError] can(Alloc,Block,Ffi) {
+        return self.primary.send(op,args,io);
+    }
+
+    pub fn eval[linear P,linear R,O](self,program: Script[P,R,O],input: P,io: RedisIo) -> Result[R,RedisError] can(Alloc,Block,Ffi) {
+        return self.primary.eval::[P,R,O](program,input,io);
+    }
+
+    pub fn reserve[linear R,cap C](self,io: RedisIo,body: inout scoped fn(Connection) -> Result[R,RedisError] can(C))
+        -> Result[R,RedisError] can(Alloc,Block,Ffi,Panic,C,R.dispose) {
+        var deadline = io.deadline;
+        if let Some(timeout) = self.options.acquire_timeout {
+            let now = try monotonic() else |e| return Err(system(e));
+            if let Some(limit) = now.after(timeout) {
+                if deadline == None || limit.before(deadline ?? limit) { deadline = Some(limit); }
+            }
+        }
+        let result = try self.pool.with_lease::[Result[R,RedisError]]((),true,deadline,io.stop,
+            |k,stop| self.primary.open(RedisIo { deadline,stop }),|inout lease| {
+                let id = lease.id();
+                return lease.with::[Result[R,RedisError]](|conn| {
+                    let result = conn.borrow::[R](io.stop,body);
+                    if conn.failed.load(Ordering.Acquire) { let _ = self.pool.invalidate(id); }
+                    return move result;
+                });
+            }) else |e| return Err(pool_error(e));
+        return move result;
+    }
+}
+
+linear struct Reader { db: RedisClient,reply: RedisReply }
+enum Listener { Native(Mutex[Reader]), Custom(Arc[Driver],u64) }
+impl Reader {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Reader { db,reply } = move self;
+        (move reply).dispose();
+        (move db).dispose();
+    }
+    fn listen(inout self,queue: AsyncQueue[RedisMessage,RedisError,(),1],io: RedisIo)
+        -> Result[(),RedisError] can(Alloc,Block,Ffi) {
+        loop {
+            try self.db.listen(inout self.reply,io);
+            let name = self.reply.item(1) ?? return Err(RedisError.Protocol);
+            let text = self.reply.item(2) ?? return Err(RedisError.Protocol);
+            try offer(queue,name,text);
+        }
+        return Ok(());
+    }
+}
+fn offer(queue: AsyncQueue[RedisMessage,RedisError,(),1],name: Slice[u8],text: Slice[u8])
+    -> Result[(),RedisError] can(Alloc,Block,Ffi) {
+    let channel = try StrBuf.from_slice(name) else |e| return Err(resp_memory());
+    let message = try StrBuf.from_slice(text) else |e| { (move channel).dispose(); return Err(resp_memory()); };
+    try queue.try_offer(RedisMessage { channel: move channel,message: move message }) else |e| {
+        let Unsent { item,reason } = move e;
+        (move item).dispose();
+        return Err(RedisError.Wait(reason));
+    };
+    return Ok(());
+}
+fn listen_driver(driver: Arc[Driver],id: u64,queue: AsyncQueue[RedisMessage,RedisError,(),1],io: RedisIo)
+    -> Result[(),RedisError] can(Alloc,Block,Ffi) {
+    return driver.with::[Result[(),RedisError]](|d| d.inner.listen(id,io,|name,text| offer(queue,name,text)));
+}
+fn listen_native(reader: Mutex[Reader],queue: AsyncQueue[RedisMessage,RedisError,(),1],io: RedisIo)
+    -> Result[(),RedisError] can(Alloc,Block,Ffi) {
+    return reader.with::[Result[(),RedisError]](|inout r| r.listen(queue,io));
+}
+impl Listener {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        match move self {
+            Listener.Native(reader) => (move reader).dispose(),
+            Listener.Custom(driver,id) => {
+                close_driver(driver,id);
+                (move driver).dispose();
+            }
+        }
+    }
+
+    fn listen(self,queue: AsyncQueue[RedisMessage,RedisError,(),1],io: RedisIo)
+        -> Result[(),RedisError] can(Alloc,Block,Ffi) {
+        return match self {
+            Listener.Custom(driver,id) => listen_driver(driver,id,queue,io),
+            Listener.Native(reader) => listen_native(reader,queue,io),
+        };
+    }
+}
+
+/// A retained endpoint shares the queue, never the reader or its handle.
+pub linear struct RedisSubscription { queue: Arc[AsyncQueue[RedisMessage,RedisError,(),1]] }
+
+impl RedisSubscription {
+    pub fn clone(self) -> Option[RedisSubscription] {
+        return Some(RedisSubscription { queue: self.queue.clone() ?? return None });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let RedisSubscription { queue } = move self;
+        (move queue).dispose();
+    }
+
+    pub fn with_dequeue[linear R,cap C](self,read: inout scoped fn(Dequeue[RedisMessage,RedisError,(),1]) -> R can(C))
+        -> R can(C) {
+        return self.queue.with::[R](|queue| read(queue.as_dequeue()));
+    }
+
+    pub fn take(self,deadline: Option[Instant],stop: Cancellation)
+        -> Result[RedisMessage,ReadError[RedisError,(),1]] can(Alloc,Block,Ffi) {
+        return self.with_dequeue::[Result[RedisMessage,ReadError[RedisError,(),1]]](|queue| queue.take(deadline,stop));
+    }
+
+    fn fail(self,error: RedisError) can(Alloc,Block,Ffi) {
+        let _ = self.queue.with::[bool](|queue| queue.complete(Exit::[(),RedisError,(),1].fail(error)));
+    }
+
+    fn shutdown(self) can(Alloc,Block,Ffi) {
+        let _ = self.queue.with::[bool](|queue| queue.shutdown());
+    }
+
+    fn pump(self,listener: Listener,io: RedisIo) can(Alloc,Block,Ffi) {
+        if let Err(e) = self.queue.with::[Result[(),RedisError]](|queue| listener.listen(queue,io)) {
+            self.fail(e);
+        }
+    }
+}
+
+impl[const N: usize] Redis[N] {
+    fn start(self,channel: Slice[u8],io: RedisIo) -> Result[Listener,RedisError] can(Alloc,Block,Ffi) {
+        return self.primary.shared.with::[Result[Listener,RedisError]](|s| {
+            match s.backend {
+                Backend.Custom(driver) => {
+                    let retained = driver.clone() ?? return Err(RedisError.Limit);
+                    errdefer (move retained).dispose();
+                    let id = try open_driver(driver,Some(channel),io);
+                    return Ok(Listener.Custom(move retained,id));
+                }
+                Backend.Native(host,port,_) => {
+                    var db = try RedisClient.connect(host.as_slice(),port,io);
+                    errdefer (move db).dispose();
+                    let reply = try db.subscription(channel,io);
+                    return Ok(Listener.Native(try locked::[Reader](Reader { db: move db,reply: move reply })));
+                }
+            }
+        });
+    }
+
+    /// The consumer starts after the subscription acknowledgement. Both
+    /// acquisition and reader errors terminate the queue after pending items.
+    pub fn subscribe[cap C](self,channel: Slice[u8],io: RedisIo,
+        body: inout scoped fn(RedisSubscription) -> Result[(),RedisError] can(C))
+        -> Result[(),RedisError] can(Alloc,Block,Ffi,Panic,C) {
+        let queue = try AsyncQueue::[RedisMessage,RedisError,(),1].new(usize.MAX,Overflow.Backpressure)
+            else |e| return Err(system(e));
+        let shared = try Arc::[AsyncQueue[RedisMessage,RedisError,(),1]].new(move queue) else |e| {
+            let Unstored { item,reason: _ } = move e;
+            (move item).dispose();
+            return Err(resp_memory());
+        };
+        let subscription = RedisSubscription { queue: move shared };
+        defer (move subscription).dispose();
+        let listener = try self.start(channel,io) else |e| {
+            subscription.fail(e);
+            return body(subscription);
+        };
+        defer (move listener).dispose();
+        let stop = try CancelToken.new() else |e| return Err(system(e));
+        defer { let _ = (move stop).close(); }
+        var result: Result[(),RedisError] = Ok(());
+        let deadline = io.deadline;
+        try scoped(|| subscription.pump(listener,RedisIo { deadline,stop: stop.watch() }),|| {
+            result = body(subscription);
+            // Publish interruption before cancellation can surface as a driver error.
+            subscription.shutdown();
+            return stop.cancel();
+        }) else |e| return Err(system(e));
+        return result;
+    }
+}

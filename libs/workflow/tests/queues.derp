@@ -1,0 +1,684 @@
+import std.core.retry.{Schedule};
+import workflow.{
+    install, StepStatus, Workflow, Decision, RunStatus, DurableDeferred, Outcome, Exit, OnExit,
+    DurableQueue, QueueMessage,
+};
+import sql.{Database, Client, SqlError, SqlReason, exec, query_each, find_one};
+import std.alloc.str.{StrBuf};
+import persistence.{
+    install_queue, claim, prune_completed, TakeOptions, Consumers, Delivery, ProcessError, TakeError,
+    status, JobState, requeue_dead, last_failure, JobFailure,
+};
+import std.linux.proc.{getenv_str};
+import std.core.effect.{Clock};
+import std.linux.effect.{SystemClock};
+import std.linux.reactor.{Cancellation, CancelToken, WaitError, Selector, Selection, Interest};
+import std.linux.time.{deadline_after_ms};
+import std.core.text.{slice_eq, slice_contains};
+import std.codec.json.{json_dispose_value, json_parse};
+import std.linux.fs.{write_bytes, read_to_strbuf};
+import std.core.telemetry.{
+    SpanId, Value, Tracer, ActiveSpan, RecordingTracer, SpanContext, SpanStatus, SpanKind, current_span,
+};
+import std.core.time.{WallTime};
+import std.core.cause.{Cause, Exit as EffectExit, Reason};
+import std.linux.fd.{Event};
+import postgres.{PgParam};
+import tests.replay.{unix_ms};
+
+fn example_parent() -> SpanId {
+    return SpanId { trace_high: 1, trace_id: 2, span_id: 3, parent_id: 0, flags: 1, remote: true, ..default };
+}
+
+struct ReserveKey {}
+impl ReserveKey {
+    pub fn idempotency_key(self, payload: i64, inout key: StrBuf) -> Result[(),SqlError] can(Alloc) {
+        key.append("item:42");
+        return Ok(());
+    }
+}
+
+struct OfferKey {}
+impl OfferKey {
+    pub fn idempotency_key(self, payload: i64, inout key: StrBuf) -> Result[(),SqlError] can(Alloc) {
+        key.append("one");
+        return Ok(());
+    }
+}
+
+struct MailKey {}
+impl MailKey {
+    pub fn idempotency_key(self, payload: StrBuf, inout key: StrBuf) -> Result[(),SqlError] can(Alloc) {
+        if payload.eq_slice("letter") { key.append("email"); }
+        else if payload.eq_slice("message") { key.append("sms"); }
+        else { return Err(SqlError.InvalidPayload); }
+        return Ok(());
+    }
+}
+
+struct WorkKey {}
+impl WorkKey {
+    pub fn idempotency_key(self, index: i64, inout key: StrBuf) -> Result[(),SqlError] can(Alloc) {
+        key.append("work:");
+        key.write_i64(index);
+        return Ok(());
+    }
+}
+
+fn queue_tick(inout compensation: i64) -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    let flow = Workflow::[i64,i64,i32] { name: "fulfil:v1", ..default };
+    let queue = DurableQueue::[i64,i64,i32,ReserveKey] { name: "reserve", key: ReserveKey {}, ..default };
+    return flow.tick(unix_ms(), |inout ctx, input| {
+        if let Some(f) = ctx.finalizer {
+            assert(f.exit == Exit.Failure && slice_eq(f.name, "release"));
+            assert((try f.result::[i32]()) == 9);
+            assert(compensation == 0);
+            compensation = try f.value::[i64]();
+            return Ok(Decision::[i64,i32].Finalized);
+        }
+        try ctx.on_exit::[i64]("release", OnExit.Failure, 12);
+        let result = try queue.process(ctx, input, Some(example_parent()));
+        match result {
+            StepStatus.Waiting => return Ok(Decision::[i64,i32].Suspend),
+            StepStatus.Ready(Outcome.Success(n)) => return Ok(Decision::[i64,i32].Succeed(n)),
+            StepStatus.Ready(Outcome.Failure(e)) => return Ok(Decision::[i64,i32].Fail(e)),
+        }
+    });
+}
+
+fn queue_submit() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    try install();
+    try install_queue();
+    let flow = Workflow::[i64,i64,i32] { name: "fulfil:v1", ..default };
+    var compensation = 0i64;
+    for key in ["ok", "fail"] {
+        assert(try flow.submit(key, if slice_eq(key, "ok") { 40i64 } else { 7i64 }, 0));
+        assert(try queue_tick(inout compensation));
+        assert((try flow.poll(key)) == Some(RunStatus::[i64,i32].Suspended));
+        try flow.resume(key);
+        assert(try queue_tick(inout compensation));
+        assert((try flow.poll(key)) == Some(RunStatus::[i64,i32].Suspended));
+    }
+    assert(compensation == 0);
+    return Ok(());
+}
+
+fn reserve_item(job: Delivery[QueueMessage[i64]], stop: Cancellation) -> Result[Outcome[i64,i32],i32] {
+    ensure((try job.item.parent() else |e| return Err(-10i32)) == Some(example_parent()), -11i32);
+    if job.item.payload == 7 { return Ok(Outcome::[i64,i32].Failure(9)); }
+    return Ok(Outcome::[i64,i32].Success(job.item.payload + 2));
+}
+
+linear struct QueueRow { pub id: StrBuf, pub payload: StrBuf }
+
+fn queue_replay() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    with Clock = SystemClock {};
+    let flow = Workflow::[i64,i64,i32] { name: "fulfil:v1", ..default };
+    let queue = DurableQueue::[i64,i64,i32,ReserveKey] { name: "reserve", key: ReserveKey {}, ..default };
+    let name = try queue.queue_name();
+    defer (move name).dispose();
+    assert(name.eq_slice("DurableQueue/reserve"));
+    try queue_submit();
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    var seen = 0usize;
+    try query_each::[QueueRow]("SELECT id,payload FROM derp_jobs WHERE queue='DurableQueue/reserve' AND state=0 ORDER BY seq", [], |own row| {
+        defer json_dispose_value::[QueueRow](move row);
+        let item = try json_parse::[QueueMessage[i64]](row.payload.as_slice()) else |e| return Err(SqlError.InvalidPayload);
+        defer json_dispose_value::[QueueMessage[i64]](move item);
+        ensure((try item.parent()) == Some(example_parent()), SqlError.Invalid);
+        ensure(item.payload == (if seen == 0 { 40i64 } else { 7i64 }), SqlError.Invalid);
+        ensure(row.id.eq_slice(if seen == 0 { "f5558d2cafb42f69b6b82946a7264adb" } else { "3ded9249d2c0044905e45326d847087e" }), SqlError.Invalid);
+        if seen > 0 { trace.write_byte(' '); }
+        trace.append(row.id.as_slice());
+        trace.write_byte(' ');
+        trace.append(item.token.as_slice());
+        seen = seen + 1;
+        return Ok(());
+    });
+    assert(seen == 2);
+    let options = TakeOptions { deadline: Some(try deadline_after_ms(5000) else |e| panic("deadline")), ..default };
+    for n in [40i64,7i64] {
+        assert(queue.work_one::[i32](options, Cancellation.none(), 0, |job, stop| {
+            ensure(job.item.payload == n && job.attempts == 1, -22i32);
+            return reserve_item(job, stop);
+        }) == Ok(()));
+        trace.write_byte(' ');
+        trace.write_i64(n);
+    }
+    assert((try prune_completed(name.as_slice(), i64.MAX)) == 2);
+    var compensation = 0i64;
+    for i in 0usize..3usize { assert(try queue_tick(inout compensation)); }
+    assert(!(try queue_tick(inout compensation)));
+    let success = match try flow.poll("ok") { Some(RunStatus.Succeeded(v)) => v, _ => panic("success") };
+    let failure = match try flow.poll("fail") { Some(RunStatus.Failed(v)) => v, _ => panic("failure") };
+    assert(success == 42 && failure == 9 && compensation == 12);
+    for v in [success, failure as i64, compensation] { trace.write_byte(' '); trace.write_i64(v); }
+    if let Some(expected) = try getenv_str(c_literal("DERP_EFFECT_DURABLE_QUEUE")) else |e| return Err(SqlError.Invalid) {
+        defer (move expected).dispose();
+        assert(!trace.failed() && trace.eq_slice(expected.as_slice()));
+    }
+    if let Some(extra) = try claim::[QueueMessage[i64]](name.as_slice(), unix_ms(), 50) {
+        (move extra).abandon();
+        panic("replayed completed job after pruning");
+    }
+    return Ok(());
+}
+
+fn workflow_upgrade() -> Result[(),SqlError] can(Database,Alloc,Ffi,Block,Panic) {
+    // Migrate an existing journal and preserve a callback that was recorded
+    // before the owning workflow was even submitted.
+    try install();
+    let gate = DurableDeferred::[i64,i32] { name: "callback" };
+    let flow = Workflow::[i64,i64,i32] { name: "upgrade:v1", ..default };
+    let token = try gate.token_from_key(flow,"early");
+    defer (move token).dispose();
+    assert(try gate.resolve(flow.name, token.as_slice(), Outcome::[i64,i32].Success(42)));
+    let _ = try exec("DROP INDEX derp_deferreds_live", []);
+    let _ = try exec("ALTER TABLE derp_deferreds DROP COLUMN preempt", []);
+    let _ = try exec("ALTER TABLE derp_deferreds DROP COLUMN fire_at", []);
+    let _ = try exec("DROP INDEX derp_signal_waiters", []);
+    let _ = try exec("ALTER TABLE derp_steps DROP COLUMN owner_epoch", []);
+    let _ = try exec("ALTER TABLE derp_steps DROP COLUMN attempt", []);
+    let _ = try exec("ALTER TABLE derp_runs DROP COLUMN pending_interrupt", []);
+    let _ = try exec("ALTER TABLE derp_runs DROP COLUMN exit_state", []);
+    let _ = try exec("ALTER TABLE derp_children DROP COLUMN inline_driver", []);
+    let _ = try exec("ALTER TABLE derp_children DROP COLUMN waiter", []);
+    let _ = try exec("ALTER TABLE derp_children DROP COLUMN position", []);
+    try install();
+    assert(!(try gate.resolve(flow.name, token.as_slice(), Outcome::[i64,i32].Success(43))));
+    assert(try flow.submit("early",0,0));
+    assert(try flow.tick(0, |inout ctx, input| {
+        let saved = try gate.wait(ctx);
+        assert(saved == StepStatus::[Outcome[i64,i32]].Ready(Outcome::[i64,i32].Success(42)));
+        return Ok(Decision::[i64,i32].Succeed(42));
+    }));
+    assert((try flow.poll("early")) == Some(RunStatus::[i64,i32].Succeeded(42)));
+    return Ok(());
+}
+
+@test
+fn queue_recovery() can(Alloc, Block, Ffi, Panic) {
+    let db = try Client.sqlite(":memory:") else |e| panic("sqlite");
+    {
+        with Database = db;
+        assert(workflow_upgrade() == Ok(()));
+        assert(queue_replay() == Ok(()));
+        assert(queue_failures() == Ok(()));
+    }
+    assert((move db).close() == Ok(()));
+    if let Some(source) = try getenv_str(c_literal("DERP_TEST_PG")) else |e| panic("env") {
+        defer (move source).dispose();
+        let pg = try Client.postgres(source.as_slice()) else |e| panic("connect");
+        defer { assert((move pg).close() == Ok(())); }
+        with Database = pg;
+        let _ = try exec("SET search_path TO pg_temp", []) else |e| panic("schema");
+        assert(workflow_upgrade() == Ok(()));
+        assert(queue_replay() == Ok(()));
+        assert(queue_failures() == Ok(()));
+        assert(offer_conflict() == Ok(()));
+    }
+}
+
+// A nontransactional PostgreSQL sequence makes the first delivery attempt
+// fail with a real serialization error, then lets the retry commit.
+pub struct OfferCounter { pub calls: i64 }
+
+fn offer_conflict() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+    let _ = try exec("CREATE TEMP SEQUENCE offer_calls",[]);
+    let _ = try exec("CREATE FUNCTION pg_temp.offer_conflict() RETURNS trigger AS $$ BEGIN IF nextval('pg_temp.offer_calls') <> 2 THEN RAISE EXCEPTION 'serialization' USING ERRCODE='40001'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql",[]);
+    let _ = try exec("CREATE TRIGGER offer_retry BEFORE INSERT ON derp_jobs FOR EACH ROW EXECUTE FUNCTION pg_temp.offer_conflict()",[]);
+    let flow = Workflow::[i64,i64,i32] { name: "offer-retry", ..default };
+    let queue = DurableQueue::[i64,i64,i32,OfferKey] { name: "offer-retry", key: OfferKey {}, offer_retry: Some(Schedule::[3].spaced(1000000).take(1)), ..default };
+    assert(try flow.submit("first",42,0));
+    var calls = 0i64;
+    assert(try flow.tick(0,|inout ctx, payload| {
+        calls += 1;
+        ensure((try queue.process(ctx,payload,None)) == StepStatus::[Outcome[i64,i32]].Waiting,SqlError.Invalid);
+        return Ok(Decision::[i64,i32].Suspend);
+    }));
+    assert(calls == 1);
+    let count = (try find_one::[OfferCounter]("SELECT last_value AS calls FROM pg_temp.offer_calls",[])) ?? return Err(SqlError.Invalid);
+    assert(count.calls == 2);
+    if let Some(expected) = try getenv_str(c_literal("DERP_EFFECT_OFFER_ATTEMPTS")) else |e| return Err(SqlError.Invalid) {
+        defer (move expected).dispose();
+        var trace = StrBuf.new();
+        defer (move trace).dispose();
+        trace.write_i64(count.calls);
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+    let job = (try claim::[QueueMessage[i64]]("DurableQueue/offer-retry",0,10)) ?? return Err(SqlError.Invalid);
+    assert(job.attempts == 1 && job.item.payload == 42);
+    try (move job).ack(1);
+    assert(try flow.submit("exhausted",7,0));
+    let failed = flow.tick(0,|inout ctx,payload| {
+        let _ = try queue.process_exit::[i32,2](ctx,payload,None);
+        return Ok(Decision::[i64,i32].Suspend);
+    });
+    if let Err(e) = failed { assert(e.reason() == SqlReason.Serialization); } else { return Err(SqlError.Invalid); }
+    let final_count = (try find_one::[OfferCounter]("SELECT last_value AS calls FROM pg_temp.offer_calls",[])) ?? return Err(SqlError.Invalid);
+    assert(final_count.calls == 4);
+    let rows = (try find_one::[OfferCounter]("SELECT count(*) AS calls FROM derp_jobs WHERE queue='DurableQueue/offer-retry'",[])) ?? return Err(SqlError.Invalid);
+    assert(rows.calls == 1);
+    return Ok(());
+}
+
+// Each role is a separate executable. The peer must get the other job while
+// the first is renewing. Only its new owner publishes after the SIGKILL.
+pub fn queue_process(role: StrBuf) -> Result[(), SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    with Clock = SystemClock {};
+    let flow = Workflow::[i64,i64,i32] { name: "fulfil:v1", ..default };
+    let queue = DurableQueue::[i64,i64,i32,ReserveKey] { name: "reserve", key: ReserveKey {}, ..default };
+    let options = TakeOptions { lease_ms: 450, poll_ms: 10, deadline: Some(try deadline_after_ms(10000) else |e| panic("deadline")) };
+    var compensation = 0i64;
+    if role.eq_slice("jobs-start") {
+        try queue_submit();
+        let _ = queue.run_worker::[i32](Consumers { take: options, limit: Some(1usize), ..default }, Cancellation.none(), |job, stop| {
+            ensure(job.item.payload == 40 && job.attempts == 1, -22i32);
+            var selector = Selector::[1].new();
+            let ready = try deadline_after_ms(700);
+            ensure(try selector.wait([], Some(ready), stop) == Selection.Timer, -22i32);
+            try write_bytes("queue-held", job.id.as_slice());
+            let _ = try selector.wait([], None, stop);
+            return Err(-22i32);
+        });
+        panic("expected queue worker death");
+    }
+    let id = try read_to_strbuf("queue-held") else |e| panic("marker");
+    defer (move id).dispose();
+    if role.eq_slice("jobs-peer") {
+        assert(queue.run_worker::[i32](Consumers { take: options, limit: Some(1usize), ..default }, Cancellation.none(), |job, stop| {
+            ensure(job.item.payload == 7 && job.attempts == 1, -22i32);
+            return reserve_item(job, stop);
+        }) == Ok(()));
+        if let Some(stolen) = try claim::[QueueMessage[i64]]("DurableQueue/reserve", unix_ms(), 50) {
+            (move stolen).abandon();
+            panic("peer stole the live lease");
+        }
+        assert(try queue_tick(inout compensation));
+        assert((try flow.poll("fail")) == Some(RunStatus::[i64,i32].Queued));
+        assert((try flow.poll("ok")) == Some(RunStatus::[i64,i32].Suspended));
+        assert(compensation == 0);
+        return Ok(());
+    }
+    if role.eq_slice("jobs-recover") {
+        assert(queue.run_worker::[i32](Consumers { take: options, limit: Some(1usize), ..default }, Cancellation.none(), |job, stop| {
+            ensure(job.item.payload == 40 && job.attempts == 2 && job.id.eq_slice(id.as_slice()), -22i32);
+            return reserve_item(job, stop);
+        }) == Ok(()));
+        assert((try prune_completed("DurableQueue/reserve", i64.MAX)) == 2);
+        return Ok(());
+    }
+    assert(try queue_tick(inout compensation));
+    assert(try queue_tick(inout compensation));
+    assert(!(try queue_tick(inout compensation)));
+    assert(compensation == 12);
+    assert((try flow.poll("ok")) == Some(RunStatus::[i64,i32].Succeeded(42)));
+    assert((try flow.poll("fail")) == Some(RunStatus::[i64,i32].Failed(9)));
+    return Ok(());
+}
+
+struct QueueClock { seconds: AtomicU64 }
+impl Clock for QueueClock {
+    fn monotonic_ns(self) -> Result[u64,i32] { return Ok(0); }
+    fn wall_time(self) -> Result[WallTime,i32] {
+        let seconds = self.seconds.load(Ordering.Acquire);
+        return Ok(WallTime.from_unix(seconds as i64, 0) ?? return Err(-1i32));
+    }
+}
+
+fn letter_tick() -> Result[bool, SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    let flow = Workflow::[i64,i64,i32] { name: "letters", ..default };
+    let queue = DurableQueue::[StrBuf,StrBuf,i32,MailKey] { name: "mail", key: MailKey {}, max_attempts: 2, ..default };
+    return flow.tick(0, |inout ctx, input| {
+        let text = try StrBuf.from_slice("letter") else |e| return Err(SqlError.OutOfMemory);
+        match move (try queue.process(ctx, move text, None)) {
+            StepStatus.Waiting => return Ok(Decision::[i64,i32].Suspend),
+            StepStatus.Ready(result) => {
+                defer (move result).dispose();
+                match result {
+                    Outcome.Failure(_) => panic("stale worker published a failure"),
+                    Outcome.Success(value) => {
+                        assert(value.eq_slice("sent"));
+                        return Ok(Decision::[i64,i32].Succeed(input));
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn queue_failures() -> Result[(), SqlError] can(Database, Alloc, Block, Ffi, Panic) {
+    let time = QueueClock { seconds: AtomicU64.new(0) };
+    with Clock = time;
+    let flow = Workflow::[i64,i64,i32] { name: "letters", ..default };
+    let queue = DurableQueue::[StrBuf,StrBuf,i32,MailKey] { name: "mail", key: MailKey {}, max_attempts: 2, ..default };
+    let name = try queue.queue_name();
+    defer (move name).dispose();
+    let run = try flow.execution_id("receipt");
+    defer (move run).dispose();
+    let letter = try StrBuf.from_slice("letter") else |e| return Err(SqlError.OutOfMemory);
+    defer (move letter).dispose();
+    let id = try queue.job_id(run.as_slice(),letter);
+    defer (move id).dispose();
+    assert(try flow.submit("receipt", 9, 0));
+    assert(try letter_tick());
+    let opts = TakeOptions { deadline: Some(try deadline_after_ms(5000) else |e| panic("deadline")), ..default };
+    // Advance the queue clock from inside the handler so settlement loses
+    // the lease after recording the result. Both writes must roll back.
+    let expired = queue.work_one::[i32](opts, Cancellation.none(), 0, |job, stop| {
+        ensure(job.item.payload.eq_slice("letter") && job.attempts == 1, -22i32);
+        ensure(job.item.parent() == Ok(None), -23i32);
+        time.seconds.store(31, Ordering.Release);
+        return Ok(Outcome::[StrBuf,i32].Failure(99));
+    });
+    assert(expired == Err(ProcessError::[i32].Lease(TakeError.Storage(SqlError.LostLease))));
+    assert((try flow.poll("receipt")) == Some(RunStatus::[i64,i32].Suspended));
+    try flow.resume("receipt");
+    assert(try letter_tick());
+    assert((try flow.poll("receipt")) == Some(RunStatus::[i64,i32].Suspended));
+    let transient = queue.work_one::[i32](opts, Cancellation.none(), 0, |job, stop| {
+        ensure(job.attempts == 2, -22i32);
+        return Err(503i32);
+    });
+    assert(transient == Err(ProcessError::[i32].Handler(503)));
+    let retry_error = (try last_failure::[i32](name.as_slice(),id.as_slice())) ?? return Err(SqlError.Invalid);
+    defer (move retry_error).dispose();
+    if let JobFailure.Handler(e) = retry_error { assert(e == 503); } else { return Err(SqlError.Invalid); }
+    assert((try status(name.as_slice(), id.as_slice())) == Some(JobState.Dead));
+    assert((try flow.poll("receipt")) == Some(RunStatus::[i64,i32].Suspended));
+    // Requeue preserves the two charged attempts. Both the pool and the
+    // replacement worker must admit the next two under their own limit.
+    let extra = 2i64;
+    assert(try requeue_dead(name.as_slice(), id.as_slice(), 31000, extra));
+    var recovery = queue;
+    recovery.max_attempts += extra;
+    let cancel = try CancelToken.new() else |e| panic("cancel");
+    defer { let _ = (move cancel).close(); }
+    let stopped = recovery.run_worker::[i32](Consumers { take: opts, ..default }, cancel.watch(), |job, stop| {
+        if job.attempts == 3 { return Err(502i32); }
+        ensure(job.attempts == 4, -22i32);
+        try cancel.cancel();
+        let reply = try StrBuf.from_slice("cancelled") else |e| return Err(-12i32);
+        return Ok(Outcome::[StrBuf,i32].Success(move reply));
+    });
+    assert(stopped == Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.Cancelled))));
+    assert((try status(name.as_slice(), id.as_slice())) == Some(JobState.Pending));
+    let prior = (try last_failure::[i32](name.as_slice(),id.as_slice())) ?? return Err(SqlError.Invalid);
+    defer (move prior).dispose();
+    if let JobFailure.Handler(e) = prior { assert(e == 502); } else { return Err(SqlError.Invalid); }
+    assert((try flow.poll("receipt")) == Some(RunStatus::[i64,i32].Suspended));
+    assert(recovery.work_one::[i32](opts, Cancellation.none(), 0, |job, stop| {
+        ensure(job.attempts == 4 && job.id.eq_slice(id.as_slice()), -22i32);
+        let reply = try StrBuf.from_slice("sent") else |e| return Err(-12i32);
+        return Ok(Outcome::[StrBuf,i32].Success(move reply));
+    }) == Ok(()));
+    assert(try letter_tick());
+    assert((try flow.poll("receipt")) == Some(RunStatus::[i64,i32].Succeeded(9)));
+    // A valid envelope with an unrelated token must be quarantined before I/O.
+    let _ = try exec("INSERT INTO derp_jobs(queue,id,payload,visible_ms,max_attempts) SELECT queue,'wrong',payload,0,1 FROM derp_jobs WHERE queue='DurableQueue/mail'", []);
+    let forged = queue.work_one::[i32](opts, Cancellation.none(), 0, |job, stop| Err(-9i32));
+    assert(forged == Err(ProcessError::[i32].Lease(TakeError.Storage(SqlError.InvalidPayload))));
+    assert((try status(name.as_slice(), "wrong")) == Some(JobState.Dead));
+    let reason = (try last_failure::[i32](name.as_slice(),"wrong")) ?? return Err(SqlError.Invalid);
+    defer (move reason).dispose();
+    assert(reason.is_dead_letter());
+    // A valid token with a well-formed payload for a different key is also
+    // invalid. Check that the handler never sees this delivery.
+    assert(try flow.submit("damaged", 10, 0));
+    assert(try letter_tick());
+    let damaged = try flow.execution_id("damaged");
+    defer (move damaged).dispose();
+    let wrong = try queue.job_id(damaged.as_slice(),letter);
+    defer (move wrong).dispose();
+    assert((try exec("UPDATE derp_jobs SET payload=replace(payload,'letter','message') WHERE id=$1",
+        [PgParam.Text(wrong.as_slice())])) == 1);
+    let mismatch = queue.work_one::[i32](opts,Cancellation.none(),0,|job, stop| Err(-9i32));
+    assert(mismatch == Err(ProcessError::[i32].Lease(TakeError.Storage(SqlError.InvalidPayload))));
+    assert((try status(name.as_slice(),wrong.as_slice())) == Some(JobState.Dead));
+    assert((try flow.poll("damaged")) == Some(RunStatus::[i64,i32].Suspended));
+
+    // A callback computed before submission bypasses the queue entirely.
+    let early = try flow.execution_id("resolved");
+    defer (move early).dispose();
+    let callback = try queue.callback_name(early.as_slice(),letter);
+    defer (move callback).dispose();
+    let gate = DurableDeferred::[StrBuf,i32] { name: callback.as_slice() };
+    let token = try gate.token(flow.name,early.as_slice());
+    defer (move token).dispose();
+    let sent = Outcome::[StrBuf,i32].Success(try StrBuf.from_slice("sent") else |e| return Err(SqlError.OutOfMemory));
+    defer (move sent).dispose();
+    assert(try gate.resolve(flow.name,token.as_slice(),sent));
+    assert(try flow.submit("resolved", 11, 0));
+    assert(try letter_tick());
+    assert((try flow.poll("resolved")) == Some(RunStatus::[i64,i32].Succeeded(11)));
+    let absent = try queue.job_id(early.as_slice(),letter);
+    defer (move absent).dispose();
+    assert((try status(name.as_slice(),absent.as_slice())) == None);
+    assert(try flow.submit("bad-key", 12, 0));
+    let invalid = flow.tick(0, |inout ctx, input| {
+        let text = try StrBuf.from_slice("invalid") else |e| return Err(SqlError.OutOfMemory);
+        if let StepStatus.Ready(result) = try queue.process(ctx,move text,None) { (move result).dispose(); }
+        return Ok(Decision::[i64,i32].Suspend);
+    });
+    assert(invalid == Err(SqlError.InvalidPayload));
+    let invalid_id = try flow.execution_id("bad-key");
+    defer (move invalid_id).dispose();
+    assert((try find_one::[OfferCounter]("SELECT waiter AS calls FROM derp_deferreds WHERE run_id=$1",
+        [PgParam.Text(invalid_id.as_slice())])) == None);
+    return Ok(());
+}
+
+fn run_durable_workers() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+    let spans = RecordingTracer::[9].new();
+    let producer = SpanContext.new();
+    with Clock = SystemClock {}, Tracer = spans, ActiveSpan = producer;
+    let seed = SpanId.new(90,None);
+    let _ = ActiveSpan.replace(Some(seed));
+    try install();
+    try install_queue();
+    let flow = Workflow::[i64,i64,i32] { name: "jobs-v2", ..default };
+    let queue = DurableQueue::[i64,i64,i32,WorkKey] { name: "work", key: WorkKey {}, ..default };
+    let definition = try queue.describe();
+    defer (move definition).dispose();
+    assert(definition.name.eq_slice("work"));
+    if let Some(schema) = definition.payload {
+        assert(slice_contains(schema.as_slice(),"integer") && definition.success.eq_slice(schema.as_slice()));
+    } else { return Err(SqlError.Invalid); }
+    assert(slice_contains(definition.error.as_slice(),"integer"));
+    var names = StrBuf.new();
+    defer (move names).dispose();
+    let keys = ["0","1","2","3"];
+    for i in 0usize..4usize {
+        assert(try flow.submit(keys[i],i as i64,0));
+        let run = try flow.execution_id(keys[i]);
+        defer (move run).dispose();
+        let callback = try queue.callback_name(run.as_slice(),i as i64);
+        defer (move callback).dispose();
+        if i > 0 { names.write_byte(' '); }
+        names.append(callback.as_slice());
+        assert(try flow.tick(0,|inout ctx,index| {
+            let result = try queue.process_traced::[i32,3](ctx,index);
+            assert(current_span() == Some(seed));
+            if let StepStatus.Ready(_) = result { return Err(SqlError.Invalid); }
+            return Ok(Decision::[i64,i32].Suspend);
+        }));
+    }
+    let deadline = try deadline_after_ms(5000) else |e| return Err(SqlError.System(e));
+    let take = TakeOptions { lease_ms: 1000, poll_ms: 5, deadline: Some(deadline) };
+    if let Some(expected) = try getenv_str(c_literal("DERP_JOB_NAMES")) else |e| return Err(SqlError.Invalid) {
+        defer (move expected).dispose();
+        assert(names.eq_slice(expected.as_slice()));
+    }
+    let config = Consumers { take: take, concurrency: 2, limit: Some(4usize), ..default };
+    // Exiting the layer closes both claims before publishing any result.
+    let joined = try Event.new() else |e| return Err(SqlError.System(e));
+    defer { let _ = (move joined).close(); }
+    let started = AtomicUsize.new(0usize);
+    let stopped = AtomicUsize.new(0usize);
+    let program = queue.with_workers::[i32,3,i32,i64](Consumers { take: take,concurrency: 2,..default },|job,stop| {
+        if started.fetch_add(1usize,Ordering.AcqRel) == 1usize { try joined.signal(); }
+        var selector = Selector::[1].new();
+        ensure(try selector.wait([],Some(deadline),stop) == Selection.Cancelled,-6i32);
+        let _ = stopped.fetch_add(1usize,Ordering.AcqRel);
+        return Ok(EffectExit::[i64,i32,i32,3].Success(-9));
+    },|stop| {
+        var selector = Selector::[2].new();
+        let event = try selector.wait([Interest.read(joined.borrow())],Some(deadline),stop)
+            else |e| return Err(ProcessError::[i32].Lease(TakeError.Wait(WaitError.System(e))));
+        ensure(event == Selection.Source(0),ProcessError::[i32].Lease(TakeError.Wait(WaitError.Timeout)));
+        return Ok(9i64);
+    });
+    assert(program == Ok(9i64) && stopped.load(Ordering.Acquire) == 2usize);
+    for key in keys { assert((try flow.poll(key)) == Some(RunStatus::[i64,i32].Suspended)); }
+    let gate = try Event.new() else |e| return Err(SqlError.System(e));
+    defer { let _ = (move gate).close(); }
+    let calls = AtomicUsize.new(0usize);
+    let active = AtomicUsize.new(0usize);
+    let peak = AtomicUsize.new(0usize);
+    assert(queue.run_exit_worker::[i32,3,i32](config,Cancellation.none(),|job,stop| {
+        let _ = calls.fetch_add(1usize,Ordering.AcqRel);
+        let worker = SpanContext.new();
+        with Clock = SystemClock {}, Tracer = spans, ActiveSpan = worker;
+        let prior = SpanId.new(95,None);
+        let _ = ActiveSpan.replace(Some(prior));
+        let work = DurableQueue::[i64,i64,i32,WorkKey] { name: "work", key: WorkKey {}, ..default };
+        let parent = ((try job.item.parent() else |e| return Err(-10i32)) ?? return Err(-11i32));
+        ensure(job.attempts == 1 && parent.remote && parent.trace_id == 90 && parent.sampled(),-1i32);
+        let source = spans.get(parent.span_id) ?? return Err(-12i32);
+        ensure(source.id.parent_id == 90 && source.status == Some(SpanStatus.Ok),-13i32);
+        ensure(source.details.kind == SpanKind.Producer && slice_eq(source.name.as_slice(),"DurableQueue/work/process"),-14i32);
+        let attribute = source.details.attrs.get("id") ?? return Err(-15i32);
+        if let Value.Text(id) = attribute { ensure(job.id.eq_slice(id.as_slice()),-16i32); }
+        else { return Err(-17i32); }
+        let reply = try work.trace_worker::[EffectExit[i64,i32,i32,3]](job,|span| {
+            ensure(current_span() == Some(span) && span.parent_id == parent.span_id && span.trace_id == 90,SqlError.Invalid);
+            defer { let _ = active.fetch_sub(1usize,Ordering.AcqRel); }
+            let count = active.fetch_add(1usize,Ordering.AcqRel) + 1usize;
+            ensure(count <= 2,SqlError.Invalid);
+            if count == 2 {
+                peak.store(2usize,Ordering.Release);
+                try gate.signal() else |e| return Err(SqlError.System(e));
+            }
+            var selector = Selector::[2].new();
+            let event = try selector.wait([Interest.read(gate.borrow())],Some(deadline),stop) else |e| return Err(SqlError.System(e));
+            ensure(event == Selection.Source(0),SqlError.Aborted);
+            if job.item.payload == 0 { return Ok(EffectExit::[i64,i32,i32,3].Success(42)); }
+            let reason = match job.item.payload {
+                1 => Reason::[i32,i32].Fail(9),
+                2 => Reason::[i32,i32].Die(17),
+                _ => Reason::[i32,i32].Interrupt(Some(31u64)),
+            };
+            return Ok(EffectExit::[i64,i32,i32,3].Failure(Cause::[i32,i32,3].one(reason)));
+        }) else |e| return Err(-2i32);
+        ensure(current_span() == Some(prior),-3i32);
+        return Ok(reply);
+    }) == Ok(()));
+    assert(active.load(Ordering.Acquire) == 0usize);
+    assert((try prune_completed("DurableQueue/work",i64.MAX)) == 4);
+    // Replies survive queue pruning. Read each exit twice in the resumed turn.
+    for i in 0usize..4usize {
+        assert(try flow.tick(1,|inout ctx,index| {
+            var code = 0i64;
+            for pass in 0usize..2usize {
+                match try queue.process_traced::[i32,3](ctx,index) {
+                    StepStatus.Waiting => return Err(SqlError.Invalid),
+                    StepStatus.Ready(EffectExit.Success(value)) => { code = value; }
+                    StepStatus.Ready(EffectExit.Failure(cause)) => {
+                        if let Some(e) = cause.find_error() { code = e as i64; }
+                        else if cause.find_defect() == Some(17i32) { code = -1; }
+                        else if cause.interrupts_only() && cause.interruptors().as_slice()[0] == 31u64 { code = -2; }
+                        else { return Err(SqlError.Invalid); }
+                    }
+                }
+            }
+            return Ok(Decision::[i64,i32].Succeed(code));
+        }));
+    }
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    for id in 5u64..9u64 {
+        let span = spans.get(id) ?? return Err(SqlError.Invalid);
+        assert(span.details.kind == SpanKind.Consumer && span.status == Some(SpanStatus.Ok));
+        assert(slice_eq(span.name.as_slice(),"DurableQueue/work/worker"));
+    }
+    assert(spans.get(9) == None);
+    trace.write_u64(peak.load(Ordering.Acquire) as u64);
+    trace.write_byte('/');
+    trace.write_u64(calls.load(Ordering.Acquire) as u64);
+    for key in keys {
+        let code = match try flow.poll(key) {
+            Some(RunStatus.Succeeded(value)) => value,
+            _ => return Err(SqlError.Invalid),
+        };
+        trace.write_byte('/');
+        if code == -1 { trace.append("defect"); }
+        else if code == -2 { trace.append("interrupt"); }
+        else { trace.write_i64(code); }
+    }
+    assert(!trace.failed() && trace.eq_slice("2/4/42/9/defect/interrupt"));
+    if let Some(expected) = try getenv_str(c_literal("DERP_WORKER_TRACE")) else |e| return Err(SqlError.Invalid) {
+        defer (move expected).dispose();
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+    return Ok(());
+}
+
+@test
+fn durable_workers() can(Alloc,Block,Ffi,Panic) {
+    let sqlite = try Client.memory() else |e| panic("memory");
+    { with Database = sqlite; assert(run_durable_workers() == Ok(())); }
+    assert((move sqlite).close() == Ok(()));
+    if let Some(source) = try getenv_str(c_literal("DERP_TEST_PG")) else |e| panic("env") {
+        defer (move source).dispose();
+        let pg = try Client.postgres(source.as_slice()) else |e| panic("connect");
+        defer { assert((move pg).close() == Ok(())); }
+        with Database = pg;
+        let _ = try exec("SET search_path TO pg_temp",[]) else |e| panic("schema");
+        assert(run_durable_workers() == Ok(()));
+    }
+}
+
+// DurableQueue.test.ts. Drive the worker separately so a completed result
+// must come from the callback and the resumed workflow, not the submission.
+@test
+fn upstream_durable_queue() can(Alloc,Block,Ffi,Panic) {
+    let db = try Client.memory() else |e| panic("database");
+    defer { assert((move db).close() == Ok(())); }
+    with Database = db, Clock = SystemClock {};
+    assert(install() == Ok(()) && install_queue() == Ok(()));
+    let flow = Workflow::[i64,i64,StrBuf] { name: "queued", ..default };
+    let queue = DurableQueue::[i64,i64,StrBuf,WorkKey] { name: "increment",key: WorkKey {},..default };
+    for key in ["success","failure"] {
+        let success = slice_eq(key,"success");
+        assert(flow.submit(key,if success { 41i64 } else { 0i64 },0) == Ok(true));
+        for first in [true,false] {
+            assert(flow.tick(unix_ms(),|inout ctx,value| {
+                match move try queue.process(ctx,value,None) {
+                    StepStatus.Waiting => return Ok(Decision::[i64,StrBuf].Suspend),
+                    StepStatus.Ready(Outcome.Success(n)) => return Ok(Decision::[i64,StrBuf].Succeed(n)),
+                    StepStatus.Ready(Outcome.Failure(e)) => return Ok(Decision::[i64,StrBuf].Fail(move e)),
+                }
+            }) == Ok(true));
+            let result = (move try flow.poll(key) else |e| panic("poll")) ?? panic("missing execution");
+            defer json_dispose_value::[RunStatus[i64,StrBuf]](move result);
+            if first {
+                let RunStatus.Suspended = result else { panic("not parked"); };
+                let options = TakeOptions { deadline: Some(try deadline_after_ms(5000) else |e| panic("deadline")),..default };
+                assert(queue.work_one::[i32](options,Cancellation.none(),0,|job,stop| {
+                    let value = job.item.payload;
+                    if value == 41 { return Ok(Outcome::[i64,StrBuf].Success(value+1)); }
+                    ensure(value == 0,1i32);
+                    let error = try StrBuf.from_slice("boom") else |e| return Err(2i32);
+                    return Ok(Outcome::[i64,StrBuf].Failure(move error));
+                }) == Ok(()));
+            } else if success {
+                let RunStatus.Succeeded(value) = result else { panic("expected success"); };
+                assert(value == 42);
+            } else {
+                let RunStatus.Failed(error) = result else { panic("expected domain failure"); };
+                assert(error.eq_slice("boom"));
+            }
+        }
+    }
+}

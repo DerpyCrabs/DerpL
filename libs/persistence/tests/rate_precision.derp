@@ -1,0 +1,304 @@
+import persistence.{
+    RateLimiter, RateLimiterStore, RateLayer, SqlRateStore, RateError, execute_rate, sleep_rate,
+    TakeError, FailureSource, RateOperation, RatePolicy, RateOptions, RateFeedback, Algorithm, Overflow, Consumption, RateDecision,
+    AdaptiveDecision, AdaptivePhase, GuardError, MemoryRateStore, RedisRateStore, RedisIo,
+    RedisClient, RedisError, RedisGuardStore, RedisGuardSettings, RedisGuardOptions, install_store,
+};
+import sql.{Database, Client, SqlError, exec};
+import std.alloc.str.{StrBuf};
+import std.core.math.{round_f64};
+import std.core.float.{is_infinite};
+import std.core.effect.{Clock, FixedClock};
+import std.core.time.{WallTime};
+import std.core.text.{parse_i64, slice_eq};
+import std.linux.config.{LayeredConfig,ConfigError};
+import std.linux.proc.{getenv_str};
+import std.linux.reactor.{CancelToken, Cancellation, WaitError, wait_until};
+import std.linux.time.{deadline_after_ms};
+import std.linux.fs.{println};
+import std.linux.task.{concurrent, parallel_map};
+
+fn nanos(ms: f64) -> i64 { return round_f64(ms * 1000000.0) as i64; }
+
+fn wall(now: i64) -> FixedClock can(Panic) {
+    return FixedClock.new(0,WallTime.from_unix(now / 1000i64,((now % 1000i64) * 1000000i64) as u32) ?? panic("wall"));
+}
+
+fn charge(store: MemoryRateStore, inout trace: StrBuf, policy: RatePolicy, key: Slice[u8],
+    tokens: f64, now: i64, overflow: Overflow) -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+    with Clock = wall(now), RateLimiterStore = store, RateLimiter = RateLayer {};
+    let decision = match RateLimiter.consume(policy,key,RateOptions { tokens,overflow, ..default },Cancellation.none()) {
+        Ok(c) => RateDecision.Admitted(c),
+        Err(RateError.Exceeded(info)) => {
+            assert(slice_eq(info.key.as_slice(),key) && info.limit == policy.limit && info.remaining == 0.0);
+            RateDecision.Rejected(info.retry_after_ms)
+        }
+        Err(_) => panic("charge error"),
+    };
+    assert(decision == (try policy.consume(key,tokens,now,overflow)));
+    match decision {
+        RateDecision.Admitted(c) => {
+            trace.write_f64(c.remaining);
+            trace.write_byte('/');
+            trace.write_i64(nanos(c.delay_ms));
+            trace.write_byte('/');
+            trace.write_i64(nanos(c.reset_ms));
+        }
+        RateDecision.Rejected(ms) => { trace.write_byte('!'); trace.write_i64(nanos(ms)); }
+    }
+    trace.write_byte(',');
+    return Ok(());
+}
+
+fn probe(store: MemoryRateStore, inout trace: StrBuf, policy: RatePolicy, tokens: f64, now: i64)
+    -> Result[AdaptiveDecision,SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+    with Clock = wall(now), RateLimiterStore = store, RateLimiter = RateLayer {};
+    let d = try RateLimiter.adaptive_consume(policy,"precision",RateOptions { tokens, ..default },Cancellation.none())
+        else |e| panic("adaptive");
+    assert(d == (try policy.adaptive_consume("precision",tokens,now)));
+    trace.append(match d.phase {
+        AdaptivePhase.Inactive => "inactive", AdaptivePhase.Cooldown => "cooldown",
+        AdaptivePhase.Learning => "learning", AdaptivePhase.Learned => "learned",
+    });
+    trace.write_byte('/');
+    trace.write_i64(d.epoch);
+    trace.write_byte('/');
+    trace.write_i64(nanos(d.delay_ms));
+    trace.write_byte(',');
+    return Ok(d);
+}
+
+fn feedback(store: MemoryRateStore, d: AdaptiveDecision, ms: f64, now: i64)
+    -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+    with Clock = wall(now), RateLimiterStore = store, RateLimiter = RateLayer {};
+    try RateLimiter.feedback(d,"precision",RateFeedback { status: 429,retry_after_ms: Some(ms) }) else |e| panic("feedback");
+    return d.feedback("precision",429,Some(ms),now);
+}
+
+fn interrupt_reservation(inout trace: StrBuf) -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic) {
+    let store = try MemoryRateStore.new();
+    defer (move store).dispose();
+    let policy = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 1.0, window_ms: 60000.0 };
+    let token = try CancelToken.new() else |e| return Err(SqlError.System(e));
+    defer { let _ = (move token).close(); }
+    let clock = FixedClock.new(0,WallTime.from_unix(0,0) ?? panic("wall"));
+    let end = try deadline_after_ms(5000) else |e| return Err(SqlError.System(e));
+    let pair = concurrent::[bool,(),SqlError](|stop| {
+        with Clock = clock, RateLimiterStore = store, RateLimiter = RateLayer {};
+        let result = sleep_rate(policy,"cancel",1.5,Some(end),token.watch());
+        return Ok(result == Err(RateError.Wait(WaitError.Cancelled)));
+    },|stop| {
+        defer { let _ = token.cancel(); }
+        while store.size() == 0 {
+            let at = try deadline_after_ms(1) else |e| return Err(SqlError.System(e));
+            ensure(at.before(end),SqlError.Aborted);
+            try wait_until(Some(at),stop) else |e| return Err(SqlError.Aborted);
+        }
+        return Ok(());
+    });
+    let (cancelled,_) = try pair else |e| return Err(SqlError.Aborted);
+    assert(cancelled);
+    match try store.consume(policy,"cancel",1.0,0,Overflow.Reject) {
+        RateDecision.Rejected(ms) => { trace.write_byte('!'); trace.write_i64(nanos(ms)); }
+        _ => panic("interruption refunded the charge"),
+    }
+    return Ok(());
+}
+
+fn compare_decisions() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+    let store = try MemoryRateStore.new();
+    defer (move store).dispose();
+    let fixed = RatePolicy { limit: 3.0, window_ms: 10.0, ..default };
+    let bucket = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 3.0, window_ms: 10.0 };
+    let short = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 3.0, window_ms: 2.5 };
+    let weighted = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 2.5, window_ms: 1.0 };
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    let key = "precision";
+    let defaults = RateOptions { ..default };
+    for _ in 0..4 { try charge(store,inout trace,fixed,"defaults",defaults.tokens,0,defaults.overflow); }
+    for tokens in [0.0f64,2.5f64,0.75f64] { try charge(store,inout trace,fixed,key,tokens,0,Overflow.Reject); }
+    for tokens in [2.75f64,0.5f64,0.25f64] { try charge(store,inout trace,bucket,key,tokens,0,Overflow.Reject); }
+    try charge(store,inout trace,short,"short",4.5,0,Overflow.Reserve);
+    try charge(store,inout trace,weighted,"weighted",2.75,0,Overflow.Reserve);
+    for algorithm in [Algorithm.FixedWindow,Algorithm.TokenBucket] {
+        let both = RatePolicy { algorithm, limit: 2.5, window_ms: 10.5 };
+        try charge(store,inout trace,both,"both",2.0,0,Overflow.Reject);
+        try charge(store,inout trace,both,"both",2.0,0,Overflow.Reject);
+        try charge(store,inout trace,both,"both",4.0,0,Overflow.Reserve);
+        try charge(store,inout trace,both,"both",3.0,0,Overflow.Reject);
+    }
+    let almost = RatePolicy { limit: 3.0, window_ms: 2.0000001, ..default };
+    try charge(store,inout trace,almost,"nanos",1.0,0,Overflow.Reject);
+    let half = RatePolicy { limit: 1.0, window_ms: 2.0000005, ..default };
+    try charge(store,inout trace,half,"half",2.0,0,Overflow.Reject);
+    let idle = try probe(store,inout trace,fixed,0.5,0);
+    try feedback(store,idle,0.25,0);
+    let _ = try probe(store,inout trace,fixed,0.0,0);
+    let stale = try probe(store,inout trace,fixed,1.5,1);
+    let rejected = try probe(store,inout trace,fixed,0.75,1);
+    try feedback(store,rejected,2.125,1);
+    try feedback(store,stale,100.0,1);
+    let _ = try probe(store,inout trace,fixed,1.0,1);
+    let _ = try probe(store,inout trace,fixed,1.5,3);
+    try charge(store,inout trace,bucket,key,0.75,3,Overflow.Reject);
+    try charge(store,inout trace,bucket,key,1.25,3,Overflow.Reserve);
+    try charge(store,inout trace,fixed,key,1.0,3,Overflow.Reserve);
+    try charge(store,inout trace,bucket,key,0.25,4,Overflow.Reserve);
+    let _ = try probe(store,inout trace,fixed,1.0,60003);
+    let _ = try probe(store,inout trace,fixed,1.0,60004);
+    let off = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 0.0, window_ms: 10.0 };
+    match try store.consume(off,key,0.5,0,Overflow.Reserve) {
+        RateDecision.Admitted(c) => assert(c.remaining == -0.5 && is_infinite(c.delay_ms) && is_infinite(c.reset_ms)),
+        _ => panic("expected infinite delay"),
+    }
+    try interrupt_reservation(inout trace);
+    println(trace.as_slice());
+    if let Some(expected) = try getenv_str(c_literal("DERP_RATE_PRECISION")) else |e| return Err(SqlError.Invalid) {
+        defer (move expected).dispose();
+        assert(trace.eq_slice(expected.as_slice()));
+    }
+    // A concurrent batch must publish exactly one transition into learning.
+    let first = try store.adaptive_consume(fixed,"contended",1.0,0);
+    try store.feedback(first,"contended",429,Some(0.125),0);
+    let costs = [0.25f64;8];
+    let results = try parallel_map::[f64,(),SqlError](costs,4,None,Cancellation.none(),|cost,stop| {
+        let d = try store.adaptive_consume(fixed,"contended",cost,1);
+        ensure(d.phase == AdaptivePhase.Learning && d.epoch == 1,SqlError.Invalid);
+        return Ok(());
+    }) else |e| return Err(SqlError.Aborted);
+    (move results).dispose();
+    let refusal = try store.adaptive_consume(fixed,"contended",0.5,1);
+    try store.feedback(refusal,"contended",429,Some(2.5),1);
+    let d = try store.adaptive_consume(fixed,"contended",3.0,1);
+    assert(d.phase == AdaptivePhase.Learned && d.epoch == 2 && d.delay_ms == 5.0);
+    return Ok(());
+}
+
+fn inspect(result: Result[i32,i32]) -> RateFeedback {
+    return RateFeedback { status: 429, retry_after_ms: Some(0.25) };
+}
+
+fn failed_report() -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+    with RateLimiterStore = SqlRateStore {}, RateLimiter = RateLayer {};
+    with Clock = FixedClock.new(0,WallTime.from_unix(0,0) ?? panic("wall"));
+    let policy = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 2.5, window_ms: 1.0 };
+    let options = RateOptions { tokens: 0.5, ..default };
+    let out = execute_rate::[i32,i32](policy,"report",options,Cancellation.none(),Some(inspect),|receipt,d,stop| {
+        assert(receipt.remaining == 2.0 && Database.depth() == 0);
+        let _ = try exec("DROP TABLE derp_store",[]) else |e| panic("drop test table");
+        return Err(429);
+    });
+    match out {
+        Err(GuardError.Feedback(RateError.Store(RateOperation.AdaptiveFeedback,TakeError.Storage(_)),Some(429))) => {},
+        _ => panic("lost handler or store error"),
+    }
+    return Ok(());
+}
+
+fn failure(inout trace: StrBuf, error: RateError) can(Alloc,Panic) {
+    let source = error.source() ?? panic("no service");
+    assert(source == FailureSource.RateLimiter);
+    assert(slice_eq(source.error_type_id(),"~effect/persistence/RateLimiter/RateLimiterError"));
+    assert(slice_eq(error.reason() ?? "","RateLimitStoreError"));
+    assert((error.store_failure() ?? panic("no cause")).cause == TakeError.Redis(RedisError.Server));
+    trace.append(error.message());
+    trace.write_byte(',');
+}
+
+fn redis_precision(port: u16) -> Result[(),RedisError] can(Alloc,Block,Ffi,Panic) {
+    let io = RedisIo { deadline: Some(try deadline_after_ms(30000) else |e| panic("timer")), stop: Cancellation.none() };
+    var db = try RedisClient.connect("127.0.0.1",port,io);
+    defer (move db).dispose();
+    let rate = RedisRateStore { prefix: "precise:" };
+    let fixed = RatePolicy { algorithm: Algorithm.FixedWindow, limit: 2.5, window_ms: 300000.0 };
+    let bucket = RatePolicy { algorithm: Algorithm.TokenBucket, limit: 3.0, window_ms: 300001.0 };
+    let token = try CancelToken.new() else |e| panic("token");
+    defer { let _ = (move token).close(); }
+    let _ = try token.cancel() else |e| panic("cancel");
+    let client = try RedisClient.connect("127.0.0.1",port,io);
+    let provider = try RedisGuardStore.new(move client,RedisGuardOptions { rate_prefix: rate.prefix, ..default });
+    defer (move provider).dispose();
+    with RateLimiterStore = provider, RateLimiter = RateLayer {};
+    with Clock = FixedClock.new(0,WallTime.from_unix(1,0) ?? panic("clock"));
+    assert(sleep_rate(fixed,"cancelled",1.0,None,token.watch()) == Err(RateError.Wait(WaitError.Cancelled)));
+    for algorithm in [Algorithm.FixedWindow,Algorithm.TokenBucket] {
+        let both = RatePolicy { algorithm, limit: 2.5, window_ms: 10.5 };
+        let key = if algorithm == Algorithm.FixedWindow { "both-f" } else { "both-b" };
+        match try rate.consume(inout db,both,key,2.0,1000,Overflow.Reject,io) {
+            RateDecision.Admitted(c) => {
+                assert(c.remaining == 0.5 && c.delay_ms == 0.0);
+                assert(c.reset_ms == (if algorithm == Algorithm.FixedWindow { 1.0f64 } else { 0.0f64 }));
+            }
+            _ => panic("first admission failed"),
+        }
+    }
+    let c = try sleep_rate(fixed,"sleep",0.75,io.deadline,io.stop) else |e| panic("sleep");
+    assert(c.remaining == 1.75 && c.delay_ms == 0.0 && c.reset_ms == 90000.0);
+    match try rate.consume(inout db,fixed,"fixed",0.75,1000,Overflow.Reject,io) {
+        RateDecision.Admitted(value) => assert(value.remaining == 0.5),
+        _ => panic("lost fractional counter"),
+    }
+    let denied = try rate.consume(inout db,bucket,"bucket",0.5,1001,Overflow.Reject,io);
+    assert(denied == RateDecision.Rejected(99999.583333));
+    let debit = try rate.consume(inout db,bucket,"bucket",0.5,1001,Overflow.Reserve,io);
+    assert(debit == RateDecision.Admitted(Consumption {
+        limit: 3.0, remaining: -0.25, delay_ms: 99999.583333, reset_ms: 400000.583332 }));
+    let configured = try RedisClient.connect("127.0.0.1",port,io);
+    var settings = LayeredConfig.new();
+    defer (move settings).dispose();
+    try settings.set_default("rate.prefix","precise") else |e| panic("prefix");
+    let peer = try RedisGuardStore.from_config(move configured,|| {
+        var config = try RedisGuardSettings.read(settings);
+        errdefer (move config).dispose();
+        try config.rate_prefix.push_slice(":") else |e| return Err(ConfigError.OutOfMemory);
+        return Ok(move config);
+    }) else |e| panic("config");
+    defer (move peer).dispose();
+    with RateLimiterStore = peer, RateLimiter = RateLayer {};
+    let cost = RateOptions { tokens: 1.5, ..default };
+    let accepted = try RateLimiter.adaptive_consume(fixed,"learn",cost,io.stop) else |e| panic("learning");
+    assert(accepted.phase == AdaptivePhase.Learning);
+    let small = RateOptions { tokens: 0.75, ..default };
+    let last = try RateLimiter.adaptive_consume(fixed,"learn",small,io.stop) else |e| panic("learn");
+    assert(RateLimiter.feedback(last,"learn",RateFeedback { status: 429,retry_after_ms: Some(300000.25) }) == Ok(()));
+    assert(RateLimiter.feedback(accepted,"learn",RateFeedback { status: 429,retry_after_ms: Some(100.0) }) == Ok(()));
+    let failure_key = "wrong";
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    for policy in [fixed,bucket] {
+        let response = execute_rate::[i32,i32](policy,failure_key,small,io.stop,None,|c,d,stop| panic("unavailable"));
+        match response {
+            Err(GuardError.Rate(error)) => failure(inout trace,error),
+            _ => panic("missing store error"),
+        }
+    }
+    match RateLimiter.adaptive_consume(fixed,failure_key,small,io.stop) {
+        Err(error) => failure(inout trace,error),
+        _ => panic("wrong type"),
+    }
+    assert(RateLimiter.feedback(last,failure_key,RateFeedback { status: 200,retry_after_ms: Some(1.0) }) == Ok(()));
+    assert(RateLimiter.feedback(last,failure_key,RateFeedback { status: 429, ..default }) == Ok(()));
+    match RateLimiter.feedback(last,failure_key,RateFeedback { status: 429,retry_after_ms: Some(1.0) }) {
+        Err(error) => failure(inout trace,error),
+        _ => panic("feedback error"),
+    }
+    let expected = (try getenv_str(c_literal("DERP_RATE_ERRORS")) else |e| panic("env")) ?? panic("errors");
+    defer (move expected).dispose();
+    assert(trace.eq_slice(expected.as_slice()));
+    return Ok(());
+}
+
+@test
+fn rate_precision() can(Alloc,Block,Ffi,Panic) {
+    let c = try Client.memory() else |e| panic("sqlite");
+    defer { assert((move c).close() == Ok(())); }
+    with Database = c;
+    assert(install_store() == Ok(()));
+    assert(compare_decisions() == Ok(()));
+    assert(failed_report() == Ok(()));
+    if let Some(source) = try getenv_str(c_literal("DERP_EFFECT_REDIS_PORT")) else |e| panic("environment") {
+        defer (move source).dispose();
+        assert(redis_precision((parse_i64(source.as_slice()) ?? panic("port")) as u16) == Ok(()));
+    }
+}

@@ -1,0 +1,297 @@
+// A synchronous turn owns the wait log. A nested hold borrows its prefix
+// and can release only the suffix it registered, even for the same name.
+import std.alloc.vec.{LinearVec};
+import std.alloc.str.{StrBuf};
+import std.alloc.map.{StrSet};
+import std.core.sync.{LinearSpinMutex, Cell};
+import std.core.time.{Instant};
+import std.linux.coordination.{Latch, LatchTicket};
+import std.linux.reactor.{Cancellation, WaitError};
+import journal.{StepStatus};
+import std.core.text.{is_valid_utf8, slice_contains};
+import sql.{SqlError};
+import execution.{Instance};
+import results.{WorkflowResult};
+import encoded.{ResultEncoded};
+
+pub linear struct DeferredState {
+    waits: LinearSpinMutex[LinearVec[StrBuf]],
+    completed: LinearSpinMutex[StrSet],
+}
+
+impl DeferredState {
+    fn new() -> DeferredState {
+        return DeferredState {
+            waits: LinearSpinMutex::[LinearVec[StrBuf]].new(LinearVec::[StrBuf].new()),
+            completed: LinearSpinMutex::[StrSet].new(StrSet.new()),
+        };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let DeferredState { waits, completed } = move self;
+        (move waits).dispose();
+        (move completed).dispose();
+    }
+
+    // A superseded instance drops its watches but its finalizers retain
+    // the driver's completed-name set until the execution closes.
+    fn superseded(self) -> DeferredState {
+        var guard = self.completed.lock();
+        defer (move guard).unlock();
+        return DeferredState {
+            waits: LinearSpinMutex::[LinearVec[StrBuf]].new(LinearVec::[StrBuf].new()),
+            completed: LinearSpinMutex::[StrSet].new(guard.replace(StrSet.new())),
+        };
+    }
+
+    fn register(self, name: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        return self.waits.with::[Result[(),SqlError]](|inout names| {
+            let item = try StrBuf.from_slice(name) else |e| return Err(SqlError.OutOfMemory);
+            try names.push_or_dispose(move item) else |e| return Err(SqlError.OutOfMemory);
+            return Ok(());
+        });
+    }
+
+    fn count(self, name: Slice[u8]) -> usize {
+        return self.waits.with::[usize](|inout names| {
+            var count = 0usize;
+            for i in 0usize..names.len() { if names.at[i].eq_slice(name) { count += 1; } }
+            return count;
+        });
+    }
+
+    fn checkpoint(self) -> usize {
+        return self.waits.with::[usize](|inout names| names.len());
+    }
+
+    fn release(self, start: usize) can(Alloc) {
+        self.waits.with::[()](|inout names| {
+            while names.len() > start {
+                if let Some(item) = names.pop() { (move item).dispose(); }
+            }
+        });
+    }
+}
+
+// None is the initially closed latch. Allocate a wait queue only when a
+// caller actually asks for a ticket. The final release detaches the queue
+// before waking it, so a new operation cannot revoke an earlier admission.
+linear struct Generation {
+    active: Option[usize],
+    waiters: Option[Latch],
+}
+
+impl Generation {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Generation { active: _,waiters } = move self;
+        if let Some(latch) = move waiters { (move latch).dispose(); }
+    }
+}
+
+pub linear struct InFlight { state: LinearSpinMutex[Generation] }
+
+impl InFlight {
+    fn initial(active: Option[usize]) -> InFlight {
+        return InFlight { state: LinearSpinMutex::[Generation].new(Generation { active,waiters: None }) };
+    }
+
+    fn new() -> InFlight { return InFlight.initial(None); }
+    fn snapshot(self) -> InFlight { return InFlight.initial(self.active()); }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let InFlight { state } = move self;
+        (move state).dispose();
+    }
+
+    fn active(self) -> Option[usize] {
+        return self.state.with::[Option[usize]](|inout group| group.active);
+    }
+
+    pub fn count(self) -> usize { return self.active() ?? 0usize; }
+    pub fn is_open(self) -> bool { return self.active() == Some(0usize); }
+
+    fn enter(self) -> Result[(),SqlError] {
+        return self.state.with::[Result[(),SqlError]](|inout group| {
+            group.active = Some(checked_add(group.active ?? 0usize,1usize) ?? return Err(SqlError.Invalid));
+            return Ok(());
+        });
+    }
+
+    fn leave(self) can(Alloc,Block,Ffi) {
+        let detached = self.state.with::[Option[Latch]](|inout group| {
+            let count = group.active ?? return None;
+            group.active = Some(count-1usize);
+            if count > 1 { return None; }
+            return replace(inout group.waiters,None);
+        });
+        if let Some(latch) = move detached {
+            let _ = latch.open();
+            (move latch).dispose();
+        }
+    }
+
+    /// The ticket owns one generation and may be polled or awaited after
+    /// another operation has closed the latch again.
+    pub fn arrive(self) -> Result[LatchTicket,SqlError] can(Alloc,Block,Ffi) {
+        return self.state.with::[Result[LatchTicket,SqlError]](|inout group| {
+            if let Some(latch) = group.waiters {
+                return Ok(try latch.arrive() else |e| return Err(SqlError.System(e)));
+            }
+            let opened = group.active == Some(0usize);
+            let fresh = try Latch.new(opened) else |e| return Err(SqlError.System(e));
+            errdefer (move fresh).dispose();
+            let ticket = try fresh.arrive() else |e| return Err(SqlError.System(e));
+            if opened { (move fresh).dispose(); }
+            else if let Some(old) = replace(inout group.waiters,Some(move fresh)) { (move old).dispose(); }
+            return Ok(move ticket);
+        });
+    }
+
+    /// Release before waiting. Siblings can join the next generation while
+    /// this worker wakes, so recheck the count after every notification.
+    pub fn run[linear V,cap E](self, deadline: Option[Instant], stop: Cancellation,
+        body: inout scoped fn() -> Result[StepStatus[V],SqlError] can(E))
+        -> Result[StepStatus[V],SqlError] can(Alloc,Block,Ffi,E) {
+        try stop.check() else |e| return Err(SqlError.Aborted);
+        let step = try self.wrap::[StepStatus[V]](|| {
+            try stop.check() else |e| return Err(SqlError.Aborted);
+            return body();
+        });
+        if let StepStatus.Ready(value) = move step { return Ok(StepStatus::[V].Ready(move value)); }
+        try self.wait_zero(deadline,stop);
+        return Ok(StepStatus::[V].Waiting);
+    }
+
+    fn wait_zero(self, deadline: Option[Instant], stop: Cancellation) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        while self.count() > 0 {
+            let ticket = try self.arrive();
+            defer (move ticket).dispose();
+            try ticket.wait(deadline,stop) else |e| return Err(match e {
+                WaitError.System(code) => SqlError.System(code),
+                _ => SqlError.Aborted,
+            });
+        }
+        return Ok(());
+    }
+
+    fn wrap[linear A,cap E](self, body: inout scoped fn() -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        try self.enter();
+        defer self.leave();
+        return body();
+    }
+}
+
+impl Instance {
+    fn enter_operation(self) -> Result[(),SqlError] { return self.operations[0].enter(); }
+    fn leave_operation(self) can(Alloc,Block,Ffi) { self.operations[0].leave(); }
+
+    /// Lend only the shared operation state to scoped workers. The instance,
+    /// its SQL connection and the rest of the turn stay on the caller.
+    pub fn with_activity_state[linear A,cap E](self, body: inout scoped fn(InFlight) -> A can(E)) -> A can(E) {
+        return body(self.operations[0]);
+    }
+
+    fn register_wait(self, name: Slice[u8]) -> Result[(),SqlError] can(Alloc) {
+        return self.deferreds[0].register(name);
+    }
+
+    fn held[linear A,cap E](self, body: inout scoped fn(inout Instance) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        let group = [InFlight.new()];
+        defer { for state in move group { (move state).dispose(); } }
+        var local = self;
+        local.operations = group[..];
+        local.pending = None;
+        return body(inout local);
+    }
+
+    fn wait_checkpoint(self) -> usize { return self.deferreds[0].checkpoint(); }
+    fn release_waits(self, start: usize) can(Alloc) { self.deferreds[0].release(start); }
+
+    pub fn activity_count(self) -> usize { return self.operations[0].count(); }
+    pub fn activity_latch_open(self) -> bool { return self.operations[0].is_open(); }
+
+    /// Count a child before computing its address. The first wrapper on
+    /// this borrowed instance takes over the release. A discard or failed
+    /// address calculation releases when the dispatch callback returns.
+    pub fn with_pending_activity[linear A,cap E](self,
+        dispatch: inout scoped fn(Instance) -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        try self.enter_operation();
+        let consumed = [Cell::[bool].new(false)];
+        defer { if !consumed[0].get() { self.leave_operation(); } }
+        var child = self;
+        child.pending = Some(consumed[..]);
+        return dispatch(child);
+    }
+
+    fn track_operation[linear A,cap E](self, body: inout scoped fn() -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        return self.operations[0].wrap::[A](body);
+    }
+
+    fn wait_for_activities(self) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        return self.operations[0].wait_zero(None,self.cancellation);
+    }
+
+    // A held operation owns exactly one registration, even when it
+    // returns from the cache or the reader rejects the stored exit.
+    fn begin_hold(self) -> Result[(),SqlError] {
+        if let Some(slot) = self.pending {
+            ensure(!slot[0].replace(true),SqlError.Invalid);
+            return Ok(());
+        }
+        return self.enter_operation();
+    }
+
+    fn adopt_operation[linear A,cap E](self, body: inout scoped fn() -> Result[A,SqlError] can(E))
+        -> Result[A,SqlError] can(Alloc,Block,Ffi,E) {
+        try self.begin_hold();
+        defer self.leave_operation();
+        // Cancellation may arrive while a pending child computes its key.
+        // Adopt first so every exit releases the same registration.
+        try self.cancellation.check() else |e| return Err(SqlError.Aborted);
+        return body();
+    }
+
+    /// Merge suspension reasons even when the caller elects to continue.
+    /// Release before waiting so two suspending siblings can both return.
+    pub fn wrap_activity_result[linear A,cap E](self, body: inout scoped fn() -> Result[A,SqlError] can(E),
+        is_suspend: scoped fn(A) -> bool) -> Result[A,SqlError] can(Alloc,Block,Ffi,E,A.dispose) {
+        let value = try self.adopt_operation::[A](body);
+        errdefer (move value).dispose();
+        comptime if is_same_type::[A,ResultEncoded]() {
+            if !value.complete() { try self.inherit_result(value); }
+        } else if is_instance_of::[A,WorkflowResult]() {
+            if let WorkflowResult.Suspended(info) = value {
+                if let Some(Some(cause)) = info.cause {
+                    let bytes = try value.encode();
+                    defer (move bytes).dispose();
+                    let result = try ResultEncoded.decode(bytes.as_slice());
+                    defer (move result).dispose();
+                    try self.inherit_result(result);
+                }
+            }
+        }
+        if is_suspend(value) { try self.wait_for_activities(); }
+        return Ok(move value);
+    }
+
+    pub fn awaited_deferreds(self, name: Slice[u8]) -> usize {
+        return self.deferreds[0].count(name);
+    }
+
+    /// The completion set is driver metadata. A persisted result alone
+    /// does not imply that this instance completed the deferred.
+    pub fn completed_deferred(self, name: Slice[u8]) -> bool {
+        return self.deferreds[0].completed.with::[bool](|inout names| names.contains(name));
+    }
+
+    pub fn mark_completed(self, name: Slice[u8]) -> Result[bool,SqlError] can(Alloc) {
+        ensure(name.len() > 0 && is_valid_utf8(name) && !slice_contains(name,"\0"),SqlError.Invalid);
+        return self.deferreds[0].completed.with::[Result[bool,SqlError]](|inout names| {
+            return Ok(try names.insert(name) else |e| return Err(SqlError.OutOfMemory));
+        });
+    }
+}

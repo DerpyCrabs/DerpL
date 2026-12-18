@@ -1,0 +1,605 @@
+import encoded.{ResultEncoded};
+import cleanup.{validate_inherited};
+import sql.{ReactiveError, Database, Dialect, SqlError, exec, find_one};
+import std.core.effect.{Clock, Rng};
+import postgres.{PgParam};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import execution.{RunStatus, Instance, ChildLink, DurableClock};
+import registry.{ActivityRegistry};
+import deferred.{DeferredToken};
+import journal.{StepStatus};
+import std.core.text.{is_valid_utf8, slice_contains, slice_eq, SmallStr};
+import std.codec.json_dom.{JsonDoc, JsonErr, JSON_NULL, JSON_ARRAY};
+import std.codec.json.{json_parse, json_read_value, json_stringify, json_dispose_value};
+import std.core.time.{Instant};
+import std.linux.time.{deadline_after_ms};
+import std.linux.reactor.{Selector, Cancellation, WaitError, timeout_ms, wait_until};
+import std.core.cause.{Cause, Exit as EffectExit, Reason};
+import persistence.{write_exit, read_exit, write_cause, read_cause};
+import std.core.retry.{RetryState, Schedule};
+import std.linux.effect.{SystemClock, SystemRng};
+import journal.{ExecutionControl, RunState, valid_execution_id};
+import engine.{Workflow, EngineError, wait_cycle};
+
+/// The suspension cause may contain defects and interrupts, never domain
+/// errors. Only this workflow's own failure sets the optional failed flag.
+pub struct Suspension[D,const N: usize] {
+    pub cause: Option[Option[Cause[(),D,N]]] = None,
+    pub failed: Option[Option[bool]] = None,
+}
+
+pub enum WorkflowResult[linear S,X,D,const N: usize] {
+    Complete(EffectExit[S,X,D,N]),
+    Suspended(Suspension[D,N]),
+}
+
+pub comptime fn is_result[linear T]() -> bool { return is_instance_of::[T,WorkflowResult](); }
+
+impl[linear S,X,D,const N: usize] WorkflowResult[S,X,D,N] {
+    pub fn type_id(self) -> Slice[u8] { return "~effect/workflow/Workflow/Result"; }
+
+    pub fn dispose(own self) can(S.dispose) {
+        if let WorkflowResult.Complete(exit) = move self { (move exit).dispose(); }
+    }
+
+    /// A flat JSON cause array carries only live reasons. The capacity and
+    /// discriminants of the local aggregate never appear on the wire.
+    pub fn encode(self) -> Result[StrBuf,SqlError] can(Alloc) {
+        var output = StrBuf.new();
+        errdefer (move output).dispose();
+        match self {
+            WorkflowResult.Complete(exit) => {
+                output.append("{\"_tag\":\"Complete\",\"exit\":");
+                try write_exit::[S,X,D,N](exit,inout output);
+            }
+            WorkflowResult.Suspended(info) => {
+                output.append("{\"_tag\":\"Suspended\"");
+                if let Some(field) = info.cause {
+                    output.append(",\"cause\":");
+                    if let Some(cause) = field {
+                        ensure(!cause.has_fails(), SqlError.InvalidPayload);
+                        try write_cause::[(),D,N](cause,inout output);
+                    } else { output.append("null"); }
+                }
+                if let Some(field) = info.failed {
+                    output.append(",\"failed\":");
+                    if let Some(flag) = field { output.append(if flag { "true" } else { "false" }); }
+                    else { output.append("null"); }
+                }
+            }
+        }
+        output.write_byte('}');
+        ensure(!output.failed(),SqlError.OutOfMemory);
+        return Ok(move output);
+    }
+
+    pub fn decode(input: Slice[u8]) -> Result[WorkflowResult[S,X,D,N],SqlError] can(Alloc) {
+        let reply = try ResultEncoded.decode(input);
+        defer (move reply).dispose();
+        return reply.project::[S,X,D,N]();
+    }
+}
+
+pub linear struct RunSnapshot { pub state: i32, pub output: Option[StrBuf], pub cause: Option[StrBuf] }
+
+pub fn result_snapshot(name: Slice[u8], id: Slice[u8]) -> Result[Option[RunSnapshot],SqlError] can(Database,Alloc,Block,Ffi) {
+    ensure(valid_execution_id(id),SqlError.Invalid);
+    // A timer hands an already started execution back to the scheduler.
+    // Initial admission and immediate replays have no parked result.
+    return find_one::[RunSnapshot]("SELECT CASE WHEN state=0 THEN 2 ELSE state END AS state,CASE WHEN state IN (3,4,6,7) THEN output END AS output,CASE WHEN state IN (4,7) OR (state=2 AND exit_state=0) THEN cause END AS cause FROM derp_runs WHERE workflow=$1 AND run_id=$2 AND (state NOT IN (0,1) OR (state=0 AND epoch>0 AND due>0 AND exit_state=0))",
+        [PgParam.Text(name),PgParam.Text(id)]);
+}
+
+fn check_document[linear T](data: StrBuf) -> Result[(),SqlError] can(Alloc) {
+    let v = try json_parse::[T](data.as_slice()) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    json_dispose_value::[T](move v);
+    return Ok(());
+}
+
+/// A terminal observation owns every decoded payload. Even a single error
+/// may contain linear fields such as strings or binary documents.
+pub linear struct RunReason[linear X] {
+    pub defect: bool,
+    pub value: X,
+}
+
+impl[linear X] RunReason[X] {
+    pub fn dispose(own self) can(Alloc) {
+        let RunReason { defect: _, value } = move self;
+        json_dispose_value::[X](move value);
+    }
+}
+
+pub enum Terminal[linear S,linear X] { Success(S), Failure(bool,LinearVec[RunReason[X]]), Interrupted }
+
+impl[linear S,linear X] Terminal[S,X] {
+    pub fn dispose(own self) can(Alloc) {
+        match move self {
+            Terminal.Success(value) => json_dispose_value::[S](move value),
+            Terminal.Failure(_,all) => (move all).dispose(),
+            Terminal.Interrupted => {},
+        }
+    }
+
+    pub fn interrupted(self) -> bool {
+        return match self {
+            Terminal.Interrupted => true, Terminal.Failure(interrupted,_) => interrupted, _ => false,
+        };
+    }
+
+    pub fn has_defects(self) -> bool {
+        if let Terminal.Failure(_,all) = self {
+            for j in 0usize..all.len() {
+                if all.at[j].defect { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// Scheduler status exposes the first domain error in preference
+    /// to the first defect. Drop the other owners exactly once.
+    pub fn into_status(own self) -> Result[RunStatus[S,X],SqlError] can(Alloc) {
+        var all = match move self {
+            Terminal.Success(value) => return Ok(RunStatus::[S,X].Succeeded(move value)),
+            Terminal.Interrupted => return Ok(RunStatus::[S,X].Interrupted),
+            Terminal.Failure(_,reasons) => move reasons,
+        };
+        defer (move all).dispose();
+        var index = 0usize;
+        while index < all.len() && all.at[index].defect { index += 1; }
+        let first = all.remove(if index == all.len() { 0usize } else { index }) ?? return Err(SqlError.InvalidPayload);
+        let RunReason { defect, value } = move first;
+        if defect { return Ok(RunStatus::[S,X].Defected(move value)); }
+        return Ok(RunStatus::[S,X].Failed(move value));
+    }
+}
+
+// Decode and validate the entire list before publishing even its first item.
+fn decode_reasons[linear X](state: i32, bytes: Slice[u8], inout interrupted: bool) -> Result[LinearVec[RunReason[X]],SqlError] can(Alloc) {
+    let doc = try JsonDoc.parse(bytes) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+    defer (move doc).dispose();
+    let list = doc.root();
+    ensure(doc.kind(list) == JSON_ARRAY && doc.array_len(list) >= 2,SqlError.InvalidPayload);
+    var all = try LinearVec::[RunReason[X]].with_capacity(doc.array_len(list) as usize) else |e| return Err(SqlError.OutOfMemory);
+    errdefer (move all).dispose();
+    var failed = false;
+    var current = doc.array_first_child(list);
+    while let Some(node) = current {
+        let tag = doc.obj_get(node,"_tag") ?? return Err(SqlError.InvalidPayload);
+        if doc.str_eq(tag,"Interrupt") {
+            ensure(state == 7 && all.len() == 0 && !interrupted,SqlError.InvalidPayload);
+            let id = doc.obj_get(node,"fiberId") ?? return Err(SqlError.InvalidPayload);
+            ensure(doc.kind(id) == JSON_NULL,SqlError.InvalidPayload);
+            interrupted = true;
+            current = doc.node_next_sibling(node);
+            continue;
+        }
+        let domain = doc.str_eq(tag,"Fail");
+        ensure(domain || doc.str_eq(tag,"Die"),SqlError.InvalidPayload);
+        failed = failed || domain;
+        let field = doc.obj_get(node,if domain { "error" } else { "defect" }) ?? return Err(SqlError.InvalidPayload);
+        let value = try json_read_value::[X](doc,field) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+        try all.push_or_dispose(RunReason::[X] { defect: !domain, value: move value }) else |e| return Err(SqlError.OutOfMemory);
+        current = doc.node_next_sibling(node);
+    }
+    ensure((state == 4) == failed,SqlError.InvalidPayload);
+    return Ok(move all);
+}
+
+pub fn terminal[linear S,linear X](row: RunSnapshot) -> Result[Terminal[S,X],SqlError] can(Alloc) {
+    if row.state == 5 { return Ok(Terminal::[S,X].Interrupted); }
+    if let Some(data) = row.output {
+        if row.state == 3 {
+            let value = try json_parse::[S](data.as_slice()) else |err| return Err(if err == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+            return Ok(Terminal::[S,X].Success(move value));
+        }
+        ensure(row.state == 4 || row.state == 7,SqlError.InvalidPayload);
+        if let Some(reasons) = row.cause {
+            var interrupted = false;
+            let all = try decode_reasons::[X](row.state,reasons.as_slice(),inout interrupted);
+            return Ok(Terminal::[S,X].Failure(interrupted,move all));
+        }
+        var all = LinearVec::[RunReason[X]].new();
+        errdefer (move all).dispose();
+        let value = try json_parse::[X](data.as_slice()) else |err| return Err(if err == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+        try all.push_or_dispose(RunReason::[X] { defect: row.state == 7, value: move value }) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(Terminal::[S,X].Failure(false,move all));
+    }
+    return Err(SqlError.InvalidPayload);
+}
+
+// A registry may own a workflow with a linear error or a nested suspension
+// whose error type differs from X. Keep that JSON payload intact on the wire.
+pub fn encode_snapshot[linear S,linear X](row: RunSnapshot, include_empty_cause: bool) -> Result[StrBuf,SqlError] can(Alloc) {
+    var wire = StrBuf.new();
+    errdefer (move wire).dispose();
+    if row.state == 2 {
+        wire.append("{\"_tag\":\"Suspended\"");
+        if let Some(reasons) = row.cause {
+            try validate_inherited(reasons.as_slice());
+            wire.append(",\"cause\":");
+            wire.append(reasons.as_slice());
+        } else if include_empty_cause {
+            // Workflow.intoResult constructs a present, undefined cause.
+            // Schema.toCodecJson encodes this as an explicit null.
+            wire.append(",\"cause\":null");
+        }
+        wire.write_byte('}');
+    }
+    else if row.state == 6 {
+        wire.append("{\"_tag\":\"Suspended\"");
+        if let Some(data) = row.output {
+            let doc = try JsonDoc.parse(data.as_slice()) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+            (move doc).dispose();
+            wire.append(",\"cause\":[{\"_tag\":\"Die\",\"defect\":");
+            wire.append(data.as_slice());
+            wire.append("}]");
+        }
+        wire.append(",\"failed\":true}");
+    } else {
+        wire.append("{\"_tag\":\"Complete\",\"exit\":");
+        if row.state == 5 {
+            let why = Cause::[(),(),1].one(Reason::[(),()].Interrupt(None));
+            try write_exit::[(),(),(),1](EffectExit::[(),(),(),1].Failure(why),inout wire);
+        } else if let Some(data) = row.output {
+            if row.state == 3 {
+                try check_document::[S](data);
+                wire.append("{\"_tag\":\"Success\",\"value\":");
+                wire.append(data.as_slice());
+                wire.write_byte('}');
+            } else {
+                ensure(row.state == 4 || row.state == 7,SqlError.InvalidPayload);
+                try check_document::[X](data);
+                wire.append("{\"_tag\":\"Failure\",\"cause\":");
+                if let Some(reasons) = row.cause {
+                    var interrupted = false;
+                    let checked = try decode_reasons::[X](row.state,reasons.as_slice(),inout interrupted);
+                    (move checked).dispose();
+                    wire.append(reasons.as_slice());
+                    wire.append("}}");
+                    ensure(!wire.failed(),SqlError.OutOfMemory);
+                    return Ok(move wire);
+                }
+                wire.write_byte('[');
+                wire.append(if row.state == 4 { "{\"_tag\":\"Fail\",\"error\":" } else { "{\"_tag\":\"Die\",\"defect\":" });
+                wire.append(data.as_slice());
+                wire.append("}]}");
+            }
+        } else { return Err(SqlError.InvalidPayload); }
+        wire.write_byte('}');
+    }
+    ensure(!wire.failed(),SqlError.OutOfMemory);
+    return Ok(move wire);
+}
+
+pub fn terminal_cause[X,D,const N: usize](state: i32, output: Slice[u8], reasons: Option[Slice[u8]])
+    -> Result[Cause[X,D,N],SqlError] can(Alloc) {
+    if state == 5 { return Ok(Cause::[X,D,N].one(Reason::[X,D].Interrupt(None))); }
+    ensure(state == 4 || state == 7,SqlError.InvalidPayload);
+    if let Some(bytes) = reasons {
+        let doc = try JsonDoc.parse(bytes) else |e| return Err(if e == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+        defer (move doc).dispose();
+        let cause = try read_cause::[X,D,N](doc,doc.root());
+        ensure(cause.len() >= 2 && cause.has_fails() == (state == 4),SqlError.InvalidPayload);
+        if cause.has_interrupts() {
+            ensure(state == 7,SqlError.InvalidPayload);
+            for i in 0usize..cause.len() {
+                if let Reason.Interrupt(id) = cause.reasons()[i] { ensure(i == 0 && id == None,SqlError.InvalidPayload); }
+            }
+        }
+        return Ok(cause);
+    }
+    if state == 7 {
+        let value = try json_parse::[D](output) else |err| return Err(SqlError.InvalidPayload);
+        return Ok(Cause::[X,D,N].one(Reason::[X,D].Die(value)));
+    }
+    let value = try json_parse::[X](output) else |err| return Err(SqlError.InvalidPayload);
+    return Ok(Cause::[X,D,N].one(Reason::[X,D].Fail(value)));
+}
+
+/// Read the outcome and any suspension failure in a single snapshot. D is
+/// independent of X because the pause can originate in a nested activity.
+pub fn poll_result[linear P,linear S,X,D,const N: usize](flow: Workflow[P,S,X], id: Slice[u8])
+    -> Result[Option[WorkflowResult[S,X,D,N]],SqlError] can(Database,Alloc,Block,Ffi) {
+    let row = (try result_snapshot(flow.name,id)) ?? return Ok(None);
+    defer json_dispose_value::[RunSnapshot](move row);
+    let state = row.state;
+    if state == 2 || state == 6 {
+        var info = Suspension::[D,N] { ..default };
+        if state == 6 {
+            info.failed = Some(Some(true));
+            if let Some(data) = row.output {
+                let reason = try json_parse::[D](data.as_slice()) else |err| return Err(SqlError.InvalidPayload);
+                info.cause = Some(Some(Cause::[(),D,N].one(Reason::[(),D].Die(reason))));
+            }
+        }
+        if state == 2 {
+            if let Some(reasons) = row.cause {
+                let doc = try JsonDoc.parse(reasons.as_slice()) else |err| return Err(if err == JsonErr.OutOfMemory { SqlError.OutOfMemory } else { SqlError.InvalidPayload });
+                defer (move doc).dispose();
+                let cause = try read_cause::[(),D,N](doc,doc.root());
+                ensure(!cause.has_fails(),SqlError.InvalidPayload);
+                info.cause = Some(Some(cause));
+            }
+        }
+        return Ok(Some(WorkflowResult::[S,X,D,N].Suspended(info)));
+    }
+    let exit = try completed_exit::[S,X,D,N](row);
+    return Ok(Some(WorkflowResult::[S,X,D,N].Complete(move exit)));
+}
+
+pub fn completed_exit[linear S,X,D,const N: usize](row: RunSnapshot) -> Result[EffectExit[S,X,D,N],SqlError] can(Alloc) {
+    let state = row.state;
+    if state == 3 {
+        if let Some(data) = row.output {
+            let value = try json_parse::[S](data.as_slice()) else |err| return Err(SqlError.InvalidPayload);
+            return Ok(EffectExit::[S,X,D,N].Success(move value));
+        }
+        return Err(SqlError.InvalidPayload);
+    }
+    let cause = if let Some(data) = row.output {
+        if let Some(bytes) = row.cause {
+            try terminal_cause::[X,D,N](state,data.as_slice(),Some(bytes.as_slice()))
+        } else { try terminal_cause::[X,D,N](state,data.as_slice(),None) }
+    } else {
+        ensure(state == 5,SqlError.InvalidPayload);
+        try terminal_cause::[X,D,N](state,"",None)
+    };
+    return Ok(EffectExit::[S,X,D,N].Failure(cause));
+}
+
+/// The encoded client protocol. Submit and Control return no result. Execute
+/// and Poll return a WorkflowResult envelope or None while no snapshot exists.
+/// Wait consumes one schedule step and may wake early on a completion hint.
+@view
+pub enum DriverOperation {
+    Submit(Slice[u8],Slice[u8]),
+    // The final flag is true for observations following an accepted request.
+    Execute(Slice[u8],Slice[u8],bool),
+    Poll,
+    Control(ExecutionControl),
+    Wait,
+}
+
+pub interface ExecutionDriver {
+    /// Activity and deferred replies carry Exit JSON. A waiting activity
+    /// releases the turn. Only a waiting read installs a deferred wake.
+    fn activity_execute(self, catalog: ActivityRegistry, name: Slice[u8], attempt: i64, inout ctx: Instance)
+        -> Result[StepStatus[StrBuf],SqlError] can(Alloc,Block,Ffi,Panic);
+    fn deferred_result(self, ctx: Instance, name: Slice[u8], wait: bool)
+        -> Result[Option[StrBuf],SqlError] can(Alloc,Block,Ffi);
+    fn deferred_done(self, address: DeferredToken, payload: Slice[u8]) -> Result[bool,SqlError] can(Alloc,Block,Ffi);
+    fn schedule_clock(self, workflow: Slice[u8], id: Slice[u8], clock: DurableClock, threshold: Option[i64]) -> Result[(),SqlError] can(Alloc,Block,Ffi);
+
+    /// None joins. A discard supplies its interruption and wake policy.
+    /// Return a complete wire result only when the join has settled.
+    fn child(self, parent: Instance, name: Slice[u8], id: Slice[u8], key: Slice[u8],
+        payload: Slice[u8], discard: Option[ChildLink]) -> Result[Option[StrBuf],SqlError] can(Alloc,Block,Ffi);
+
+    fn dispatch(self, name: Slice[u8], id: Slice[u8], operation: DriverOperation,
+        deadline: Option[Instant], stop: Cancellation) -> Result[Option[StrBuf],EngineError] can(Alloc,Block,Ffi);
+}
+
+pub fn check_observer(deadline: Option[Instant], stop: Cancellation) -> Result[(),EngineError] can(Ffi) {
+    try stop.check() else |e| return Err(EngineError.Wait(e));
+    let remain = try timeout_ms(deadline) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+    ensure(remain != 0,EngineError.Wait(WaitError.Timeout));
+    return Ok(());
+}
+
+pub fn observation_delay[const N: usize](inout retries: Option[RetryState[N]], policy: Schedule[N])
+    -> Result[u64,EngineError] can(Clock,Rng) {
+    var driver = retries ?? (try RetryState::[N].new(policy) else |e| return Err(EngineError.Wait(WaitError.System(e))));
+    let ns = (try driver.next_delay_ns() else |e| return Err(EngineError.Wait(WaitError.System(e))))
+        ?? return Err(EngineError.ScheduleExhausted);
+    retries = Some(driver);
+    return Ok(ns / 1000000u64 + (if ns % 1000000u64 == 0 { 0u64 } else { 1u64 }));
+}
+
+pub struct CompletionWatch { channel: SmallStr[64], cleanup: SmallStr[80] }
+
+impl CompletionWatch {
+    fn listen(id: Slice[u8]) -> Result[CompletionWatch,EngineError] can(Database,Alloc,Block,Ffi) {
+        var channel = SmallStr::[64].new();
+        var cleanup = SmallStr::[80].new();
+        var listen = SmallStr::[80].new();
+        ensure(valid_execution_id(id) && channel.push_slice("derp_workflow_") && channel.push_slice(id)
+            && listen.push_slice("LISTEN ") && listen.push_slice(channel.as_slice())
+            && cleanup.push_slice("UNLISTEN ") && cleanup.push_slice(channel.as_slice()),EngineError.Store(SqlError.Invalid));
+        let _ = try exec(listen.as_slice(),[]) else |e| return Err(EngineError.Store(e));
+        return Ok(CompletionWatch { channel,cleanup });
+    }
+
+    fn wait(self, deadline: Option[Instant], stop: Cancellation) -> Result[(),EngineError] can(Database,Alloc,Block,Ffi) {
+        if let Err(failure) = Database.await_notify(self.channel.as_slice(),deadline,stop) {
+            match failure {
+                ReactiveError.Wait(WaitError.Timeout) => {},
+                ReactiveError.Wait(e) => return Err(EngineError.Wait(e)),
+                ReactiveError.Query(e) => return Err(EngineError.Store(e)),
+            }
+        }
+        return Ok(());
+    }
+
+    fn close(self) can(Database,Alloc,Block,Ffi) { let _ = exec(self.cleanup.as_slice(),[]); }
+}
+
+fn published(name: Slice[u8], id: Slice[u8]) -> Result[bool,EngineError] can(Database,Alloc,Block,Ffi) {
+    let ready = try find_one::[RunState]("SELECT state FROM derp_runs WHERE workflow=$1 AND run_id=$2 AND state IN (3,4,5,7)",
+        [PgParam.Text(name),PgParam.Text(id)]) else |e| return Err(EngineError.Store(e));
+    return Ok(ready != None);
+}
+
+pub fn driver_wait(name: Slice[u8], id: Slice[u8], deadline: Option[Instant], stop: Cancellation)
+    -> Result[(),EngineError] can(Database,Alloc,Block,Ffi) {
+    ensure(deadline != None && Database.depth() == 0,EngineError.Store(SqlError.Invalid));
+    if Database.dialect() != Dialect.Postgres {
+        // SQLite has no LISTEN. A long suspended retry must not hide an
+        // already published exit. Probes never spend a schedule step.
+        loop {
+            let left = try timeout_ms(deadline) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+            if left <= 25 { break; }
+            let probe = try deadline_after_ms(25) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+            try wait_until(Some(probe),stop) else |e| return Err(EngineError.Wait(e));
+            if try published(name,id) { return Ok(()); }
+        }
+        try wait_until(deadline,stop) else |e| return Err(EngineError.Wait(e));
+        return Ok(());
+    }
+    let watch = try CompletionWatch.listen(id);
+    defer watch.close();
+    // A worker may publish between the original read and LISTEN.
+    if !(try published(name,id)) { try watch.wait(deadline,stop); }
+    return Ok(());
+}
+
+pub fn observation_policy(schedule: Option[Schedule[3]]) -> Schedule[3] {
+    return schedule ?? Schedule::[3].exponential(200000000,1.5f64,30000000000);
+}
+
+/// A typed client address independent of a particular connection or handler.
+/// The immutable workflow name, business key and derived id travel together.
+pub linear struct WorkflowExecution[linear P,linear S,X,D,const N: usize] {
+    name: StrBuf, key: StrBuf, digest: StrBuf,
+}
+
+impl[linear P,linear S,X,D,const N: usize] WorkflowExecution[P,S,X,D,N] {
+    pub fn open(workflow: Workflow[P,S,X], key: Slice[u8]) -> Result[WorkflowExecution[P,S,X,D,N],SqlError] can(Alloc) {
+        ensure(N > 0 && workflow.name.len() > 0 && is_valid_utf8(workflow.name) && is_valid_utf8(key) &&
+            !slice_contains(workflow.name,"\0") && !slice_contains(key,"\0"),SqlError.Invalid);
+        let name = try StrBuf.from_slice(workflow.name) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move name).dispose();
+        let data = try StrBuf.from_slice(key) else |e| return Err(SqlError.OutOfMemory);
+        errdefer (move data).dispose();
+        let id = try workflow.execution_id(key);
+        return Ok(WorkflowExecution::[P,S,X,D,N] { name: move name, key: move data, digest: move id });
+    }
+
+    pub fn workflow(self) -> Slice[u8] { return self.name.as_slice(); }
+    pub fn id(self) -> Slice[u8] { return self.digest.as_slice(); }
+
+    pub fn dispose(own self) can(Alloc) {
+        let WorkflowExecution { name,key,digest } = move self;
+        (move name).dispose();
+        (move key).dispose();
+        (move digest).dispose();
+    }
+
+    fn into_id(own self) -> StrBuf can(Alloc) {
+        let WorkflowExecution { name,key,digest } = move self;
+        (move name).dispose();
+        (move key).dispose();
+        return move digest;
+    }
+
+    fn send(name: Slice[u8], id: Slice[u8], operation: DriverOperation, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),EngineError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        try check_observer(deadline,stop);
+        let wire = try ExecutionDriver.dispatch(name,id,operation,deadline,stop);
+        if let Some(unexpected) = move wire {
+            (move unexpected).dispose();
+            return Err(EngineError.Store(SqlError.InvalidPayload));
+        }
+        return Ok(());
+    }
+
+    fn observe(name: Slice[u8], id: Slice[u8], operation: DriverOperation, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Option[WorkflowResult[S,X,D,N]],EngineError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        try check_observer(deadline,stop);
+        let wire = (try ExecutionDriver.dispatch(name,id,operation,deadline,stop)) ?? return Ok(None);
+        defer (move wire).dispose();
+        let reply = try WorkflowResult::[S,X,D,N].decode(wire.as_slice()) else |e| return Err(EngineError.Store(e));
+        return Ok(Some(move reply));
+    }
+
+    fn dispatch_child(self, parent: Instance, input: P, discard: Option[ChildLink])
+        -> Result[Option[StrBuf],SqlError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        ensure(discard != None || !slice_eq(parent.id,self.id()) || !slice_eq(parent.workflow,self.workflow()),SqlError.Invalid);
+        let data = try json_stringify::[P](input) else |e| return Err(SqlError.InvalidPayload);
+        defer (move data).dispose();
+        return ExecutionDriver.child(parent,self.workflow(),self.id(),self.key.as_slice(),data.as_slice(),discard);
+    }
+
+    pub fn submit(self, input: P, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),EngineError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        let data = try json_stringify::[P](input) else |e| return Err(EngineError.Store(SqlError.InvalidPayload));
+        defer (move data).dispose();
+        return WorkflowExecution::[P,S,X,D,N].send(self.workflow(),self.id(),DriverOperation.Submit(self.key.as_slice(),data.as_slice()),deadline,stop);
+    }
+
+    pub fn poll(self, deadline: Option[Instant], stop: Cancellation)
+        -> Result[Option[WorkflowResult[S,X,D,N]],EngineError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        return WorkflowExecution::[P,S,X,D,N].observe(self.workflow(),self.id(),DriverOperation.Poll,deadline,stop);
+    }
+
+    pub fn control(self, action: ExecutionControl, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),EngineError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        return WorkflowExecution::[P,S,X,D,N].send(self.workflow(),self.id(),DriverOperation.Control(action),deadline,stop);
+    }
+
+    /// The caller can stop observing without interrupting the durable run.
+    /// Each repeat sends exactly the same id and encoded bytes.
+    pub fn execute[const C:usize](self, input: P, policy: Schedule[C], deadline: Option[Instant], stop: Cancellation)
+        -> Result[EffectExit[S,X,D,N],EngineError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        let data = try json_stringify::[P](input) else |e| return Err(EngineError.Store(SqlError.InvalidPayload));
+        defer (move data).dispose();
+        return WorkflowExecution::[P,S,X,D,N].observe_until(self.workflow(),self.id(),
+            DriverOperation.Execute(self.key.as_slice(),data.as_slice(),false),policy,deadline,stop);
+    }
+
+    fn observe_until[const C:usize](name: Slice[u8], id: Slice[u8], first: DriverOperation,
+        policy: Schedule[C], deadline: Option[Instant], stop: Cancellation)
+        -> Result[EffectExit[S,X,D,N],EngineError] can(ExecutionDriver,Alloc,Block,Ffi) {
+        return scheduled_observation::[EffectExit[S,X,D,N],C](name,id,policy,deadline,stop,|repeated| {
+            let command = match first {
+                DriverOperation.Execute(key,data,_) => DriverOperation.Execute(key,data,repeated),
+                _ => DriverOperation.Poll,
+            };
+            let item = (try WorkflowExecution::[P,S,X,D,N].observe(name,id,command,deadline,stop)) ?? return Ok(None);
+            return match move item {
+                WorkflowResult.Complete(exit) => Ok(Some(StepStatus::[EffectExit[S,X,D,N]].Ready(move exit))),
+                WorkflowResult.Suspended(_) => Ok(Some(StepStatus::[EffectExit[S,X,D,N]].Waiting)),
+            };
+        });
+    }
+}
+
+pub fn scheduled_observation[linear A,const C:usize,cap E](name: Slice[u8], id: Slice[u8], policy: Schedule[C],
+    deadline: Option[Instant], stop: Cancellation, read: scoped fn(bool) -> Result[Option[StepStatus[A]],EngineError] can(E))
+    -> Result[A,EngineError] can(ExecutionDriver,Alloc,Block,Ffi,E) {
+    with Clock = SystemClock {};
+    var rng = SystemRng {};
+    with Rng = inout rng;
+    var retries: Option[RetryState[C]] = None;
+    var repeated = false;
+    var selector = Selector::[1].new();
+    loop {
+        try check_observer(deadline,stop);
+        let observed = try read(repeated);
+        repeated = true;
+        // A dispatcher can still be acquiring the first lease or finishing
+        // a replay. Only a published suspension spends a schedule step.
+        match move observed {
+            None => { try wait_cycle(inout selector,10,deadline,stop); continue; }
+            Some(StepStatus.Ready(result)) => return Ok(move result),
+            Some(StepStatus.Waiting) => {},
+        }
+        let ms = try observation_delay(inout retries,policy);
+        if ms == 0 { continue; }
+        var until = try deadline_after_ms(ms) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+        if let Some(limit) = deadline { if limit.before(until) { until = limit; } }
+        match ExecutionDriver.dispatch(name,id,DriverOperation.Wait,Some(until),stop) {
+            Ok(Some(unexpected)) => {
+                (move unexpected).dispose();
+                return Err(EngineError.Store(SqlError.InvalidPayload));
+            }
+            Ok(None) => {},
+            Err(e) => {
+                // Expiration of the scheduled delay is a normal wake. The
+                // next observation independently checks the caller deadline.
+                if e != EngineError.Wait(WaitError.Timeout) { return Err(e); }
+            }
+        }
+    }
+}

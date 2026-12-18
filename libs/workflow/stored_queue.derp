@@ -1,0 +1,308 @@
+// A queue store may be independent of the execution journal. Its reservation
+// remains live through publication. A crash before settlement can redeliver.
+import queues.{DurableQueue, QueueMessage};
+import deferred.{DurableDeferred, DeferredExit, DeferredToken};
+import journal.{StepStatus, qualified};
+import execution.{Instance, joined_threads};
+import engine.{EngineError, wait_cycle, worker_client, WorkerOptions};
+import results.{ExecutionDriver};
+import persistence.{PersistedQueueStore, QueueOffer, QueueTake, QueueElement, QueueExit,
+    TakeOptions, TakeError, Deduplicate, ExitSchema};
+import sql.{Database, SqlError};
+import std.core.effect.{Clock, Rng};
+import std.core.time.{Instant};
+import std.core.retry.{RetryState, Schedule};
+import std.core.cause.{Exit};
+import std.core.telemetry.{SpanOptions, SpanId, SpanKind, Attributes, Tracer, ActiveSpan, SpanContext, TraceSnapshot};
+import std.alloc.str.{StrBuf};
+import std.codec.json.{json_parse, json_stringify, json_dispose_value};
+import std.linux.effect.{SystemClock, SystemRng};
+import std.linux.mutex.{OnceLock};
+import std.linux.fd.{Event};
+import std.linux.reactor.{CancelToken, Cancellation, Selector, WaitError, Interest, timeout_ms};
+import std.linux.task.{concurrent, TaskError};
+
+fn wait_check(deadline: Option[Instant], stop: Cancellation) -> Result[(),TakeError] can(Ffi) {
+    try stop.check() else |e| return Err(TakeError.Wait(e));
+    let remaining = try timeout_ms(deadline) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+    ensure(remaining != 0,TakeError.Wait(WaitError.Timeout));
+    return Ok(());
+}
+
+fn offer_stored(ctx: Instance, request: QueueOffer, policy: Schedule[3])
+    -> Result[(),TakeError] can(PersistedQueueStore,Clock,Alloc,Block,Ffi) {
+    var rng = SystemRng {};
+    with Rng = inout rng;
+    var state = try RetryState::[3].new(policy) else |e| return Err(TakeError.Wait(WaitError.System(e)));
+    var selector = Selector::[1].new();
+    loop {
+        try wait_check(ctx.worker_deadline(),ctx.cancellation);
+        let error = match PersistedQueueStore.offer(request) { Ok(_) => return Ok(()), Err(e) => e };
+        if let TakeError.Wait(_) = error { return Err(error); }
+        if let TakeError.Storage(e) = error {
+            if !e.retryable() { return Err(error); }
+        }
+        let delay = (try state.next_delay_ns() else |e| return Err(TakeError.Wait(WaitError.System(e)))) ?? return Err(error);
+        let ms = delay / 1000000u64 + (if delay % 1000000u64 == 0 { 0u64 } else { 1u64 });
+        try wait_cycle(inout selector,ms,ctx.worker_deadline(),ctx.cancellation) else |e| return Err(match e {
+            EngineError.Wait(x) => TakeError.Wait(x), _ => error,
+        });
+        ensure(try state.in_budget() else |e| return Err(TakeError.Wait(WaitError.System(e))),error);
+    }
+    return Err(TakeError.Storage(SqlError.Invalid));
+}
+
+impl[linear P,linear V,F,K] DurableQueue[P,V,F,K] {
+    /// Construct before hashing. The producer encodes the payload and
+    /// decodes the reply. The worker performs the inverse transformations.
+    pub fn process_stored[linear Fields,linear W,D,C,H,const N:usize](self, ctx: Instance, fields: Fields,
+        schema: ExitSchema[V,F,H,C], client: C)
+        -> Result[StepStatus[Exit[V,F,D,N]],TakeError] can(ExecutionDriver,PersistedQueueStore,Clock,Tracer,ActiveSpan,Alloc,Block,Ffi,P.dispose) {
+        ensure(N > 0,TakeError.Storage(SqlError.Invalid));
+        let codec = self.payload_schema::[W]();
+        let payload: P = try codec.make(fields) else |e| return Err(TakeError.Storage(e));
+        defer (move payload).dispose();
+        let name = try self.queue_name() else |e| return Err(TakeError.Storage(e));
+        defer (move name).dispose();
+        let id = try self.derive(name.as_slice(),ctx.id,payload) else |e| return Err(TakeError.Storage(e));
+        defer (move id).dispose();
+        let callback = try qualified(name.as_slice(),id.as_slice()) else |e| return Err(TakeError.Storage(e));
+        defer (move callback).dispose();
+        let gate = DurableDeferred::[V,F] { name: callback.as_slice() };
+        let token = try gate.token(ctx.workflow,ctx.id) else |e| return Err(TakeError.Storage(e));
+        defer (move token).dispose();
+        let label = try qualified(name.as_slice(),"process") else |e| return Err(TakeError.Storage(e));
+        defer (move label).dispose();
+        var attributes = Attributes.new();
+        ensure(attributes.text("id",id.as_slice()),TakeError.Storage(SqlError.Invalid));
+        let options = SpanOptions { attributes: Some(attributes), kind: Some(SpanKind.Producer), ..default };
+        try options.use_span::[(),TakeError](label.as_slice(),|span| {
+            let wire: W = try codec.encode(client,payload) else |e| return Err(TakeError.Storage(e));
+            var item = QueueMessage::[W] { token: StrBuf.new(), payload: move wire,
+                trace_id: StrBuf.new(), span_id: StrBuf.new(), sampled: false };
+            defer json_dispose_value::[QueueMessage[W]](move item);
+            item.token.append(token.as_slice());
+            ensure(!item.token.failed(),TakeError.Storage(SqlError.OutOfMemory));
+            try item.set_parent(if span.span_id == 0 { None } else { Some(span) }) else |e| return Err(TakeError.Storage(e));
+            let bytes = try json_stringify::[QueueMessage[W]](item) else |e| return Err(TakeError.Storage(SqlError.InvalidPayload));
+            defer (move bytes).dispose();
+            let request = QueueOffer { name: name.as_slice(), id: id.as_slice(), custom_id: true,
+                payload: bytes.as_slice(), delay_ms: 0, deduplicate: Deduplicate.UntilRemoved };
+            return offer_stored(ctx,request,self.offer_retry ?? Schedule::[3].exponential(500000000,1.5f64,60000000000));
+        });
+        let reply = DeferredExit::[V,F,D,H,C,N] { gate, schema };
+        let result = try reply.deferred_result(client,ctx,true) else |e| return Err(TakeError.Storage(e));
+        let exit = (move result) ?? return Ok(StepStatus::[Exit[V,F,D,N]].Waiting);
+        return Ok(StepStatus::[Exit[V,F,D,N]].Ready(move exit));
+    }
+}
+
+/// A reusable worker recipe. Each delivery gets a separate trace context.
+/// R may be an owned application service, borrowed by all live handlers.
+pub struct DurableWorker[linear P,linear W,linear V,F,D,C,H,linear R,const N:usize] {
+    pub schema: ExitSchema[V,F,H,C],
+    pub codec: H,
+    pub handler: fn(R,P,Cancellation) -> Exit[V,F,D,N] can(Clock,Tracer,ActiveSpan,Block,Alloc,Ffi,LockLevel <= 65535),
+}
+
+fn redeliver(attempts: i64, limit: i64) -> QueueExit can(Alloc) {
+    let diagnostic = try StrBuf.from_slice("\"Deferred publication failed\"") else |e| return QueueExit.Interrupted;
+    if attempts >= limit { return QueueExit.Failed(move diagnostic); }
+    // PersistedQueue's default delay is indexed by the durable attempt.
+    var delay = 1000i64;
+    for i in 1i64..min(attempts,10i64) { delay = min(delay*2,300000i64); }
+    return QueueExit.Retry(delay,move diagnostic);
+}
+
+enum DeliveryError { Reservation(TakeError), Publication(SqlError) }
+
+linear struct DecodedMessage[linear P] {
+    payload: P, address: DeferredToken, parent: Option[SpanId],
+}
+
+impl[linear P] DecodedMessage[P] {
+    pub fn dispose(own self) can(Alloc,P.dispose) {
+        let DecodedMessage { payload, address, parent: _ } = move self;
+        (move payload).dispose();
+        (move address).dispose();
+    }
+}
+
+impl[linear P: Send + Sync,linear W,linear V: Send,F: Send + Sync,D: Send + Sync,C,H: Sync,linear R: Sync,const N:usize]
+    DurableWorker[P,W,V,F,D,C,H,R,N] {
+    fn deliver[linear T: Sync](self, services: R, tracer: T, payload: P, address: DeferredToken,
+        element: QueueElement, options: TakeOptions, stop: Cancellation)
+        -> Result[(),DeliveryError] can(ExecutionDriver,PersistedQueueStore,Clock,ActiveSpan,Alloc,Block,Ffi,Panic,V.dispose) {
+        let done = try Event.new() else |e| return Err(DeliveryError.Reservation(TakeError.Wait(WaitError.System(e))));
+        defer { let _ = (move done).close(); }
+        let handler = self.handler;
+        let snapshot = TraceSnapshot.capture();
+        // Decoding, key validation and span setup can outlive the claim.
+        // The concurrent watcher cannot guard the handler's first action.
+        try wait_check(options.deadline,stop) else |e| return Err(DeliveryError.Reservation(e));
+        try PersistedQueueStore.renew(element,options,stop) else |e| return Err(DeliveryError.Reservation(e));
+        try wait_check(options.deadline,stop) else |e| return Err(DeliveryError.Reservation(e));
+        let pair = concurrent::[Exit[V,F,D,N],(),TakeError](|cancel| {
+            defer { let _ = done.signal(); }
+            let local = snapshot.context();
+            with Clock = SystemClock {}, Tracer = tracer, ActiveSpan = local;
+            return Ok(handler(services,payload,cancel));
+        },|cancel| PersistedQueueStore.watch(element,Interest.read(done.borrow()),options,stop));
+        let (value,_) = try move pair else |e| return Err(DeliveryError.Reservation(match e {
+            TaskError.Failed(x) => x, TaskError.Wait(x) => TakeError.Wait(x),
+        }));
+        defer (move value).dispose();
+        try stop.check() else |e| return Err(DeliveryError.Reservation(TakeError.Wait(e)));
+        let bytes = try self.schema.serialize::[D,N](self.codec,value) else |e| return Err(DeliveryError.Publication(e));
+        defer (move bytes).dispose();
+        try stop.check() else |e| return Err(DeliveryError.Reservation(TakeError.Wait(e)));
+        let _ = try ExecutionDriver.deferred_done(address,bytes.as_slice()) else |e| return Err(DeliveryError.Publication(e));
+        return Ok(());
+    }
+
+    /// Take one message. The worker span includes publication and ends
+    /// before settlement. An explicit interrupt Exit is a terminal reply.
+    pub fn work_stored[K: Sync,linear T: Sync](self, queue: DurableQueue[P,V,F,K], options: TakeOptions, stop: Cancellation,
+        services: R, tracer: T)
+        -> Result[(),TakeError] can(ExecutionDriver,PersistedQueueStore,Clock,Alloc,Block,Ffi,Panic,V.dispose,P.dispose) {
+        if let Some(e) = try self.take_stored::[K,T](queue,options,stop,services,tracer) { return Err(TakeError.Storage(e)); }
+        return Ok(());
+    }
+
+    // Some(error) means the reservation was successfully retried or
+    // dead-lettered. A store failure still needs supervision.
+    fn take_stored[K: Sync,linear T: Sync](self, queue: DurableQueue[P,V,F,K], options: TakeOptions, stop: Cancellation,
+        services: R, tracer: T)
+        -> Result[Option[SqlError],TakeError] can(ExecutionDriver,PersistedQueueStore,Clock,Alloc,Block,Ffi,Panic,V.dispose,P.dispose) {
+        ensure(N > 0 && options.poll_ms > 0 && options.lease_ms > 0,TakeError.Storage(SqlError.Invalid));
+        let name = try queue.queue_name() else |e| return Err(TakeError.Storage(e));
+        defer (move name).dispose();
+        let label = try qualified(name.as_slice(),"worker") else |e| return Err(TakeError.Storage(e));
+        defer (move label).dispose();
+        let request = QueueTake { name: name.as_slice(), max_attempts: queue.max_attempts, options };
+        var error: Option[TakeError] = None;
+        var publication: Option[SqlError] = None;
+        let schema = queue.payload_schema::[W]();
+        let codec = self.codec;
+        try PersistedQueueStore.take(request,stop,|element: QueueElement| {
+            let gate_name = try qualified(name.as_slice(),element.id) else |e| {
+                error = Some(TakeError.Storage(e));
+                return QueueExit.Interrupted;
+            };
+            defer (move gate_name).dispose();
+            let decoded = try element.decode::[DecodedMessage[P]](options,stop,|bytes,cancel| {
+                let invalid = TakeError.Storage(SqlError.InvalidPayload);
+                let item = try json_parse::[QueueMessage[W]](bytes.as_slice()) else |e| return Err(invalid);
+                defer json_dispose_value::[QueueMessage[W]](move item);
+                let parent = try item.parent() else |e| return Err(invalid);
+                let gate = DurableDeferred::[V,F] { name: gate_name.as_slice() };
+                let address = try gate.address(item.token.as_slice()) else |e| return Err(invalid);
+                errdefer (move address).dispose();
+                let payload: P = try schema.decode(codec,item.payload) else |e| return Err(TakeError.Storage(e));
+                return Ok(DecodedMessage::[P] { payload: move payload, address: move address, parent });
+            }) else |e| {
+                error = Some(e);
+                return QueueExit.Interrupted;
+            };
+            let message = (move decoded) ?? return QueueExit.DeadLetter;
+            defer (move message).dispose();
+            let expected = try queue.derive(name.as_slice(),message.address.execution_id(),message.payload) else |e| {
+                if e == SqlError.InvalidPayload { return QueueExit.DeadLetter; }
+                error = Some(TakeError.Storage(e));
+                return QueueExit.Interrupted;
+            };
+            defer (move expected).dispose();
+            if !expected.eq_slice(element.id) { return QueueExit.DeadLetter; }
+            if let Err(e) = stop.check() { error = Some(TakeError.Wait(e)); return QueueExit.Interrupted; }
+            let local = SpanContext.new();
+            with Tracer = tracer, ActiveSpan = local;
+            let span = SpanOptions { parent: message.parent, root: message.parent == None, kind: Some(SpanKind.Consumer), ..default };
+            let outcome = span.scoped_span::[(),DeliveryError](label.as_slice(),|id|
+                self.deliver::[T](services,tracer,message.payload,message.address,element,options,stop));
+            match outcome {
+                Ok(_) => return QueueExit.Completed,
+                Err(DeliveryError.Reservation(e)) => {
+                    error = Some(e);
+                    return QueueExit.Interrupted;
+                }
+                Err(DeliveryError.Publication(e)) => {
+                    publication = Some(e);
+                    return redeliver(element.attempts,queue.max_attempts);
+                }
+            }
+        });
+        if let Some(e) = error { return Err(e); }
+        return Ok(publication);
+    }
+
+    /// Run one consumer until cancelled. Transient store failures yield to
+    /// other consumers. A failed publication has already settled its attempt.
+    pub fn run_stored[K: Sync,linear T: Sync](self, queue: DurableQueue[P,V,F,K], options: TakeOptions, stop: Cancellation,
+        services: R, tracer: T)
+        -> Result[(),EngineError] can(ExecutionDriver,PersistedQueueStore,Clock,Alloc,Block,Ffi,Panic,V.dispose,P.dispose) {
+        var selector = Selector::[1].new();
+        loop {
+            try stop.check() else |e| return Err(EngineError.Wait(e));
+            let left = try timeout_ms(options.deadline) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+            ensure(left != 0,EngineError.Wait(WaitError.Timeout));
+            match self.take_stored::[K,T](queue,options,stop,services,tracer) {
+                Ok(_) => {},
+                Err(TakeError.Wait(e)) => return Err(EngineError.Wait(e)),
+                Err(TakeError.Redis(_)) => {
+                    try wait_cycle(inout selector,options.poll_ms,options.deadline,stop);
+                }
+                Err(TakeError.Storage(e)) => {
+                    ensure(e.retryable(),EngineError.Store(e));
+                    try wait_cycle(inout selector,options.poll_ms,options.deadline,stop);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    /// The caller retains its database and lexical services. Each consumer
+    /// binds the shared store and driver against its own journal session.
+    pub fn with_workers[K: Sync,linear S: Sync,linear B: Sync,linear T: Sync,linear A,cap E](self,
+        queue: DurableQueue[P,V,F,K], options: WorkerOptions, concurrency: usize,
+        store: S, driver: B, tracer: T, services: R,
+        program: inout scoped fn(Cancellation) -> Result[A,EngineError] can(E))
+        -> Result[A,EngineError] can(Database,Alloc,Block,Ffi,Panic,E,A.dispose) {
+        ensure(concurrency > 0 && options.poll_ms > 0 && N > 0,EngineError.Store(SqlError.Invalid));
+        let validated = try queue.queue_name() else |e| return Err(EngineError.Store(e));
+        (move validated).dispose();
+        let name = try StrBuf.from_slice(queue.name) else |e| return Err(EngineError.Store(SqlError.OutOfMemory));
+        defer (move name).dispose();
+        let source = try StrBuf.from_slice(options.source) else |e| return Err(EngineError.Store(SqlError.OutOfMemory));
+        defer (move source).dispose();
+        let kind = Database.dialect();
+        let memory = options.shared_memory;
+        let take = TakeOptions { deadline: options.deadline, poll_ms: options.poll_ms, ..default };
+        let key = queue.key;
+        let attempts = queue.max_attempts;
+        let stop = try CancelToken.new() else |e| return Err(EngineError.Wait(WaitError.System(e)));
+        defer { let _ = (move stop).close(); }
+        let failure = OnceLock::[EngineError].new();
+        let result = joined_threads::[Result[A,EngineError]](concurrency,Cancellation.none(),stop,|| {
+            let client = try worker_client(kind,source.as_slice(),memory) else |e| {
+                let _ = failure.set(e);
+                let _ = stop.cancel();
+                return;
+            };
+            defer { let _ = (move client).close(); }
+            let jobs = DurableQueue::[P,V,F,K] { name: name.as_slice(), key, max_attempts: attempts, ..default };
+            with Database = client, ExecutionDriver = driver, PersistedQueueStore = store, Clock = SystemClock {};
+            if let Err(e) = self.run_stored::[K,T](jobs,take,stop.watch(),services,tracer) {
+                if e == EngineError.Wait(WaitError.Cancelled) && stop.watch().check() == Err(WaitError.Cancelled) { return; }
+                let _ = failure.set(e);
+                let _ = stop.cancel();
+            }
+        },|| program(stop.watch()));
+        let fault = (move failure).into_inner();
+        let output = try move result else |e| return Err(EngineError.Store(e));
+        if let Some(e) = fault {
+            if let Ok(value) = move output { (move value).dispose(); }
+            return Err(e);
+        }
+        return move output;
+    }
+}

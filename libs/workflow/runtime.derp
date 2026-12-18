@@ -1,0 +1,1136 @@
+import std.core.storage.{Unstored};
+// Scoped and caller-driven execution of registered workflows in one process. A turn is
+// checked out of the table before calling user code. Nested admissions and
+// wakes can grow the table without invalidating the running handler.
+import std.alloc.arc.{Arc,Weak};
+import std.alloc.map.{LinearStrMap};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.core.sync.{Cell, LinearCell};
+import std.core.time.{Instant};
+import std.core.text.{slice_contains};
+import std.linux.reactor.{Cancellation, wait_until, WaitError};
+import std.linux.time.{deadline_after_ms};
+import sql.{Client, Database, SqlError};
+import std.linux.mutex.{Mutex};
+import std.linux.reactor.{CancelToken, Interest, wait_for};
+import std.linux.fd.{Event};
+import std.linux.posix.{Rejected};
+import execution.{joined_threads};
+import layer.{install_layers};
+import engine.{WorkflowRegistration, EngineError, execution_digest, wall_ms};
+import execution.{Instance, ChildLink, DurableClock, clock_exit};
+import attempt.{InterruptMode};
+import owner.{Owner, Turn};
+import tracking.{DeferredState};
+import journal.{ExecutionControl, StepStatus, valid_execution_id};
+import registry.{ActivityRegistry};
+import results.{ExecutionDriver, DriverOperation, check_observer};
+import deferred.{DeferredToken};
+import encoded.{ResultEncoded, complete_json};
+
+fn copy(bytes: Slice[u8]) -> Result[StrBuf,SqlError] can(Alloc) {
+    return Ok(try StrBuf.from_slice(bytes) else |e| return Err(SqlError.OutOfMemory));
+}
+
+fn put[linear V](inout map: LinearStrMap[V], key: Slice[u8], own value: V)
+    -> Result[(),SqlError] can(Alloc,V.dispose) {
+    let old = try map.insert(key,move value) else |lost| {
+        let Unstored { item,reason: _ } = move lost;
+        (move item).dispose();
+        return Err(SqlError.OutOfMemory);
+    };
+    if let Some(previous) = move old { (move previous).dispose(); }
+    return Ok(());
+}
+
+fn address(id: Slice[u8], name: Slice[u8], attempt: i64) -> Result[StrBuf,SqlError] can(Alloc) {
+    ensure(valid_execution_id(id) && name.len() > 0,SqlError.Invalid);
+    var key = try copy(id);
+    errdefer (move key).dispose();
+    if attempt > 0 { key.write_i64(attempt); key.write_byte('/'); }
+    key.append(name);
+    ensure(!key.failed(),SqlError.OutOfMemory);
+    return Ok(move key);
+}
+
+enum Wake { Idle, Automatic, Explicit, Abandon }
+enum Phase { Empty, Active, Suspended, Failed, Escaped, Complete }
+
+/// One admitted address and its local scopes. A custom engine can keep
+/// this value while suspended and drive it under its own ExecutionDriver.
+pub linear struct WorkflowSession {
+    complete: bool,
+    registration: Arc[WorkflowRegistration],
+    id: StrBuf,
+    key: StrBuf,
+    payload: StrBuf,
+    scope: [Owner;1],
+}
+
+impl WorkflowSession {
+    pub fn open(entry: Arc[WorkflowRegistration], key: Slice[u8], bytes: Slice[u8])
+        -> Result[WorkflowSession,SqlError] can(Alloc,Block,Ffi) {
+        ensure(!slice_contains(key,"\0"),SqlError.Invalid);
+        let id = try entry.with::[Result[StrBuf,SqlError]](|registration| execution_digest(registration.name(),key));
+        return WorkflowSession.admit(entry.clone() ?? { (move id).dispose(); return Err(SqlError.OutOfMemory); },move id,key,bytes);
+    }
+
+    fn admit(own registration: Arc[WorkflowRegistration], own id: StrBuf, key: Slice[u8], bytes: Slice[u8])
+        -> Result[WorkflowSession,SqlError] can(Alloc,Block,Ffi) {
+        errdefer (move registration).dispose();
+        errdefer (move id).dispose();
+        try registration.with::[Result[(),SqlError]](|entry| entry.validate_key(bytes,key));
+        let payload = try copy(bytes);
+        errdefer (move payload).dispose();
+        let original = try copy(key);
+        return Ok(WorkflowSession { registration: move registration,id: move id,key: move original,payload: move payload,
+            scope: [Owner.new()],complete: false });
+    }
+
+    pub fn execution_id(self) -> Slice[u8] { return self.id.as_slice(); }
+
+    pub fn escaped_exit(self) -> Result[Option[StrBuf],SqlError] can(Alloc) {
+        return self.scope[0].escaped_exit();
+    }
+
+    pub fn execute(inout self, now: i64, stop: Cancellation, interrupt: Option[InterruptMode])
+        -> Result[StrBuf,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        ensure(!self.complete && now >= 0,SqlError.Invalid);
+        let request = [Cell::[Option[InterruptMode]].new(interrupt)];
+        let abandoned = [Cell::[bool].new(false)];
+        let turn = Turn { owners: self.scope[..],request: request[..],abandoned: abandoned[..],..default };
+        let wire = try self.invoke(now,stop,turn) else |e| {
+            self.scope[0].abandon();
+            return Err(e);
+        };
+        errdefer (move wire).dispose();
+        let reply = try ResultEncoded.decode(wire.as_slice());
+        defer (move reply).dispose();
+        self.complete = reply.complete();
+        return Ok(move wire);
+    }
+
+    fn invoke(self, now: i64, stop: Cancellation, turn: Turn)
+        -> Result[StrBuf,SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        self.scope[0].reset_fault();
+        return self.registration.with::[Result[StrBuf,SqlError]](|entry|
+            entry.run_turn(self.id.as_slice(),self.key.as_slice(),self.payload.as_slice(),now,stop,turn));
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let WorkflowSession { registration,id,key,payload,scope,complete: _ } = move self;
+        for owner in move scope { (move owner).dispose(); }
+        (move payload).dispose();
+        (move key).dispose();
+        (move id).dispose();
+        (move registration).dispose();
+    }
+}
+
+linear struct Run {
+    id: StrBuf,
+    name: StrBuf,
+    phase: Cell[Phase],
+    wake: Cell[Wake],
+    threshold: Cell[Option[i64]],
+    interrupt: Cell[Option[InterruptMode]],
+    body: LinearCell[Option[WorkflowSession]],
+    reply: LinearCell[StrBuf],
+    live: LinearCell[Option[Arc[Running]]],
+    done: LinearCell[Option[Arc[Completion]]],
+    error: Cell[Option[SqlError]],
+}
+
+impl Run {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Run { id,name,phase: _,wake: _,threshold: _,interrupt: _,body,reply,live,done,error: _ } = move self;
+        if let Some(value) = (move live).into_inner() { (move value).dispose(); }
+        if let Some(value) = (move done).into_inner() { (move value).dispose(); }
+        if let Some(value) = (move body).into_inner() { (move value).dispose(); }
+        (move reply).dispose();
+        (move id).dispose();
+        (move name).dispose();
+    }
+
+    fn notify(self, wake: Wake, threshold: Option[i64]) {
+        if self.phase.get() == Phase.Complete || self.wake.get() == Wake.Abandon { return; }
+        if wake == Wake.Automatic && (self.phase.get() == Phase.Failed || self.wake.get() == Wake.Explicit) { return; }
+        // The first queued wake owns the continuation. A later explicit
+        // request can upgrade its mode without replacing its services.
+        if self.wake.get() == Wake.Idle { self.threshold.set(threshold); }
+        self.wake.set(wake);
+    }
+
+    // A direct poll reports an escaped defect as a driver error. A linked
+    // caller needs the actual cause so its own failure policy can handle it.
+    fn child_reply(self) -> Result[Option[StrBuf],SqlError] can(Alloc) {
+        if self.phase.get() != Phase.Escaped || self.wake.get() == Wake.Explicit { return self.read(); }
+        let bytes = self.reply.replace(StrBuf.new());
+        defer { let empty = self.reply.replace(move bytes); (move empty).dispose(); }
+        ensure(!bytes.is_empty(),self.error.get() ?? SqlError.Aborted);
+        return Ok(Some(try complete_json(bytes.as_slice())));
+    }
+
+    fn read(self) -> Result[Option[StrBuf],SqlError] can(Alloc) {
+        if self.phase.get() == Phase.Escaped && self.wake.get() == Wake.Explicit { return Ok(None); }
+        if let Some(error) = self.error.get() { return Err(error); }
+        ensure(self.phase.get() != Phase.Escaped,SqlError.Aborted);
+        if self.phase.get() == Phase.Active || self.phase.get() == Phase.Empty { return Ok(None); }
+        let bytes = self.reply.replace(StrBuf.new());
+        defer { let empty = self.reply.replace(move bytes); (move empty).dispose(); }
+        return Ok(Some(try copy(bytes.as_slice())));
+    }
+}
+
+struct Link { parent: usize, child: usize }
+
+linear struct Alarm { address: StrBuf, due: i64, threshold: Option[i64] }
+impl Alarm {
+    pub fn dispose(own self) can(Alloc) {
+        let Alarm { address,due: _,threshold: _ } = move self;
+        (move address).dispose();
+    }
+}
+
+linear struct State {
+    runs: LinearVec[Run],
+    links: LinearVec[Link],
+    activities: LinearStrMap[StrBuf],
+    faults: LinearStrMap[StrBuf],
+    deferreds: LinearStrMap[StrBuf],
+    clocks: LinearVec[Alarm],
+}
+
+impl State {
+    fn new() -> State {
+        return State { runs: LinearVec::[Run].new(),links: LinearVec::[Link].new(),
+            faults: LinearStrMap::[StrBuf].new(),activities: LinearStrMap::[StrBuf].new(),deferreds: LinearStrMap::[StrBuf].new(),clocks: LinearVec::[Alarm].new() };
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let State { runs,links,activities,deferreds,clocks,faults } = move self;
+        (move runs).dispose();
+        (move links).dispose();
+        (move clocks).dispose();
+        (move activities).dispose();
+        (move faults).dispose();
+        (move deferreds).dispose();
+    }
+
+    fn index(self, id: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.runs.len() { if self.runs.at[i].id.eq_slice(id) { return Some(i); } }
+        return None;
+    }
+
+    fn read(self, name: Slice[u8], id: Slice[u8]) -> Result[Option[StrBuf],SqlError] can(Alloc) {
+        let i = self.index(id) ?? return Ok(None);
+        ensure(self.runs.at[i].name.eq_slice(name),SqlError.Invalid);
+        return self.runs.at[i].read();
+    }
+
+    fn admit(inout self, registry: LinearStrMap[Arc[WorkflowRegistration]], name: Slice[u8], id: Slice[u8],
+        key: Slice[u8], bytes: Slice[u8], threshold: Option[i64]) -> Result[usize,SqlError] can(Alloc,Block,Ffi) {
+        ensure(!slice_contains(key,"\0"),SqlError.Invalid);
+        let expected = try execution_digest(name,key);
+        if !expected.eq_slice(id) { (move expected).dispose(); return Err(SqlError.Invalid); }
+        if let Some(i) = self.index(id) {
+            (move expected).dispose();
+            return Ok(i);
+        }
+        let body = {
+            let registration = (registry.with::[Option[Arc[WorkflowRegistration]]](name,|entry| entry.clone())
+                ?? { (move expected).dispose(); return Err(SqlError.NoRows); })
+                ?? { (move expected).dispose(); return Err(SqlError.OutOfMemory); };
+            try WorkflowSession.admit(move registration,move expected,key,bytes)
+        };
+        let run_id = try copy(id) else |e| { (move body).dispose(); return Err(e); };
+        let workflow = try copy(name) else |e| { (move run_id).dispose(); (move body).dispose(); return Err(e); };
+        let index = self.runs.len();
+        let run = Run { id: move run_id,name: move workflow,phase: Cell::[Phase].new(Phase.Empty),
+            wake: Cell::[Wake].new(Wake.Explicit),threshold: Cell::[Option[i64]].new(threshold),interrupt: Cell::[Option[InterruptMode]].new(None),
+            live: LinearCell::[Option[Arc[Running]]].new(None),done: LinearCell::[Option[Arc[Completion]]].new(None),
+            error: Cell::[Option[SqlError]].new(None),
+            body: LinearCell::[Option[WorkflowSession]].new(Some(move body)),reply: LinearCell::[StrBuf].new(StrBuf.new()) };
+        try self.runs.push_or_dispose(move run) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(index);
+    }
+
+    fn link(inout self, parent: usize, child: usize) -> Result[(),SqlError] can(Alloc) {
+        for i in 0usize..self.links.len() {
+            if self.links.at[i].parent == parent && self.links.at[i].child == child { return Ok(()); }
+        }
+        try self.links.push_or_dispose(Link { parent,child }) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+    fn finish(self, index: usize, phase: Phase, own bytes: StrBuf, threshold: Option[i64]) can(Alloc,Block,Ffi) {
+        let escaped = phase == Phase.Escaped && !bytes.is_empty();
+        let old = self.runs.at[index].reply.replace(move bytes);
+        (move old).dispose();
+        self.runs.at[index].phase.set(phase);
+        if phase != Phase.Complete && !escaped { return; }
+        if !escaped { self.runs.at[index].wake.set(Wake.Idle); }
+        for i in 0usize..self.links.len() {
+            let edge = self.links.at[i];
+            if edge.child == index { self.runs.at[edge.parent].notify(Wake.Automatic,threshold); }
+            if !escaped && edge.parent == index && self.runs.at[index].interrupt.get() != None &&
+                self.runs.at[edge.child].phase.get() != Phase.Complete {
+                if self.runs.at[edge.child].interrupt.get() == None {
+                    self.runs.at[edge.child].interrupt.set(Some(InterruptMode.Graceful));
+                }
+                self.runs.at[edge.child].signal(false,false);
+                self.runs.at[edge.child].notify(Wake.Explicit,None);
+            }
+        }
+    }
+
+    fn publish(inout self, key: Slice[u8], payload: Slice[u8], threshold: Option[i64]) -> Result[bool,SqlError] can(Alloc,Block,Ffi) {
+        if self.deferreds.contains(key) { return Ok(false); }
+        try put(inout self.deferreds,key,try copy(payload));
+        if let Some(i) = self.index(key[0..32]) {
+            let run = self.runs.at[i];
+            run.notify(Wake.Automatic,threshold);
+            if let Some(active) = run.live.replace(None) {
+                active.with::[()](|running| {
+                    if running.watches[0].count(key[32..]) > 0 {
+                        if let Ok(_) = running.mode[0].compare_exchange(0usize,4usize,Ordering.AcqRel,Ordering.Acquire) {
+                            let _ = running.stop.cancel();
+                        }
+                    }
+                });
+                if let Some(old) = run.live.replace(Some(move active)) { (move old).dispose(); }
+            }
+        }
+        return Ok(true);
+    }
+
+    fn expire(inout self, now: i64) -> Result[Option[i64],SqlError] can(Alloc,Block,Ffi) {
+        var next: Option[i64] = None;
+        var i = 0usize;
+        while i < self.clocks.len() {
+            let due = self.clocks.at[i].due;
+            if due > now {
+                next = Some(min(due,next ?? due));
+                i += 1;
+                continue;
+            }
+            let bytes = try clock_exit();
+            defer (move bytes).dispose();
+            let key = try copy(self.clocks.at[i].address.as_slice());
+            defer (move key).dispose();
+            let threshold = self.clocks.at[i].threshold;
+            let _ = try self.publish(key.as_slice(),bytes.as_slice(),threshold);
+            let alarm = self.clocks.swap_remove(i) ?? return Err(SqlError.Invalid);
+            (move alarm).dispose();
+        }
+        return Ok(next);
+    }
+}
+
+/// A local execution driver for WorkflowDefinition handlers. Submit, poll,
+/// control and completion run ready turns on the caller's thread.
+@not_sync
+pub linear struct WorkflowRuntime {
+    registry: LinearStrMap[Arc[WorkflowRegistration]],
+    state: LinearCell[State],
+    active: Cell[bool],
+    current: Cell[Option[usize]],
+    request: [Cell[Option[InterruptMode]];1],
+    abandoned: [Cell[bool];1],
+}
+
+impl WorkflowRuntime {
+    pub fn new() -> WorkflowRuntime {
+        return WorkflowRuntime { registry: LinearStrMap::[Arc[WorkflowRegistration]].new(),
+            state: LinearCell::[State].new(State.new()),active: Cell::[bool].new(false),current: Cell::[Option[usize]].new(None),
+            request: [Cell::[Option[InterruptMode]].new(None)],abandoned: [Cell::[bool].new(false)] };
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let WorkflowRuntime { registry,state,active: _,current: _,request: _,abandoned: _ } = move self;
+        (move state).dispose();
+        (move registry).dispose();
+    }
+
+    /// Poll still reports Aborted for an uncaptured defect. Its original
+    /// Exit remains available until this execution starts another turn.
+    pub fn escaped_exit(self, id: Slice[u8]) -> Result[Option[StrBuf],SqlError] can(Alloc,Block,Ffi) {
+        let state = self.state.replace(State.new());
+        defer self.restore(move state);
+        let i = state.index(id) ?? return Ok(None);
+        if state.runs.at[i].phase.get() != Phase.Escaped { return Ok(None); }
+        let fault = state.runs.at[i].reply.replace(StrBuf.new());
+        defer { let empty = state.runs.at[i].reply.replace(move fault); (move empty).dispose(); }
+        return Ok(Some(try copy(fault.as_slice())));
+    }
+
+    pub fn install_registration(inout self, own entry: WorkflowRegistration) -> Result[(),SqlError] can(Alloc) {
+        errdefer (move entry).dispose();
+        let name = try copy(entry.name());
+        defer (move name).dispose();
+        let shared = try Arc::[WorkflowRegistration].new(move entry) else |lost| {
+            let Unstored { item,reason: _ } = move lost;
+            (move item).dispose();
+            return Err(SqlError.OutOfMemory);
+        };
+        return put(inout self.registry,name.as_slice(),move shared);
+    }
+
+    // Only table operations borrow the state. User callbacks run after
+    // restore so a turn can enqueue children, clocks and its own wake.
+    fn restore(self, own state: State) can(Alloc,Block,Ffi) {
+        let empty = self.state.replace(move state);
+        (move empty).dispose();
+    }
+
+    fn control(self, name: Slice[u8], id: Slice[u8], command: ExecutionControl) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let state = self.state.replace(State.new());
+        defer self.restore(move state);
+        let i = state.index(id) ?? return Ok(());
+        ensure(state.runs.at[i].name.eq_slice(name),SqlError.Invalid);
+        if state.runs.at[i].phase.get() == Phase.Complete { return Ok(()); }
+        if command == ExecutionControl.Abandon {
+            if self.current.get() == Some(i) { self.abandoned[0].set(true); }
+            state.runs.at[i].notify(Wake.Abandon,None);
+            return Ok(());
+        }
+        if command == ExecutionControl.Interrupt || command == ExecutionControl.RequestInterrupt {
+            if command == ExecutionControl.Interrupt { state.runs.at[i].interrupt.set(Some(InterruptMode.Immediate)); }
+            else if state.runs.at[i].interrupt.get() == None { state.runs.at[i].interrupt.set(Some(InterruptMode.Graceful)); }
+            if self.current.get() == Some(i) { self.request[0].set(state.runs.at[i].interrupt.get()); }
+        }
+        state.runs.at[i].notify(Wake.Explicit,None);
+        return Ok(());
+    }
+
+    fn invoke(self, body: WorkflowSession, now: i64, stop: Cancellation, threshold: Option[i64])
+        -> Result[StrBuf,SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+        with ExecutionDriver = self;
+        let turn = Turn { owners: body.scope[..],threshold,request: self.request[..],abandoned: self.abandoned[..],..default };
+        return body.invoke(now,stop,turn);
+    }
+
+    fn settle(self, i: usize, own body: WorkflowSession, own result: Result[StrBuf,SqlError], threshold: Option[i64]) -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let state = self.state.replace(State.new());
+        defer self.restore(move state);
+        state.runs.at[i].phase.set(Phase.Empty);
+        var complete = false;
+        defer {
+            if complete { (move body).dispose(); }
+            else if let Some(old) = state.runs.at[i].body.replace(Some(move body)) { (move old).dispose(); }
+        }
+        errdefer body.scope[0].abandon();
+        if state.runs.at[i].wake.get() == Wake.Abandon {
+            state.runs.at[i].wake.set(Wake.Idle);
+            state.runs.at[i].interrupt.set(None);
+            body.scope[0].abandon();
+            if let Ok(bytes) = move result { (move bytes).dispose(); }
+            return Ok(());
+        }
+        let bytes = try move result else |e| {
+            if let Some(fault) = try body.escaped_exit() {
+                state.finish(i,Phase.Escaped,move fault,threshold);
+            }
+            return Err(e);
+        };
+        errdefer (move bytes).dispose();
+        let reply = try ResultEncoded.decode(bytes.as_slice());
+        defer (move reply).dispose();
+        if reply.complete() {
+            complete = true;
+            state.runs.at[i].interrupt.set(self.request[0].get());
+            state.finish(i,Phase.Complete,move bytes,threshold);
+        } else {
+            state.finish(i,if reply.can_resume(false) { Phase.Suspended } else { Phase.Failed },move bytes,threshold);
+        }
+        return Ok(());
+    }
+
+    // A joining parent needs the child's first reply, including suspension
+    // causes. Save the parent's control state while dispatching that turn.
+    // A child can issue a new control command for any active ancestor.
+    fn drive(self, own state: State, index: usize, now: i64, stop: Cancellation)
+        -> Result[(),SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+        let body = state.runs.at[index].body.replace(None) ?? { self.restore(move state); return Err(SqlError.Invalid); };
+        let parent = self.current.replace(Some(index));
+        if let Some(i) = parent { state.runs.at[i].interrupt.set(self.request[0].get()); }
+        let threshold = state.runs.at[index].threshold.replace(None);
+        let abandon = state.runs.at[index].wake.get() == Wake.Abandon;
+        if !abandon { state.runs.at[index].wake.set(Wake.Idle); }
+        self.abandoned[0].set(abandon);
+        self.request[0].set(state.runs.at[index].interrupt.get());
+        state.runs.at[index].phase.set(Phase.Active);
+        self.restore(move state);
+        defer {
+            self.current.set(parent);
+            if let Some(i) = parent {
+                let restored = self.state.replace(State.new());
+                self.abandoned[0].set(restored.runs.at[i].wake.get() == Wake.Abandon);
+                self.request[0].set(restored.runs.at[i].interrupt.get());
+                self.restore(move restored);
+            }
+        }
+        let result = if abandon { Err(SqlError.Aborted) } else { self.invoke(body,now,stop,threshold) };
+        return self.settle(index,move body,move result,threshold);
+    }
+
+    fn drain(self, stop: Cancellation) -> Result[Option[i64],SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+        if self.active.replace(true) { return Ok(None); }
+        defer self.active.set(false);
+        loop {
+            try stop.check() else |e| return Err(SqlError.Aborted);
+            let now = try wall_ms();
+            var state = self.state.replace(State.new());
+            let next = try state.expire(now) else |e| { self.restore(move state); return Err(e); };
+            var selected: Option[usize] = None;
+            for i in 0usize..state.runs.len() {
+                let wake = state.runs.at[i].wake.get();
+                if wake == Wake.Idle { continue; }
+                if wake == Wake.Automatic && state.runs.at[i].phase.get() == Phase.Failed {
+                    state.runs.at[i].wake.set(Wake.Idle);
+                    continue;
+                }
+                selected = Some(i);
+                break;
+            }
+            let index = selected ?? { self.restore(move state); return Ok(next); };
+            try self.drive(move state,index,now,stop);
+        }
+        return Err(SqlError.Invalid);
+    }
+}
+
+impl ExecutionDriver for WorkflowRuntime {
+    fn activity_execute(self, catalog: ActivityRegistry, name: Slice[u8], attempt: i64, inout ctx: Instance)
+        -> Result[StepStatus[StrBuf],SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+        ensure(attempt > 0,SqlError.Invalid);
+        let key = try address(ctx.id,name,attempt);
+        defer (move key).dispose();
+        {
+            let state = self.state.replace(State.new());
+            defer self.restore(move state);
+            if let Some(fault) = state.faults.with::[Result[StrBuf,SqlError]](key.as_slice(),|bytes| copy(bytes.as_slice())) {
+                ctx.remember_fault(try move fault);
+                return Err(SqlError.Aborted);
+            }
+            if let Some(saved) = state.activities.with::[Result[StrBuf,SqlError]](key.as_slice(),|bytes| copy(bytes.as_slice())) {
+                return Ok(StepStatus::[StrBuf].Ready(try move saved));
+            }
+        }
+        // A pending interrupt can replay saved successes. Once applied,
+        // it permits fresh activities in the interrupted scope's cleanup.
+        if ctx.request() != None && !ctx.interrupted() { return Ok(StepStatus::[StrBuf].Waiting); }
+        with ExecutionDriver = self;
+        let wire = try catalog.run_result(name,ctx) else |e| {
+            if e == SqlError.Aborted {
+
+                if let Some(fault) = try ctx.activity_fault() {
+                    var state = self.state.replace(State.new());
+                    defer self.restore(move state);
+                    try put(inout state.faults,key.as_slice(),move fault);
+                }
+            }
+            return Err(e);
+        };
+        defer (move wire).dispose();
+        let reply = try ResultEncoded.decode(wire.as_slice());
+        defer (move reply).dispose();
+        if reply.complete() {
+            let bytes = try reply.exit_json();
+            errdefer (move bytes).dispose();
+            var state = self.state.replace(State.new());
+            defer self.restore(move state);
+            try put(inout state.activities,key.as_slice(),try copy(bytes.as_slice()));
+            return Ok(StepStatus::[StrBuf].Ready(move bytes));
+        }
+        return ctx.activity_reply(reply);
+    }
+
+    fn deferred_result(self, ctx: Instance, name: Slice[u8], wait: bool)
+        -> Result[Option[StrBuf],SqlError] can(Alloc,Block,Ffi) {
+        let key = try address(ctx.id,name,0);
+        defer (move key).dispose();
+        let state = self.state.replace(State.new());
+        defer self.restore(move state);
+        let value = state.deferreds.with::[Result[StrBuf,SqlError]](key.as_slice(),|bytes| copy(bytes.as_slice())) ?? return Ok(None);
+        return Ok(Some(try move value));
+    }
+
+    fn deferred_done(self, token: DeferredToken, payload: Slice[u8]) -> Result[bool,SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+        let key = try address(token.execution_id(),token.name(),0);
+        defer (move key).dispose();
+        var state = self.state.replace(State.new());
+        let published = state.publish(key.as_slice(),payload,None);
+        self.restore(move state);
+        let fresh = try published;
+        if fresh { let _ = try self.drain(Cancellation.none()); }
+        return Ok(fresh);
+    }
+
+    fn schedule_clock(self, workflow: Slice[u8], id: Slice[u8], clock: DurableClock, threshold: Option[i64])
+        -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let gate = try clock.deferred();
+        defer (move gate).dispose();
+        let key = try address(id,gate.name.as_slice(),0);
+        var state = self.state.replace(State.new());
+        defer self.restore(move state);
+        return state.schedule(move key,clock,threshold);
+    }
+
+    fn child(self, parent: Instance, name: Slice[u8], id: Slice[u8], key: Slice[u8],
+        payload: Slice[u8], discard: Option[ChildLink]) -> Result[Option[StrBuf],SqlError] can(Database,Alloc,Block,Ffi,Panic) {
+        let child = {
+            var state = self.state.replace(State.new());
+            defer self.restore(move state);
+            let index = state.index(parent.id) ?? return Err(SqlError.Invalid);
+            let i = try state.admit(self.registry,name,id,key,payload,Some(parent.in_memory_threshold()));
+            if discard == None { ensure(state.runs.at[i].phase.get() != Phase.Active,SqlError.Invalid); }
+            if discard != Some(ChildLink.Detached) { try state.link(index,i); }
+            if discard != None { return Ok(None); }
+            if state.runs.at[i].phase.get() != Phase.Empty || state.runs.at[i].wake.get() == Wake.Idle {
+                return state.runs.at[i].child_reply();
+            }
+            i
+        };
+        let now = try wall_ms();
+        let result = self.drive(self.state.replace(State.new()),child,now,parent.cancellation);
+        let state = self.state.replace(State.new());
+        defer self.restore(move state);
+        if state.runs.at[child].phase.get() != Phase.Escaped { try result; }
+        return state.runs.at[child].child_reply();
+    }
+
+    fn dispatch(self,name: Slice[u8],id: Slice[u8],operation: DriverOperation,
+        deadline: Option[Instant], stop: Cancellation) -> Result[Option[StrBuf],EngineError] can(Database,Alloc,Block,Ffi,Panic) {
+        try check_observer(deadline,stop);
+        ensure(self.registry.contains(name),EngineError.Unregistered);
+        ensure(valid_execution_id(id),EngineError.Store(SqlError.Invalid));
+        match operation {
+            DriverOperation.Submit(key,payload) => {
+                var state = self.state.replace(State.new());
+                defer self.restore(move state);
+                let _ = try state.admit(self.registry,name,id,key,payload,None) else |e| return Err(EngineError.Store(e));
+            }
+            DriverOperation.Execute(key,payload,repeated) => {
+                ensure(!self.active.get(),EngineError.Store(SqlError.Invalid));
+                if !repeated {
+                    var state = self.state.replace(State.new());
+                    defer self.restore(move state);
+                    let _ = try state.admit(self.registry,name,id,key,payload,None) else |e| return Err(EngineError.Store(e));
+                }
+            }
+            DriverOperation.Control(action) => try self.control(name,id,action) else |e| return Err(EngineError.Store(e)),
+            DriverOperation.Wait => {
+                ensure(!self.active.get() && deadline != None,EngineError.Store(SqlError.Invalid));
+                loop {
+                    let next = try self.drain(stop) else |e| return Err(EngineError.Store(e));
+                    {
+                        let state = self.state.replace(State.new());
+                        defer self.restore(move state);
+                        if let Some(i) = state.index(id) { if state.runs.at[i].phase.get() == Phase.Complete { return Ok(None); } }
+                    }
+                    var end = deadline ?? return Err(EngineError.Store(SqlError.Invalid));
+                    if let Some(due) = next {
+                        let now = try wall_ms() else |e| return Err(EngineError.Store(e));
+                        let fire = try deadline_after_ms(max(due-now,0i64) as u64) else |e| return Err(EngineError.Wait(WaitError.System(e)));
+                        if fire.before(end) { end = fire; }
+                    }
+                    try wait_until(Some(end),stop) else |e| return Err(EngineError.Wait(e));
+                    if Some(end) == deadline { return Ok(None); }
+                }
+            }
+            DriverOperation.Poll => {},
+        }
+        let _ = try self.drain(stop) else |e| return Err(EngineError.Store(e));
+        match operation {
+            DriverOperation.Control(_) => return Ok(None),
+            DriverOperation.Submit(_,_) => return Ok(None),
+            _ => {},
+        }
+        let state = self.state.replace(State.new());
+        defer self.restore(move state);
+        let value = try state.read(name,id) else |e| return Err(EngineError.Store(e));
+        return Ok(move value);
+    }
+}
+
+
+impl State {
+    fn schedule(inout self, own key: StrBuf, clock: DurableClock, threshold: Option[i64]) -> Result[(),SqlError] can(Alloc,Ffi) {
+        errdefer (move key).dispose();
+        if self.deferreds.contains(key.as_slice()) { (move key).dispose(); return Ok(()); }
+        for i in 0usize..self.clocks.len() {
+            if self.clocks.at[i].address.eq_slice(key.as_slice()) { (move key).dispose(); return Ok(()); }
+        }
+        let due = checked_add(try wall_ms(),clock.duration_ms) ?? return Err(SqlError.Invalid);
+        try self.clocks.push_or_dispose(Alarm { address: move key,due,threshold }) else |e| return Err(SqlError.OutOfMemory);
+        return Ok(());
+    }
+
+}
+
+// A running turn owns its cancellation descriptor. Control takes a short
+// reference under the table lock. No handler or finalizer runs under it.
+// Mode 0 accepts any wake, 1 and 2 request graceful and immediate
+// interruption. Mode 3 seals the result, 4 yields to a deferred replay.
+linear struct Running { mode: [AtomicUsize;1], stop: CancelToken, watches: [DeferredState;1] }
+impl Running {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let Running { mode: _,stop,watches } = move self;
+        for state in move watches { (move state).dispose(); }
+        let _ = (move stop).close();
+    }
+
+    fn interrupt(self, immediate: bool) can(Ffi) {
+        let next = if immediate { 2usize } else { 1usize };
+        loop {
+            let code = self.mode[0].load(Ordering.Acquire);
+            if code >= next { return; }
+            if let Ok(_) = self.mode[0].compare_exchange(code,next,Ordering.AcqRel,Ordering.Acquire) {
+                if immediate { let _ = self.stop.cancel(); }
+                return;
+            }
+        }
+    }
+}
+
+linear struct Completion { ready: Event }
+impl Completion {
+    pub fn dispose(own self) can(Block,Ffi) {
+        let Completion { ready } = move self;
+        let _ = (move ready).close();
+    }
+}
+
+fn share[linear V: Send + Sync](own value: V) -> Result[Arc[V],SqlError] can(Alloc,V.dispose) {
+    return Ok(try Arc::[V].new(move value) else |lost| {
+        let Unstored { item,reason: _ } = move lost;
+        (move item).dispose();
+        return Err(SqlError.OutOfMemory);
+    });
+}
+
+impl Run {
+    fn signal(self, hard: bool, abandon: bool) can(Alloc,Block,Ffi) {
+        if let Some(active) = self.live.replace(None) {
+            active.with::[()](|running| {
+                if abandon { let _ = running.stop.cancel(); }
+                else { running.interrupt(hard); }
+            });
+            if let Some(old) = self.live.replace(Some(move active)) { (move old).dispose(); }
+        }
+    }
+
+    fn complete_waiters(self) can(Alloc,Block,Ffi) {
+        if let Some(done) = self.done.replace(None) {
+            done.with::[()](|event| { let _ = event.ready.signal(); });
+            (move done).dispose();
+        }
+    }
+
+    fn waiter(self) -> Result[Option[Arc[Completion]],SqlError] can(Alloc,Block,Ffi) {
+        if self.phase.get() == Phase.Complete || self.phase.get() == Phase.Escaped { return Ok(None); }
+        let done = self.done.replace(None) ?? (try share(Completion { ready: try Event.new() else |e| return Err(SqlError.System(e)) }));
+        defer { if let Some(old) = self.done.replace(Some(move done)) { (move old).dispose(); } }
+        return Ok(Some(done.clone() ?? return Err(SqlError.OutOfMemory)));
+    }
+}
+
+linear struct Job {
+    index: usize, body: WorkflowSession, running: Arc[Running], threshold: Option[i64],
+    interrupt: Option[InterruptMode], abandon: bool,
+}
+
+impl State {
+    fn checkout(inout self, now: i64, inout due: Option[i64]) -> Result[Option[Job],SqlError] can(Alloc,Block,Ffi) {
+        due = try self.expire(now);
+        for i in 0usize..self.runs.len() {
+            let run = self.runs.at[i];
+            let wake = run.wake.get();
+            if wake == Wake.Idle || run.phase.get() == Phase.Active { continue; }
+            if wake == Wake.Automatic && run.phase.get() == Phase.Failed {
+                run.wake.set(Wake.Idle);
+                continue;
+            }
+            let stop = try CancelToken.new() else |e| return Err(SqlError.System(e));
+            let running = try share(Running { mode: [AtomicUsize.new(0usize)],stop: move stop,watches: [DeferredState.new()] });
+            errdefer (move running).dispose();
+            let live = running.clone() ?? return Err(SqlError.OutOfMemory);
+            errdefer (move live).dispose();
+            let body = run.body.replace(None) ?? return Err(SqlError.Invalid);
+            if let Some(old) = run.live.replace(Some(move live)) { (move old).dispose(); }
+            run.phase.set(Phase.Active);
+            run.error.set(None);
+            run.wake.set(Wake.Idle);
+            return Ok(Some(Job { index: i,body: move body,running: move running,threshold: run.threshold.replace(None),
+                interrupt: run.interrupt.get(),abandon: wake == Wake.Abandon }));
+        }
+        return Ok(None);
+    }
+}
+
+pub linear struct MemoryStore {
+    registry: LinearStrMap[Arc[WorkflowRegistration]],
+    table: Mutex[State],
+    ready: Event,
+    closed: AtomicBool,
+}
+
+impl MemoryStore {
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let MemoryStore { registry,table,ready,closed: _ } = move self;
+        (move table).dispose();
+        (move registry).dispose();
+        let _ = (move ready).close();
+    }
+
+    fn shutdown(self) can(Alloc,Block,Ffi) {
+        self.closed.store(true,Ordering.Release);
+        self.table.with::[()](|inout state| {
+            for i in 0usize..state.runs.len() {
+                // Interrupt the live body so its cleanup sees a failure.
+                // Abandonment deliberately skips workflow compensations.
+                state.runs.at[i].signal(true,false);
+                state.runs.at[i].complete_waiters();
+            }
+        });
+        let _ = self.ready.signal();
+    }
+
+    fn command(self,name: Slice[u8],id: Slice[u8],operation: DriverOperation,
+        deadline: Option[Instant], stop: Cancellation) -> Result[Option[StrBuf],EngineError] can(Alloc,Block,Ffi) {
+        ensure(!self.closed.load(Ordering.Acquire),EngineError.Wait(WaitError.Cancelled));
+        ensure(self.registry.contains(name),EngineError.Unregistered);
+        ensure(valid_execution_id(id),EngineError.Store(SqlError.Invalid));
+        if let DriverOperation.Wait = operation {
+            let done = (try self.table.with::[Result[Option[Arc[Completion]],EngineError]](|inout state| {
+                ensure(!self.closed.load(Ordering.Acquire),EngineError.Wait(WaitError.Cancelled));
+                let i = state.index(id) ?? return Ok(None);
+                ensure(state.runs.at[i].name.eq_slice(name),EngineError.Store(SqlError.Invalid));
+                return Ok(try state.runs.at[i].waiter() else |e| return Err(EngineError.Store(e)));
+            })) ?? return Ok(None);
+            defer (move done).dispose();
+            try done.with::[Result[(),WaitError]](|event| wait_for(Interest.read(event.ready.borrow()),stop,deadline))
+                else |e| return Err(EngineError.Wait(e));
+            return Ok(None);
+        }
+        var join: Option[Arc[Completion]] = None;
+        defer { if let Some(done) = move join { (move done).dispose(); } }
+        let result = try self.table.with::[Result[Option[StrBuf],SqlError]](|inout state| {
+            ensure(!self.closed.load(Ordering.Acquire),SqlError.Aborted);
+            match operation {
+                DriverOperation.Submit(key,payload) => {
+                    let _ = try state.admit(self.registry,name,id,key,payload,None);
+                    return Ok(None);
+                }
+                DriverOperation.Execute(key,payload,repeated) => {
+                    if !repeated { let _ = try state.admit(self.registry,name,id,key,payload,None); }
+                }
+                DriverOperation.Control(action) => {
+                    let i = state.index(id) ?? return Ok(None);
+                    let run = state.runs.at[i];
+                    ensure(run.name.eq_slice(name),SqlError.Invalid);
+                    if run.phase.get() == Phase.Complete { return Ok(None); }
+                    if action == ExecutionControl.Interrupt || action == ExecutionControl.RequestInterrupt {
+                        let hard = action == ExecutionControl.Interrupt;
+                        if hard {
+                            if run.phase.get() == Phase.Active {
+                                if let Some(old) = replace(inout join,try run.waiter()) { (move old).dispose(); }
+                            }
+                            run.interrupt.set(Some(InterruptMode.Immediate));
+                        }
+                        else if run.interrupt.get() == None { run.interrupt.set(Some(InterruptMode.Graceful)); }
+                        run.signal(hard,false);
+                    }
+                    if action == ExecutionControl.Abandon { run.signal(false,true); }
+                    run.notify(if action == ExecutionControl.Abandon { Wake.Abandon } else { Wake.Explicit },None);
+                    return Ok(None);
+                }
+                _ => {},
+            }
+            return state.read(name,id);
+        }) else |e| {
+            if self.closed.load(Ordering.Acquire) { return Err(EngineError.Wait(WaitError.Cancelled)); }
+            return Err(EngineError.Store(e));
+        };
+        if let DriverOperation.Poll = operation { return Ok(move result); }
+        let _ = self.ready.signal();
+        if let Some(done) = join {
+            try done.with::[Result[(),WaitError]](|event| wait_for(Interest.read(event.ready.borrow()),stop,deadline))
+                else |e| { if let Some(item) = move result { (move item).dispose(); } return Err(EngineError.Wait(e)); };
+        }
+        return Ok(move result);
+    }
+}
+
+/// A scoped, shareable driver. A handler can park indefinitely without
+/// blocking client-side polling, interruption, or another ready worker.
+pub linear struct WorkflowMemory { store: [Arc[MemoryStore];1] }
+
+impl WorkflowMemory {
+    fn from_turn(turn: Turn) -> Result[Option[WorkflowMemory],SqlError] {
+        let store = turn.memory ?? return Ok(None);
+        return Ok(Some(WorkflowMemory { store: [store[0].clone() ?? return Err(SqlError.OutOfMemory)] }));
+    }
+
+    fn shared(self) -> Slice[Arc[MemoryStore]] { return self.store[..]; }
+
+    pub fn clone(self) -> Result[WorkflowMemory,SqlError] {
+        return Ok(WorkflowMemory { store: [self.store[0].clone() ?? return Err(SqlError.OutOfMemory)] });
+    }
+
+    pub fn dispose(own self) can(Alloc,Block,Ffi) {
+        let WorkflowMemory { store } = move self;
+        for value in move store { (move value).dispose(); }
+    }
+
+    fn open[L,R](layers: L,env: R) -> Result[WorkflowMemory,SqlError] can(Alloc,Block,Ffi) {
+        var runtime = WorkflowRuntime.new();
+        try install_layers(inout runtime,layers,env) else |e| { (move runtime).dispose(); return Err(e); };
+        let WorkflowRuntime { registry,state,active: _,current: _,request: _,abandoned: _ } = move runtime;
+        errdefer (move registry).dispose();
+        let table = try Mutex::[State].new((move state).into_inner()) else |lost| {
+            let Rejected { code,item } = move lost;
+            (move item).dispose();
+            return Err(SqlError.System(code));
+        };
+        errdefer (move table).dispose();
+        let ready = try Event.new() else |e| return Err(SqlError.System(e));
+        let shared = try share(MemoryStore { registry: move registry,table: move table,ready: move ready,closed: AtomicBool.new(false) });
+        return Ok(WorkflowMemory { store: [move shared] });
+    }
+
+    pub fn provide[L,R,linear A,cap E](layers: L,env: R,workers: usize,
+        use: inout scoped fn(WorkflowMemory) -> Result[A,EngineError] can(E))
+        -> Result[A,EngineError] can(Alloc,Block,Ffi,Panic,E,A.dispose) {
+        ensure(workers > 0,EngineError.Store(SqlError.Invalid));
+        let driver = try WorkflowMemory.open(layers,env) else |e| return Err(EngineError.Store(e));
+        defer (move driver).dispose();
+        let stop = try CancelToken.new() else |e| return Err(EngineError.Store(SqlError.System(e)));
+        defer { let _ = (move stop).close(); }
+        let error = try Mutex::[Option[SqlError]].new(None) else |e| return Err(EngineError.Store(SqlError.System(e.code)));
+        defer (move error).dispose();
+        let result = try joined_threads::[Result[A,EngineError]](workers,Cancellation.none(),stop,|| {
+            if let Err(e) = driver.work(stop.watch()) {
+                error.with::[()](|inout slot| { if slot == None { slot = Some(e); } });
+                driver.store[0].with::[()](|store| store.shutdown());
+                let _ = stop.cancel();
+            }
+        },|| {
+            defer driver.store[0].with::[()](|store| store.shutdown());
+            return use(driver);
+        }) else |e| return Err(EngineError.Store(e));
+        if let Some(e) = error.with::[Option[SqlError]](|inout slot| slot) {
+            if let Ok(value) = move result { (move value).dispose(); }
+            return Err(EngineError.Store(e));
+        }
+        return move result;
+    }
+
+    pub fn escaped_exit(self,id: Slice[u8]) -> Result[Option[StrBuf],SqlError] can(Alloc,Block) {
+        return self.store[0].with::[Result[Option[StrBuf],SqlError]](|store|
+            store.table.with::[Result[Option[StrBuf],SqlError]](|inout state| {
+                let i = state.index(id) ?? return Ok(None);
+                let run = state.runs.at[i];
+                if run.phase.get() != Phase.Escaped { return Ok(None); }
+                let fault = run.reply.replace(StrBuf.new());
+                defer { let empty = run.reply.replace(move fault); (move empty).dispose(); }
+                if fault.len() == 0 { return Ok(None); }
+                return Ok(Some(try copy(fault.as_slice())));
+            }));
+    }
+
+    // A non-owning observation of the current turn, including its wait set.
+    fn live_turn(self,id: Slice[u8]) -> Option[Weak[Running]] can(Alloc,Block,Ffi) {
+        return self.store[0].with::[Option[Weak[Running]]](|store|
+            store.table.with::[Option[Weak[Running]]](|inout state| {
+                let i = state.index(id) ?? return None;
+                let run = state.runs.at[i];
+                let live = run.live.replace(None) ?? return None;
+                let weak = live.downgrade();
+                if let Some(old) = run.live.replace(Some(move live)) { (move old).dispose(); }
+                return Some(move weak);
+            }));
+    }
+
+    fn work(self, stop: Cancellation) -> Result[(),SqlError] can(Alloc,Block,Ffi,Panic) {
+        let db = try Client.memory();
+        defer { let _ = (move db).close(); }
+        with Database = db, ExecutionDriver = self;
+        return self.store[0].with::[Result[(),SqlError]](|store| {
+            while !store.closed.load(Ordering.Acquire) && stop.check() == Ok(()) {
+                try store.ready.clear() else |e| return Err(SqlError.System(e));
+                let now = try wall_ms();
+                var due: Option[i64] = None;
+                let next = try store.table.with::[Result[Option[Job],SqlError]](|inout state| {
+                    if store.closed.load(Ordering.Acquire) { return Ok(None); }
+                    return state.checkout(now,inout due);
+                });
+                if let Some(job) = move next {
+                    let _ = store.ready.signal();
+                    try self.run(store,move job,now);
+                    continue;
+                }
+                let until = if let Some(ms) = due {
+                    Some(try deadline_after_ms(max(ms-now,0i64) as u64) else |e| return Err(SqlError.System(e)))
+                } else { None };
+                if let Err(WaitError.System(code)) = wait_for(Interest.read(store.ready.borrow()),stop,until) {
+                    return Err(SqlError.System(code));
+                }
+            }
+            return Ok(());
+        });
+    }
+
+    fn run(self,store: MemoryStore,own job: Job,now: i64) -> Result[(),SqlError] can(Database,ExecutionDriver,Alloc,Block,Ffi,Panic) {
+        let Job { index,body,running,threshold,interrupt,abandon } = move job;
+        defer (move running).dispose();
+        var session = Some(move body);
+        defer { if let Some(value) = move session { (move value).dispose(); } }
+        let request = [Cell::[Option[InterruptMode]].new(interrupt)];
+        let abandoned = [Cell::[bool].new(abandon)];
+        let raw = if abandon { Err(SqlError.Aborted) } else {
+            running.with::[Result[StrBuf,SqlError]](|active| {
+                if let Some(entry) = session {
+                    let turn = Turn { owners: entry.scope[..],request: request[..],abandoned: abandoned[..],
+                        threshold,memory: Some(self.store[..]),signal: Some(active.mode[..]),watches: Some(active.watches[..]),..default };
+                    return entry.invoke(now,active.stop.watch(),turn);
+                }
+                return Err(SqlError.Invalid);
+            })
+        };
+        var error: Option[SqlError] = None;
+        var phase = Phase.Escaped;
+        var output = match move raw {
+            Ok(data) => {
+                let reply = try ResultEncoded.decode(data.as_slice()) else |e| { (move data).dispose(); return Err(e); };
+                defer (move reply).dispose();
+                phase = if reply.complete() { Phase.Complete } else if reply.can_resume(false) { Phase.Suspended } else { Phase.Failed };
+                move data
+            }
+            Err(e) => {
+                error = Some(e);
+                if let Some(entry) = session {
+                    entry.scope[0].abandon();
+                    (try entry.escaped_exit()) ?? StrBuf.new()
+                } else { StrBuf.new() }
+            }
+        };
+        defer { let _ = store.ready.signal(); }
+        store.table.with::[()](|inout state| {
+            let run = state.runs.at[index];
+            if let Some(active) = run.live.replace(None) { (move active).dispose(); }
+            if abandon || run.wake.get() == Wake.Abandon {
+                run.interrupt.set(None);
+                run.wake.set(Wake.Idle);
+                phase = Phase.Empty;
+                error = None;
+            }
+            if phase != Phase.Complete {
+                if let Some(old) = run.body.replace(replace::[Option[WorkflowSession]](inout session,None)) { (move old).dispose(); }
+            } else { run.interrupt.set(request[0].get()); }
+            run.error.set(error);
+            if phase == Phase.Complete || phase == Phase.Escaped { run.complete_waiters(); }
+            state.finish(index,phase,replace(inout output,StrBuf.new()),threshold);
+        });
+        (move output).dispose();
+        return Ok(());
+    }
+}
+
+impl ExecutionDriver for WorkflowMemory {
+    fn dispatch(self,name: Slice[u8],id: Slice[u8],operation: DriverOperation,
+        deadline: Option[Instant], stop: Cancellation) -> Result[Option[StrBuf],EngineError] can(Alloc,Block,Ffi) {
+        try check_observer(deadline,stop);
+        return self.store[0].with::[Result[Option[StrBuf],EngineError]](|store| store.command(name,id,operation,deadline,stop));
+    }
+
+    fn child(self, parent: Instance, name: Slice[u8], id: Slice[u8], key: Slice[u8],
+        payload: Slice[u8], discard: Option[ChildLink]) -> Result[Option[StrBuf],SqlError] can(Alloc,Block,Ffi) {
+        return self.store[0].with::[Result[Option[StrBuf],SqlError]](|store| {
+            defer { let _ = store.ready.signal(); }
+            return store.table.with::[Result[Option[StrBuf],SqlError]](|inout state| {
+                let owner = state.index(parent.id) ?? return Err(SqlError.Invalid);
+                let child = try state.admit(store.registry,name,id,key,payload,Some(parent.in_memory_threshold()));
+                ensure(owner != child || discard != None,SqlError.Invalid);
+                if discard != Some(ChildLink.Detached) { try state.link(owner,child); }
+                if discard != None { return Ok(None); }
+                return state.runs.at[child].child_reply();
+            });
+        });
+    }
+
+    fn deferred_done(self, token: DeferredToken, payload: Slice[u8]) -> Result[bool,SqlError] can(Alloc,Block,Ffi) {
+        let key = try address(token.execution_id(),token.name(),0);
+        defer (move key).dispose();
+        return self.store[0].with::[Result[bool,SqlError]](|store| {
+            defer { let _ = store.ready.signal(); }
+            return store.table.with::[Result[bool,SqlError]](|inout state| state.publish(key.as_slice(),payload,None));
+        });
+    }
+
+    fn deferred_result(self, ctx: Instance, name: Slice[u8], wait: bool)
+        -> Result[Option[StrBuf],SqlError] can(Alloc,Block,Ffi) {
+        let key = try address(ctx.id,name,0);
+        defer (move key).dispose();
+        return self.store[0].with::[Result[Option[StrBuf],SqlError]](|store|
+            store.table.with::[Result[Option[StrBuf],SqlError]](|inout state| {
+                let value = state.deferreds.with::[Result[StrBuf,SqlError]](key.as_slice(),|bytes| copy(bytes.as_slice())) ?? return Ok(None);
+                return Ok(Some(try move value));
+            }));
+    }
+
+    fn schedule_clock(self, workflow: Slice[u8], id: Slice[u8], clock: DurableClock, threshold: Option[i64])
+        -> Result[(),SqlError] can(Alloc,Block,Ffi) {
+        let gate = try clock.deferred();
+        defer (move gate).dispose();
+        return self.store[0].with::[Result[(),SqlError]](|store| {
+            defer { let _ = store.ready.signal(); }
+            return store.table.with::[Result[(),SqlError]](|inout state|
+                state.schedule(try address(id,gate.name.as_slice(),0),clock,threshold));
+        });
+    }
+
+    fn activity_execute(self, catalog: ActivityRegistry, name: Slice[u8], attempt: i64, inout ctx: Instance)
+        -> Result[StepStatus[StrBuf],SqlError] can(Alloc,Block,Ffi,Panic) {
+        ensure(attempt > 0,SqlError.Invalid);
+        let key = try address(ctx.id,name,attempt);
+        defer (move key).dispose();
+        return self.store[0].with::[Result[StepStatus[StrBuf],SqlError]](|store| {
+            let cached = try store.table.with::[Result[Option[StrBuf],SqlError]](|inout state| {
+                if let Some(fault) = state.faults.with::[Result[StrBuf,SqlError]](key.as_slice(),|bytes| copy(bytes.as_slice())) {
+                    ctx.remember_fault(try move fault);
+                    return Err(SqlError.Aborted);
+                }
+                let value = state.activities.with::[Result[StrBuf,SqlError]](key.as_slice(),|bytes| copy(bytes.as_slice())) ?? return Ok(None);
+                return Ok(Some(try move value));
+            });
+            if let Some(saved) = move cached { return Ok(StepStatus::[StrBuf].Ready(move saved)); }
+            if ctx.request() != None && !ctx.interrupted() { return Ok(StepStatus::[StrBuf].Waiting); }
+            let db = try Client.memory();
+            defer { let _ = (move db).close(); }
+            with ExecutionDriver = self, Database = db;
+            let wire = try catalog.run_result(name,ctx) else |e| {
+                if e == SqlError.Aborted {
+                    try store.table.with::[Result[(),SqlError]](|inout state| {
+                        if let Some(fault) = try ctx.activity_fault() {
+                            try put(inout state.faults,key.as_slice(),move fault);
+                        }
+                        return Ok(());
+                    });
+                }
+                return Err(e);
+            };
+            defer (move wire).dispose();
+            let reply = try ResultEncoded.decode(wire.as_slice());
+            defer (move reply).dispose();
+            if !reply.complete() { return ctx.activity_reply(reply); }
+            let bytes = try reply.exit_json();
+            errdefer (move bytes).dispose();
+            try store.table.with::[Result[(),SqlError]](|inout state|
+                put(inout state.activities,key.as_slice(),try copy(bytes.as_slice())));
+            return Ok(StepStatus::[StrBuf].Ready(move bytes));
+        });
+    }
+}
