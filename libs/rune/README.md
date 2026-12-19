@@ -9,6 +9,9 @@ from DerpUI. To import the 700 face again, run `woff2_decompress` on
 DerpUI's `assets/fonts/Inter-Bold.woff2` and pass the resulting TTF to
 `pack_assets.py --bold`. The usual `--check` uses the embedded font.
 
+In automatic mode a Wayland window remembers a failed Vulkan loader or device
+probe and uses Pixman for subsequent frames. Surface, swapchain and submission
+failures still allow another attempt. Explicit Vulkan requests always probe.
 Linux builds require Fontconfig 2.17 or newer. The first fallback lookup loads
 one Fontconfig configuration for the process. Each text engine keeps its own
 FreeType library, faces and glyph cache.
@@ -175,7 +178,10 @@ toplevel is created by `Surface`.
    `PlatformEvent.PointerCancel` when a device disappears mid-gesture.
    This restores a dragged slider's initial value and clears capture.
    Monitor `wake_fd()` and `deadline()` and deliver `Wake` and `TimerDue`. Read `cursor()`, `ime`, `drop_types()` and any
-   clipboard, drag or resize request before the next update. The host routes
+   clipboard, drag, resize or fullscreen request before the next update.
+   `Frame.set_fullscreen(enabled)` asks the Wayland compositor to change the
+   toplevel state. Embedded hosts read `Surface.fullscreen_request()` for
+   the same request and deliver any resulting resize. The host routes
    these to its own seat and can export `snapshot(title)` to its accessibility
    service. For a `paste_request()`, deliver `PlatformEvent.Paste(id, range)`
    using the requested ID. A late reply for another editor is discarded.
@@ -226,6 +232,8 @@ The tests cover UNORM, not that fallback or wide-gamut surfaces.
 
 Pixman reads straight sRGB image bytes directly. Untinted, pixel-aligned
 images at native size use clipped source rows with the supplied stride.
+Retained images and images larger than 1024 pixels on either axis use bilinear sampling with clamped edges. The shared glyph atlas keeps nearest sampling to avoid bleeding across entries.
+Use `UiStyle { image_cover: true, ..default }` for a thumbnail that fills its box. Rune crops around the center after rotation and shares the original image with the full-size view.
 Opacity ramps with constant RGB encode the color once per command.
 
 See [embedded_slider and embedded_text_selection](rune_tests.derp) for executable
@@ -306,6 +314,31 @@ measure a `TextRequest` with `text_size` between presentations, using the
 same fonts as its next frame. Finish the current frame before measuring.
 Use `UiStyle.strikethrough` on a label to cross out each shaped line.
 An input with an explicit focus colour shows its border on pointer focus too.
+Pass the same ordered UTF-8 byte ranges as `TextRequest.spans` for direct measurement, or `[]` for plain text. Bold, italic and monospace affect shaping and wrapping. Paint and interaction attributes do not affect advances.
+
+Use `Frame.label_spans(text, spans, style)` for colored, bold, italic, underlined or struck-through ranges
+within a single shaped label. Supply ordered, non-overlapping `TextSpan` ranges
+with UTF-8 byte boundaries and an exclusive end. Set `background` to an
+sRGB RGBA color to highlight a range across wrapped lines. The default
+is transparent.
+
+`UiStyle.ellipsis: true` shortens a label to one line at a grapheme boundary.
+Set `ellipsis_tail` to the number of trailing graphemes to keep after the
+ellipsis when space permits. The visible prefix and suffix retain their
+fonts, colors, decorations and pointer tags. The inserted ellipsis uses the
+label's base style and has no pointer tag. A positive `line_clamp` takes
+precedence and uses end truncation on the last line.
+
+Text engine clients can call `MeasuredText.source_byte(cluster.start_byte)`
+to find the corresponding UTF-8 byte in the original label. It returns
+`None` for the inserted ellipsis. Cluster and line offsets themselves
+refer to the displayed text.
+
+`Frame.pointer_span()` returns the tag under the pointer during Hover,
+PointerDown and PointerUp, or zero outside a tagged cluster.
+Call `Frame.consume_key()` in `Event.KeyDown` to skip the default action for
+that key, for example to submit on Return in a multiline editor while leaving
+Shift+Return to insert a newline. IME preedit retains priority.
 `Frame.pointer_mods()` returns the current button event's modifiers on
 `PointerDown` and `PointerUp`. During a pointer-generated `Press` it returns
 the release modifiers. Keyboard and accessibility actions return `None`.
@@ -332,13 +365,30 @@ shows the input border on pointer focus. Set `shadow_on_focus` to use the
 shadow only while focused. `strikethrough` draws a line through each shaped
 line of a label.
 
+Call `Frame.retain_multiline_input(target, text)` in place of a temporarily hidden multiline field to keep its selection and undo history while its controlled text stays unchanged. The retained field takes no flow space and cannot receive focus or input. `Frame.key_repeat()` is true only during a repeated key-down event. Use it to avoid toggling modes repeatedly while a shortcut is held.
+
+`f.input_selection(editor)` reads the ordered UTF-8 byte offsets from the committed input, even while another control has focus. Password fields and disabled or missing inputs return `None`.
+
+For an emoji picker or toolbar, call
+`try f.replace_selection(editor, symbol, inout value)` once per dispatch.
+`Frame.replace_range(target, start, end, text, inout value)` uses the same transaction with an explicit half-open UTF-8 byte range. Both offsets must fall on character boundaries. Invalid ranges return `UiError.Invalid` before changing the output or editor.
+The editor may have lost focus to another control. Rune uses the retained
+selection, filters the inserted UTF-8 as for a paste, and writes the full
+result into the caller's `StrBuf`. Rebuild the same input with that value
+during this dispatch. Rune puts the caret after the insertion and records
+a separate undo step. Call `f.focus(editor)` to return keyboard focus.
+The operation sends no `Event.Input`. It rejects passwords, disabled or
+missing inputs and invalid UTF-8 with `UiError.Invalid`. A second staged
+replacement returns `UiError.Duplicate`. A discarded frame leaves the
+editor unchanged. The caller owns the preview in `value`.
+
 `Frame.password_input` takes a target, accessible name, controlled text,
 disabled flag and style. The owner receives the text in `Event.Input` and
 should clear it after submission or dismissal. Rune shows bullets and
 omits the value from accessibility snapshots, clipboard copy, undo history
 and IME surrounding text. These measures do not guarantee memory erasure.
 
-Ordinary scroll views reveal newly focused controls and preserve subsequent manual scrolling.
+Ordinary scroll views reveal keyboard and programmatic focus and preserve subsequent manual scrolling. Pressing a partially visible button with the pointer keeps the scroll offset stable through release.
 Set `UiStyle.scrollbar_rgba` on a vertical scroll view to draw a draggable
 thumb when the content overflows. Children are clipped inside the padding
 and outside the 11 logical pixel track. Allow for that track when sizing
@@ -346,6 +396,13 @@ fixed-width children. Set `overlay_scrollbar: true` to let rows extend
 under a translucent thumb. In both modes the track handles pointer presses
 before the rows beneath it. Dragging across a row never activates it.
 The application controls virtual list offsets.
+Call `Frame.scroll_to(target, offset)` after building a regular scroll container in the same frame to set its vertical position. Layout clamps the offset to the available range. Virtual lists use their own offset argument.
+
+`Frame.scroll_position(target)` reads the vertical offset and limit in logical pixels
+from the committed scroll container, including input processed before dispatch.
+It returns `None` for missing targets and other node kinds. To reveal a group
+without adding a button or a tab stop, use `Frame.anchor_begin(target, style)`,
+close it with `Frame.end()` and call `Frame.reveal(target)`.
 
 ```derp
 try f.select(s.output, "Output", Some(s.channel), s.open, channels[..],
@@ -362,6 +419,24 @@ move focus inside the list, Home and End reach the extremes, and Space or
 Enter accepts. Escape or an outside press restores focus. Tab and Shift+Tab
 close and continue traversal. Generic popovers also send Dismiss on Escape
 or an outside press, with the anchor ID or zero for an unanchored modal.
+
+A modal with a built-in title defaults to a 12 px gap. With an empty title, `modal_begin` preserves `UiStyle.gap`, including zero, so a custom header, divider and content can touch.
+
+Labels with `clip: true` intersect their own bounds with the inherited clip. `UiStyle.line_clamp` limits wrapped labels to the specified number of lines, with an ellipsis at a grapheme boundary on overflow. Zero disables the limit.
+
+`UiStyle.align` values 0, 1, 2 and 3 select start, center, end and stretch on the cross axis. Stretch sizes automatic dimensions to the flex line. `justify: 3u8` distributes space between items on the main axis.
+
+Set `UiStyle.padding` to `Some(Edges { ... })` to override widget padding on all four sides. Explicit zero edges are preserved on modals, selects, multiline inputs and tooltips.
+
+Call `f.modal_backdrop(rgba, sigma)` while building a frame to tint the
+viewport behind its overlays. The blur precedes the straight sRGB tint.
+Sigma is in logical pixels, from 0 (tint only) through 64. Three box
+passes approximate a Gaussian at device scale, capped at radius 127.
+Rune rasterizes the underlying content on the CPU and retains one
+filtered image for both Pixman and Vulkan. Overlay changes reuse that
+image when background commands, glyphs and retained images match.
+Inline image bytes require a fresh capture. Omit the call when closing
+the dialog.
 
 Use `f.context_menu(anchor, style)` for a column of actions. Setting
 `UiStyle.absolute` places it at the given surface coordinates, clamped to
@@ -433,16 +508,23 @@ EOF. An interrupted or oversized read produces no partial edit.
 ## Verification
 
 Run from the repository root with the DerpL compiler built. The live test uses
-a private headless Sway seat, a private D-Bus session, AT-SPI2, PyGObject, Pillow,
-grim, wayland-scanner and a C test input device built with libwayland-client and
+a private headless Sway seat, Xwayland, libxcb, a private D-Bus session, AT-SPI2,
+PyGObject, Pillow, grim, wayland-scanner and a C test input device built with libwayland-client and
 libxkbcommon. Install Noto Color Emoji for the color and joined-glyph tests.
+The XCB fixture connects through a private socket to exercise window creation,
+geometry, focus and selection transfers. The retained Vulkan fixture checks
+application metadata and frame completion across two fullscreen changes.
 Supply a DerpEcosystem session executable for the additional
 isolated compositor check. Pass a second path to save the compositor's PPM
 capture of the committed IME character. The test does not restart the user's
 desktop. On Lavapipe, [icd.py](../../tests/rune/icd.py) preloads the driver
 in sanitized clients to keep LLVM caches reachable during leak checking.
-There are no leak suppressions. The unit test similarly keeps the local ICD
-mapped. Its private Wayland case requires an explicit test seat. The live
+There are no leak suppressions. Each isolated Vulkan test selects and keeps
+the local ICD mapped before creating a device or starting rendering threads.
+When the suite runs inside another project, it finds the SDK's Lavapipe
+installation relative to `DERP_STD_DIR`. Explicit `VK_DRIVER_FILES` and
+`VK_ICD_FILENAMES` selections take precedence. The private Wayland unit test
+requires an explicit test seat. The live
 harness exercises the window, IME, clipboard, drag, tabs, mute, slider,
 output selection and accessible Unicode edits separately. It checks color pixels,
 moves over a joined family emoji and deletes the whole grapheme with one key. It checks thumb
@@ -638,3 +720,16 @@ Close each with `Frame.end`.
 
 Set `tabular_nums` on `UiStyle` or `TextStyle` for constant digit advances
 with fonts that provide the OpenType `tnum` feature.
+
+`Frame.image_sequence(images, period_ms, style)` loops a retained sequence of
+at least two image handles with identical width, height and stride. The period
+covers one cycle and must be positive. Visible sequences follow the surface
+clock, damage their clipped bounds on frame changes and share the original
+pixel buffers. Reduced motion keeps the first frame. Hidden and offscreen
+sequences do not request animation frames.
+
+`Frame.bounds(target)` reads the last committed layout in window coordinates.
+The rectangle includes the scroll displacement and is not clipped. A missing
+or hidden target returns `None`.
+
+Text shaping follows Unicode Emoji_Presentation by default. Explicit VS15 and VS16 selectors request text and emoji presentation respectively. Color depends on the system fonts.
