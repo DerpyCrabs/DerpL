@@ -36,6 +36,14 @@ fn load_config(path: Slice[u8]) -> Result[Buffer, IoErr] can(Alloc, Block) {
 
 A function can return a borrowed slice when its origin is unambiguous. A record marked `@view` can group borrowed fields for the lifetime of the borrow. Exclusive views also require disjoint access. Ordinary stored records and heap containers cannot retain local borrows. Guards marked `@scoped_guard` stay in their scope. See [the view rules](SPEC.md#33-second-class-lexical-borrows--aliasing-rules).
 
+### SDK ownership and secrets
+
+The compiler requires `can(RawPtr)` on public pointer parameters, including C imports. It also checks local flows from public `usize` parameters into pointer casts. The SDK audit checks conventional address names and foreign parameters. Run `python3 -B tools/rawptr_audit.py` before committing binding changes. `getenv_str` takes a byte slice and returns an owned optional string. A caller that already has an output buffer can use `getenv_slice`.
+
+Use [SecretBuf](std/linux/secret.derp) for credentials. Move an existing string into `SecretBuf.take` or copy a slice with `SecretBuf.from_slice`. The latter leaves cleanup of the original bytes to the caller. Use `SecretBuf.zeroed(len)` and `expose_mut()` for direct derivation into fixed-size storage. Read the result through `expose()`. Replacement and disposal wipe the stored bytes. For authentication, `AuthToken.from_slice` rejects empty input and retains a SHA-256 verifier. Compare a candidate with `ct_eq`. The compiler rejects structural equality for these types, including inside an aggregate.
+
+The [D-Bus iterator](libs/dbus/dbus.derp) borrows its message. Finish each container cursor and pass the result to the owning guard's `end`, or abandon the guard on failure. Keep the owner of a Vulkan texture, GBM buffer, PipeWire proxy or XCB reply alive until the last use of its raw view. Borrow a KMS fence for submission and transfer an owned descriptor when importing a Vulkan wait.
+
 ### Static Capabilities & Contextual Effects
 
 Functions declare their requirements in `can(...)`, checked at compile time with zero runtime cost:
@@ -104,6 +112,22 @@ fn zero_page(out dst: Page) {
 
 Functions can attach `requires`, `ensures`, `invariant`, and `decreases` clauses verified automatically by Z3 via `bin/derp verify`, with `--verify-elide-checks` to strip proven-safe bounds and overflow checks. `bin/derp miri` interprets MIR directly to catch undefined behavior, aliasing violations, data races and leaks. [Hosted execution](SPEC.md#63-miri-execution) can perform real I/O and call native libraries. Only run trusted programs.
 
+Struct predicates such as `struct Span invariant(self.lo <= self.hi) { lo: usize, hi: usize }`
+are checked at construction, direct field updates and function boundaries.
+[Verified bounds](tests/pass/verified_bounds.derp) combines checked dynamic
+indices, vector growth, loop invariants and float-to-integer conversions.
+
+Run `bin/derp test --tag verify` for the verification suite. Use
+`DERP_VERIFY_CACHE_STATS=1 bin/derp verify libs/image/derp.toml` to check reuse.
+Add `--no-verify-cache` only for an independent solver run.
+`DERP_VERIFY_CACHE_STATS=1` reports solver calls and hits. A query key includes
+the solver version, time limit and SMT input through that obligation.
+Moving a diagnostic line preserves its key. A change to a premise or goal
+invalidates it. Unknown results are retried. In JSON output, failed solver
+queries carry a `reason` of `timeout`, `unknown` or `solver_error`.
+The proof count covers generated conditions. External calls and bodies
+outside the verification scope are listed separately by `--json`.
+
 ```derp
 pub fn gauss_sum(n: u32) -> u32
     requires(n <= 250u32)
@@ -149,6 +173,8 @@ pub fn gauss_sum(n: u32) -> u32
 - **Desktop, Graphics & Media (Linux):** `wayland` (+ `tools/wayland_bindgen.py` pure-DerpL XML protocol codegen), `drm`, `input`, `dbus` (client RPC & server dispatch), `pipewire`, `image`, and `rune`
 
 `libs/rune` is a native DerpL Linux port of **[anomalyco/rune](https://github.com/anomalyco/rune)** (MIT-licensed UI framework by Anomaly), targeting upstream revision [`26974aa`](https://github.com/anomalyco/rune/tree/26974aa9e879ee46073ca0c2ca6a2798a5beb0b9) with embedded SIL OFL [Inter](https://rsms.me/inter/). See [libs/rune/README.md](libs/rune/README.md) for upstream credits and licensing.
+
+For display, `image.decode_display` applies EXIF orientation to JPEG, PNG and WebP images. It converts embedded RGB profiles in JPEG APP2 and WebP ICCP to sRGB before rotation. Missing or unusable profiles leave decoded pixels unchanged. PNG uses libpng's simplified RGBA output. Use `image.decode_auto` when working in source coordinates or managing color separately.
 
 ### Wayland server contracts
 

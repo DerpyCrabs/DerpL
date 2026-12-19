@@ -13,6 +13,8 @@ DerpL is a statically typed, zero-GC systems language targeting ISO C23 (`-ffree
 
 ---
 
+The Linux credential API lives in `std.linux.secret` because erasure calls `explicit_bzero`. The linear `SecretBuf` owns its backing storage and provides no formatter or JSON encoder. Its sole consuming destructor clears the live bytes. `AuthToken` is a distinct wrapper around a private-field verifier, constructed only for nonempty input. `JsonDoc.with_sensitive` preallocates its decoded string arena, borrows the document for one callback, and invokes the supplied eraser on both success and parse failure. The input buffer remains the caller's responsibility.
+
 ## 2. Lexical Structure & Types
 
 ### 2.1 Primitives
@@ -22,6 +24,7 @@ DerpL is a statically typed, zero-GC systems language targeting ISO C23 (`-ffree
 - Other scalars: `bool`, `()` (unit). A [unit-valued expression](tests/pass/unit_value.derp) initializes its destination on every reachable success path. It can supply a local, a tuple element or the result of a [concurrent task](tests/pass/task_unit.derp).
 - Tuples: `(A, B)` / `(A, B, C)` with `.0`/`.1` indexing, `let (a, b) = expr;` destructuring (supports linear elements), and structural `==`. Flat tuple patterns match copyable tuples without views. Each position accepts a binding, wildcard, or integer or boolean literal alternatives. A binding cannot be shared across alternatives. An unguarded arm covering every position is required for exhaustiveness. The scrutinee is evaluated once. Use `let` destructuring to move linear components.
 - Raw pointers (dereferencing requires `can(RawPtr)`): `*T` (const pointer), `*mut T` (mutable pointer)
+  Public functions with a declared pointer parameter require `can(RawPtr)`, including generic declarations and C imports. A local `trust(RawPtr)` cannot satisfy the public declaration. The compiler traces integer-to-pointer and integer-to-function casts back to public `usize` inputs through local copies, arithmetic, branches and loops in MIR. An opaque generic value does not acquire a pointer parameter contract solely because a caller instantiates it with a pointer. Use borrowed views or a linear owner for safe APIs. Run `python3 tools/rawptr_audit.py` for the additional SDK policy covering conventional handle names and C parameters. Address provenance across arbitrary external calls is outside the local analysis.
 - Fixed-size owned arrays: `[T; N]` where `N` is a compile-time `usize` constant
 - Second-class views (storage rules in §3.3): `Slice[T]`, `MutSlice[T]`, `dyn Interface`, and `@scoped_guard` linear structs
 - Function pointers: `fn(Params...) -> Ret` or `fn(Params...) -> Ret can(Caps...)` (including `LockLevel <= N`)
@@ -265,6 +268,35 @@ fn advance_to_end(n: usize) -> usize {
 }
 ```
 
+A struct may have one `invariant(predicate)` after its name and generic parameters.
+For example, `struct Cursor invariant(self.pos <= self.end) { pos: usize, end: usize }`
+relates two fields of each value. The predicate must be boolean. It can use
+`self`, field projections, integer, character and boolean literals, casts,
+boolean negation, binary operators and field lengths. A user-defined length
+getter must be a pure read returning the field directly. Const parameters
+are substituted before the predicate is checked.
+
+A struct literal must establish its invariant. Direct writes to fields of a
+local struct must preserve it. For direct struct parameters the predicate is
+an implicit precondition, except for `out` storage. Direct struct results and
+`inout` parameters must satisfy the predicate after cleanup on return.
+These obligations use the normal MIR contract checks, including when a
+literal initializes an `out` destination. This is a boundary check on the
+record itself. It does not recursively validate arbitrary aggregates or
+writes through foreign pointers. To validate a named record after extracting
+it from a payload or external container, `invariant_holds(record)` evaluates
+the declared predicate and returns a boolean. Neither branch is assumed.
+A record without an invariant is rejected. For a result wrapped in `Option` or `Result`,
+state the relation between the payload and the inputs with
+`ensures(match result { ... })` to make it available to callers.
+
+A range loop can use `for i in 0usize..n invariant(v.len() == i)`.
+The initial state and each live back edge must satisfy the assertion.
+An early error return has no back edge. For `Vec.push`, success increments
+the old length by one and failure preserves it. A slice borrowed from the
+vector has that length. Payload facts follow the selected tag through
+`match` and `try`.
+
 A `while` condition may be followed by boolean `invariant(...)` clauses and then one optional `decreases(...)`. The measure is a live unsigned local or by-value parameter, or a subtraction of two such names of the same type. Calls, constants, signed values, mutable aliases and `inout` parameters are invalid operands. Outside this header position `decreases` remains an ordinary identifier.
 
 `derp verify` checks that the measure is defined on entry, even if the first condition is false. It compares the value before the condition with the value after cleanup on each reachable fallthrough or `continue` back to that header. The latter must be defined and strictly smaller. A zero measure permits exit. A `break`, a `return` or error propagation by `try` leaves no obligation to decrease on that exit. Each nested loop has its own measure. These obligations generate no runtime instructions. They establish progress between header visits and do not establish termination of calls in the loop.
@@ -371,6 +403,18 @@ The `as` operator accepts conversions among scalar numeric types and bool, a pay
 
 Use one integer type for both operands and an explicit `as` cast for conversions. A shift count may have any integer type. An unsuffixed integer literal takes its type from context and otherwise defaults to `i32`. The magnitude of a literal must fit in 64 bits and its value must fit its type. The minus in `-128i8` is part of the signed value. Negating a variable is an operation. Integer constant parameters retain their declared type after specialization. The same type and range checks apply to integer patterns in `match` and `if let`, including alternatives and nested payloads. An explicit suffix must match the scrutinee type.
 
+For a float-to-integer cast, verification checks that truncation toward
+zero yields a value in the destination range. NaN and infinities fail this
+obligation. Ordered comparisons and casts share the IEEE-754 bits of a
+stored operand. Arithmetic intermediates that may depend on native
+contraction remain unconstrained. Unsigned interval bounds can discharge
+overflow obligations when the entire interval fits. Otherwise the verifier
+uses the bit-vector predicate, including for possible wraparound.
+Two sign-extended operands of widths m and n have a representable product
+in a signed destination of at least m+n bits. This rule does not apply to
+zero extension. Modular postconditions can project tuple elements and the
+underlying value of a distinct type, and compare payload-free enum variants.
+
 Execution in optimized native code, typed constants, and integer `comptime` expressions uses the low N bits of the result for an N-bit type (two's complement for signed values). Miri and `derp verify` enforce checked overflow on `a + b`, `a - b`, `a * b`, and signed `-a`, while `+%`, `-%`, and `*%` wrap modulo 2^N everywhere.
 
 | Expression | Native / comptime overflow | Miri / Verification |
@@ -404,7 +448,7 @@ Integer division truncates toward zero. Remainder has the dividend's sign or is 
   - Internal pointers may carry `restrict` when the access mode, other parameters and transitive effects permit it. Pointers to storage containing atomics or `UnsafeCell` omit that qualifier.
 - Inline assembly (gated by `can(Asm)`):
   - `asm("template");` emits one volatile extended-assembly statement with memory and condition-code clobbers. Extended operands are supported via `asm("template", out("=r") dst, in("r") src, inout("+r") acc, clobber("memory"))` with `{0}`, `{1}` placeholders and optional register-width modifiers (`{0:w}`, `{0:x}`, `{0:b}`, `{0:h}`, `{0:k}`, `{0:q}`) remapped to GNU extended `__asm__ volatile`. Implicit fixed x86 register constraints (`a`, `b`, `c`, `d`, `S`, `D`, `A`) and named fixed-register constraints (`in("{reg}")`, `out("={reg}")`, `out("=&{reg}")`, `inout("+{reg}")`, lowered to C23 GNU local register variables for target ABIs such as AArch64 `hvc #0`/`smc #0` or x86_64 fixed-reg instructions) need not be referenced in the template; duplicate named registers in one `asm` statement are rejected (`DL2002`). `in("i")` accepts integer literals and compile-time integer `const` identifiers. Top-level `global_asm("...");` emits file-scope GNU `__asm__("...");` (for boot stubs, interrupt vector tables, and linker symbols). Use `@naked` for prologue-free entry points and `@abi("interrupt")` for freestanding x86_64 interrupt handlers. Miri models a subset of x86-64 instructions (§6.3). Verification records inline assembly as unknown. See [extended asm tests](tests/pass/asm_extended.derp).
-- **Structural equality**: `==` and `!=` work on primitives, pointers, `distinct` types, `bitfield`s, enums, and POD structs without traits. No operator overloading.
+- **Structural equality**: `==` and `!=` work on primitives, pointers, `distinct` types, `bitfield`s, enums, and POD structs without traits. No operator overloading. Mark a struct or enum with `@no_eq` to forbid both structural comparisons, including through enclosing aggregates, slices and distinct types. Pointer identity does not compare the pointee.
 - **No truthiness**: `if` and `while` conditions must have type `bool`.
 
 ### 6.3 Miri execution
@@ -1843,9 +1887,28 @@ Keep the `SpaHook`, `PwStreamEvents` and listener data at stable addresses until
 
 The `profile` is `no-alloc`, `freestanding` or `linux`. The index checks each module using the corresponding compiler flags. `errors` describes failure and cleanup, `scenario` identifies coverage, and an optional `prepare` path names a native build step. Query results include the contract, version, native linkage, dependencies and test path. The matrix installs each package in dependency order, writes its lock and runs its tests again from the isolated installation.
 
+For display, `image.decode_display` applies EXIF orientation to JPEG, PNG and WebP images. It converts embedded RGB profiles in JPEG APP2 and WebP ICCP to sRGB before rotation. Missing or unusable profiles leave decoded pixels unchanged. PNG uses libpng's simplified RGBA output. Use `image.decode_auto` when working in source coordinates or managing color separately.
+
 ### Rune and Unicode packages
 
+Labels with `clip: true` intersect their own bounds with the inherited clip. `UiStyle.line_clamp` limits wrapped labels to the specified number of lines, with an ellipsis at a grapheme boundary on overflow. Zero disables the limit.
+
+`UiStyle.align` values 0, 1, 2 and 3 select start, center, end and stretch on the cross axis. Stretch sizes automatic dimensions to the flex line. `justify: 3u8` distributes space between items on the main axis.
+
+An explicit `UiStyle.padding` sets all four edges, including zero values, and takes precedence over axis padding and widget defaults.
+Retained Rune images use bilinear filtering with coordinates clamped to the image edges on both Pixman and Vulkan.
+With `UiStyle.image_cover`, the source is center-cropped to fill the laid-out image rectangle while preserving its aspect ratio after rotation. The default uses the full source.
+
+Rune label spans are ordered disjoint UTF-8 byte ranges. `TextRequest.spans` applies bold, italic and monospace when shaping each run. Underline and strike can coexist on the same range.
+
 On Linux, `rune.run::[T]` borrows the model exclusively on the UI thread until the native loop returns. The callback receives a borrowed, non-transferable `Frame` and an `Event`. Input bytes are valid only for the callback. Copy text into owned storage to retain it. On Start supply one complete root, with balanced containers at depth at most 64. On later callbacks an empty update retains the previous tree. Each button or input needs a unique nonzero `Target` identity. A callback can return `UiError` to stop the loop. `Frame.arm` requests a wake at a monotonic deadline. The caller checks due timers and rearms the next deadline.
+
+Call `Frame.retain_multiline_input(target, text)` in place of a temporarily hidden multiline field to keep its selection and undo history while its controlled text stays unchanged. The retained field takes no flow space and cannot receive focus or input. `Frame.key_repeat()` is true only during a repeated key-down event. Use it to avoid toggling modes repeatedly while a shortcut is held.
+
+`Frame.input_selection(target)` returns the ordered UTF-8 byte range of the retained selection in a committed, enabled text input, including a collapsed range at the caret. It returns `None` for password fields, disabled or absent inputs and other controls.
+
+`Frame.replace_selection(target, text, inout value)` stages one replacement per dispatch on an enabled, non-password input in the committed tree. It replaces the retained selection regardless of keyboard focus and writes the resulting filtered text to a caller-owned `StrBuf` without dispatching `Event.Input`. Rebuilding that controlled input with the result preserves its undo history and leaves the caret after the inserted text. Aborting the frame leaves the original selection and history intact.
+`Frame.replace_range(target, start, end, text, inout value)` uses the same transaction with an explicit half-open UTF-8 byte range. Both offsets must fall on character boundaries. Invalid ranges return `UiError.Invalid` before changing the output or editor.
 
 A worker owns a `Wake` and must close it. `tasks.Inbox[T, N]` transfers a message on successful post and returns it on failure. Each drain handles up to N entries and checks the registry at delivery. The caller supplies both a live visitor and a disposal function. Revoke registrations, cancel blocked producers, join workers and consume the inbox to dispose remaining payloads. See the [complete lifecycle](tests/fixtures/rune/client.derp).
 
@@ -2233,7 +2296,7 @@ A workflow step has a stable name and kind. A signal persists a typed value, a t
 - `std.kernel.hw` defines `Physical`, `Virtual`, `Device` and `User` domains. Numeric addresses confer no access rights. `identity_dma` requires `Assume`. The two virtual pointer conversions require `RawPtr`. `UserSpan.checked` checks the numerical extent and alignment. Each read or write delegates translation, permissions and fault recovery to a scoped platform callback. The callback reports partial progress through `std.core.io.IoError`. Decode and validate the representation before constructing a typed value.
 - `std.kernel.dma.Mapping[T]` holds the backing owner for an admitted device extent. A transfer keeps the backing inaccessible until completion for the matching device and submission or an attested quiescent reset. Unmapping returns the backing. Rejected transitions return the original owner. The platform supplies cache maintenance and barriers. See [lifetime tests](tests/pass/dma.derp).
 - `std.kernel.mmio` — `MmioRegion` (including bounds/alignment-checked dynamic `{read,write}_u{8,16,32,64}`), `StridedRegArray`, `RoReg`, `WoReg`, `RwReg` (with `.modify`), `W1cReg`, `W1sReg`, `MaskedHi16Reg`, and `OrderedBarrier`.
-- `std.core.refined` — `NonZeroU*`, `BoundedU*[MAX]`, `AlignedU*[N]`/`AlignedUsize[N]`, `Index[N]` (`self < N`), `Capacity[N]` (`self <= N`), and `NonEmptyArray[T, N]` (`static_assert(N > 0)`). Constructors return `Option` with `ensures` contracts, so `derp verify` can use the refinement at call sites and accessor proofs relying on private-field assumptions are conditional.
+- `std.core.refined` — `NonZeroU*`, `BoundedU*[MAX]`, `AlignedU*[N]`/`AlignedUsize[N]`, `Index[N]` (`self < N`), `Capacity[N]` (`self <= N`), and `NonEmptyArray[T, N]` (`static_assert(N > 0)`). Constructors return `Option` with checked postconditions. Accessors use struct invariants. `SliceIndex.checked(offset, extent)` validates a dynamic bound and `get(extent)` requires the same extent.
 - `std.linux.rand.fill_bytes` borrows a mutable slice. Entropy acquisition requires `Block` and `Ffi`. `uuid_v4` appends a compact or hyphenated UUID only after all random bytes are available.
 - `std.linux.posix` defines Linux error codes and `Rejected[T]`, which always contains the original item and the failure code. Allocation failure returns `ENOMEM`. pthread creation and initialization errors retain the exact code returned by the OS.
 - `std.linux.mutex` provides fallible `RawMutex.new()`, `Condvar.new()` and `Mutex::[T].new(move item)`. The last returns `Rejected[T]` on failure. `Mutex.with` gives its scoped callback exclusive access until the callback returns.

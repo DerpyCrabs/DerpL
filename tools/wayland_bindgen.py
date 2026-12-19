@@ -361,7 +361,7 @@ def server_callback_doc(msg: WlMsg) -> str:
                 params.append(f"{pname}: u32")
         else:
             params.append(f"{pname}: {derpl_arg_type(arg, side='server_request')}")
-    return f"fn({', '.join(params)}) can(Ffi)"
+    return f"fn({', '.join(params)}) can(RawPtr, Ffi)"
 
 
 def client_callback_doc(msg: WlMsg) -> str:
@@ -372,7 +372,7 @@ def client_callback_doc(msg: WlMsg) -> str:
             params.append(f"{pname}: *mut u8")
         else:
             params.append(f"{pname}: {derpl_arg_type(arg, side='client_event')}")
-    return f"fn({', '.join(params)}) can(Ffi)"
+    return f"fn({', '.join(params)}) can(RawPtr, Ffi)"
 
 
 def emit_event_api(emit):
@@ -382,12 +382,12 @@ def emit_event_api(emit):
     emit('@extern("C") fn wl_resource_get_class(resource: *u8) -> *u8;')
     emit('@extern("C") fn wl_resource_get_client(resource: *u8) -> *mut u8;')
     emit("""
-fn event_allowed(resource: *mut u8, name: Slice[u8], since: i32) -> bool can(Ffi) {
+fn event_allowed(resource: *mut u8, name: Slice[u8], since: i32) -> bool can(RawPtr, Ffi) {
     return !ptr_is_null(resource) && wl_resource_get_version(resource) >= since
         && cstr_eq(wl_resource_get_class(resource), name);
 }
 
-fn event_object(resource: *mut u8, obj: *mut u8, name: Slice[u8], nullable: bool) -> bool can(Ffi) {
+fn event_object(resource: *mut u8, obj: *mut u8, name: Slice[u8], nullable: bool) -> bool can(RawPtr, Ffi) {
     if ptr_is_null(obj) { return nullable; }
     return wl_resource_get_client(resource) == wl_resource_get_client(obj)
         && (name.len() == 0usize || cstr_eq(wl_resource_get_class(obj), name));
@@ -406,7 +406,7 @@ def emit_senders(emit, iface: WlInterfaceSpec):
             params.append(f"{pname}: {ptype}")
             arg_inits.append(wl_argument_init(arg.arg_type, pname))
 
-        emit(f"pub fn {iface.name}_send_{evt.name}({', '.join(params)}) can(Ffi) {{")
+        emit(f"pub fn {iface.name}_send_{evt.name}({', '.join(params)}) can(RawPtr, Ffi) {{")
         emit(f'    if !event_allowed(resource, "{iface.name}", {evt.since}i32) {{ return; }}')
         for arg in evt.args:
             name = escape_ident(arg.name, extra_reserved=frozenset({"resource", "_wl_args"}))
@@ -424,7 +424,7 @@ def emit_senders(emit, iface: WlInterfaceSpec):
             for init in arg_inits:
                 emit(f"        {init},")
             emit("    ];")
-            emit(f"    trust(RawPtr) {{ wl_resource_post_event_array(resource, {opcode_const}, raw_mut(inout _wl_args[0])); }}")
+            emit(f"    wl_resource_post_event_array(resource, {opcode_const}, raw_mut(inout _wl_args[0]));")
         else:
             emit(f"    wl_resource_post_event_array(resource, {opcode_const}, null_mut::[WlArgument]());")
         emit("}")
@@ -883,7 +883,7 @@ def generate_server_tests(module: str, interfaces: list[WlInterfaceSpec]) -> str
                     sender = f"{name}_send_{msg.name}"
                     imports.append(sender)
                     types = ["*mut u8"] + [derpl_arg_type(a, side="server_event") for a in msg.args]
-                    body.append(f"    let send_{msg.name}: fn({', '.join(types)}) can(Ffi) = {sender};")
+                    body.append(f"    let send_{msg.name}: fn({', '.join(types)}) can(RawPtr, Ffi) = {sender};")
                     body.append(f"    assert((send_{msg.name} as usize) != 0usize);")
         for enum in iface.enums:
             for entry in enum.entries:

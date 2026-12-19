@@ -207,3 +207,12 @@ int drmIoctl(int fd, unsigned long request, void *arg) {
     gem_closes++;
     return 0;
 }
+
+struct gbm_device *gbm_create_device(int fd) {
+    assert(fd == 42);
+    return fixture_gbm();
+}
+
+void gbm_device_destroy(struct gbm_device *device) {
+    assert(device == fixture_gbm());
+}
