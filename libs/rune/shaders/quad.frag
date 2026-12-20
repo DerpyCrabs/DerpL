@@ -72,7 +72,7 @@ void main() {
         bool inset = style.w != 0.0;
         float spread = inset ? -shade.z : shade.z;
         float blur = blurred(p - shade.xy, h + spread, corners + spread, style.z);
-        mask = inset ? mask * (1.0 - blur) : blur;
+        mask = inset ? mask * (1.0 - blur) : (1.0 - mask) * blur;
     } else if (kind == 3 || kind == 4) {
         vec2 q = clamp((pixel - box.xy) / box.zw, 0.0, 1.0);
         // Inverse mapping from the clockwise-rotated quad to source texels.

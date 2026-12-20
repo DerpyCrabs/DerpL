@@ -67,6 +67,7 @@ with ExitStack() as stack:
     stack.callback(app.terminate)
     apps = await_result(lambda: call(bus, "org.a11y.atspi.Registry", root, accessible, "GetChildren")[0])
     (dest, _), = apps
+    assert call(bus, dest, "/", "org.freedesktop.DBus.Peer", "Ping") == ()
     (slider, mute, tabs, combo, status), = call(bus, dest, root, accessible, "GetChildren")
     assert call(bus, *slider, accessible, "GetRole") == (51,)
     assert call(bus, *mute, accessible, "GetRole") == (7,)

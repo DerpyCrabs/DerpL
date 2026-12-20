@@ -75,6 +75,14 @@ int main(int argc, char **argv) {
                 zwp_virtual_keyboard_v1_modifiers(vk, 0, 0, 0, 0);
             } else {
                 zwlr_virtual_pointer_v1_motion_absolute(mouse, time++, x, y, 800, 450);
+                if (button == -4) {
+                    zwlr_virtual_pointer_v1_axis_source(mouse, WL_POINTER_AXIS_SOURCE_WHEEL);
+                    zwlr_virtual_pointer_v1_axis_discrete(mouse, time++, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                                         wl_fixed_from_int(-15), -1);
+                }
+                if (button == -2 || button == -3)
+                    zwlr_virtual_pointer_v1_axis(mouse, time++, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                                  wl_fixed_from_int(button == -2 ? 600 : -600));
                 if (button >= 0) zwlr_virtual_pointer_v1_button(mouse, time++, 272, button);
                 zwlr_virtual_pointer_v1_frame(mouse);
             }

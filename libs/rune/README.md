@@ -161,6 +161,15 @@ and one render pass and pipeline per swapchain format. Call
 until the last shared window closes and the host releases its reference.
 If a surface needs a different queue or device, Rune opens it independently.
 
+Windows and embedded surfaces share one monotonic wake timer per surface.
+Call `Frame.arm(now, Some(deadline))` with an absolute instant. Rune keeps
+the earliest deadline across the entire input batch, including `Event.Poll`,
+and any earlier wake still pending from a previous batch. A batch with no
+calls leaves the timer unchanged. A batch with only `arm(now, None)` calls
+cancels it. When `TimerDue` consumes the previous wake, requests made in that
+same batch still apply. In `Poll`, process due work and request the next
+deadline for each active source. Rune stores only the earliest wake.
+
 For a shell that already owns its surfaces, create one `Surface::[Model].new(size,
 scale, dispatch)` per pane. The callback has the same signature as for a window.
 It can build a new tree or leave the previous tree intact after startup. The
@@ -179,6 +188,9 @@ toplevel is created by `Surface`.
    This restores a dragged slider's initial value and clears capture.
    Monitor `wake_fd()` and `deadline()` and deliver `Wake` and `TimerDue`. Read `cursor()`, `ime`, `drop_types()` and any
    clipboard, drag, resize or fullscreen request before the next update.
+   Use `Frame.cursor` with `CursorShape.ZoomIn`, `Grab`, and `Grabbing` for
+   zoomable content, an idle pan target, and an active drag respectively.
+   Restore `Default` when the pointer leaves the target.
    `Frame.set_fullscreen(enabled)` asks the Wayland compositor to change the
    toplevel state. Embedded hosts read `Surface.fullscreen_request()` for
    the same request and deliver any resulting resize. The host routes
@@ -204,7 +216,9 @@ frame. Start again with `pixels()` if the host discards or changes the buffer.
 An update replaces the allocation on resize. Scaling and invalidation trigger
 a full repaint. Both renderers round physical dimensions up and limit the
 rounded area to 16,777,216 pixels. The Wayland SHM host tracks damage separately
-for each of two slots and writes only to released slots. See the executable
+for each of two slots and writes only to released slots. It combines aligned
+damage rectangles across narrow gutters so a row of animated tiles can be
+repainted in one pass. See the executable
 [editing fixture](../../tests/fixtures/rune/client.derp) for the retained path.
 
 For owned GPU snapshots, keep a `rune.render_vulkan.Offscreen.new()` and
@@ -219,9 +233,14 @@ scaling and frame callbacks. Dispose the swapchain before destroying either
 Wayland object. Neither renderer creates a toplevel. There is no API for
 recording into a caller's Vulkan device or command buffer.
 
+`UiStyle.sticky_top` pins a child at the given offset from the nearest
+scroll viewport until the bottom of its parent pushes it away. Paint order
+is unchanged. Declare a floating header after the content it covers.
+
 `UiStyle.radii` overrides the uniform radius. `clip` limits children to the
 rectangular bounds. A linear `gradient` uses logical coordinates relative to
-the element and draws over the background. Outer shadows draw first. Inset
+the element and draws over the background. Outer shadows draw first and exclude
+the rounded interior even with a transparent fill. Inset
 shadows draw over the fill and image, under the border and text. Pixman uses
 three box passes with a per-pass radius capped at 256 device pixels. Vulkan
 approximates a Gaussian, so the two blur profiles differ. Gradients interpolate
@@ -229,6 +248,10 @@ in linear light. Both renderers normally composite premultiplied, encoded sRGB
 like Anomaly's UNORM blend target. Wayland surfaces offering only hardware
 sRGB formats keep linear blending and can produce brighter translucent edges.
 The tests cover UNORM, not that fallback or wide-gamut surfaces.
+
+Use `hover_ms` and `hover_bezier` to transition button colors. The four control coordinates must be in [0, 1] and default to [0.2, 0.8, 0.2, 1]. Set `animate_hover_text` to include labels and tinted icons.
+
+Set `UiStyle.image_tint` to an RGBA multiplier for an image or sequence. White icons with transparent backgrounds take the tint color. A tinted image directly inside a button follows its `hover_fg_rgba` like a label. Untinted images retain their own colors on hover.
 
 Pixman reads straight sRGB image bytes directly. Untinted, pixel-aligned
 images at native size use clipped source rows with the supplied stride.
@@ -283,6 +306,10 @@ The painted stem is 80% of line height. IME receives the full line box.
 
 ## Controls and transfers
 
+Use `Frame.accessible_description(target, text)` after emitting a control in the same frame to add supporting information for screen readers. Rune copies the UTF-8 text. It leaves the control name, displayed text and value intact. The description appears in snapshots and AT-SPI Description, with a property change when it changes.
+
+Use `Frame.separator_begin(target, name, vertical, pixels, style, hover)` and `end()` for a pane divider. Pass a `Slider` range in logical pixels for a resizable pane or `None` for a divider with no numeric value. Handle pointer and keyboard gestures in your model and apply `Event.Slide` commits from AT-SPI. The range is independent of the divider’s hit area.
+
 A slider is controlled by the application. Give it a registered target, a
 nonempty accessible name and a finite range from `rune.slider`.
 
@@ -314,13 +341,15 @@ measure a `TextRequest` with `text_size` between presentations, using the
 same fonts as its next frame. Finish the current frame before measuring.
 Use `UiStyle.strikethrough` on a label to cross out each shaped line.
 An input with an explicit focus colour shows its border on pointer focus too.
-Pass the same ordered UTF-8 byte ranges as `TextRequest.spans` for direct measurement, or `[]` for plain text. Bold, italic and monospace affect shaping and wrapping. Paint and interaction attributes do not affect advances.
+Pass the same ordered UTF-8 byte ranges as `TextRequest.spans` for direct measurement, or `[]` for plain text. Bold, italic, monospace, explicit `TextSpan.weight` and `pad_x` affect shaping and wrapping. Explicit weight takes precedence over bold. Set `TextSpan.font_size` to a positive logical size for a run with its own glyph size and advances. The surrounding label sets the common baseline and line height. Use `TextSpan.baseline_shift` in logical pixels to raise glyphs for superscripts (positive) or lower them for subscripts (negative). The shift preserves advances, line breaks and selection intervals. Padding belongs to the first and last logical clusters so it participates in pointer hits and selection. Use `radius` to round contiguous background fragments and `background_height` to center a shorter background inside the line. Set `join_previous` on successive parts of one styled range with matching decoration and tag to share outer padding, background and hover across font changes. Paint and interaction attributes do not affect advances.
 
 Use `Frame.label_spans(text, spans, style)` for colored, bold, italic, underlined or struck-through ranges
 within a single shaped label. Supply ordered, non-overlapping `TextSpan` ranges
 with UTF-8 byte boundaries and an exclusive end. Set `background` to an
 sRGB RGBA color to highlight a range across wrapped lines. The default
-is transparent.
+is transparent. Set `hover_background` to replace the fill under the pointer,
+including horizontal padding. Only the hovered visual fragment changes,
+even when multiple spans share a tag. Zero keeps the normal background. Set `TextSpan.hover_ms` for a CSS ease transition on entry and exit. It defaults to zero and respects reduced motion.
 
 `UiStyle.ellipsis: true` shortens a label to one line at a grapheme boundary.
 Set `ellipsis_tail` to the number of trailing graphemes to keep after the
@@ -334,13 +363,23 @@ to find the corresponding UTF-8 byte in the original label. It returns
 `None` for the inserted ellipsis. Cluster and line offsets themselves
 refer to the displayed text.
 
+`Frame.pointer_span_bounds()` gives the logical window rectangle of the hovered line fragment of a styled span, or `None` outside it.
 `Frame.pointer_span()` returns the tag under the pointer during Hover,
 PointerDown and PointerUp, or zero outside a tagged cluster.
+Call `Frame.blur()` to clear the current focus, for example on a click in a blank area.
+In `Event.KeyDown`, `Frame.focus_on_typing(target)` lets a visible, enabled input
+receive the first printable key when nothing has focus. It skips space, control
+characters and Ctrl, Alt or Super combinations. Modal focus restrictions apply.
+
 Call `Frame.consume_key()` in `Event.KeyDown` to skip the default action for
 that key, for example to submit on Return in a multiline editor while leaving
 Shift+Return to insert a newline. IME preedit retains priority.
-`Frame.pointer_mods()` returns the current button event's modifiers on
-`PointerDown` and `PointerUp`. During a pointer-generated `Press` it returns
+A discrete Wayland wheel detent moves 120 surface pixels. High-resolution
+wheel deltas preserve fractional detents. Rune divides pointer coordinates
+and both scroll deltas by UI zoom before dispatch, so zooming changes how
+many content pixels a step covers while preserving its on-screen distance.
+`Frame.pointer_mods()` returns modifiers for Wayland `Hover`, `PointerDown`, `PointerUp` and
+`Wheel`. Synthetic `PointerMove` reports `None`, while `PointerMotion` carries a modifier snapshot. During a pointer-generated `Press` it returns
 the release modifiers. Keyboard and accessibility actions return `None`.
 `Frame.focused_id()` returns the focus at dispatch entry. Read it on `Event.Poll`
 to style related controls after keyboard navigation. A call to `Frame.focus(target)`
@@ -368,6 +407,14 @@ line of a label.
 Call `Frame.retain_multiline_input(target, text)` in place of a temporarily hidden multiline field to keep its selection and undo history while its controlled text stays unchanged. The retained field takes no flow space and cannot receive focus or input. `Frame.key_repeat()` is true only during a repeated key-down event. Use it to avoid toggling modes repeatedly while a shortcut is held.
 
 `f.input_selection(editor)` reads the ordered UTF-8 byte offsets from the committed input, even while another control has focus. Password fields and disabled or missing inputs return `None`.
+
+For a search shortcut, call `f.consume_key(); f.focus(search); try f.select_all(search);`
+inside `Event.KeyDown` before rebuilding the view. The input must already
+exist and be active in the committed tree. Otherwise Rune returns
+`UiError.Invalid`. On successful dispatch, the last selection request
+selects the final input text as Ctrl+A would, including when the handler
+only changes focus and returns without rebuilding. It sends no
+`Event.Input` and does not move focus on its own.
 
 For an emoji picker or toolbar, call
 `try f.replace_selection(editor, symbol, inout value)` once per dispatch.
@@ -404,6 +451,13 @@ It returns `None` for missing targets and other node kinds. To reveal a group
 without adding a button or a tab stop, use `Frame.anchor_begin(target, style)`,
 close it with `Frame.end()` and call `Frame.reveal(target)`.
 
+For a clipped panel, `Frame.layer_begin(target, style, opacity, inert)` applies
+opacity in [0, 1] to the composed subtree including its shadow. Close with
+`Frame.end()`. Descendant overlays remain separate. Use `inert` to stop hit
+testing during exit. Intermediate frames use a bounded Pixman surface for
+both renderers. At full opacity the subtree draws directly. Read
+`Frame.motion_reduced()` before starting an application-driven transition.
+
 ```derp
 try f.select(s.output, "Output", Some(s.channel), s.open, channels[..],
     UiStyle {width: 218.0f32, ..default});
@@ -422,16 +476,28 @@ or an outside press, with the anchor ID or zero for an unanchored modal.
 
 A modal with a built-in title defaults to a 12 px gap. With an empty title, `modal_begin` preserves `UiStyle.gap`, including zero, so a custom header, divider and content can touch.
 
+Set `UiStyle.center_text` to center each line in a label’s content box. Link targets and decorations follow the glyphs.
+Use `auto_start` and `auto_end` on a flex child to share positive free space along the main axis. Both together center a single child in the remaining space.
+
 Labels with `clip: true` intersect their own bounds with the inherited clip. `UiStyle.line_clamp` limits wrapped labels to the specified number of lines, with an ellipsis at a grapheme boundary on overflow. Zero disables the limit.
 
 `UiStyle.align` values 0, 1, 2 and 3 select start, center, end and stretch on the cross axis. Stretch sizes automatic dimensions to the flex line. `justify: 3u8` distributes space between items on the main axis.
 
 Set `UiStyle.padding` to `Some(Edges { ... })` to override widget padding on all four sides. Explicit zero edges are preserved on modals, selects, multiline inputs and tooltips.
 
+Use `UiStyle { image_contain: true, ..default }` to center an entire image at its original aspect ratio after rotation. The uncovered area shows the box background. The corner radius and shadow apply to the full box. Zoom magnifies the centered image while preserving the box. Setting both `image_cover` and `image_contain` is invalid.
+Use `UiStyle.image_zoom` (default 1, minimum 1) to magnify the center of an image after cover cropping and rotation. The bounds, corner radii and hit area stay fixed.
+
+Set `UiStyle.backdrop_blur` to a sigma of 0–64 logical pixels for a translucent control over an image. The filter samples behind the control and respects its corner radii.
+
+Use `f.blur_begin(style, sigma)` with `clip: true` to blur a bounded group independently of the viewport backdrop. Close with `f.end()`. The group is filtered before later overlays are painted. Its corner radii mask the result. Sigma ranges from 0 (unfiltered) through 64 logical pixels. Rune caches the most recent filtered group until it leaves the scene.
+
 Call `f.modal_backdrop(rgba, sigma)` while building a frame to tint the
 viewport behind its overlays. The blur precedes the straight sRGB tint.
 Sigma is in logical pixels, from 0 (tint only) through 64. Three box
 passes approximate a Gaussian at device scale, capped at radius 127.
+Each pass rounds the premultiplied channels to the nearest byte and
+extends the outermost pixels beyond the bounds.
 Rune rasterizes the underlying content on the CPU and retains one
 filtered image for both Pixman and Vulkan. Overlay changes reuse that
 image when background commands, glyphs and retained images match.
@@ -486,6 +552,19 @@ grab during a transition. A resize of the control snaps to its new geometry.
 Default tab text animates selection in Oklab and blends hover in linear light.
 An explicit non-white foreground stays fixed. Styled buttons keep their
 application-defined fill. Default buttons and picker rows highlight on hover.
+
+`UiStyle.hover_border_rgba` and `hover_fg_rgba` set the button border and direct label colors on hover.
+For `hover_button_begin` and `hover_group_begin`, `hover_ms` animates the fill and border
+in premultiplied sRGB using cubic-bezier(.2,.8,.2,1). Direct button labels opt in
+with `animate_hover_text`. Zero duration and reduced motion apply changes immediately.
+They replace the default highlight and work with `Frame.hover_button_begin` for custom background fills.
+Disabled buttons retain their base colors.
+
+`Frame.hover_group_begin(style, hover)` opens a styled group whose background
+changes to the supplied RGBA fill while the pointer is over the group or a
+child control. Close it with `Frame.end()`. The group has no target, takes
+no focus and leaves clicks to its children. The fill respects clipping and
+the active modal layer. Moving the pointer alone requires no layout rebuild.
 
 The motion API supports springs, steps, piecewise stops and cubic Bézier curves.
 When a Bézier endpoint has zero derivatives on both axes, the port uses the
@@ -717,6 +796,8 @@ Use `Frame.named_begin` for a labelled group without a tab stop.
 `Frame.disabled_button_begin` retains a button's accessible name and
 layout while excluding it from pointer and keyboard activation.
 Close each with `Frame.end`.
+
+Set `tracking` on `UiStyle` or `TextStyle` for additional logical pixels per text cluster. The default is zero.
 
 Set `tabular_nums` on `UiStyle` or `TextStyle` for constant digit advances
 with fonts that provide the OpenType `tnum` feature.
