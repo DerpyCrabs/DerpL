@@ -68,22 +68,26 @@ int main(int argc, char **argv) {
         int x, y, button;
         uint32_t time = 0;
         while (scanf("%d %d %d", &x, &y, &button) == 3) {
-            if (x < 0) {
+            if (x == -3) {
+                // Keep modifiers active across pointer frames until reset.
+                zwp_virtual_keyboard_v1_modifiers(vk, button, 0, 0, 0);
+            } else if (x < 0) {
                 zwp_virtual_keyboard_v1_modifiers(vk, button, 0, 0, 0);
                 zwp_virtual_keyboard_v1_key(vk, time++, y, WL_KEYBOARD_KEY_STATE_PRESSED);
                 if (x != -2) zwp_virtual_keyboard_v1_key(vk, time++, y, WL_KEYBOARD_KEY_STATE_RELEASED);
                 zwp_virtual_keyboard_v1_modifiers(vk, 0, 0, 0, 0);
             } else {
                 zwlr_virtual_pointer_v1_motion_absolute(mouse, time++, x, y, 800, 450);
-                if (button == -4) {
+                if (button == -4 || button == -5) {
+                    int steps = button == -4 ? -1 : 1;
                     zwlr_virtual_pointer_v1_axis_source(mouse, WL_POINTER_AXIS_SOURCE_WHEEL);
                     zwlr_virtual_pointer_v1_axis_discrete(mouse, time++, WL_POINTER_AXIS_VERTICAL_SCROLL,
-                                                         wl_fixed_from_int(-15), -1);
+                                                         wl_fixed_from_int(15 * steps), steps);
                 }
                 if (button == -2 || button == -3)
                     zwlr_virtual_pointer_v1_axis(mouse, time++, WL_POINTER_AXIS_VERTICAL_SCROLL,
                                                   wl_fixed_from_int(button == -2 ? 600 : -600));
-                if (button >= 0) zwlr_virtual_pointer_v1_button(mouse, time++, 272, button);
+                if (button >= 0) zwlr_virtual_pointer_v1_button(mouse, time++, 272 + button / 2, button % 2);
                 zwlr_virtual_pointer_v1_frame(mouse);
             }
             assert(wl_display_roundtrip(d) >= 0);
