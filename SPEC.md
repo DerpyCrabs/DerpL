@@ -1895,13 +1895,22 @@ Labels with `clip: true` intersect their own bounds with the inherited clip. `Ui
 
 `UiStyle.align` values 0, 1, 2 and 3 select start, center, end and stretch on the cross axis. Stretch sizes automatic dimensions to the flex line. `justify: 3u8` distributes space between items on the main axis.
 
+`UiStyle.sticky_top` sets a finite vertical offset relative to the nearest scrolling viewport. The child stays within its parent and keeps declaration paint order.
+
+Outer shadows exclude the rounded interior of the element, regardless of fill opacity. Inset shadows stay inside it.
+
 An explicit `UiStyle.padding` sets all four edges, including zero values, and takes precedence over axis padding and widget defaults.
+Use `UiStyle { image_contain: true, ..default }` to center an entire image at its original aspect ratio after rotation. The uncovered area shows the box background. The corner radius and shadow apply to the full box. Zoom magnifies the centered image while preserving the box. Setting both `image_cover` and `image_contain` is invalid.
 Retained Rune images use bilinear filtering with coordinates clamped to the image edges on both Pixman and Vulkan.
 With `UiStyle.image_cover`, the source is center-cropped to fill the laid-out image rectangle while preserving its aspect ratio after rotation. The default uses the full source.
 
 Rune label spans are ordered disjoint UTF-8 byte ranges. `TextRequest.spans` applies bold, italic and monospace when shaping each run. Underline and strike can coexist on the same range.
 
 On Linux, `rune.run::[T]` borrows the model exclusively on the UI thread until the native loop returns. The callback receives a borrowed, non-transferable `Frame` and an `Event`. Input bytes are valid only for the callback. Copy text into owned storage to retain it. On Start supply one complete root, with balanced containers at depth at most 64. On later callbacks an empty update retains the previous tree. Each button or input needs a unique nonzero `Target` identity. A callback can return `UiError` to stop the loop. `Frame.arm` requests a wake at a monotonic deadline. The caller checks due timers and rearms the next deadline.
+
+Rune pane separators expose orientation and an optional pixel range to assistive technology. A platform value change emits a committed `Event.Slide` for the active separator. Pointer and keyboard resizing remain under application control.
+
+Rune delivers wheel deltas in logical pixels. Wayland discrete wheel steps correspond to 32 logical pixels per detent. High-resolution steps supersede discrete steps and continuous distances on the same axis. `Frame.pointer_mods()` exposes modifiers during pointer button and wheel events and pointer-generated presses.
 
 Call `Frame.retain_multiline_input(target, text)` in place of a temporarily hidden multiline field to keep its selection and undo history while its controlled text stays unchanged. The retained field takes no flow space and cannot receive focus or input. `Frame.key_repeat()` is true only during a repeated key-down event. Use it to avoid toggling modes repeatedly while a shortcut is held.
 

@@ -22,10 +22,17 @@ The matrix bootstraps a compiler in a temporary directory. It records each
 command's exit status, duration and log name in `target/matrix/report.json`.
 The report is updated as each command finishes.
 
-The SDK jobs may skip tests that require `DERP_TEST_PG`. The database check
-starts a private PostgreSQL server on a Unix socket and requires those cases
-to pass in both native and interpreted runs. For a focused run, use
-`bash tests/database/check.sh`. The cluster is removed on exit.
+With `git config core.hooksPath .githooks`, the pre-push hook runs the SDK
+once against a fresh PostgreSQL cluster. It sets `DERP_TEST_PG` for the
+run and rejects failures and skipped tests. The server listens only on a
+private Unix socket and is removed on exit. Install the PostgreSQL server
+tools on `PATH` or under `target/pg/usr/bin`. Commits do not start a database
+or run the full SDK suite.
+
+Direct SDK runs can skip PostgreSQL tests when `DERP_TEST_PG` is unset.
+Run `bash tests/database/check.sh` for native and interpreted database
+coverage. Run `bash tests/database/pre_push.sh` to check the push gate
+against a temporary local Git remote.
 
 The graphics checks run a private Wayland compositor and Xwayland. The
 matrix requires a working Vulkan driver and can use Mesa Lavapipe. The
