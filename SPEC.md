@@ -1912,6 +1912,8 @@ Rune label spans are ordered disjoint UTF-8 byte ranges. `TextRequest.spans` app
 
 On Linux, `rune.run::[T]` borrows the model exclusively on the UI thread until the native loop returns. The callback receives a borrowed, non-transferable `Frame` and an `Event`. Input bytes are valid only for the callback. Copy text into owned storage to retain it. On Start supply one complete root, with balanced containers at depth at most 64. On later callbacks an empty update retains the previous tree. Each button or input needs a unique nonzero `Target` identity. A callback can return `UiError` to stop the loop. `Frame.arm` requests a wake at a monotonic deadline. The caller checks due timers and rearms the next deadline.
 
+`rune.layer_surface.LayerKeyboard.OnOpen` requests exclusive keyboard focus for the first mapped buffer. The client queues an on-demand interactivity commit immediately after mapping so shortcuts and click-to-focus work without waiting for a keyboard-enter event. Subsequent commits preserve on-demand mode. `Exclusive` remains exclusive until the surface closes.
+
 Rune pane separators expose orientation and an optional pixel range to assistive technology. A platform value change emits a committed `Event.Slide` for the active separator. Pointer and keyboard resizing remain under application control.
 
 Rune delivers wheel deltas in logical pixels. Wayland discrete wheel steps correspond to 32 logical pixels per detent. High-resolution steps supersede discrete steps and continuous distances on the same axis. `Frame.pointer_mods()` exposes modifiers during pointer button and wheel events and pointer-generated presses.

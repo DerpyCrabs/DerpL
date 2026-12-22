@@ -146,6 +146,28 @@ Use `run` with `Mode.Window` for an xdg-shell window. The Linux backend handles
 Wayland input, text-input-v3, AT-SPI2, clipboard and presentation. `WindowWith`
 can require Pixman or Vulkan. The automatic backend can fall back to Pixman.
 
+For a host driving its own event loop, `platform_wayland.Window.open_dialog(
+title, width, height, app_id, parent, modal, min_width, min_height)` opens
+a resizable xdg-shell toplevel and requests server decorations. All sizes
+use logical pixels. Each minimum can be zero to leave that axis unrestricted.
+Negative minima and nonpositive initial sizes return `PlatformError.Invalid`.
+The initial size respects the minima when the compositor leaves sizing to
+the application. Handle subsequent `PlatformEvent.Resize` events as usual.
+
+Use an empty parent for a standalone window or pass a `wayland:HANDLE`
+exported by the parent via xdg-foreign v2. Rune imports it before the first
+surface commit. An unsupported parent kind, a missing importer or a revoked
+export leaves the window usable independently. With `modal` enabled, Rune
+also sends the xdg-dialog modal hint when available. The parent application
+remains responsible for its own event filtering.
+
+`window.watch_lifetime(fd)` borrows a dedicated descriptor. The first
+readable event or peer disconnect delivers `PlatformEvent.CloseRequested`
+and disarms the watch. Rune leaves the data and descriptor with the caller.
+Keep the descriptor open until the event, window disposal or an explicit
+`window.watch_lifetime(-1i32)`. The extra wake and accessibility watches
+remain independent.
+
 A long-lived host can call `rune.prewarm_fonts()` before opening a window.
 It returns `Result[FontLease, FontError]`. Keep the lease while the host
 needs all four decoded Inter weights and the Fontconfig configuration.
