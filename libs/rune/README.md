@@ -233,7 +233,9 @@ toplevel is created by `Surface`.
 
 For repeated CPU presentation, keep the first pixel buffer and call
 `buffer.update(frame, inout engine, bytes)` inside each subsequent `frame`
-callback. Use one buffer per surface and update it for every acknowledged
+callback. Hosts that also invalidate a native widget can call
+`buffer.update_with_damage(frame, inout engine, bytes)` to get the repainted
+region in physical pixels. Use one buffer per surface and update it for every acknowledged
 frame. Start again with `pixels()` if the host discards or changes the buffer.
 An update replaces the allocation on resize. Scaling and invalidation trigger
 a full repaint. Both renderers round physical dimensions up and limit the
@@ -310,6 +312,10 @@ and filtered pastes preserve the selection and undo history. Return and Escape
 belong to the IME during composition. Model-supplied values are authoritative.
 
 Pointer selection, Home, End, Up and Down use the shaped visual lines.
+Double-click selects a Unicode word and triple-click selects the visual line.
+Dragging extends the selection by words or lines. For fields such as an
+address bar, `UiStyle.select_all_on_double_click` selects the entire value
+on the second click.
 Up and Down keep the original horizontal position through shorter lines.
 At a soft wrap the caret can stay on the preceding line's trailing edge.
 Ctrl+Home and Ctrl+End reach the document boundaries. Hold Shift to extend
