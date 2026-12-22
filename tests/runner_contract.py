@@ -11,6 +11,7 @@ root = Path(__file__).resolve().parents[1]
 derp = Path(sys.argv[1] if len(sys.argv) > 1 else os.getenv("DERP", root / "bin/derp")).resolve()
 env = os.environ.copy()
 env.setdefault("DERP_STD_DIR", str(root / "std"))
+env.pop("DERP_TARGET_DIR", None)
 
 
 def invoke(*args, code=0):
@@ -53,8 +54,12 @@ with tempfile.TemporaryDirectory(prefix="derp-runner-") as directory:
     assert listing(".") == ["local:a.derp", "local:z.derp"]
     single, = execute(".", "--exact", "local:a.derp::basic")
     assert single["tests"] == ["basic"], single
+    binary, = (project / "target/derp_cache").glob("*.bin")
+    cold = binary.stat()
     group, = execute(".", "--filter", "a.derp::basic")
     assert group["tests"] == ["basic", "basic_extra"], group
+    assert list(binary.parent.glob("*.bin")) == [binary]
+    assert binary.stat().st_ino == cold.st_ino and binary.stat().st_mtime_ns == cold.st_mtime_ns
     pair, = execute(".", "--exact", "local:a.derp", "--engine", "native,miri", skipped=1)
     assert pair["engines"] == ["native", "miri"], pair
     assert pair["tests"] == ["basic", "basic_extra", "missing"], pair
@@ -101,6 +106,22 @@ tags = ["hardware"]
     assert listing("--exact", "dev") == []
     device, = execute("--plan", plan, "--exact", "device::last")
     assert device["tests"] == ["last"], device
+    env["DERP_TARGET_DIR"] = str(project / "configured")
+    selected, = execute("--plan", plan, "--exact", "device::last", "--sanitize")
+    assert selected["tests"] == ["last"]
+    assert len(list((project / "configured/derp_cache").glob("*.bin"))) == 1
+    nested = project / "nested"
+    nested.mkdir()
+    (nested / "tests.toml").write_text('[tests.probe]\nentry = "probe.derp"\nsanitize = true')
+    (nested / "probe.derp").write_text("@test fn probe() {}")
+    probe, = execute("--plan", nested / "tests.toml", "--target-dir", "override")
+    assert probe["tests"] == ["probe"]
+    assert len(list((project / "override").glob("*.bin"))) == 1
+    assert not (nested / "override").exists()
+    subprocess.run([derp, "clean"], cwd=project, env=env, check=True, timeout=5)
+    assert not (project / "configured/derp_cache").exists()
+    assert binary.exists() and (project / "override").exists()
+    del env["DERP_TARGET_DIR"]
 
     (tests / "broken.derp").write_text("""
 @test fn first() { assert(false); }

@@ -531,7 +531,9 @@ warn_large_copy_bytes = 128
 - `allow_imports`: restricts module `import` targets to matching exact or `prefix.*` patterns (`DL2010`).
 - `warn_large_copy_bytes`: emits a `DL5003` warning for MIR copies exceeding the configured LP64 byte threshold. Zero disables it.
 
-With `check --modular --target-dir DIR --stats`, a graph miss reports signature slots, validated candidate hits and local type lookup hits separately from MIR bodies and hits. A signature hit avoids an interner search. A body hit skips dataflow analysis after lowering. Neither changes the required checks or the JSON diagnostic stream. Stats go to stderr.
+`check`, `build`, `run` and native `test` use `target/derp_cache` by default. `DERP_TARGET_DIR` replaces the `target` root. An explicit `--target-dir DIR` selects the exact cache directory and takes precedence. `clean` removes the selected cache. A native cache hit reuses the compiled artifact. Test selection and execution still happen on each invocation. The compiler rebuilds when it cannot identify all native inputs.
+
+With `check --modular --stats`, a graph miss reports signature slots, validated candidate hits and local type lookup hits separately from MIR bodies and hits. A signature hit avoids an interner search. A body hit skips dataflow analysis after lowering. Neither changes the required checks or the JSON diagnostic stream. Stats go to stderr.
 
 ### 7.3 Standard Library Modules
 The [layer manifest](std/core/layers.derp) defines allowed imports. The compiler checks canonical module paths across the loaded graph before reusing cached analysis. The CLI and LSP find the SDK through `DERP_STD_DIR` or the compiler installation prefix. Direct native tests and project test plans export the resolved standard library path as `DERP_STD_DIR` to test processes. An explicit `--std-dir` takes precedence.

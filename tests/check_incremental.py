@@ -10,6 +10,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 compiler = Path(sys.argv[1] if len(sys.argv) > 1 else root / "bin/derp").resolve()
 os.environ["DERP_STD_DIR"] = str(root / "std")
+os.environ.pop("DERP_TARGET_DIR", None)
 
 
 def check(source, cache=None):
@@ -169,7 +170,9 @@ pub fn countdown(n: u32) -> u32 {{
         assert proof.returncode == int(operand == "n"), proof
         assert b'"check":"decrease"' in proof.stdout, proof
         sp.run([compiler, "build", "--obj", "--release", source, "-o", obj], check=True, timeout=30)
-        images.append(sp.check_output(["objcopy", "-O", "binary", "-j", ".text", obj, "/dev/stdout"]))
+        # Clang may place countdown in its own function section.
+        images.append(sp.check_output(["objcopy", "-O", "binary", "-j", ".text", "-j", ".text.countdown",
+                                       obj, "/dev/stdout"]))
     assert images[0] and images[0] == images[1]
 
 print(f"Modular and full checks agree for {len(sources)} sources")
@@ -194,10 +197,10 @@ with tempfile.TemporaryDirectory() as work:
                input=f"int w11a_first(void) {{ return {value}; }} int w11a_second(void) {{ return 33; }}".encode())
         sp.run(["ar", "rcs", archive, obj], check=True, timeout=15)
 
-    def build_and_run(expected, status):
+    def build_and_run(expected, status, env=None):
         result = sp.run(args, capture_output=True, timeout=30)
         assert result.returncode == 0 and b"[derp cache] " + status in result.stderr, result
-        assert sp.run([binary], timeout=5).returncode == expected
+        assert sp.run([binary], timeout=5, env=env).returncode == expected
 
     rebuild(11)
     build_and_run(11, b"MISS")
@@ -215,3 +218,33 @@ with tempfile.TemporaryDirectory() as work:
     assert native.returncode == 0 and b"[derp cache] HIT" not in native.stderr, native
     assert set((folder / "cache").glob("*.bin")) == artifacts
     print("PASS single-unit archive and transitive header invalidation")
+
+    # A shared object takes precedence over the existing archive. A rebuild
+    # with the same timestamps must also invalidate the executable.
+    shared = folder / "libw11a.so"
+    local = dict(os.environ, LD_LIBRARY_PATH=str(folder))
+    for value in (45, 54):
+        sp.run(["clang", "-x", "c", "-fPIC", "-shared", "-", "-o", shared], check=True, timeout=15,
+               input=f"int w11a_second(void) {{ return {value}; }}".encode())
+        os.utime(shared, ns=(before.st_atime_ns, before.st_mtime_ns))
+        build_and_run(value, b"MISS", local)
+        build_and_run(value, b"HIT", local)
+        archive.unlink(missing_ok=True)
+    print("PASS shared library selection and invalidation")
+
+with tempfile.TemporaryDirectory() as work:
+    project = Path(work)
+    source = project / "probe.derp"
+    source.write_text("@test fn one() {}\n@test fn two() {}\n")
+    for mode, flags, prefix in (("check", [], b"[derp check] "),
+                                ("test", ["--sanitize", "--json"], b"[derp cache] ")):
+        for case, status in (("one", b"MISS"), ("two", b"HIT")):
+            args = [compiler, mode, source, "--stats", *flags]
+            if mode == "test":
+                args += ["--exact", case]
+            run = sp.run(args, cwd=project, capture_output=True, timeout=30)
+            assert run.returncode == 0 and prefix + status in run.stderr, run
+            if mode == "test":
+                assert f'"name":"{case}"'.encode() in run.stdout, run
+    assert len(list((project / "target/derp_cache").glob("*.bin"))) == 1
+    print("PASS default check and sanitized test cache with fresh test selection")

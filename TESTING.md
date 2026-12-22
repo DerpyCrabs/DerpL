@@ -13,6 +13,12 @@ bin/derp test --tag fail -j 4
 bin/derp test --failed
 ```
 
+Native suites, including sanitized ones, reuse compiled binaries in
+`target/derp_cache`. Each run executes the selected tests again. Set
+`DERP_TARGET_DIR` to change the target root, or pass `--target-dir DIR`
+to select a cache directory relative to the caller, even for an external
+plan. Use `bin/derp clean` with the same settings to clear that cache.
+
 ## Verifying the SDK
 
 Run `python3 tests/matrix.py --sdk-only` from the repository root for the
