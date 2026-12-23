@@ -582,6 +582,29 @@ A generic declaration can name a method requirement in its effect list. For exam
 
 `std.codec.messages.message(doc, locale, fallback, key)` borrows UTF-8 bytes from a TOML document. Locale tables use lowercase labels. The locale subset accepts up to 63 ASCII bytes with a 2–8 letter primary subtag and additional 2–8 character alphanumeric subtags joined by hyphens. Lookup tries increasingly general tags, then the fallback chain. An absent key gives None. An invalid table or a non-string value reports an error. This API has no global locale state.
 
+### Typed configuration
+
+`std.linux.config.Config` derives a decoder over `LayeredConfig`. The struct defines the schema. Fields use their declared names unless `@config(key="...")` selects another key. Sections use dotted paths. A scalar at a section path is an error. An optional section is absent until at least one child key is supplied.
+
+```derp
+import std.core.dispose.{Dispose};
+import std.linux.config.{Config};
+import std.linux.secret.{SecretBuf};
+
+@derive(Config, Dispose)
+linear struct Settings {
+    @config(key="listen_port", env="APP_PORT", default="8080", min=1, max=65535) port: u16,
+    @config(nonempty) token: SecretBuf,
+    debug: Option[bool],
+}
+```
+
+Non-optional leaves are required unless they have a string default. A default goes through the same conversion and validation as input. Integers must fit the declared type, floats must be finite, and `min` and `max` are inclusive unsigned bounds. `nonempty` checks the value after trimming Unicode whitespace. String fields can own `StrBuf` or `SecretBuf`. A `Vec` or `LinearVec` reads comma-separated items with ASCII whitespace trimmed. An empty list has no items. An absent `Option` yields `None`. Duplicate keys, conflicting defaults and unsupported constraints fail at derivation.
+
+The highest layer wins, in ascending order `Default`, `File`, `Env`, `Cli`. Later assignments win within a layer. `Settings.load_config_env(inout cfg)` reads the variables named in the schema. Loading an environment variable cannot overwrite a CLI value. `load_config_str_from(content, source)` tracks one-based line numbers in sectioned key-value input. An external parser can use `set_typed` to preserve value kinds and source locations. A quoted string containing digits cannot satisfy an integer field. `std.codec.toml.TomlDoc.source_offset(node)` returns a zero-based byte offset into the original document for a value, table header or implicit key segment. The root has offset zero and an invalid index returns `None`.
+
+`Settings.validate_config(cfg, inout issues)` checks all declared fields and returns whether this validation added any issues. `Settings.from_config` and `Settings.from_config_prefixed` validate before constructing the result. They preserve previous entries in `ConfigDiagnostics`, distinguish invalid input from allocation failure and dispose completed fields on failure. Generated messages contain the key, source label and reason. They never include the supplied value. Callers must keep source labels free of secrets. `SecretBuf` protects the decoded field. The input file and raw layered values remain the caller's responsibility. See [source tracking](tests/pass/config_sources.derp) and [typed decoding](tests/pass/derive_config.derp).
+
 ### Finite-state tests and failures
 
 `std.alloc.model.Model[S, A]` describes a deterministic initial state, an ordered set of enabled actions, a transition, an invariant and state identity. Equal states must have equal hashes and equivalent future behavior, including the invariant. The explorer checks the initial state and each newly reached state. It uses breadth-first search and resolves hash collisions with `state_eq`. A `Counterexample` contains a shortest action sequence, with ties broken by enumeration order. The sequence is empty for an initial violation. `Exhaustive` proves that every reachable state in this model satisfied the invariant. `StateLimit`, `DepthLimit`, `TransitionLimit`, `Invalid` and `Allocation` are inconclusive. The caller owns the `Outcome` and borrows the trace through `path()`.
