@@ -192,6 +192,7 @@ def matrix_check(entry):
     return {
         "compiler/main.derp": "interpreted",
         "tests/tls/client.derp": "tls",
+        "tests/tls/https/https.derp": "tls",
         "tests/fixtures/rune/client.derp": "rune",
         "tests/fixtures/rune/xwayland.derp": "rune",
         "examples/derp_media_server/media_tests.derp": "media-example-tests",
@@ -292,6 +293,9 @@ def build(compiler, std, sources):
             arg for dep in deps for arg in ("-I", sources / "libs" / dep)
         ]
     samples[sources / "tests/tls/client.derp"] = ["-I", sources / "libs/tls"]
+    samples[sources / "tests/tls/https/https.derp"] = [
+        "-I", sources / "libs/http_server", "-I", sources / "libs/tls",
+    ]
     for entry in ("compiler/main.derp", "tools/test_runner.derp", "examples/derp_media_server/media_tests.derp",
                   "examples/derp_media_server/server_main.derp", "examples/derp_json_cli/main.derp"):
         samples[sources / entry] = []
