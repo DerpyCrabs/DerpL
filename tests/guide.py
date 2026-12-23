@@ -103,6 +103,15 @@ with tempfile.TemporaryDirectory() as name:
     ):
         msg = error(fail / (fixture + ".derp"), "DL2008")["message"]
         assert cause in msg and (not fixture.endswith("alloc") or "can(Alloc)" in msg), msg
+    main.write_text("""fn choose(runtime_flag: bool) -> i32 {
+    return comptime if runtime_flag { 42i32 } else { 0i32 };
+}
+""")
+    diagnostics = list(map(json.loads, run("check", "--json", main, expected=1).splitlines()))
+    assert [row["code"] for row in diagnostics] == ["DL2008"], diagnostics
+    assert "runtime_flag" in diagnostics[0]["message"]
+    # A successfully evaluated condition with no selected branch really is unit.
+    error("fn choose() -> i32 { return comptime if false { 42i32 }; }", "DL2002")
     for declaration in ("fn", "pub fn"):
         e = error("""struct Player { name: [u8; 3], score: u32 }
 fn f(inout p: Player) -> u8 {
