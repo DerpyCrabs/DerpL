@@ -487,6 +487,8 @@ Named entries use `function__label`. The compiler rejects duplicate runnable nam
 
 A test plan in `tests.toml` selects named jobs. A plan run emits schema 1 `job` records and one final `summary`. A passing test job requires successful process completion, a nonempty inventory, distinct names and an exact count of passing and skipped cases. A suite may declare two engines, in which case both must agree on case names, order and skip reasons. See [Testing DerpL projects](TESTING.md) for selection rules, event fields, hosted fixtures and replay.
 
+Plan listings execute no jobs. `--list` follows normal suite selection. `--list-all` also admits manual suites. A JSON listing emits one `job` per selected suite, with `manual` and a nullable `test_entry`. Native and Miri entries carry their compiler `flags` and a `custom_context` bit for a prefix or environment override. A negative compilation job identifies its `compile_fail` input. Listings omit commands, prefixes and environment values.
+
 `derp test` and `derp miri --test` fail if no tests are selected. Listing with `--list` may return an empty inventory. A diagnostic expected by a negative fixture must match the failing execution. A successful test, an unrelated failure or missing output cannot satisfy it.
 
 ---

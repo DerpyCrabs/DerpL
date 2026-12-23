@@ -170,6 +170,61 @@ import unused;
     assert inventory("test", pkg, "--affected") == {"local_case", "sibling_case", "sentinel"}
 
 
+def planned_package():
+    # A package manifest alone misses independent suites in tests.toml.
+    # Use the actual runner for flags, patterns, negative and manual jobs.
+    Path("derp.toml").write_text('[package]\nname="app"\nentry="app.derp"\n')
+    Path("app.derp").write_text("@test fn control() {}\n")
+    for folder in ("cases", "shared", "negative"):
+        Path(folder).mkdir()
+    Path("shared/value.derp").write_text("pub fn value() -> u32 { return 12u32; }\n")
+    for name in ("unit", "manual"):
+        Path(f"cases/{name}.derp").write_text(
+            f"import value.{{value}};\n@test fn {name}() can(Panic) {{ assert(value() == 12u32); }}\n")
+    Path("negative/derp.toml").write_text('[package]\nname="broken"\nentry="invalid.derp"\n')
+    Path("negative/invalid.derp").write_text("// expect-error: DL2001\nfn main() { no_such_function(); }\n")
+    plan = Path("tests.toml")
+    plan.write_text("""\
+[tests.unit]
+include = "cases/*.derp"
+exclude = ["cases/manual.derp"]
+flags = ["-I", "shared"]
+engines = ["native", "miri"]
+[tests.hardware]
+entry = "cases/manual.derp"
+flags = ["-I", "shared"]
+manual = true
+[tests.negative]
+kind = "compile-fail"
+entry = "negative/invalid.derp"
+[tests.driver]
+command = ["touch", "ran"]
+env = ["TEST=fixture-private-value"]
+""")
+    index = Path("checked.json")
+    assert project("index", ".", "--derp", derp, "-o", index)["complete"]
+    assert not Path("ran").exists() and "fixture-private-value" not in index.read_text()
+    expected = ["cases/manual.derp::manual", "cases/unit.derp::unit"]
+    result = project("impacted-tests", index, "shared/value.derp")
+    assert not result["fallback"] and result["impacted_tests"] == expected, result
+    assert [j["name"] for j in result["other_jobs"]] == ["negative", "driver"]
+    assert json.loads(index.read_text())["negative_packages"]["negative/derp.toml"]["name"] == "negative"
+    assert project("refs", index, "value")["covering_tests"] == expected
+    assert "omit entries" in project("index", ".", "--derp", derp, "-o", index, "--max-files", "2", expected=1)
+    added = Path("cases/late.derp")
+    added.write_text("@test fn late() {}\n")
+    assert "entries changed" in project("impacted-tests", index, "shared/value.derp", expected=1)
+    added.unlink()
+    plan.write_text(plan.read_text().replace('manual = true', 'manual = true\nenv = ["NAME=fixture-private-value"]'))
+    assert not project("index", ".", "--derp", derp, "-o", index)["complete"]
+    assert "fixture-private-value" not in index.read_text()
+    fallback = project("impacted-tests", index, "shared/value.derp")
+    assert fallback["fallback"] and fallback["impacted_tests"] == ["app.derp::control", *expected]
+    plan.write_text(plan.read_text().replace('"-I", "shared"', '"--write-lock"'))
+    assert "cannot safely index" in project("index", ".", "--derp", derp, "-o", index, expected=1)
+    assert not Path("derp.lock").exists() and not Path("ran").exists()
+
+
 def exercise():
     Path("derp.toml").write_text('[package]\nname="app"\nentry="app.derp"\ntest="suite.derp"\n')
     Path("app.derp").write_text("fn main() -> i32 { return 0; }\n")
@@ -254,7 +309,7 @@ pub fn through() -> i32 { return twice::[i32](apply(original)); }
     assert not project("index", ".", "--derp", derp, "-o", index)["complete"]
     opaque = project("impacted-tests", index, leaf)
     assert opaque["fallback"] and len(opaque["impacted_tests"]) == 5, opaque
-    index.write_text('{"schema":2,')
+    index.write_text('{"schema":3,')
     assert "query_project" in project("impacted-tests", index, leaf, expected=1)
 
     def checked_tests(file, symbol):
@@ -283,4 +338,7 @@ with tempfile.TemporaryDirectory() as work:
     Path("nested").mkdir()
     os.chdir("nested")
     nested_package()
+    Path("planned").mkdir()
+    os.chdir("planned")
+    planned_package()
 print("Verified reverse graph, affected tests, imported tests, Git discovery and fallback")

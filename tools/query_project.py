@@ -8,34 +8,91 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess as sp
 import sys
 import tempfile
+import tomllib
+from typing import NamedTuple
 
 
-def discover(root: Path) -> tuple[list[Path], list[Path]]:
-    # A package's test manifest already brings in private and imported modules.
-    # Compiling those same files as standalone programs changes name resolution
-    # and turns a single test declaration into one test per import path.
-    entries, configs = [], []
-    for folder, dirs, names in os.walk(root):
+class Entry(NamedTuple):
+    path: Path
+    cwd: Path
+    flags: tuple[str, ...] = ()
+
+
+def discover(root: Path) -> tuple[list[Path], list[Path], str]:
+    # Use real package and suite roots. An imported module is not a second
+    # standalone program, and a negative fixture must not become a test entry.
+    entries, configs, sources = [], [], []
+    covered = set()
+    def unreadable(error):
+        raise error
+
+    for folder, dirs, names in os.walk(root, onerror=unreadable):
         dirs[:] = [d for d in dirs if d not in {"target", "build", "node_modules", "__pycache__"}
                    and not d.startswith(".")]
         path = Path(folder)
         configs.extend(path / f for f in names if f in {"derp.toml", "derp.lock", "tests.toml"})
         if "derp.toml" in names:
             entries.append(path / "derp.toml")
-        elif not any((root / parent / "derp.toml").is_file() for parent in path.relative_to(root).parents):
-            entries.extend(path / f for f in names if f.endswith(".derp"))
-    return sorted(entries), sorted(configs)
+        if "derp.toml" in names or "tests.toml" in names or path.parent in covered:
+            covered.add(path)
+        for f in names:
+            if f.endswith(".derp"):
+                if path not in covered:
+                    entries.append(path / f)
+                sources.append(path / f)
+    # Detect a new glob match or import shadow even when every previously
+    # inspected module still has identical contents. Keep lookups offline.
+    catalog = hashlib.sha256()
+    for path in sorted(sources + configs):
+        catalog.update(os.fsencode(path.relative_to(root)) + b"\0")
+        if path.is_symlink():
+            catalog.update(os.fsencode(path.resolve()) + b"\0")
+    return sorted(entries), sorted(configs), catalog.hexdigest()
+
+
+def plan_flags(plan: Path, flags: list[str]) -> tuple[str, ...]:
+    # A test plan may contain commands and output flags. Only forward known
+    # compiler inputs to inspection. Never run a job to build an index.
+    switches = {"--freestanding", "--no-alloc", "--verify-elide-checks", "--release",
+                "-g", "--debug", "-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"}
+    values = iter(flags)
+    for option in values:
+        if option in {"-I", "-l", "-L", "--target", "--std-dir"}:
+            if not next(values, None):
+                raise ValueError(f"{plan}: missing argument to {option}")
+        elif option not in switches and not option.startswith(("-march=", "-mcpu=", "-mtune=")):
+            raise ValueError(f"{plan}: cannot safely index test flag {option!r}. Run the full plan")
+    return tuple(flags)
+
+
+def plan_entries(derp: str, plan: Path):
+    # The runner owns wildcard expansion, exclusions, auto jobs and manual
+    # targets. A single paired job covers the native and interpreted forms.
+    proc = sp.run([derp, "test", "--list-all", "--plan", plan, "--json"], capture_output=True, text=True)
+    if proc.returncode:
+        raise ValueError(f"{plan}: plan discovery failed\n{proc.stderr or proc.stdout}")
+    for line in proc.stdout.splitlines():
+        job = json.loads(line)
+        if job["schema"] != 1 or job["kind"] != "job" or "test_entry" not in job:
+            raise ValueError(f"{plan}: rebuild the compiler and test runner")
+        entry = job["test_entry"]
+        if entry is None:
+            yield job, None
+        else:
+            yield job, Entry(Path(os.path.abspath(plan.parent / entry)), plan.parent, plan_flags(plan, job["flags"]))
 
 
 def version(path: Path) -> str:
     return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def inspect(derp: str, entry: Path, flag: str) -> str:
-    proc = sp.run([derp, "inspect", entry, flag], capture_output=True, text=True)
+def inspect(derp: str, entry: Entry, flag: str) -> str:
+    proc = sp.run([derp, "inspect", entry.path, flag, *entry.flags], cwd=entry.cwd,
+                  capture_output=True, text=True)
     if proc.returncode:
         raise ValueError(f"{entry}: {flag} failed\n{proc.stderr or proc.stdout}")
     return proc.stdout
@@ -79,11 +136,8 @@ def test_reach(graph: dict, files: list[str]) -> tuple[list[int], list[str]]:
 
 def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
     root = root.resolve()
-    entries, configs = discover(root)
-    if not entries:
-        raise ValueError(f"no DerpL entries under {root}")
-    if 0 < max_files < len(entries):
-        raise ValueError("--max-files would omit entries. Index a smaller project root instead")
+    derp = os.path.abspath(shutil.which(derp) or derp)
+    packages, configs, catalog = discover(root)
 
     def relative(path):
         return os.path.relpath(Path(path).resolve(), root)
@@ -91,7 +145,44 @@ def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
     versions = {relative(p): version(p) for p in configs}
     symbols, references = {}, set()
     file_tests, symbol_tests = defaultdict(set), defaultdict(set)
-    all_tests, opaque = set(), []
+    all_tests, opaque, other_jobs = set(), set(), []
+    targets, negative, negative_packages = set(), {}, {}
+    for plan in configs:
+        if plan.name != "tests.toml":
+            continue
+        for job, entry in plan_entries(derp, plan):
+            if entry is None:
+                other = dict(plan=relative(plan), name=job["name"], manual=job["manual"])
+                other_jobs.append(other)
+                if "compile_fail" in job:
+                    negative[(plan.parent / job["compile_fail"]).resolve()] = other
+                continue
+            targets.add(entry)
+            if job["custom_context"]:
+                opaque.add(relative(plan))
+    planned = {e.path.resolve() for e in targets}
+    for path in packages:
+        # Preserve the actual flags and working directory of each plan job.
+        # A second, unconfigured check can silently resolve different imports.
+        if path.resolve() in planned:
+            continue
+        # A manifest can supply dependencies for a negative suite. Its
+        # designated compile-fail input must not be checked as a success.
+        if path.resolve() in negative:
+            negative_packages[relative(path)] = negative[path.resolve()]
+            continue
+        if path.name == "derp.toml" and negative:
+            package = tomllib.loads(path.read_text()).get("package", {})
+            main = package.get("test") or package.get("entry")
+            if main and (path.parent / main).resolve() in negative:
+                negative_packages[relative(path)] = negative[(path.parent / main).resolve()]
+                continue
+        targets.add(Entry(path, path.parent))
+    entries = sorted(targets)
+    if not entries:
+        raise ValueError(f"no DerpL test or package entries under {root}")
+    if 0 < max_files < len(entries):
+        raise ValueError("--max-files would omit entries. Index a smaller project root instead")
 
     def read(entry):
         graph = json.loads(inspect(derp, entry, "--graph"))
@@ -103,7 +194,7 @@ def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
     with ThreadPoolExecutor(max_workers=min(4, len(entries))) as pool:
         for entry, (graph, public) in zip(entries, pool.map(read, entries)):
             if not graph["complete"]:
-                opaque.append(relative(entry))
+                opaque.add(relative(entry.path))
             files = []
             for module in graph["modules"]:
                 file = relative(module["file"])
@@ -154,8 +245,9 @@ def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
         return {key: sorted(values) for key, values in table.items()}
 
     fields = ("symbol", "callee_file", "callee_line", "caller_file", "line", "caller", "operation")
-    data = dict(schema=2, root=str(root), entries=[relative(p) for p in entries],
-                indexed_files=len(versions), versions=versions, complete=not opaque, opaque=opaque,
+    data = dict(schema=3, root=str(root), catalog=catalog, other_jobs=other_jobs, negative_packages=negative_packages,
+                entries=[dict(file=relative(e.path), cwd=relative(e.cwd), flags=e.flags) for e in entries],
+                indexed_files=len(versions), versions=versions, complete=not opaque, opaque=sorted(opaque),
                 symbols=symbols, uses=[dict(zip(fields, r)) for r in sorted(references)],
                 tests=sorted(all_tests), file_to_tests=ordered(file_tests), symbol_to_tests=ordered(symbol_tests))
     validate(data)
@@ -163,12 +255,10 @@ def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
 
 
 def validate(idx):
-    if idx["schema"] != 2:
+    if idx["schema"] != 3:
         raise ValueError("rebuild the project index with the current compiler")
     root = Path(idx["root"])
-    entries, configs = discover(root)
-    if idx["entries"] != [os.path.relpath(p, root) for p in entries] or any(
-            os.path.relpath(p, root) not in idx["versions"] for p in configs):
+    if idx["catalog"] != discover(root)[2]:
         raise ValueError("project entries changed. Rebuild the index or run all tests")
     for path, digest in idx["versions"].items():
         if version(root / path) != digest:
@@ -222,7 +312,7 @@ def main():
             else:
                 impacted.update(cases)
         print(json.dumps(dict(changed_files=args.files, complete=idx["complete"], fallback=fallback,
-                              impacted_tests=idx["tests"] if fallback else sorted(impacted)), indent=2))
+                              other_jobs=idx["other_jobs"], impacted_tests=idx["tests"] if fallback else sorted(impacted)), indent=2))
 
 
 if __name__ == "__main__":

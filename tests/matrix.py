@@ -59,7 +59,9 @@ def source_dirs(path):
     if not path.is_dir():
         raise FileNotFoundError(path)
     for here, dirs, files in os.walk(path, onerror=raise_error):
-        dirs[:] = [d for d in dirs if d not in (".git", "build", "target", "__pycache__", "node_modules")]
+        # Hidden artifact trees can contain complete copies of older SDKs.
+        dirs[:] = [d for d in dirs if not d.startswith(".") and
+                   d not in ("build", "target", "__pycache__", "node_modules")]
         yield Path(here), files
 
 
@@ -189,21 +191,38 @@ def run():
             if args.sdk_only:
                 check("rune", py, "tests/rune/check.py")
             else:
-                # A manifest entry and its test harness can load definitions
-                # in different orders. Check both even for host-only tools.
+                # Check the package entry and test graph in their actual
+                # plan contexts. A negative fixture is a compiler contract.
                 report["manifests"] = {}
                 for project in (bird, messenger, eco, llm, fuzz):
+                    label = project.relative_to(projects).as_posix().replace("/", "-")
+                    index = stage / f"consumer-{label}.json"
+                    check("index-" + label, py, stage / "tools/query_project.py", "index", project,
+                          "--derp", compiler, "-o", index)
+                    inventory = json.loads(index.read_text())
                     entries = sorted(folder / "derp.toml" for folder, files in source_dirs(project)
                                      if "derp.toml" in files)
                     if not entries:
                         raise ValueError(f"No manifests under {project}")
                     for manifest in entries:
                         name = manifest.relative_to(projects).as_posix()
-                        flags = []
-                        if manifest == media / "derp.toml":
-                            flags = ["-march=native"]
-                        check("consumer-" + name.replace("/", "-"), compiler, "check", manifest, *flags)
-                        report["manifests"][name] = flags
+                        key = manifest.relative_to(project).as_posix()
+                        test = "consumer-" + name.replace("/", "-")
+                        if negative := inventory["negative_packages"].get(key):
+                            check(test, compiler, "test", "--plan", project / negative["plan"],
+                                  "--exact", negative["name"], "--json")
+                            report["manifests"][name] = {"compile_fail": negative["name"]}
+                            continue
+                        variants = [e for e in inventory["entries"] if e["file"] == key]
+                        if not variants:
+                            raise ValueError(f"{name} missing from the checked project index")
+                        for i, variant in enumerate(variants):
+                            flags = variant["flags"].copy()
+                            if manifest == media / "derp.toml":
+                                flags.append("-march=native")
+                            check(test if i == 0 else f"{test}-{i}", compiler, "check", manifest, *flags,
+                                  cwd=project / variant["cwd"])
+                            report["manifests"].setdefault(name, []).append(flags)
                 # The OS owns its crate inventory, freestanding profiles, Rust
                 # bridges and negative cases. Use the same compiler as the SDK.
                 check("aluminos", "bash", aluminos / "scripts/local-check.sh", "derpl",

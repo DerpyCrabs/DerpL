@@ -37,7 +37,9 @@ The reverse graph follows direct and private calls, concrete specializations, ge
 
 `--callers` lists direct callers. `--tests` returns the statically reachable tests and reports `fallback` when they cannot safely be used as an exclusion list. Both queries accept a bare function or an owner-qualified method name. The `--graph` document contains versioned modules, nodes and edges. Node numbers are local to the document. Use `--calls` for example call sites from public APIs. Its chosen example per helper cannot enumerate covering tests.
 
-`python3 tools/query_project.py index PROJECT -o INDEX` indexes each package through its manifest and uses the same graph for private references and test reachability. Use `refs INDEX Owner.method` for direct references and known covering tests. `impacted-tests INDEX FILE...` returns the full inventory with `fallback: true` for opaque calls or unresolved changes. Paths are relative to the project root. Rebuild the index after edits. A failed inspection, stale index or invalid graph exits with an error so callers can run the full suite.
+Run `python3 tools/query_project.py index PROJECT -o INDEX` for offline queries. The index covers manifests and the runner's expanded native and Miri entries from `tests.toml`, including manual suites, glob exclusions and per-suite import paths. Discovery does not execute jobs. Each entry is checked in its own plan directory. A custom prefix or environment makes the selection conservative. A plan option that cannot be inspected safely stops indexing.
+
+Use `refs INDEX Owner.method` for direct references and known covering tests. `impacted-tests INDEX FILE...` lists candidate cases in `impacted_tests`. With opaque calls or unresolved changes it returns all cases and `fallback: true`. The separate `other_jobs` list retains required commands, checks and negative tests with their plan, suite name and manual selection bit. Apply the same suite selection to those jobs as for a normal run. Paths are relative to the project root. Rebuild the index after edits. A failed inspection, stale index or invalid graph exits with an error so callers can run the full suite.
 
 ## Verifying the SDK
 
@@ -183,8 +185,12 @@ tags = ["boot"]
   A trailing `derp.toml` contributes only its parent. Use `exclude` with
   exact paths such as `["tests/fail/special.derp"]` to configure a matched
   file separately. Empty globs and unmatched or duplicate exclusions fail.
-* `--list` lists jobs without launching them. Choose suites with one
-  `--tag`, `--filter TEXT` (substring of name or path), or `--exact NAME`.
+* `--list` lists selected jobs without launching them. `--list-all` also
+  includes manual suites. In JSON, `test_entry` gives the path for native
+  and Miri jobs, with `flags` relative to the plan directory. Other jobs
+  have a null `test_entry`. Commands, prefixes and environment values stay
+  private. Choose suites with one `--tag`, `--filter TEXT` (substring of name
+  or path), or `--exact NAME`.
   Append `::CASE` to a suite selector to apply the same match to case names.
   An empty execution fails. Direct test files accept a case selector alone.
   A suite with `manual = true` requires a matching tag, an exact name or

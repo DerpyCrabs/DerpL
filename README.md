@@ -304,6 +304,7 @@ bin/derp fmt    --write path/to/dir
 
 ```sh
 bin/derp test --tag sdk --list
+bin/derp test --list-all --json
 bin/derp test --tag libs -j 4 --json
 bin/derp test --exact 'pass:allocator.derp::allocator' --engine native,miri
 bin/derp test libs/wayland_protocols --affected libs/wayland_protocols/configure.derp

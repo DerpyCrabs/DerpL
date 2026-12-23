@@ -100,6 +100,10 @@ manual = true
 tags = ["hardware"]
 ''')
     assert listing(".") == ["unit"]
+    automatic, manual = invoke("--list-all", "--plan", plan)
+    assert not automatic["manual"] and automatic["test_entry"] == "tests/a.derp"
+    assert manual["manual"] and manual["test_entry"] == "tests/z.derp"
+    assert not manual["custom_context"] and manual["flags"] == []
     assert listing("--tag", "fast") == ["unit"]
     assert listing("--tag", "hardware") == ["device"]
     assert listing("--filter", "dev") == []
@@ -245,6 +249,9 @@ report = "test"
         invoke("--plan", plan, "--list", code=2)
 
     plan.write_text('[tests.external]\ncommand = ["touch", "ran"]')
+    external, = invoke("--list-all")
+    assert external["test_entry"] is None and "touch" not in json.dumps(external)
+    assert not (project / "ran").exists()
     invoke("--plan", plan, "--exact", "external::invalid", code=2)
     assert not (project / "ran").exists()
 
