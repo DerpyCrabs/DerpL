@@ -28,12 +28,10 @@ clang -std=c23 -Wall -Werror -fsanitize=address,undefined $(pkg-config --cflags 
 clang -std=c23 -c tests/ffi/trap.c -o "$out/trap.o"
 for module in mem nvme; do
     if [[ "$module" == mem ]]; then
-        source_file="${ALUMINOS_DERP:+$ALUMINOS_DERP/kernel/memory/mem_c_abi.derp}"
-        source_file="${source_file:-examples/aluminos_memory/mem_c_abi.derp}"
+        source_file="examples/aluminos_memory/mem_c_abi.derp"
         consumer=tests/ffi/memory_consumer.rs
     else
-        source_file="${ALUMINOS_DERP:+$ALUMINOS_DERP/drivers/nvme/nvme_c_abi.derp}"
-        source_file="${source_file:-examples/aluminos_nvme/nvme_c_abi.derp}"
+        source_file="examples/aluminos_nvme/nvme_c_abi.derp"
         consumer=tests/ffi/nvme_rust_consumer.rs
     fi
     "$derp" emit-rust-ffi "$source_file" -o "$out/$module.rs"

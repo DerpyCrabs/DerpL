@@ -119,6 +119,17 @@ def positive(compiler, path):
     print(f"{len(names)} generated cases passed under sanitizers, optimization and Miri")
 
 
+def reflected_disposal(compiler, path):
+    source = Path(__file__).parent / "pass" / "derive_dispose.derp"
+    mir = run([compiler, "dump-mir", source]).decode()
+    body = mir.split("fn Batch.dispose(", 1)[1].split("\n}", 1)[0]
+    for field in (".id;", ".active;"):
+        if field in body:
+            raise ValueError(f"unnecessary read of {field} in {body}")
+    if ".tickets;" not in body or "call Marker.dispose(" not in body:
+        raise ValueError(f"lost an owned field or Copy hook in {body}")
+
+
 def negative(compiler, path):
     # Compile each context separately. A failure in a sibling must not mask
     # a missing diagnostic for the expression under test.
@@ -216,7 +227,7 @@ def runner_controls(runner, stub):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
-        for suite in (positive, negative, allocation_failure):
+        for suite in (positive, negative, allocation_failure, reflected_disposal):
             suite(sys.argv[1], Path(work) / (suite.__name__ + ".derp"))
         runner = Path(sys.argv[1]).resolve().with_name("derp-test")
         if runner.exists():

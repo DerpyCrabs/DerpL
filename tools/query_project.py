@@ -1,171 +1,232 @@
 #!/usr/bin/env python3
-"""Project-wide semantic index, find-references, and reverse-dependency test selection for DerpL.
+"""Index checked DerpL packages and select tests using the compiler's complete dependency graph."""
 
-Uses `derp inspect --public` and `derp inspect --calls` to index user repositories
-(not just `std/` and `libs/`), enabling AI agents to query symbols, callers, and
-exact impacted `@test` targets in JSON without grepping blindly.
-"""
 import argparse
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess as sp
 import sys
+import tempfile
 
 
-def run_inspect(derp: str, entry: Path, flag: str) -> list[dict]:
-    proc = sp.run([derp, "inspect", str(entry), flag], stdout=sp.PIPE, stderr=sp.PIPE, text=True)
-    if proc.returncode != 0:
-        return []
-    out = []
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
-    return out
+def discover(root: Path) -> tuple[list[Path], list[Path]]:
+    # A package's test manifest already brings in private and imported modules.
+    # Compiling those same files as standalone programs changes name resolution
+    # and turns a single test declaration into one test per import path.
+    entries, configs = [], []
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in {"target", "build", "node_modules", "__pycache__"}
+                   and not d.startswith(".")]
+        path = Path(folder)
+        configs.extend(path / f for f in names if f in {"derp.toml", "derp.lock", "tests.toml"})
+        if "derp.toml" in names:
+            entries.append(path / "derp.toml")
+        elif not any((root / parent / "derp.toml").is_file() for parent in path.relative_to(root).parents):
+            entries.extend(path / f for f in names if f.endswith(".derp"))
+    return sorted(entries), sorted(configs)
 
 
-def discover_entries(root: Path) -> list[Path]:
-    entries = set()
-    for p in sorted(root.rglob("*.derp")):
-        parts = set(p.parts)
-        if any(skip in parts for skip in (".git", "target", "build", "node_modules", "__pycache__")):
-            continue
-        entries.add(p.resolve())
-    return sorted(entries)
+def version(path: Path) -> str:
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def inspect(derp: str, entry: Path, flag: str) -> str:
+    proc = sp.run([derp, "inspect", entry, flag], capture_output=True, text=True)
+    if proc.returncode:
+        raise ValueError(f"{entry}: {flag} failed\n{proc.stderr or proc.stdout}")
+    return proc.stdout
+
+
+def name(node: dict) -> str:
+    return ".".join(filter(None, (node["owner"], node["name"])))
+
+
+def test_reach(graph: dict, files: list[str]) -> tuple[list[int], list[str]]:
+    # Propagate sets of test roots through the actual caller relation. Source
+    # locations belong to templates, but distinct instances have distinct edges.
+    nodes = graph["nodes"]
+    reached = [0] * len(nodes)
+    children = [[] for _ in nodes]
+    for edge in graph["edges"]:
+        if not all(0 <= edge[k] < len(nodes) for k in ("caller", "target", "source")):
+            raise ValueError("invalid dependency endpoint")
+        children[edge["caller"]].append(edge["target"])
+    tests, queue = [], deque()
+    for i, node in enumerate(nodes):
+        if not 0 <= node["module"] < len(files) or not 0 <= node["template"] < len(nodes):
+            raise ValueError("invalid declaration")
+        if node["test"]:
+            reached[i] = 1 << len(tests)
+            tests.append(f"{files[node['module']]}::{name(node)}")
+            queue.append(i)
+    queued = set(queue)
+    while queue:
+        caller = queue.popleft()
+        queued.remove(caller)
+        for callee in children[caller]:
+            merged = reached[callee] | reached[caller]
+            if reached[callee] != merged:
+                reached[callee] = merged
+                if callee not in queued:
+                    queued.add(callee)
+                    queue.append(callee)
+    return reached, tests
 
 
 def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
     root = root.resolve()
-    entries = discover_entries(root)
-    if max_files > 0:
-        entries = entries[:max_files]
+    entries, configs = discover(root)
+    if not entries:
+        raise ValueError(f"no DerpL entries under {root}")
+    if 0 < max_files < len(entries):
+        raise ValueError("--max-files would omit entries. Index a smaller project root instead")
 
-    symbols: dict[str, dict] = {}
-    decl_to_sym: dict[tuple[str, int, str], str] = {}
-    uses: list[dict] = []
-    file_to_tests: dict[str, set[str]] = {}
-    symbol_to_tests: dict[str, set[str]] = {}
+    def relative(path):
+        return os.path.relpath(Path(path).resolve(), root)
 
-    workers = min(len(entries), max(1, os.cpu_count() or 4)) if entries else 1
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        pub_results = list(pool.map(lambda e: run_inspect(derp, e, "--public"), entries))
-        call_results = list(pool.map(lambda e: run_inspect(derp, e, "--calls"), entries))
+    versions = {relative(p): version(p) for p in configs}
+    symbols, references = {}, set()
+    file_tests, symbol_tests = defaultdict(set), defaultdict(set)
+    all_tests, opaque = set(), []
 
-    for pubs in pub_results:
-        for rec in pubs:
-            f = rec.get("file") or ""
-            if not f.startswith(str(root)):
-                continue
-            rel = str(Path(f).resolve().relative_to(root))
-            owner = rec.get("owner") or ""
-            name = rec.get("name") or ""
-            line = int(rec.get("line", 0))
-            sym_name = f"{owner}.{name}" if owner else name
-            key = f"{rel}::{sym_name}"
-            symbols[key] = {
-                "file": rel,
-                "owner": owner,
-                "name": name,
-                "line": line,
-                "signature": rec.get("signature", ""),
-                "effects": rec.get("effects") or [],
-            }
-            decl_to_sym[(rel, line, name)] = sym_name
+    def read(entry):
+        graph = json.loads(inspect(derp, entry, "--graph"))
+        if graph["schema"] != 1 or not isinstance(graph["complete"], bool):
+            raise ValueError(f"{entry}: unsupported graph")
+        public = [json.loads(row) for row in inspect(derp, entry, "--public").splitlines() if row.strip()]
+        return graph, public
 
-    for entry, calls in zip(entries, call_results):
-        entry_rel = str(entry.relative_to(root))
-        for rec in calls:
-            callee_file = rec.get("file") or ""
-            caller_file = rec.get("caller_file") or str(entry)
-            owner = rec.get("owner") or ""
-            name = rec.get("name") or ""
-            decl_line = int(rec.get("declaration_line", 0))
-            is_test = bool(rec.get("test"))
-            root_fn = rec.get("entry") or ""
+    with ThreadPoolExecutor(max_workers=min(4, len(entries))) as pool:
+        for entry, (graph, public) in zip(entries, pool.map(read, entries)):
+            if not graph["complete"]:
+                opaque.append(relative(entry))
+            files = []
+            for module in graph["modules"]:
+                file = relative(module["file"])
+                files.append(file)
+                if versions.setdefault(file, module["source_version"]) != module["source_version"]:
+                    raise ValueError(f"{file} changed while indexing")
+            nodes = graph["nodes"]
+            reached, tests = test_reach(graph, files)
+            all_tests.update(tests)
 
-            if callee_file.startswith(str(root)):
-                callee_rel = str(Path(callee_file).resolve().relative_to(root))
-                caller_rel = str(Path(caller_file).resolve().relative_to(root)) if caller_file.startswith(str(root)) else entry_rel
-                sym_name = decl_to_sym.get((callee_rel, decl_line, name)) or (f"{owner}.{name}" if owner else name)
-                uses.append({
-                    "symbol": sym_name,
-                    "callee_file": callee_rel,
-                    "callee_line": decl_line,
-                    "caller_file": caller_rel,
-                    "caller_line": int(rec.get("line", 0)),
-                    "operation": rec.get("operation", ""),
-                    "test": is_test,
-                    "entry_file": entry_rel,
-                    "entry_fn": root_fn,
-                })
-                if is_test and root_fn:
-                    test_id = f"{entry_rel}::{root_fn}"
-                    file_to_tests.setdefault(callee_rel, set()).add(test_id)
-                    symbol_to_tests.setdefault(sym_name, set()).add(test_id)
+            def source(node):
+                return files[node["module"]]
 
-    return {
-        "schema": 1,
-        "root": str(root),
-        "indexed_files": len(entries),
-        "symbols": symbols,
-        "uses": uses,
-        "file_to_tests": {k: sorted(v) for k, v in sorted(file_to_tests.items())},
-        "symbol_to_tests": {k: sorted(v) for k, v in sorted(symbol_to_tests.items())},
-    }
+            def add_symbol(file, node):
+                if file.startswith("../") or not node["name"]:
+                    return
+                key = f'{file}::{name(node)}@{node["line"]}'
+                symbols[key] = dict(file=file, owner=node.get("owner", ""), name=node["name"],
+                                    line=node["line"], signature=node.get("signature", ""),
+                                    effects=node.get("effects", []), public=node.get("public", True))
+
+            for rec in public:
+                rec.setdefault("owner", "")
+                add_symbol(relative(rec["file"]), rec)
+            for i, node in enumerate(nodes):
+                file = source(node)
+                if i == node["template"] and node["name"]:
+                    key = f'{file}::{name(node)}@{node["line"]}'
+                    if key not in symbols:
+                        add_symbol(file, node)
+                mask = reached[i]
+                while mask:
+                    bit = mask & -mask
+                    test = tests[bit.bit_length() - 1]
+                    file_tests[file].add(test)
+                    if node["name"] and not file.startswith("../"):
+                        symbol_tests[name(node)].add(test)
+                    mask ^= bit
+            for edge in graph["edges"]:
+                caller = nodes[edge["source"]]
+                target = nodes[edge["target"]]
+                if not target["name"] or source(target).startswith("../") or edge["operation"] == "specialization":
+                    continue
+                references.add((name(target), source(target), target["line"], source(caller),
+                                edge["line"], name(caller), edge["operation"]))
+
+    def ordered(table):
+        return {key: sorted(values) for key, values in table.items()}
+
+    fields = ("symbol", "callee_file", "callee_line", "caller_file", "line", "caller", "operation")
+    data = dict(schema=2, root=str(root), entries=[relative(p) for p in entries],
+                indexed_files=len(versions), versions=versions, complete=not opaque, opaque=opaque,
+                symbols=symbols, uses=[dict(zip(fields, r)) for r in sorted(references)],
+                tests=sorted(all_tests), file_to_tests=ordered(file_tests), symbol_to_tests=ordered(symbol_tests))
+    validate(data)
+    return data
+
+
+def validate(idx):
+    if idx["schema"] != 2:
+        raise ValueError("rebuild the project index with the current compiler")
+    root = Path(idx["root"])
+    entries, configs = discover(root)
+    if idx["entries"] != [os.path.relpath(p, root) for p in entries] or any(
+            os.path.relpath(p, root) not in idx["versions"] for p in configs):
+        raise ValueError("project entries changed. Rebuild the index or run all tests")
+    for path, digest in idx["versions"].items():
+        if version(root / path) != digest:
+            raise ValueError(f"{path} changed. Rebuild the index or run all tests")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Project-wide semantic query & reverse test selection")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-
-    p_idx = sub.add_parser("index", help="Build semantic project index JSON")
-    p_idx.add_argument("root", help="Project root directory")
-    p_idx.add_argument("--derp", default="bin/derp")
-    p_idx.add_argument("-o", "--out", required=True)
-    p_idx.add_argument("--max-files", type=int, default=0)
-
-    p_refs = sub.add_parser("refs", help="Find all references and covering tests for a symbol")
-    p_refs.add_argument("index", help="Index JSON file")
-    p_refs.add_argument("symbol", help="Symbol name (e.g. Regex.compile or sha256)")
-
-    p_imp = sub.add_parser("impacted-tests", help="Select @test targets impacted by changed files")
-    p_imp.add_argument("index", help="Index JSON file")
-    p_imp.add_argument("files", nargs="+", help="Changed file paths (relative to project root)")
-
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    build = sub.add_parser("index", help="Build a checked semantic project index")
+    build.add_argument("root", type=Path)
+    build.add_argument("--derp", default=str(Path(__file__).resolve().parents[1] / "bin/derp"))
+    build.add_argument("-o", "--out", type=Path, required=True)
+    build.add_argument("--max-files", type=int, default=0, help="Reject indexes above this entry count")
+    refs = sub.add_parser("refs", help="Find direct uses and transitive covering tests")
+    refs.add_argument("index", type=Path)
+    refs.add_argument("symbol")
+    impact = sub.add_parser("impacted-tests", help="Select impacted tests or fall back to the full inventory")
+    impact.add_argument("index", type=Path)
+    impact.add_argument("files", nargs="+")
+    args = parser.parse_args()
     if args.cmd == "index":
-        data = build_index(args.derp, Path(args.root), args.max_files)
-        Path(args.out).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-        print(json.dumps({"indexed_files": data["indexed_files"], "symbols": len(data["symbols"]), "uses": len(data["uses"])}))
-        return 0
+        idx = build_index(args.derp, args.root, args.max_files)
+        with tempfile.NamedTemporaryFile(mode="w", dir=args.out.parent, delete=False) as out:
+            json.dump(idx, out, sort_keys=True)
+            out.write("\n")
+        Path(out.name).replace(args.out)
+        print(json.dumps(dict(indexed_files=idx["indexed_files"], symbols=len(idx["symbols"]),
+                              uses=len(idx["uses"]), complete=idx["complete"])))
+        return
 
-    idx = json.loads(Path(args.index).read_text())
+    idx = json.loads(args.index.read_text())
+    validate(idx)
     if args.cmd == "refs":
-        q = args.symbol
-        matched_syms = [v for v in idx["symbols"].values() if v["name"] == q or f"{v['owner']}.{v['name']}" == q]
-        matched_uses = [u for u in idx["uses"] if u["symbol"] == q or u["symbol"].endswith("." + q)]
-        tests = sorted({f"{u['entry_file']}::{u['entry_fn']}" for u in matched_uses if u.get("test") and u.get("entry_fn")})
-        print(json.dumps({"symbol": q, "declarations": matched_syms, "references": matched_uses, "covering_tests": tests}, indent=2))
-        return 0
-
-    if args.cmd == "impacted-tests":
+        def matches(symbol):
+            return symbol == args.symbol or symbol.endswith("." + args.symbol)
+        tests = {t for s, cases in idx["symbol_to_tests"].items() if matches(s) for t in cases}
+        print(json.dumps(dict(symbol=args.symbol, complete=idx["complete"],
+                              declarations=[s for s in idx["symbols"].values() if matches(name(s))],
+                              references=[r for r in idx["uses"] if matches(r["symbol"])],
+                              covering_tests=sorted(tests)), indent=2))
+    else:
         root = Path(idx["root"])
         impacted = set()
+        fallback = not idx["complete"]
         for raw in args.files:
-            p = Path(raw)
-            rel = str(p.resolve().relative_to(root)) if p.is_absolute() and str(p.resolve()).startswith(str(root)) else raw
-            for t in idx["file_to_tests"].get(rel, []):
-                impacted.add(t)
-        print(json.dumps({"changed_files": args.files, "impacted_tests": sorted(impacted)}, indent=2))
-        return 0
-
-    return 1
+            rel = os.path.relpath((root / raw).resolve(), root)
+            cases = idx["file_to_tests"].get(rel)
+            if not cases:
+                fallback = True
+            else:
+                impacted.update(cases)
+        print(json.dumps(dict(changed_files=args.files, complete=idx["complete"], fallback=fallback,
+                              impacted_tests=idx["tests"] if fallback else sorted(impacted)), indent=2))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        sys.exit(f"query_project: {error}")

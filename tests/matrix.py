@@ -41,7 +41,9 @@ def pipewire_session(env):
 
 root = Path(__file__).resolve().parents[1]
 projects = root.parent
-os_port = projects / "AluminOS-DerpL"
+aluminos = projects / "AluminOS"
+bird = projects / "DerpBird/ui"
+messenger = projects / "DerpMessenger/linux"
 eco = projects / "DerpEcosystem-DerpL"
 media = eco / "vendor/derp-media-server"
 llm = projects / "derp-llm-provider-derp"
@@ -84,16 +86,11 @@ def run():
     try:
         with tempfile.TemporaryDirectory(dir=out) as work:
             stage = Path(work)
-            for name in ("compiler", "std", "tools"):
-                shutil.copytree(root / name, stage / name, ignore=shutil.ignore_patterns("__pycache__"))
+            for name in ("compiler", "std", "tools", "libs"):
+                shutil.copytree(root / name, stage / name, ignore=shutil.ignore_patterns("__pycache__", "target", ".git"))
             compiler = stage / "bin/derp"
             env = dict(os.environ, RUNE_REQUIRE_VULKAN="1", DERP=str(compiler), DERPC=str(compiler), DERP_STD_DIR=str(stage / "std"),
                        DERP_PKG_HOME=str(stage / "packages"), BUILD_DIR=str(stage / "apps"))
-            if args.sdk_only:
-                env.pop("ALUMINOS_DERP", None)
-                env.pop("ALUMINOS_RUST", None)
-            else:
-                env.update(ALUMINOS_DERP=str(os_port), ALUMINOS_RUST=str(projects / "AluminOS"))
             env.pop("DERP_TARGET_DIR", None)
             env.pop("DERP_CFLAGS", None)
             env.setdefault("JOBS", "5")
@@ -102,7 +99,7 @@ def run():
                 env["PATH"] = str(qemu / "bin") + os.pathsep + env["PATH"]
                 env["QEMU_MODULE_DIR"] = str(qemu / "lib/qemu")
 
-            def check(name, *command, environment=env):
+            def check(name, *command, environment=env, cwd=None):
                 log = out / (name + ".log")
                 print(f"[matrix] {name}", flush=True)
                 start = time.monotonic()
@@ -112,9 +109,9 @@ def run():
                 with log.open("wb") as stream:
                     if errors:
                         with errors.open("wb") as stderr:
-                            code = sp.run(command, env=environment, stdout=stream, stderr=stderr).returncode
+                            code = sp.run(command, cwd=cwd, env=environment, stdout=stream, stderr=stderr).returncode
                     else:
-                        code = sp.run(command, env=environment, stdout=stream, stderr=sp.STDOUT).returncode
+                        code = sp.run(command, cwd=cwd, env=environment, stdout=stream, stderr=sp.STDOUT).returncode
                 results[name] = dict(exit=code, seconds=round(time.monotonic() - start, 3), log=log.name)
                 write_json(dest, report)
                 if code:
@@ -150,7 +147,7 @@ def run():
             if not any(row.startswith("[") and json.loads(row) == json.loads(sample.read_text())["drivers"] for row in observed):
                 raise ValueError("JSON CLI output differs from fixture")
             check("sdk-index", py, stage / "tools/sdk_index.py", "--derp", compiler, "--sources", root, "-o", out / "sdk-index.json")
-            for suite in ("cli_contract", "runner_contract", "check_incremental", "check_locked"):
+            for suite in ("cli_contract", "runner_contract", "guide", "affected", "check_incremental", "check_locked"):
                 check(suite, py, f"tests/{suite}.py", compiler)
             check("autonomy", py, stage / "tools/autonomy.py", "--derp", compiler, "--sources", root,
                   "--reference", "-o", out / "autonomy.json")
@@ -195,7 +192,7 @@ def run():
                 # A manifest entry and its test harness can load definitions
                 # in different orders. Check both even for host-only tools.
                 report["manifests"] = {}
-                for project in (os_port, eco, llm, fuzz):
+                for project in (bird, messenger, eco, llm, fuzz):
                     entries = sorted(folder / "derp.toml" for folder, files in source_dirs(project)
                                      if "derp.toml" in files)
                     if not entries:
@@ -203,23 +200,19 @@ def run():
                     for manifest in entries:
                         name = manifest.relative_to(projects).as_posix()
                         flags = []
-                        if manifest == os_port / "kernel/sasos/derp.toml":
-                            flags = ["--target", "x86_64-unknown-none"]
-                        elif manifest == media / "derp.toml":
+                        if manifest == media / "derp.toml":
                             flags = ["-march=native"]
                         check("consumer-" + name.replace("/", "-"), compiler, "check", manifest, *flags)
                         report["manifests"][name] = flags
-                check("os", "bash", os_port / "scripts/verify_all.sh")
-                frames = {}
-                for row in (out / "os.log").read_text().splitlines():
-                    if row.startswith("ext4-frame "):
-                        _, name, size, limit, kind = row.split()
-                        frames[name] = dict(bytes=int(size), budget=int(limit), kind=kind)
-                if set(frames) != {"ReadMount_poll", "ReadSession_empty", "Mux_new"}:
-                    raise RuntimeError("missing ext4 frame measurements")
-                report["ext4_sanitized_frames"] = frames
-                report["proofs"] = json.loads((os_port / "build/proofs.json").read_text())["summary"]
-                report["images"] = json.loads((os_port / "build/image-check.json").read_text())
+                # The OS owns its crate inventory, freestanding profiles, Rust
+                # bridges and negative cases. Use the same compiler as the SDK.
+                check("aluminos", "bash", aluminos / "scripts/local-check.sh", "derpl",
+                      environment=dict(env, ALUMINOS_DERPL_BIN=str(compiler)))
+                for name, project in (("derpbird", bird), ("derpmessenger", messenger)):
+                    check(name, "dbus-run-session", "--", compiler, "test",
+                          "derp.toml", "--sanitize", "--json", cwd=project,
+                          environment=dict(env, __GL_APPLICATION_PROFILE="0",
+                                           VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING="1"))
                 check("ecosystem", "bash", eco / "scripts/test.sh")
                 check("desktop-build", "bash", eco / "scripts/build.sh")
                 check("session", stage / "apps/derpecosystem-session", "--self-test")

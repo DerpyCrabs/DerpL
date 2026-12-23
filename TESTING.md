@@ -19,6 +19,26 @@ Native suites, including sanitized ones, reuse compiled binaries in
 to select a cache directory relative to the caller, even for an external
 plan. Use `bin/derp clean` with the same settings to clear that cache.
 
+## Selecting tests after a change
+
+Run these commands from a package with a `derp.toml` file.
+
+```sh
+derp test --affected
+derp test --affected src/parser.derp src/token.derp --list
+derp inspect Parser.parse --callers
+derp inspect Parser.parse --tests
+derp inspect --graph
+```
+
+`--affected` accepts explicit file paths. Without paths it asks Git for staged, unstaged and untracked changes in the package. Put a directory, manifest or standalone test entry before the flag when running from outside the package. The compiler checks the complete test entry before it narrows the executable test list. Native and Miri suites in a test plan use the same selection. External commands and non-test checks still run. Use `--filter`, `--exact` or `--failed` separately.
+
+The reverse graph follows direct and private calls, concrete specializations, generated methods, callbacks, vtables and compile-time dependencies. A file can reach many tests through a shared helper. Each test is identified by its declaring file and function. If a changed file cannot be resolved, no test path is known or an indirect target is opaque, the compiler runs the whole package and explains the fallback on stderr.
+
+`--callers` lists direct callers. `--tests` returns the statically reachable tests and reports `fallback` when they cannot safely be used as an exclusion list. Both queries accept a bare function or an owner-qualified method name. The `--graph` document contains versioned modules, nodes and edges. Node numbers are local to the document. Use `--calls` for example call sites from public APIs. Its chosen example per helper cannot enumerate covering tests.
+
+`python3 tools/query_project.py index PROJECT -o INDEX` indexes each package through its manifest and uses the same graph for private references and test reachability. Use `refs INDEX Owner.method` for direct references and known covering tests. `impacted-tests INDEX FILE...` returns the full inventory with `fallback: true` for opaque calls or unresolved changes. Paths are relative to the project root. Rebuild the index after edits. A failed inspection, stale index or invalid graph exits with an error so callers can run the full suite.
+
 ## Verifying the SDK
 
 Run `python3 tests/matrix.py --sdk-only` from the repository root for the
@@ -49,6 +69,11 @@ The SDK index links each public declaration to test entry points. The final
 check matches the suite path and test name against passing results, including
 tests imported by a package. A reference can be inside a conditional or a
 callback. To measure which branches ran, use `tools/coverage.py`.
+
+Run `python3 tests/guide.py bin/derp` to exercise built-in topics and API
+queries outside a project. It checks stale cache replacement, ownership
+and effect filters, import suggestions, visibility, default fields,
+compile-time errors and live borrow diagnostics.
 
 ## Declarations
 
@@ -276,9 +301,11 @@ verify the expected guest output before returning success. The SDK's
 `bin/derp test --tag qemu` runs freestanding x86-64 and AArch64 guests. It
 requires the matching Rust targets, Clang, LLD and both QEMU system emulators.
 The guest scripts retain the linked ELF and serial or debug console log
-in the attempt directory. The AluminOS-DerpL plan also checks full OS boot
-markers on local KVM and on Spark using the project's prepared images.
-Run `bin/derp test ../AluminOS-DerpL --tag boot` to select those jobs.
+in the attempt directory. The full matrix runs the main AluminOS checkout's
+`scripts/local-check.sh derpl` with `ALUMINOS_DERPL_BIN` pointing to the
+freshly bootstrapped compiler. This covers its freestanding builds, host tests
+and Rust ABI checks. DerpBird UI and DerpMessenger Linux tests run in private
+D-Bus sessions. Use `python3 tests/matrix.py --sdk-only` for the standalone SDK.
 
 ### AArch64 Linux over SSH
 

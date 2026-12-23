@@ -200,36 +200,9 @@ def matrix_check(entry):
     }[entry]
 
 
-def build(compiler, std, sources):
+def catalog(compiler, std, sources, samples):
     modules, packages, files = {}, {}, {}
     tasks = []
-    samples = {p: [] for folder in ("tests", "tests/pass", "tests/os_examples", "tests/ffi", "tests/stress")
-               for p in (sources / folder).glob("*.derp")}
-    for entry, deps in FIXTURE_ENTRIES.items():
-        samples[sources / entry] = [arg for dep in deps for arg in ("-I", sources / "libs" / dep)]
-    samples[sources / "tests/fixtures/rune/client.derp"] = ["-I", sources / "libs/rune"]
-    samples[sources / "tests/fixtures/rune/xwayland.derp"] = ["-I", sources / "libs/xcb"]
-    samples[sources / "tests/ffi/desktop.derp"] = ["-I", sources / "libs/input", "-I", sources / "libs/seat_input"]
-    samples[sources / "tests/ffi/gst_pipeline.derp"] = ["-I", sources / "libs/gstreamer"]
-    samples[sources / "tests/ffi/wayland_events.derp"] = ["-I", sources / "libs/wayland"]
-    samples[sources / "tests/ffi/polkit_session.derp"] = ["-I", sources / "libs/polkit"]
-    samples[sources / "tests/ffi/wayland_server.derp"] = ["-I", sources / "libs/wayland"]
-    samples[sources / "tests/ffi/kms_session.derp"] = ["-I", sources / "libs/kms_backend"]
-    samples[sources / "tests/ffi/vk_shader.derp"] = ["-I", sources / "libs/vk_compositor"]
-    for test, deps in {
-        "agent": ("ai", "http_client", "websocket", "tls", "compress", "sql", "persistence", "workflow", "postgres", "sqlite"),
-        "transactions": ("postgres",),
-        "recovery": ("testing",),
-        "async": ("postgres", "sqlite", "sql"),
-        "two_workers": ("postgres", "sqlite", "sql", "persistence"),
-    }.items():
-        samples[sources / f"tests/database/{test}.derp"] = [
-            arg for dep in deps for arg in ("-I", sources / "libs" / dep)
-        ]
-    samples[sources / "tests/tls/client.derp"] = ["-I", sources / "libs/tls"]
-    for entry in ("compiler/main.derp", "tools/test_runner.derp", "examples/derp_media_server/media_tests.derp",
-                  "examples/derp_media_server/server_main.derp", "examples/derp_json_cli/main.derp"):
-        samples[sources / entry] = []
     for path in sorted(std.rglob("*.derp")):
         relative = path.relative_to(std.parent)
         name = ".".join(relative.with_suffix("").parts)
@@ -270,6 +243,15 @@ def build(compiler, std, sources):
                           - {entry, sample})
         for child in children:
             files[child] = pkg["name"] + "." + ".".join(child.relative_to(manifest.parent).with_suffix("").parts)
+        # Independently imported adapters can require a different platform
+        # than the package facade. Never relax the profile of the facade.
+        for file, profile in contract.get("module_profiles", {}).items():
+            path = manifest.parent / file
+            if path not in children or profile not in {"linux", "freestanding", "no-alloc"}:
+                raise ValueError(f"{manifest}: invalid SDK module profile for {file}")
+            children.remove(path)
+            tasks.append((compiler, std, path, "package", path.relative_to(sources).as_posix(),
+                          include, profile, []))
         tasks.append((compiler, std, entry, "package", entry.relative_to(sources).as_posix(),
                       include, contract["profile"], children))
     missing = inventory - files.keys() - samples.keys()
@@ -282,6 +264,38 @@ def build(compiler, std, sources):
                 if module["layer"] == "package":
                     module["package"] = name.split(".")[0]
                 modules[name] = module
+    return modules, packages, files
+
+
+def build(compiler, std, sources):
+    samples = {p: [] for folder in ("tests", "tests/pass", "tests/os_examples", "tests/ffi", "tests/stress")
+               for p in (sources / folder).glob("*.derp")}
+    for entry, deps in FIXTURE_ENTRIES.items():
+        samples[sources / entry] = [arg for dep in deps for arg in ("-I", sources / "libs" / dep)]
+    samples[sources / "tests/fixtures/rune/client.derp"] = ["-I", sources / "libs/rune"]
+    samples[sources / "tests/fixtures/rune/xwayland.derp"] = ["-I", sources / "libs/xcb"]
+    samples[sources / "tests/ffi/desktop.derp"] = ["-I", sources / "libs/input", "-I", sources / "libs/seat_input"]
+    samples[sources / "tests/ffi/gst_pipeline.derp"] = ["-I", sources / "libs/gstreamer"]
+    samples[sources / "tests/ffi/wayland_events.derp"] = ["-I", sources / "libs/wayland"]
+    samples[sources / "tests/ffi/polkit_session.derp"] = ["-I", sources / "libs/polkit"]
+    samples[sources / "tests/ffi/wayland_server.derp"] = ["-I", sources / "libs/wayland"]
+    samples[sources / "tests/ffi/kms_session.derp"] = ["-I", sources / "libs/kms_backend", "-I", sources / "libs/drm"]
+    samples[sources / "tests/ffi/vk_shader.derp"] = ["-I", sources / "libs/vk_compositor", "-I", sources / "libs/drm"]
+    for test, deps in {
+        "agent": ("ai", "http_client", "websocket", "tls", "compress", "sql", "persistence", "workflow", "postgres", "sqlite"),
+        "transactions": ("postgres",),
+        "recovery": ("testing",),
+        "async": ("postgres", "sqlite", "sql"),
+        "two_workers": ("postgres", "sqlite", "sql", "persistence"),
+    }.items():
+        samples[sources / f"tests/database/{test}.derp"] = [
+            arg for dep in deps for arg in ("-I", sources / "libs" / dep)
+        ]
+    samples[sources / "tests/tls/client.derp"] = ["-I", sources / "libs/tls"]
+    for entry in ("compiler/main.derp", "tools/test_runner.derp", "examples/derp_media_server/media_tests.derp",
+                  "examples/derp_media_server/server_main.derp", "examples/derp_json_cli/main.derp"):
+        samples[sources / entry] = []
+    modules, packages, files = catalog(compiler, std, sources, samples)
     # Resolve actual checked uses. A static path from a test is evidence
     # of a concrete instantiation, not a claim about runtime branch coverage.
     uses = defaultdict(set)
@@ -434,6 +448,51 @@ def permits_lock(bound, bindings, maximum):
     return required <= maximum
 
 
+def catalog_version(compiler, std, sources):
+    digest = hashlib.sha256()
+    paths = [compiler, Path(__file__), *sorted(std.rglob("*.derp"))]
+    for folder, dirs, names in os.walk(sources / "libs"):
+        dirs[:] = sorted(d for d in dirs if d not in {"target", ".git", "tests"})
+        paths.extend(Path(folder) / f for f in sorted(names) if f == "derp.toml" or f.endswith(".derp"))
+    for path in paths:
+        digest.update(os.fsencode(path) + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def guide_catalog(compiler, std, sources):
+    # Guide needs declarations only. Never compile or execute examples while
+    # looking up an API. Use the same checked declarations as the full index.
+    target = os.environ.get("DERP_TARGET_DIR")
+    cache = Path(target) if target else Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "derp"
+    path = cache / "guide.json"
+    digest = catalog_version(compiler, std, sources)
+    try:
+        saved = json.loads(path.read_bytes())
+        if saved.get("version") == digest:
+            return saved
+    except (OSError, ValueError, AttributeError):
+        pass
+    modules, packages, _ = catalog(compiler, std, sources, {})
+    for module in modules.values():
+        module["symbols"] = [s for s in module["symbols"] if "parameters" in s]
+        for symbol in module["symbols"]:
+            symbol.pop("effect_paths", None)
+            symbol.pop("direct_calls", None)
+    if digest != catalog_version(compiler, std, sources):
+        raise ValueError("the SDK changed during inspection. Retry the query")
+    data = dict(schema=7, version=digest, modules=modules, packages=packages, example_versions={})
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
+            out.write(json.dumps(data, separators=(",", ":")).encode())
+        Path(out.name).replace(path)
+    except OSError:
+        # A read-only cache must not invalidate an otherwise checked answer.
+        pass
+    return data
+
+
 def search(index, resource, mode, result, profile, allow, lock_level):
     if index["schema"] != 7:
         raise ValueError("Regenerate the SDK index")
@@ -445,7 +504,8 @@ def search(index, resource, mode, result, profile, allow, lock_level):
         for symbol in module["symbols"]:
             if "parameters" not in symbol or (allow is not None and not set(symbol["effects"]) <= allow):
                 continue
-            if allow is not None and any(v.get("propagated") for v in symbol.get("generic_parameters", [])):
+            if (allow is not None or lock_level is not None) and (symbol.get("projected_effects") or
+                    any(v.get("propagated") for v in symbol.get("generic_parameters", []))):
                 continue
             generics = {v["name"] for v in symbol.get("generic_parameters", []) if v["kind"] != "effect"}
             bindings = {}
@@ -467,10 +527,15 @@ def search(index, resource, mode, result, profile, allow, lock_level):
                         matches.append(p["name"])
                 if not matches:
                     continue
-            elif not permits_lock(bound, bindings, limit):
-                continue
+            else:
+                if not permits_lock(bound, bindings, limit):
+                    continue
+                if mode:
+                    matches = [p["name"] for p in symbol["parameters"] if p["mode"] == mode]
+                    if not matches:
+                        continue
             package = module.get("package")
-            evidence = {item[key] for item in symbol["examples"] for key in ("file", "entry_file", "suite_file")}
+            evidence = {item[key] for item in symbol.get("examples", ()) for key in ("file", "entry_file", "suite_file")}
             yield dict(module=name, file=module["file"], matching_parameters=matches,
                        source_version="sha256:" + module["sha256"],
                        example_versions={key: index["example_versions"][key] for key in sorted(evidence)},
@@ -484,6 +549,98 @@ def matches_task(symbol, phrase):
     text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text).casefold()
     terms = re.findall(r"[^\W_]+", phrase.casefold())
     return bool(terms) and all(term in text for term in terms)
+
+
+def import_statement(symbol):
+    target = symbol.get("owner") or symbol["name"]
+    return f"import {symbol['module']}.{{{target}}};"
+
+
+def guide_rank(symbol, query):
+    q = query.strip()
+    if not q:
+        return None
+    q_cf = q.casefold()
+    q_dot = q_cf.replace("::", ".")
+    name = symbol["name"]
+    owner = symbol.get("owner") or ""
+    module = symbol["module"]
+    name_cf = name.casefold()
+    owner_cf = owner.casefold()
+    owner_method = f"{owner}.{name}" if owner else ""
+    owner_method_cf = owner_method.casefold()
+    qualified = f"{module}.{owner_method or name}"
+    qualified_cf = qualified.casefold()
+    module_name_cf = f"{module}.{name}".casefold()
+    tie = (len(name), module, owner, name, symbol["line"])
+
+    if not any(ch.isspace() for ch in q):
+        if q_dot == qualified_cf or q_dot == module_name_cf:
+            return (0, int(q.replace("::", ".") != qualified), *tie)
+        if owner_method_cf and q_dot == owner_method_cf:
+            return (1, int(q.replace("::", ".") != owner_method), *tie)
+        if q_dot == name_cf:
+            return (2, int(q != name), *tie)
+        if name_cf.startswith(q_dot) or (owner_method_cf and owner_method_cf.startswith(q_dot)):
+            return (3, 0, *tie)
+        if qualified_cf.startswith(q_dot):
+            return (3, 1, *tie)
+        if q_dot in name_cf or (owner_method_cf and q_dot in owner_method_cf):
+            return (4, 0, *tie)
+        if "." in q_dot:
+            left, right = q_dot.rsplit(".", 1)
+            if left and right and owner_cf and left in owner_cf and right in name_cf:
+                return (4, 1, *tie)
+            if left and right and left in module.casefold() and (right in name_cf or (owner_method_cf and right in owner_method_cf)):
+                return (4, 2, *tie)
+        if q_dot in qualified_cf:
+            return (4, 3, *tie)
+
+    if matches_task(symbol, q):
+        terms = re.findall(r"[^\W_]+", q_cf)
+        ident_text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", f"{owner} {name}").casefold()
+        if all(term in ident_text for term in terms):
+            sub = 0
+        elif any(term in ident_text for term in terms):
+            sub = 1
+        else:
+            sub = 2
+        return (5, sub, *tie)
+    return None
+
+
+def guide(index, query, resource, mode, result, profile, allow, lock_level, limit=None):
+    ranked = []
+    for match in search(index, resource, mode, result, profile, allow, lock_level):
+        rank = guide_rank(match, query)
+        if rank is not None:
+            ranked.append((rank, {**match, "import": import_statement(match)}))
+    ranked.sort(key=lambda item: item[0])
+    results = [item for _, item in ranked]
+    if limit is not None:
+        results = results[:limit]
+    return results
+
+
+def format_guide(query, results):
+    if not results:
+        return f"No matching SDK functions for {query!r}."
+    blocks = []
+    for item in results:
+        label = f"{item['owner']}.{item['name']}" if item.get("owner") else item["name"]
+        effects = ", ".join([*item["effects"], *item.get("projected_effects", ()),
+                             *(p["name"] for p in item.get("generic_parameters", ()) if p.get("propagated"))]) or "none"
+        lines = [
+            f"{label}  [{item['module']}]",
+            f"  {item['import']}",
+            f"  signature: {item['signature']}",
+            f"  effects: {effects}",
+        ]
+        doc = item.get("doc", "").strip()
+        if doc:
+            lines.append(f"  doc: {doc.splitlines()[0]}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def draft_functions(source):
@@ -550,6 +707,7 @@ def main():
     home = Path(__file__).resolve().parents[1]
     parser.add_argument("--derp", type=Path, default=home / "bin/derp")
     parser.add_argument("--sources", type=Path, default=home)
+    parser.add_argument("--std-dir", type=Path, help="compiler SDK source directory")
     parser.add_argument("-o", type=Path, default=home / "target/sdk-index.json")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--query", type=Path, metavar="INDEX")
@@ -558,32 +716,52 @@ def main():
     task = parser.add_mutually_exclusive_group()
     task.add_argument("--find", help="match words in module, operation, signature or documentation")
     task.add_argument("--suggest", type=Path, metavar="FILE", help="find SDK functions named like free functions in a draft")
+    task.add_argument("--guide", metavar="QUERY", help="search SDK functions by name, owner.method or task words")
     parser.add_argument("--resource")
     parser.add_argument("--mode", choices=["in", "inout", "own"])
     parser.add_argument("--result")
     parser.add_argument("--profile", choices=["hosted", "freestanding", "no-alloc"], default="hosted")
     parser.add_argument("--allow", help="comma-separated effect budget, empty for no declared effects")
     parser.add_argument("--lock-level", type=int, help="maximum available ordered lock level, 0 to 65535")
+    parser.add_argument("--limit", type=int, help="maximum number of --guide results")
+    parser.add_argument("--json", action="store_true", help="emit --guide results as a single JSON object")
     args = parser.parse_args()
     if (args.find is not None or args.suggest) and not args.query:
         parser.error("--find and --suggest require --query")
+    if (args.limit is not None or args.json) and args.guide is None:
+        parser.error("--limit and --json require --guide")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1")
     if args.compare_installed:
         raise SystemExit(compare_installed(args.sources.resolve(strict=True), args.compare_installed))
     if args.lock_level is not None and not 0 <= args.lock_level <= 65535:
         parser.error("--lock-level must be in 0..65535")
-    if args.query:
-        if args.mode and not args.resource:
+    if args.query or args.guide is not None:
+        if args.mode and not args.resource and args.guide is None:
             parser.error("--mode requires --resource")
         allow = None if args.allow is None else {e.strip() for e in args.allow.split(",") if e.strip()}
+        if args.query:
+            index = json.loads(args.query.read_text())
+        else:
+            std = (args.std_dir or args.sources / "std").resolve(strict=True)
+            index = guide_catalog(args.derp.resolve(strict=True), std, args.sources.resolve(strict=True))
+        if args.guide is not None:
+            results = guide(index, args.guide, args.resource, args.mode, args.result,
+                            args.profile, allow, args.lock_level, args.limit)
+            if args.json:
+                print(json.dumps({"schema": 1, "query": args.guide, "results": results}, sort_keys=True))
+            else:
+                print(format_guide(args.guide, results))
+            return
         draft = draft_functions(args.suggest.read_text()) if args.suggest else None
-        for match in search(json.loads(args.query.read_text()), args.resource, args.mode, args.result, args.profile, allow, args.lock_level):
+        for match in search(index, args.resource, args.mode, args.result, args.profile, allow, args.lock_level):
             if draft is not None and (match.get("owner") or match["name"] not in draft):
                 continue
             if args.find is None or matches_task(match, args.find):
                 print(json.dumps(match, sort_keys=True))
         return
     compiler = args.derp.resolve(strict=True)
-    std = (compiler.parents[1] / "std").resolve(strict=True)
+    std = (args.std_dir or compiler.parents[1] / "std").resolve(strict=True)
     doc = build(compiler, std, args.sources.resolve(strict=True))
     args.o.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.o.with_suffix(".tmp")

@@ -241,6 +241,51 @@ for phrase, expected in (("slice prefix", "slice_starts_with"), ("split once", "
     assert any(r["module"] == "std.core.text" and r["name"] == expected
                for r in map(json.loads, rows.splitlines())), phrase
 
+
+def guide_query(phrase, *extra, as_json=True):
+    cmd = [sys.executable, home / "tools/sdk_index.py", "--query", index, "--guide", phrase, *extra]
+    if as_json:
+        cmd.append("--json")
+    out = subprocess.check_output(cmd, text=True, timeout=15)
+    return json.loads(out) if as_json else out
+
+
+guided = guide_query("LinearVec.push", "--profile", "freestanding", "--allow", "Alloc")
+assert guided["schema"] == 1 and guided["query"] == "LinearVec.push"
+assert guided["results"] and guided["results"][0]["module"] == "std.alloc.vec"
+assert guided["results"][0]["owner"] == "LinearVec" and guided["results"][0]["name"] == "push"
+assert guided["results"][0]["import"] == "import std.alloc.vec.{LinearVec};"
+assert not guide_query("LinearVec.push", "--allow", "")["results"]
+assert not guide_query("LinearVec.push", "--profile", "no-alloc")["results"]
+# --mode works in --guide without --resource.
+own_push = guide_query("LinearVec.push", "--mode", "own", "--profile", "freestanding", "--allow", "Alloc")
+assert own_push["results"] and own_push["results"][0]["matching_parameters"] == ["val"]
+inout_push = guide_query("LinearVec.push", "--mode", "inout", "--profile", "freestanding", "--allow", "Alloc")
+assert inout_push["results"] and inout_push["results"][0]["matching_parameters"] == ["self"]
+assert not guide_query("LinearVec.push", "--mode", "in", "--profile", "freestanding", "--allow", "Alloc")["results"]
+# Exact match ranks ahead of prefix/partial matches and task-word matches.
+exact_parse = guide_query("parse_u64", "--profile", "no-alloc")
+assert exact_parse["results"] and exact_parse["results"][0]["module"] == "std.core.text"
+assert exact_parse["results"][0]["name"] == "parse_u64"
+ranked_push = guide_query("push", "--profile", "no-alloc", "--allow", "")
+names = [r["name"] for r in ranked_push["results"]]
+assert "push" in names and "push_front" in names and names.index("push") < names.index("push_front")
+partial = guide_query("starts_with", "--profile", "no-alloc")
+assert any(r["module"] == "std.core.text" and r["name"] == "slice_starts_with" for r in partial["results"])
+task_match = guide_query("slice prefix", "--profile", "no-alloc")
+assert any(r["module"] == "std.core.text" and r["name"] == "slice_starts_with" for r in task_match["results"])
+limited = guide_query("push", "--limit", "1")
+assert len(limited["results"]) == 1
+text_out = guide_query("LinearVec.push", "--profile", "freestanding", "--allow", "Alloc", "--limit", "1", as_json=False)
+assert "import std.alloc.vec.{LinearVec};" in text_out
+assert "signature:" in text_out and "push(" in text_out
+assert "effects: Alloc" in text_out
+pure_text = guide_query("parse_u64", "--profile", "no-alloc", "--allow", "", "--limit", "1", as_json=False)
+assert "import std.core.text.{parse_u64};" in pure_text and "effects: none" in pure_text
+mode_guard = subprocess.run([sys.executable, home / "tools/sdk_index.py", "--query", index, "--mode", "own"],
+                            capture_output=True, text=True, timeout=15)
+assert mode_guard.returncode != 0
+
 with tempfile.TemporaryDirectory() as work:
     draft = Path(work) / "draft.derp"
     draft.write_text("""// fn parse_u64()

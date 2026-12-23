@@ -79,6 +79,25 @@ fn test_uptime() {
 }
 ```
 
+### Owned records
+
+Use [Dispose](std/core/dispose.derp) when every resource has an infallible hook and declaration order is the desired cleanup order. The generator infers effects from the specialized field types. The caller still chooses when to release the record.
+
+```derp
+import std.alloc.str.{StrBuf};
+import std.core.dispose.{Dispose};
+
+@derive(Dispose)
+linear struct Message { body: StrBuf, id: u64, sent: bool }
+
+fn take_body(own message: Message) -> StrBuf {
+    let Message { body, .. } = move message;
+    return move body;
+}
+```
+
+In a consuming pattern, `..` can discard only non-linear fields. When cleanup has a required order or can fail, write the method explicitly and handle the result of `close` or `finish`. See [ownership and effects](tests/pass/derive_dispose.derp).
+
 ### Hardware & Kernel Primitives
 
 DerpL compiles cleanly under `--freestanding --no-alloc` and provides first-class low-level layout and stack controls:
@@ -282,9 +301,22 @@ bin/derp fmt    --write path/to/dir
 bin/derp test --tag sdk --list
 bin/derp test --tag libs -j 4 --json
 bin/derp test --exact 'pass:allocator.derp::allocator' --engine native,miri
+bin/derp test libs/wayland_protocols --affected libs/wayland_protocols/configure.derp
+bin/derp inspect libs/wayland_protocols --tests ConfigureQueue.new
 ```
 
 ### Tooling & Machine-Readable Output
+
+Use the guide from any directory, including outside a package.
+
+```bash
+bin/derp guide ownership
+bin/derp guide DL3002 --json
+bin/derp guide api LinearVec.push --mode own --allow Alloc
+bin/derp guide api "parse integer" --profile no-alloc --allow ''
+```
+
+Topics and diagnostics are built into the compiler. API lookup uses Python 3 and the SDK installed alongside it. The first lookup checks public declarations and caches the result. A query with an effect budget excludes functions whose exact requirements still depend on a type, callback or handler.
 
 - Every core command (`check`, `test`, `verify`, `miri`, `fix`) supports `--json` for editors and coding agents.
 - `derp miri --test` uses the manifest's test entry for a package directory or a `derp.toml` path. Add `--list --json` to enumerate tests. Both `test` and `miri --test` reject empty selections during execution.

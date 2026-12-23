@@ -55,6 +55,42 @@ fn third() -> u64 { let b = [1u8]; let v = b[..]; return first() + second() + v[
     result, trace = check(source, cache)
     assert result == (0, b"") and re.search(rb"bodies=3 hits=0", trace), trace
 
+    # Borrow refinement uses the private leaf through a forward reference.
+    # The caller and its local dataflow key stay identical throughout.
+    template = """struct Player { name: [u8; 3], score: u8 }
+fn caller(inout p: Player) -> u8 {
+    let n = p.name[..];
+    step(inout p);
+    return n[0];
+}
+fn step(inout p: Player) { update(inout p); }
+fn update(inout p: Player) { p.PLACE = 2u8; }
+"""
+    for place, status in (("score", 0), ("name[0]", 1), ("score", 0), ("name[2]", 1)):
+        source.write_text(template.replace("PLACE", place))
+        expected, _ = check(source)
+        actual, stats = check(source, cache)
+        assert actual == expected and expected[0] == status, (place, actual, expected, stats)
+        if status:
+            assert b"DL3002" in actual[1] and b"borrowed field `name`" in actual[1], actual
+
+    # Keep the query conservative at abstraction boundaries and when either
+    # the complete object or the field can be changed through another path.
+    for update in (
+        "pub fn update(inout p: Player) { p.score = 1u8; }",
+        "fn update(inout p: Player) { update(inout p); }",
+        "fn update(inout p: Player) { p = Player { name: [0u8; 3], score: 0u8 }; }",
+        "fn update(inout p: Player) { let a = inout p.name; a[0] = 2u8; }",
+        "fn update(inout p: Player) { trust(RawPtr) { let _ = raw_ptr(p.score); } }",
+        "fn update(inout p: Player) { let f: fn(inout Player) = step; f(inout p); }",
+        "fn update(inout p: Player) { if p.score != 0u8 { p.name[1] = 1u8; } }",
+    ):
+        source.write_text(template[:template.index("fn update")] + update)
+        expected, _ = check(source)
+        actual, stats = check(source, cache)
+        assert actual == expected and expected[0] == 1 and actual[1].count(b'"code"') == 1, (update, actual, stats)
+        assert b"DL3002" in actual[1], (update, actual)
+
     child = Path(work) / "child.derp"
     # Invalidate through two direct calls, even if the public types and caller's
     # source are unchanged. The caller returns directly without a local binding.
