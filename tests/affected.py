@@ -42,6 +42,39 @@ def project(*args, expected=0):
     return json.loads(p.stdout) if not expected else p.stderr
 
 
+def cyclic_reexports():
+    # Loading facade first visits cycle before the re-export targets have
+    # been linked. The opposite order must produce the same valid program.
+    Path("derp.toml").write_text('[package]\nname="app"\nentry="app.derp"\ntest="suite.derp"\n')
+    Path("app.derp").write_text("fn main() {}\n")
+    Path("impl_value.derp").write_text("pub fn value() -> u32 { return 12u32; }\n")
+    Path("api.derp").write_text("pub import impl_value.{value as current};\n")
+    Path("facade.derp").write_text("""\
+import cycle.{get};
+pub import api.{current as version};
+@test fn local() can(Panic) { assert(get() == 12u32); }
+""")
+    Path("cycle.derp").write_text("""\
+import facade.{version as public_version};
+pub fn get() -> u32 { return public_version(); }
+""")
+    for imports in ("import facade; import cycle.{get};", "import cycle.{get}; import facade;"):
+        Path("suite.derp").write_text(imports + """
+@test fn external() can(Panic) { assert(get() == 12u32); }
+@test fn control() can(Panic) { assert(7u32 == 7u32); }
+""")
+        expected = {"local", "external"}
+        assert inventory("test", "--affected", "facade.derp") == expected
+        assert inventory("test", "--affected", "api.derp") == expected
+        assert query("value") == expected
+    run("test", "--affected", "facade.derp")
+    index = Path(".build/cycle.json")
+    index.parent.mkdir(exist_ok=True)
+    assert project("index", ".", "--derp", derp, "-o", index)["complete"]
+    affected = project("impacted-tests", index, "facade.derp")
+    assert set(affected["impacted_tests"]) == {"facade.derp::local", "suite.derp::external"}, affected
+
+
 def exercise():
     Path("derp.toml").write_text('[package]\nname="app"\nentry="app.derp"\ntest="suite.derp"\n')
     Path("app.derp").write_text("fn main() -> i32 { return 0; }\n")
@@ -143,4 +176,7 @@ with tempfile.TemporaryDirectory() as work:
     os.environ["DERP_TARGET_DIR"] = str(Path(work) / ".build")
     Path(".gitignore").write_text(".build/\ntarget/\n")
     exercise()
+    Path("reexports").mkdir()
+    os.chdir("reexports")
+    cyclic_reexports()
 print("Verified reverse graph, affected tests, imported tests, Git discovery and fallback")
