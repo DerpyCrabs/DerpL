@@ -219,13 +219,17 @@ class Bindings:
 
     def function(self, c, wrappers):
         params = list(c.get_arguments())
-        args = [f"{ident(p.spelling or f'arg{i}')}: {self.typ(p.type)}" for i, p in enumerate(params)]
+        types = [self.typ(p.type) for p in params]
+        args = [f"{ident(p.spelling or f'arg{i}')}: {types[i]}" for i, p in enumerate(params)]
         if c.type.is_function_variadic():
             args.append("...")
         ret = self.typ(c.result_type)
-        self.lines.append(f'@extern("C") pub fn {c.spelling}({", ".join(args)}) -> {ret};')
+        # Check the emitted signature. An unsupported callback also lowers
+        # to a raw pointer, while a typed function parameter does not.
+        caps = " can(RawPtr)" if any(t.startswith("*") for t in types) else ""
+        self.lines.append(f'@extern("C") pub fn {c.spelling}({", ".join(args)}) -> {ret}{caps};')
         if wrappers and not c.type.is_function_variadic():
-            self.handle_wrapper(c, params, ret)
+            self.handle_wrapper(c, params, types, ret)
         # Pointer retention is invisible in C types. Unannotated wrappers keep
         # Ffi on their signature; an explicitly borrowed contract discharges it.
         borrowed = any(a.kind == C.ANNOTATE_ATTR and a.spelling == "derp_borrowed_bytes"
@@ -247,19 +251,27 @@ class Bindings:
             self.handles.add(name)
         return name
 
-    def handle_wrapper(self, c, params, ret):
+    def handle_wrapper(self, c, params, types, ret):
         result_handle = self.handle(c.result_type)
         handles = [self.handle(p.type) for p in params]
         if not result_handle and not any(handles):
             return
         args, values = [], []
+        raw = False
         for i, (p, handle) in enumerate(zip(params, handles)):
             name = ident(p.spelling or f"arg{i}")
-            args.append(f"{name}: {handle or self.typ(p.type)}")
+            ty = handle or types[i]
+            raw |= ty.startswith("*")
+            args.append(f"{name}: {ty}")
             values.append(name + (".ptr" if handle else ""))
         result = f"Option[{result_handle}]" if result_handle else ret
-        self.lines.append(f"pub fn {c.spelling}_handle({', '.join(args)}) -> {result} can(Ffi) {{")
+        caps = "Ffi, RawPtr" if raw else "Ffi"
+        self.lines.append(f"pub fn {c.spelling}_handle({', '.join(args)}) -> {result} can({caps}) {{")
         call = f"{c.spelling}({', '.join(values)})"
+        # The private pointer of a typed handle is created by a C result.
+        # An additional caller-supplied raw pointer still needs RawPtr.
+        if any(handles) and not raw:
+            call = f"trust(RawPtr) {{ {call} }}"
         if result_handle:
             self.lines.extend([f"    let ptr = {call};", "    if ptr_is_null(ptr) { return None; }",
                                f"    return Some({result_handle} {{ ptr: ptr }});"])
@@ -282,12 +294,13 @@ class Bindings:
         addr = "raw_mut(inout data[0])" if mutable else "raw_ptr(data[0])"
         null = "null_mut::[u8]()" if mutable else "null_ptr::[u8]()"
         cap = "" if borrowed else " can(Ffi)"
+        trusted = "Ffi, RawPtr" if borrowed else "RawPtr"
         call = f"{c.spelling}(p, n as {self.typ(params[1].type)})"
         result = f"return {call};" if ret != "()" else f"{call};"
         self.lines.extend([f"pub fn {c.spelling}_slice({param}) -> {ret}{cap} {{",
                            "    let n = data.len();",
                            f"    let p = if n == 0 {{ {null} }} else {{ trust(RawPtr) {{ {addr} }} }};",
-                           "    " + ("trust(Ffi) { " + result + " }" if borrowed else result), "}"])
+                           f"    trust({trusted}) {{ {result} }}", "}"])
 
     def constants(self):
         defines = clang(*self.flags, "-dM", "-E", str(self.header))

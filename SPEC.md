@@ -496,6 +496,7 @@ Plan listings execute no jobs. `--list` follows normal suite selection. `--list-
 ## 7. Modules, C23 Interop, Package Policy & Standard Library
 
 ### 7.1 Modules & C23 Interop
+- `derp bindgen` attaches `can(RawPtr)` to public C imports with a raw pointer parameter, including callbacks represented by raw addresses. A generated opaque-handle wrapper encapsulates the pointer inside its handle. Any separate raw pointer parameter still requires `RawPtr`. Byte-slice wrappers retain `Ffi` unless the C declaration explicitly promises `derp_borrowed_bytes`.
 - A [local or explicitly imported function](tests/pass/generic_visibility.derp) takes precedence over an unrelated generic function of the same name. The expected return type does not change this binding.
 - File-based modules: `import mem.paging;` or `import mem.paging.{PageTable, Pte};`.
 - `pub` marks public items and struct fields; items and struct fields are module-private by default.

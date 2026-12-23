@@ -29,7 +29,10 @@ with tempfile.TemporaryDirectory() as work:
         "static_assert(offset_of::[Packet, payload]() == 4);",
         "pub opaque type Handle;",
         "callback: fn(i32) -> i32 can(Ffi)",
-        "register_callbacks(first: *u8, second: *u8)",
+        "register_callbacks(first: *u8, second: *u8) -> () can(RawPtr);",
+        "handle_value(handle: *mut Handle) -> i32 can(RawPtr);",
+        "handle_value_handle(handle: HandleHandle) -> i32 can(Ffi) {",
+        "sum_bytes_slice(data: Slice[u8]) -> i32 {",
         "pub const HIGH_BIT: u64 = 9223372036854775808u64;",
     ):
         assert expected in bindings, expected
@@ -64,13 +67,23 @@ fn main() -> i32 can(Ffi, RawPtr, Panic) {
     extra_h = Path(work) / "extra.h"
     extra_h.write_text("""typedef struct { int x; int y; } Point;
 typedef unsigned int MyId;
+typedef __SIZE_TYPE__ size_t;
+typedef struct Token Token;
+Token *duplicate_token(Token *value);
+void release_token(Token *value);
+int fill(Token *value, int *out);
+void retain_bytes(const unsigned char *data, size_t count);
 extern int g_counter;
 struct Flex { unsigned int len; unsigned char data[]; };
 struct Flags { unsigned int a : 3; unsigned int b : 5; int c : 4; unsigned int raw; };
 """)
     extra_src = Path(work) / "extra.derp"
-    subprocess.run([sys.executable, root / "compiler/clang_bindgen.py", extra_h, "-o", extra_src], check=True)
+    subprocess.run([derp, "bindgen", extra_h, "--safe-wrappers", "-o", extra_src], check=True)
     extra_out = extra_src.read_text()
+    assert "duplicate_token_handle(value: TokenHandle) -> Option[TokenHandle] can(Ffi)" in extra_out
+    assert "release_token_handle(value: TokenHandle) -> () can(Ffi)" in extra_out
+    assert "fill_handle(value: TokenHandle, out: *mut i32) -> i32 can(Ffi, RawPtr)" in extra_out
+    assert "retain_bytes_slice(data: Slice[u8]) -> () can(Ffi)" in extra_out
     assert "pub struct Point {" in extra_out and "anon_" not in extra_out, extra_out
     assert "pub distinct type MyId = u32;" in extra_out, extra_out
     assert '@extern("C") pub static g_counter: i32;' in extra_out, extra_out
