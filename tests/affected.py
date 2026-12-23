@@ -42,6 +42,24 @@ def project(*args, expected=0):
     return json.loads(p.stdout) if not expected else p.stderr
 
 
+def generic_bounds():
+    Path("derp.toml").write_text('[package]\nname="app"\nentry="app.derp"\ntest="suite.derp"\n')
+    Path("app.derp").write_text("fn main() {}\n")
+    Path("contract.derp").write_text("pub interface Measure { fn value(self) -> u32; }\n")
+    Path("suite.derp").write_text("""
+import contract.{Measure};
+struct Sample { n: u32 }
+impl Measure for Sample { fn value(self) -> u32 { return self.n; } }
+fn tag[T: Measure](sample: T) -> u32 { return 7u32; }
+@test fn constrained() can(Panic) { assert(tag::[Sample](Sample { n: 1u32 }) == 7u32); }
+@test fn unrelated() can(Panic) { assert(3u32 == 3u32); }
+""")
+    assert inventory("test", "--affected", "contract.derp") == {"constrained"}
+    rows = [json.loads(s) for s in run("inspect", "suite.derp", "--calls").stdout.splitlines()]
+    assert any(r["file"].endswith("contract.derp") and r["operation"] == "interface"
+               for r in rows), rows
+
+
 def cyclic_reexports():
     # Loading facade first visits cycle before the re-export targets have
     # been linked. The opposite order must produce the same valid program.
@@ -179,4 +197,7 @@ with tempfile.TemporaryDirectory() as work:
     Path("reexports").mkdir()
     os.chdir("reexports")
     cyclic_reexports()
+    Path("bounds").mkdir()
+    os.chdir("bounds")
+    generic_bounds()
 print("Verified reverse graph, affected tests, imported tests, Git discovery and fallback")
