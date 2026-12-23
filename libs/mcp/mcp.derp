@@ -1,0 +1,983 @@
+// Client for the Model Context Protocol over streamable HTTP and stdio.
+
+import http_client.{HttpClientErr, HttpFailure, HttpPool, Request, StreamingResponse};
+import mcp_stdio.{StdioErr, StdioTransport};
+import std.alloc.str.{StrBuf};
+import std.codec.json_dom.{
+    JSON_ARRAY, JSON_BOOL, JSON_FLOAT, JSON_INT, JSON_NULL, JSON_OBJECT, JSON_STR,
+    JsonDoc, JsonErr, JsonWriteError, JsonWriter,
+};
+import std.core.stream.{Pull};
+import std.core.text.{slice_eq, slice_eq_ascii_ci, slice_starts_with};
+import std.core.time.{Instant};
+import std.linux.proc.{Command, ProcErr, getenv_slice};
+import std.linux.reactor.{CancelToken, Cancellation, WaitError, timeout_ms};
+import std.linux.time.{deadline_after_ms};
+import std.protocol.http1.{valid_header_name, valid_header_value};
+import std.protocol.sse.{DecodeError, EventDecoder};
+import std.protocol.url.{parse_url};
+
+const DEFAULT_PROTOCOL_VERSION: Slice[u8] = "2025-06-18";
+const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 30000u64;
+const DEFAULT_TOOL_TIMEOUT_MS: u64 = 120000u64;
+const MAX_TIMEOUT_MS: u64 = 86400000u64;
+const MAX_RESPONSE_BYTES: usize = 8usize * 1024usize * 1024usize;
+const MAX_SSE_EVENT_BYTES: usize = 8usize * 1024usize * 1024usize;
+const MAX_HEADERS_BYTES: usize = 64usize * 1024usize;
+const MAX_SESSION_ID_BYTES: usize = 1024usize;
+const MAX_PROTOCOL_VERSION_BYTES: usize = 64usize;
+const MAX_TOOLS_PAGES: usize = 64usize;
+const MAX_STDIO_SKIP_MESSAGES: usize = 1024usize;
+
+pub enum McpError {
+    InvalidConfig,
+    Startup,
+    Protocol,
+    Transport,
+    Limit,
+    Timeout,
+    Cancelled,
+    Closed,
+    OutOfMemory,
+}
+
+linear struct HttpTransport {
+    pool: HttpPool,
+    url: StrBuf,
+    headers: StrBuf,
+    session_id: StrBuf,
+    protocol_version: StrBuf,
+}
+
+enum Transport {
+    Http(HttpTransport),
+    Stdio(StdioTransport),
+}
+
+pub linear struct Mcp {
+    server_name: StrBuf,
+    tools_json: StrBuf,
+    transport: Transport,
+    tool_timeout_ms: u64,
+    next_id: u64,
+}
+
+fn wipe_strbuf(inout buf: StrBuf) {
+    for i in 0usize..buf.len() {
+        let _ = buf.set_byte(i, 0u8);
+    }
+    buf.clear();
+}
+
+impl HttpTransport {
+    fn dispose(own self) can(Alloc, Ffi, Block) {
+        let HttpTransport { pool, url, headers, session_id, protocol_version } = move self;
+        var h = move headers;
+        var sid = move session_id;
+        wipe_strbuf(inout h);
+        wipe_strbuf(inout sid);
+        (move h).dispose();
+        (move sid).dispose();
+        (move url).dispose();
+        (move protocol_version).dispose();
+        (move pool).dispose();
+    }
+}
+
+impl Transport {
+    fn dispose(own self) can(Alloc, Ffi, Block) {
+        match move self {
+            Transport.Http(h) => (move h).dispose(),
+            Transport.Stdio(s) => (move s).dispose(),
+        }
+    }
+}
+
+fn remaining_timeout_ms(deadline: Option[Instant], stop: Cancellation) -> Option[u64] can(Ffi) {
+    if let Err(_) = stop.check() { return None; }
+    let left = match timeout_ms(deadline) { Ok(v) => v, Err(_) => return None };
+    if left == 0i32 { return None; }
+    if left < 0i32 { return Some(DEFAULT_TOOL_TIMEOUT_MS); }
+    return Some(left as u64);
+}
+
+fn make_deadline(ms: u64) -> Option[Instant] can(Ffi) {
+    let clamped = if ms == 0u64 { DEFAULT_TOOL_TIMEOUT_MS } else if ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { ms };
+    return match deadline_after_ms(clamped) {
+        Ok(t) => Some(t),
+        Err(_) => None,
+    };
+}
+
+fn parse_timeout_ms(doc: JsonDoc, node: u32, sec_key: Slice[u8], ms_key: Slice[u8], fallback: u64) -> u64 {
+    if let Some(ms_node) = doc.obj_get(node, ms_key) {
+        let k = doc.kind(ms_node);
+        if k == JSON_INT {
+            if let Some(v) = doc.as_u64(ms_node) {
+                if v > 0u64 { return if v > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { v }; }
+            }
+        } else if k == JSON_FLOAT {
+            if let Some(v) = doc.as_f64(ms_node) {
+                if v > 0.0f64 {
+                    let ms = v as u64;
+                    if ms > 0u64 { return if ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { ms }; }
+                }
+            }
+        }
+    }
+    if let Some(sec_node) = doc.obj_get(node, sec_key) {
+        let k = doc.kind(sec_node);
+        if k == JSON_INT {
+            if let Some(v) = doc.as_u64(sec_node) {
+                if v > 0u64 {
+                    let max_sec = MAX_TIMEOUT_MS / 1000u64;
+                    return if v > max_sec { MAX_TIMEOUT_MS } else { v * 1000u64 };
+                }
+            }
+        } else if k == JSON_FLOAT {
+            if let Some(v) = doc.as_f64(sec_node) {
+                if v > 0.0f64 {
+                    let scaled = v * 1000.0f64;
+                    if scaled >= (MAX_TIMEOUT_MS as f64) { return MAX_TIMEOUT_MS; }
+                    let ms = scaled as u64;
+                    if ms > 0u64 { return ms; }
+                }
+            }
+        }
+    }
+    return fallback;
+}
+
+fn is_forbidden_header(name: Slice[u8]) -> bool {
+    for reserved in ["Host", "Content-Length", "Transfer-Encoding", "Connection", "Upgrade", "Proxy-Authorization", "Origin"] {
+        if slice_eq_ascii_ci(name, reserved) { return true; }
+    }
+    return false;
+}
+
+fn is_managed_header(name: Slice[u8]) -> bool {
+    for managed in ["Content-Type", "Accept", "Mcp-Session-Id", "Mcp-Protocol-Version"] {
+        if slice_eq_ascii_ci(name, managed) { return true; }
+    }
+    return false;
+}
+
+fn append_header_line(inout block: StrBuf, name: Slice[u8], value: Slice[u8], inout has_auth: bool) -> bool can(Alloc) {
+    if !valid_header_name(name) || !valid_header_value(value) { return false; }
+    if is_forbidden_header(name) { return false; }
+    if is_managed_header(name) { return true; }
+    let needed = name.len() + 2usize + value.len() + 2usize;
+    if block.len() + needed > MAX_HEADERS_BYTES { return false; }
+    if slice_eq_ascii_ci(name, "Authorization") { has_auth = true; }
+    if let Err(_) = block.push_slice(name) { return false; }
+    if let Err(_) = block.push_slice(": ") { return false; }
+    if let Err(_) = block.push_slice(value) { return false; }
+    if let Err(_) = block.push_slice("\r\n") { return false; }
+    return true;
+}
+
+fn build_configured_headers(doc: JsonDoc, node: u32, inout out: StrBuf) -> bool can(Alloc, Ffi) {
+    var has_auth = false;
+    var ok = true;
+    let headers_node = match doc.obj_get(node, "http_headers") {
+        Some(v) => Some(v),
+        None => doc.obj_get(node, "headers"),
+    };
+    if let Some(hobj) = headers_node {
+        if doc.kind(hobj) != JSON_OBJECT { return false; }
+        doc.for_each_field(hobj, |key, val| {
+            if !ok { return; }
+            if doc.kind(val) != JSON_STR { ok = false; return; }
+            if !append_header_line(inout out, key, doc.str_slice(val), inout has_auth) {
+                ok = false;
+            }
+        });
+        if !ok { return false; }
+    }
+    if let Some(eobj) = doc.obj_get(node, "env_http_headers") {
+        if doc.kind(eobj) != JSON_OBJECT { return false; }
+        var env_val = StrBuf.new();
+        defer {
+            wipe_strbuf(inout env_val);
+            (move env_val).dispose();
+        }
+        doc.for_each_field(eobj, |key, val| {
+            if !ok { return; }
+            if doc.kind(val) != JSON_STR { ok = false; return; }
+            wipe_strbuf(inout env_val);
+            match getenv_slice(doc.str_slice(val), inout env_val) {
+                Ok(true) => {
+                    if !env_val.is_empty() {
+                        if !append_header_line(inout out, key, env_val.as_slice(), inout has_auth) {
+                            ok = false;
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => { ok = false; }
+            }
+        });
+        if !ok { return false; }
+    }
+    if !has_auth {
+        if let Some(env_name) = doc.obj_get_str(node, "bearer_token_env_var") {
+            if !env_name.is_empty() {
+                var token = StrBuf.new();
+                defer {
+                    wipe_strbuf(inout token);
+                    (move token).dispose();
+                }
+                match getenv_slice(env_name, inout token) {
+                    Ok(true) => {
+                        if !token.is_empty() {
+                            var auth_val = StrBuf.new();
+                            defer {
+                                wipe_strbuf(inout auth_val);
+                                (move auth_val).dispose();
+                            }
+                            if let Err(_) = auth_val.push_slice("Bearer ") { return false; }
+                            if let Err(_) = auth_val.push_slice(token.as_slice()) { return false; }
+                            if !append_header_line(inout out, "Authorization", auth_val.as_slice(), inout has_auth) {
+                                return false;
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn is_valid_http_url(url: Slice[u8]) -> bool {
+    if url.is_empty() { return false; }
+    let parts = match parse_url(url) { Some(p) => p, None => return false };
+    let scheme = parts.scheme(url);
+    return slice_eq_ascii_ci(scheme, "http") || slice_eq_ascii_ci(scheme, "https");
+}
+
+fn trim_ascii(s: Slice[u8]) -> Slice[u8] {
+    var start = 0usize;
+    var end = s.len();
+    while start < end {
+        let b = s[start];
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { start += 1usize; } else { break; }
+    }
+    while end > start {
+        let b = s[end - 1usize];
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { end -= 1usize; } else { break; }
+    }
+    return s[start..end];
+}
+
+fn is_sse_content_type(ct: Slice[u8]) -> bool {
+    var end = ct.len();
+    for i in 0usize..ct.len() {
+        if ct[i] == ';' { end = i; break; }
+    }
+    return slice_eq_ascii_ci(trim_ascii(ct[0usize..end]), "text/event-stream");
+}
+
+fn find_matching_response_node(doc: JsonDoc, expected_id: u64) -> Option[u32] {
+    let root = doc.root();
+    let k = doc.kind(root);
+    if k == JSON_OBJECT {
+        if let Some(id_node) = doc.obj_get(root, "id") {
+            if doc.as_u64(id_node) == Some(expected_id) {
+                if doc.obj_get(root, "result") != None || doc.obj_get(root, "error") != None {
+                    return Some(root);
+                }
+            }
+        }
+        return None;
+    }
+    if k == JSON_ARRAY {
+        for i in 0usize..doc.array_len(root) {
+            let elem = match doc.array_get(root, i) { Some(v) => v, None => continue };
+            if doc.kind(elem) != JSON_OBJECT { continue; }
+            if let Some(id_node) = doc.obj_get(elem, "id") {
+                if doc.as_u64(id_node) == Some(expected_id) {
+                    if doc.obj_get(elem, "result") != None || doc.obj_get(elem, "error") != None {
+                        return Some(elem);
+                    }
+                }
+            }
+        }
+    }
+    return None;
+}
+
+fn extract_result_json(doc: JsonDoc, resp_node: u32, inout out: StrBuf) -> bool can(Alloc) {
+    if doc.obj_get(resp_node, "error") != None { return false; }
+    let res = match doc.obj_get(resp_node, "result") { Some(v) => v, None => return false };
+    if doc.kind(res) != JSON_OBJECT { return false; }
+    out.clear();
+    return match doc.serialize(res, inout out) {
+        Ok(_) => true,
+        Err(_) => { out.clear(); false }
+    };
+}
+
+fn array_contains_str(doc: JsonDoc, arr: u32, needle: Slice[u8]) -> bool {
+    for i in 0usize..doc.array_len(arr) {
+        let item = match doc.array_get(arr, i) { Some(v) => v, None => continue };
+        if doc.kind(item) == JSON_STR && doc.str_eq(item, needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn tool_allowed(config: JsonDoc, node: u32, tool_name: Slice[u8]) -> bool {
+    if let Some(enabled) = config.obj_get(node, "enabled_tools") {
+        if config.kind(enabled) == JSON_ARRAY {
+            if !array_contains_str(config, enabled, tool_name) { return false; }
+        }
+    }
+    if let Some(disabled) = config.obj_get(node, "disabled_tools") {
+        if config.kind(disabled) == JSON_ARRAY {
+            if array_contains_str(config, disabled, tool_name) { return false; }
+        }
+    }
+    return true;
+}
+
+fn map_stdio_err(err: StdioErr) -> McpError {
+    return match err {
+        StdioErr.Spawn => McpError.Startup,
+        StdioErr.Write => McpError.Transport,
+        StdioErr.Read => McpError.Transport,
+        StdioErr.Timeout => McpError.Timeout,
+        StdioErr.Cancelled => McpError.Cancelled,
+        StdioErr.Limit => McpError.Limit,
+        StdioErr.Closed => McpError.Closed,
+        StdioErr.OutOfMemory => McpError.OutOfMemory,
+    };
+}
+
+fn map_proc_err(err: ProcErr) -> McpError {
+    return match err {
+        ProcErr.OutOfMemory => McpError.OutOfMemory,
+        ProcErr.InvalidArgument => McpError.InvalidConfig,
+        _ => McpError.Startup,
+    };
+}
+
+fn map_json_err(err: JsonErr) -> McpError {
+    return match err {
+        JsonErr.OutOfMemory => McpError.OutOfMemory,
+        _ => McpError.Protocol,
+    };
+}
+
+fn map_json_write_err(err: JsonWriteError) -> McpError {
+    return match err {
+        JsonWriteError.Storage(_) => McpError.OutOfMemory,
+        _ => McpError.Protocol,
+    };
+}
+
+fn map_http_err(err: HttpClientErr) -> McpError {
+    return match err {
+        HttpClientErr.Timeout => McpError.Timeout,
+        HttpClientErr.Cancelled => McpError.Cancelled,
+        HttpClientErr.ResponseTooLarge => McpError.Limit,
+        HttpClientErr.OutOfMemory => McpError.OutOfMemory,
+        HttpClientErr.InvalidUrl => McpError.InvalidConfig,
+        HttpClientErr.InvalidHeader => McpError.InvalidConfig,
+        HttpClientErr.InvalidResponse => McpError.Protocol,
+        _ => McpError.Transport,
+    };
+}
+
+fn check_cancel(stop: Cancellation) -> Result[(), McpError] can(Ffi) {
+    try stop.check() else |e| return Err(match e {
+        WaitError.Cancelled => McpError.Cancelled,
+        WaitError.Timeout => McpError.Timeout,
+        _ => McpError.Transport,
+    });
+    return Ok(());
+}
+
+fn remaining_or_err(deadline: Option[Instant], stop: Cancellation) -> Result[u64, McpError] can(Ffi) {
+    try check_cancel(stop);
+    return match remaining_timeout_ms(deadline, stop) {
+        Some(ms) => Ok(ms),
+        None => Err(McpError.Timeout),
+    };
+}
+
+fn build_initialize_request(req_id: u64) -> Result[StrBuf, McpError] can(Alloc) {
+    var w = JsonWriter.new();
+    w.begin_object();
+    w.field_str("jsonrpc", "2.0");
+    w.field_u64("id", req_id);
+    w.field_str("method", "initialize");
+    w.begin_field_object("params");
+    w.field_str("protocolVersion", DEFAULT_PROTOCOL_VERSION);
+    w.begin_field_object("capabilities");
+    w.end_object();
+    w.begin_field_object("clientInfo");
+    w.field_str("name", "derpl-mcp");
+    w.field_str("version", "0.1.0");
+    w.end_object();
+    w.end_object();
+    w.end_object();
+    return match (move w).finish() {
+        Ok(buf) => Ok(move buf),
+        Err(e) => Err(map_json_write_err(e)),
+    };
+}
+
+fn build_initialized_notification() -> Result[StrBuf, McpError] can(Alloc) {
+    var w = JsonWriter.new();
+    w.begin_object();
+    w.field_str("jsonrpc", "2.0");
+    w.field_str("method", "notifications/initialized");
+    w.end_object();
+    return match (move w).finish() {
+        Ok(buf) => Ok(move buf),
+        Err(e) => Err(map_json_write_err(e)),
+    };
+}
+
+fn build_tools_list_request(req_id: u64, cursor: Slice[u8]) -> Result[StrBuf, McpError] can(Alloc) {
+    var w = JsonWriter.new();
+    w.begin_object();
+    w.field_str("jsonrpc", "2.0");
+    w.field_u64("id", req_id);
+    w.field_str("method", "tools/list");
+    w.begin_field_object("params");
+    if !cursor.is_empty() {
+        w.field_str("cursor", cursor);
+    }
+    w.end_object();
+    w.end_object();
+    return match (move w).finish() {
+        Ok(buf) => Ok(move buf),
+        Err(e) => Err(map_json_write_err(e)),
+    };
+}
+
+fn build_tools_call_request(req_id: u64, tool_name: Slice[u8], args_json: Slice[u8]) -> Result[StrBuf, McpError] can(Alloc) {
+    var w = JsonWriter.new();
+    w.begin_object();
+    w.field_str("jsonrpc", "2.0");
+    w.field_u64("id", req_id);
+    w.field_str("method", "tools/call");
+    w.begin_field_object("params");
+    w.field_str("name", tool_name);
+    w.field_raw("arguments", args_json);
+    w.end_object();
+    w.end_object();
+    return match (move w).finish() {
+        Ok(buf) => Ok(move buf),
+        Err(JsonWriteError.Storage(_)) => Err(McpError.OutOfMemory),
+        Err(_) => Err(McpError.InvalidConfig),
+    };
+}
+
+fn try_match_json_message(
+    raw: Slice[u8],
+    expected_id: u64,
+    inout out_result: StrBuf,
+) -> Result[bool, McpError] can(Alloc) {
+    let trimmed = trim_ascii(raw);
+    if trimmed.is_empty() { return Ok(false); }
+    if trimmed.len() > MAX_RESPONSE_BYTES { return Err(McpError.Limit); }
+    let doc = try JsonDoc.parse(trimmed) else |e| return Err(map_json_err(e));
+    defer (move doc).dispose();
+    let resp_node = match find_matching_response_node(doc, expected_id) {
+        Some(n) => n,
+        None => return Ok(false),
+    };
+    if !extract_result_json(doc, resp_node, inout out_result) {
+        return Err(McpError.Protocol);
+    }
+    return Ok(true);
+}
+
+fn stdio_request(
+    inout transport: StdioTransport,
+    req_json: Slice[u8],
+    expected_id: u64,
+    stop: Cancellation,
+    deadline: Option[Instant],
+    inout out_result: StrBuf,
+) -> Result[(), McpError] can(Alloc, Ffi, Block) {
+    out_result.clear();
+    try check_cancel(stop);
+    try transport.send_line(req_json, stop, deadline) else |e| return Err(map_stdio_err(e));
+
+    var line = StrBuf.new();
+    defer (move line).dispose();
+    for _ in 0usize..MAX_STDIO_SKIP_MESSAGES {
+        try transport.read_line(stop, deadline, inout line) else |e| return Err(map_stdio_err(e));
+        if try try_match_json_message(line.as_slice(), expected_id, inout out_result) {
+            return Ok(());
+        }
+    }
+    return Err(McpError.Limit);
+}
+
+fn build_http_request_headers(http: HttpTransport, inout out: StrBuf) -> Result[(), McpError] can(Alloc) {
+    out.clear();
+    if !http.headers.is_empty() {
+        try out.push_slice(http.headers.as_slice()) else |e| return Err(McpError.OutOfMemory);
+    }
+    try out.push_slice("Accept: application/json, text/event-stream\r\n") else |e| return Err(McpError.OutOfMemory);
+    if !http.session_id.is_empty() {
+        try out.push_slice("Mcp-Session-Id: ") else |e| return Err(McpError.OutOfMemory);
+        try out.push_slice(http.session_id.as_slice()) else |e| return Err(McpError.OutOfMemory);
+        try out.push_slice("\r\n") else |e| return Err(McpError.OutOfMemory);
+    }
+    if !http.protocol_version.is_empty() {
+        try out.push_slice("Mcp-Protocol-Version: ") else |e| return Err(McpError.OutOfMemory);
+        try out.push_slice(http.protocol_version.as_slice()) else |e| return Err(McpError.OutOfMemory);
+        try out.push_slice("\r\n") else |e| return Err(McpError.OutOfMemory);
+    }
+    return Ok(());
+}
+
+fn capture_session_id(inout http: HttpTransport, resp: StreamingResponse) -> Result[(), McpError] can(Alloc) {
+    let raw = match resp.header("Mcp-Session-Id") { Some(v) => v, None => return Ok(()) };
+    let sid = trim_ascii(raw);
+    if sid.is_empty() { return Ok(()); }
+    if sid.len() > MAX_SESSION_ID_BYTES { return Err(McpError.Limit); }
+    if !valid_header_value(sid) { return Err(McpError.Protocol); }
+    wipe_strbuf(inout http.session_id);
+    try http.session_id.push_slice(sid) else |e| return Err(McpError.OutOfMemory);
+    return Ok(());
+}
+
+fn http_post(
+    inout http: HttpTransport,
+    body_json: Slice[u8],
+    stop: Cancellation,
+    deadline: Option[Instant],
+) -> Result[StreamingResponse, McpError] can(Alloc, Ffi, Block) {
+    let timeout = try remaining_or_err(deadline, stop);
+    var hdrs = StrBuf.new();
+    defer {
+        wipe_strbuf(inout hdrs);
+        (move hdrs).dispose();
+    }
+    try build_http_request_headers(http, inout hdrs);
+    let req = Request {
+        method: "POST",
+        url: http.url.as_slice(),
+        body: body_json,
+        media: "application/json",
+        timeout_ms: timeout,
+        header_block: hdrs.as_slice(),
+        ..default
+    };
+    var cause = HttpFailure.new();
+    var resp = try http.pool.stream(req, stop, inout cause) else |e| return Err(map_http_err(e));
+    errdefer (move resp).dispose();
+    try capture_session_id(inout http, resp);
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return Err(McpError.Transport);
+    }
+    return Ok(move resp);
+}
+
+fn http_read_sse(
+    inout resp: StreamingResponse,
+    expected_id: u64,
+    stop: Cancellation,
+    deadline: Option[Instant],
+    inout out_result: StrBuf,
+) -> Result[(), McpError] can(Alloc, Ffi, Block) {
+    var dec = EventDecoder.new(MAX_SSE_EVENT_BYTES);
+    defer (move dec).dispose();
+    loop {
+        let idle = try remaining_or_err(deadline, stop);
+        let n = try resp.read_chunk(stop, idle) else |e| return Err(map_http_err(e));
+        let eof = n == 0usize;
+        let chunk = if eof { "" } else { resp.chunk() };
+        var pos = 0usize;
+        loop {
+            match dec.pull(chunk, inout pos, eof) {
+                Ok(Pull.Item(_)) => {
+                    if !slice_eq(dec.event_name(), "message") { continue; }
+                    if try try_match_json_message(dec.payload(), expected_id, inout out_result) {
+                        return Ok(());
+                    }
+                }
+                Ok(Pull.Pending) => break,
+                Ok(Pull.Yield) => continue,
+                Ok(Pull.End) => return Err(McpError.Protocol),
+                Err(DecodeError.Limit) => return Err(McpError.Limit),
+                Err(DecodeError.Allocation) => return Err(McpError.OutOfMemory),
+                Err(DecodeError.Invalid) => return Err(McpError.Protocol),
+            }
+        }
+        if eof { return Err(McpError.Protocol); }
+    }
+}
+
+fn http_request(
+    inout http: HttpTransport,
+    req_json: Slice[u8],
+    expected_id: u64,
+    stop: Cancellation,
+    deadline: Option[Instant],
+    inout out_result: StrBuf,
+) -> Result[(), McpError] can(Alloc, Ffi, Block) {
+    out_result.clear();
+    var resp = try http_post(inout http, req_json, stop, deadline);
+    let is_sse = is_sse_content_type(resp.header("Content-Type") ?? "");
+    if is_sse {
+        let res = http_read_sse(inout resp, expected_id, stop, deadline, inout out_result);
+        http.pool.recycle(move resp);
+        return res;
+    }
+    var body = StrBuf.new();
+    defer (move body).dispose();
+    let idle = match remaining_or_err(deadline, stop) {
+        Ok(ms) => ms,
+        Err(e) => { (move resp).dispose(); return Err(e); }
+    };
+    var cause = HttpFailure.new();
+    let read_res = resp.collect_body(stop, idle, MAX_RESPONSE_BYTES, inout cause, inout body);
+    http.pool.recycle(move resp);
+    try read_res else |e| return Err(map_http_err(e));
+    if !try try_match_json_message(body.as_slice(), expected_id, inout out_result) {
+        return Err(McpError.Protocol);
+    }
+    return Ok(());
+}
+
+fn http_notify(
+    inout http: HttpTransport,
+    notif_json: Slice[u8],
+    stop: Cancellation,
+    deadline: Option[Instant],
+) -> Result[(), McpError] can(Alloc, Ffi, Block) {
+    var resp = try http_post(inout http, notif_json, stop, deadline);
+    if resp.status != 204u16 && resp.status != 205u16 && resp.status != 304u16 {
+        if let Ok(idle) = remaining_or_err(deadline, stop) {
+            var body = StrBuf.new();
+            var cause = HttpFailure.new();
+            let _ = resp.collect_body(stop, idle, MAX_RESPONSE_BYTES, inout cause, inout body);
+            (move body).dispose();
+        }
+    }
+    http.pool.recycle(move resp);
+    return Ok(());
+}
+
+fn transport_request(
+    inout transport: Transport,
+    req_json: Slice[u8],
+    expected_id: u64,
+    stop: Cancellation,
+    deadline: Option[Instant],
+    inout out_result: StrBuf,
+) -> Result[(), McpError] can(Alloc, Ffi, Block) {
+    return match inout transport {
+        Transport.Stdio(stdio) => stdio_request(inout stdio, req_json, expected_id, stop, deadline, inout out_result),
+        Transport.Http(http) => http_request(inout http, req_json, expected_id, stop, deadline, inout out_result),
+    };
+}
+
+fn transport_notify(
+    inout transport: Transport,
+    notif_json: Slice[u8],
+    stop: Cancellation,
+    deadline: Option[Instant],
+) -> Result[(), McpError] can(Alloc, Ffi, Block) {
+    return match inout transport {
+        Transport.Stdio(stdio) => match stdio.send_line(notif_json, stop, deadline) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(map_stdio_err(e)),
+        },
+        Transport.Http(http) => http_notify(inout http, notif_json, stop, deadline),
+    };
+}
+
+fn update_http_protocol_version(inout transport: Transport, init_res_json: Slice[u8]) -> Result[(), McpError] can(Alloc) {
+    match inout transport {
+        Transport.Http(http) => {
+            let doc = try JsonDoc.parse(init_res_json) else |e| return Err(map_json_err(e));
+            defer (move doc).dispose();
+            let ver = match doc.obj_get_str(doc.root(), "protocolVersion") {
+                Some(v) => trim_ascii(v),
+                None => return Ok(()),
+            };
+            if ver.is_empty() { return Ok(()); }
+            if ver.len() > MAX_PROTOCOL_VERSION_BYTES { return Err(McpError.Limit); }
+            if !valid_header_value(ver) { return Err(McpError.Protocol); }
+            http.protocol_version.clear();
+            try http.protocol_version.push_slice(ver) else |e| return Err(McpError.OutOfMemory);
+            return Ok(());
+        }
+        Transport.Stdio(_) => return Ok(()),
+    }
+}
+
+fn build_http_transport(config: JsonDoc, node: u32) -> Result[HttpTransport, McpError] can(Alloc, Ffi, Block) {
+    let url_str = config.obj_get_str(node, "url") ?? return Err(McpError.InvalidConfig);
+    if !is_valid_http_url(url_str) { return Err(McpError.InvalidConfig); }
+    var headers = StrBuf.new();
+    errdefer {
+        wipe_strbuf(inout headers);
+        (move headers).dispose();
+    }
+    if !build_configured_headers(config, node, inout headers) {
+        return Err(McpError.InvalidConfig);
+    }
+    var url = StrBuf.new();
+    errdefer (move url).dispose();
+    try url.push_slice(url_str) else |e| return Err(McpError.OutOfMemory);
+    var protocol_version = StrBuf.new();
+    errdefer (move protocol_version).dispose();
+    try protocol_version.push_slice(DEFAULT_PROTOCOL_VERSION) else |e| return Err(McpError.OutOfMemory);
+    let pool = try HttpPool.new() else |e| return Err(map_http_err(e));
+    return Ok(HttpTransport {
+        pool: move pool,
+        url: move url,
+        headers: move headers,
+        session_id: StrBuf.new(),
+        protocol_version: move protocol_version,
+    });
+}
+
+fn build_stdio_command(config: JsonDoc, node: u32) -> Result[Command, McpError] can(Alloc) {
+    let command_str = config.obj_get_str(node, "command") ?? return Err(McpError.InvalidConfig);
+    if command_str.is_empty() { return Err(McpError.InvalidConfig); }
+    var cmd = try Command.new(command_str) else |e| return Err(map_proc_err(e));
+    errdefer (move cmd).dispose();
+
+    if let Some(args_node) = config.obj_get(node, "args") {
+        if config.kind(args_node) != JSON_ARRAY { return Err(McpError.InvalidConfig); }
+        for i in 0usize..config.array_len(args_node) {
+            let arg_node = config.array_get(args_node, i) ?? return Err(McpError.InvalidConfig);
+            if config.kind(arg_node) != JSON_STR { return Err(McpError.InvalidConfig); }
+            try cmd.arg(config.str_slice(arg_node)) else |e| return Err(map_proc_err(e));
+        }
+    }
+
+    if let Some(env_node) = config.obj_get(node, "env") {
+        if config.kind(env_node) != JSON_OBJECT { return Err(McpError.InvalidConfig); }
+        var env_err: Option[McpError] = None;
+        config.for_each_field(env_node, |key, val| {
+            if env_err != None { return; }
+            if config.kind(val) != JSON_STR {
+                env_err = Some(McpError.InvalidConfig);
+                return;
+            }
+            if let Err(e) = cmd.env(key, config.str_slice(val)) {
+                env_err = Some(map_proc_err(e));
+            }
+        });
+        if let Some(err) = env_err { return Err(err); }
+    }
+
+    return Ok(move cmd);
+}
+
+fn parse_cwd(config: JsonDoc, node: u32) -> Result[Option[Slice[u8]], McpError] {
+    let cwd_node = match config.obj_get(node, "cwd") {
+        Some(n) => n,
+        None => return Ok(None),
+    };
+    if config.kind(cwd_node) != JSON_STR { return Err(McpError.InvalidConfig); }
+    let cwd = config.str_slice(cwd_node);
+    if cwd.is_empty() { return Ok(None); }
+    return Ok(Some(cwd));
+}
+
+fn parse_tools_page(
+    page_json: Slice[u8],
+    config: JsonDoc,
+    config_node: u32,
+    inout tools_writer: JsonWriter,
+    inout next_cursor: StrBuf,
+) -> Result[bool, McpError] can(Alloc) {
+    next_cursor.clear();
+    let doc = try JsonDoc.parse(page_json) else |e| return Err(map_json_err(e));
+    defer (move doc).dispose();
+    let root = doc.root();
+    if doc.kind(root) != JSON_OBJECT { return Err(McpError.Protocol); }
+    let tools_node = doc.obj_get(root, "tools") ?? return Err(McpError.Protocol);
+    if doc.kind(tools_node) != JSON_ARRAY { return Err(McpError.Protocol); }
+
+    var tool_buf = StrBuf.new();
+    defer (move tool_buf).dispose();
+
+    for i in 0usize..doc.array_len(tools_node) {
+        let item = doc.array_get(tools_node, i) ?? return Err(McpError.Protocol);
+        if doc.kind(item) != JSON_OBJECT { return Err(McpError.Protocol); }
+        let name_node = doc.obj_get(item, "name") ?? return Err(McpError.Protocol);
+        if doc.kind(name_node) != JSON_STR { return Err(McpError.Protocol); }
+        let tool_name = doc.str_slice(name_node);
+        if tool_name.is_empty() { return Err(McpError.Protocol); }
+        if !tool_allowed(config, config_node, tool_name) { continue; }
+        tool_buf.clear();
+        try doc.serialize(item, inout tool_buf) else |e| return Err(map_json_write_err(e));
+        tools_writer.elem_raw(tool_buf.as_slice());
+    }
+
+    if let Some(cur_node) = doc.obj_get(root, "nextCursor") {
+        let ck = doc.kind(cur_node);
+        if ck == JSON_STR {
+            let cur = doc.str_slice(cur_node);
+            if !cur.is_empty() {
+                try next_cursor.push_slice(cur) else |e| return Err(McpError.OutOfMemory);
+                return Ok(true);
+            }
+        } else if ck != JSON_NULL {
+            return Err(McpError.Protocol);
+        }
+    }
+    return Ok(false);
+}
+
+fn fetch_tools(
+    inout transport: Transport,
+    config: JsonDoc,
+    config_node: u32,
+    stop: Cancellation,
+    deadline: Option[Instant],
+    inout next_id: u64,
+) -> Result[StrBuf, McpError] can(Alloc, Ffi, Block) {
+    var tools_writer = JsonWriter.new();
+    errdefer (move tools_writer).dispose();
+    tools_writer.begin_array();
+
+    var cursor = StrBuf.new();
+    defer (move cursor).dispose();
+    var next_cursor = StrBuf.new();
+    defer (move next_cursor).dispose();
+    var page_res = StrBuf.new();
+    defer (move page_res).dispose();
+
+    var has_more = false;
+    for _ in 0usize..MAX_TOOLS_PAGES {
+        let req_id = next_id;
+        next_id += 1u64;
+        var list_req = try build_tools_list_request(req_id, cursor.as_slice());
+        let req_res = transport_request(inout transport, list_req.as_slice(), req_id, stop, deadline, inout page_res);
+        (move list_req).dispose();
+        try req_res;
+
+        has_more = try parse_tools_page(page_res.as_slice(), config, config_node, inout tools_writer, inout next_cursor);
+        if !has_more { break; }
+        cursor.clear();
+        try cursor.push_slice(next_cursor.as_slice()) else |e| return Err(McpError.OutOfMemory);
+    }
+    if has_more { return Err(McpError.Limit); }
+
+    tools_writer.end_array();
+    return match (move tools_writer).finish() {
+        Ok(buf) => Ok(move buf),
+        Err(e) => Err(map_json_write_err(e)),
+    };
+}
+
+pub fn connect(name: Slice[u8], config: JsonDoc, node: u32, stop: CancelToken) -> Result[Mcp, McpError] can(Alloc, Ffi, Block) {
+    if config.kind(node) != JSON_OBJECT { return Err(McpError.InvalidConfig); }
+    if let Some(enabled) = config.obj_get(node, "enabled_tools") {
+        if config.kind(enabled) != JSON_ARRAY { return Err(McpError.InvalidConfig); }
+    }
+    if let Some(disabled) = config.obj_get(node, "disabled_tools") {
+        if config.kind(disabled) != JSON_ARRAY { return Err(McpError.InvalidConfig); }
+    }
+
+    let has_url = config.obj_get(node, "url") != None;
+    let has_cmd = config.obj_get(node, "command") != None;
+    if has_url == has_cmd { return Err(McpError.InvalidConfig); }
+
+    let startup_ms = parse_timeout_ms(config, node, "startup_timeout_sec", "startup_timeout_ms", DEFAULT_STARTUP_TIMEOUT_MS);
+    let tool_ms = parse_timeout_ms(config, node, "tool_timeout_sec", "tool_timeout_ms", DEFAULT_TOOL_TIMEOUT_MS);
+    let cancel = stop.watch();
+    try check_cancel(cancel);
+
+    var transport = if has_url {
+        let http = try build_http_transport(config, node);
+        Transport.Http(move http)
+    } else {
+        let cmd = try build_stdio_command(config, node);
+        let cwd = match parse_cwd(config, node) {
+            Ok(v) => v,
+            Err(e) => {
+                (move cmd).dispose();
+                return Err(e);
+            }
+        };
+        let stdio = try StdioTransport.spawn(move cmd, cwd) else |e| return Err(map_stdio_err(e));
+        Transport.Stdio(move stdio)
+    };
+    errdefer (move transport).dispose();
+
+    let deadline = make_deadline(startup_ms);
+    var next_id: u64 = 1u64;
+
+    let init_id = next_id;
+    next_id += 1u64;
+    var init_req = try build_initialize_request(init_id);
+    var init_res = StrBuf.new();
+    defer (move init_res).dispose();
+    let init_status = transport_request(inout transport, init_req.as_slice(), init_id, cancel, deadline, inout init_res);
+    (move init_req).dispose();
+    try init_status;
+    try update_http_protocol_version(inout transport, init_res.as_slice());
+
+    var notif = try build_initialized_notification();
+    let notif_status = transport_notify(inout transport, notif.as_slice(), cancel, deadline);
+    (move notif).dispose();
+    try notif_status;
+
+    var tools_json = try fetch_tools(inout transport, config, node, cancel, deadline, inout next_id);
+    errdefer (move tools_json).dispose();
+
+    var server_name = StrBuf.new();
+    errdefer (move server_name).dispose();
+    try server_name.push_slice(name) else |e| return Err(McpError.OutOfMemory);
+
+    return Ok(Mcp {
+        server_name: move server_name,
+        tools_json: move tools_json,
+        transport: move transport,
+        tool_timeout_ms: tool_ms,
+        next_id: next_id,
+    });
+}
+
+impl Mcp {
+    pub fn name(self) -> Slice[u8] {
+        return self.server_name.as_slice();
+    }
+
+    pub fn tools_json(self) -> Slice[u8] {
+        return self.tools_json.as_slice();
+    }
+
+    pub fn call(inout self, tool_name: Slice[u8], arguments_json: Slice[u8], stop: CancelToken, inout out: StrBuf) -> Result[(), McpError] can(Alloc, Ffi, Block) {
+        out.clear();
+        if tool_name.is_empty() { return Err(McpError.InvalidConfig); }
+        let cancel = stop.watch();
+        try check_cancel(cancel);
+        let deadline = make_deadline(self.tool_timeout_ms);
+        let req_id = self.next_id;
+        self.next_id += 1u64;
+
+        let trimmed_args = trim_ascii(arguments_json);
+        let args_slice = if trimmed_args.is_empty() { "{}" } else { trimmed_args };
+        var req = try build_tools_call_request(req_id, tool_name, args_slice);
+        defer (move req).dispose();
+
+        return transport_request(inout self.transport, req.as_slice(), req_id, cancel, deadline, inout out);
+    }
+
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Mcp { server_name, tools_json, transport, tool_timeout_ms: _, next_id: _ } = move self;
+        (move transport).dispose();
+        (move tools_json).dispose();
+        (move server_name).dispose();
+    }
+}

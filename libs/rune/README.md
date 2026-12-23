@@ -16,6 +16,11 @@ Linux builds require Fontconfig 2.17 or newer. The first fallback lookup loads
 one Fontconfig configuration for the process. Each text engine keeps its own
 FreeType library, faces and glyph cache.
 
+For a Wayland layer slide, paint the first frame with `LayerSurface.render`.
+On each `LayerEvent.Tick`, call `move_to(left, top, animate)` to change the
+margins while keeping the displayed pixels. Set `animate` to false on the
+last step. Use `render` whenever the size, scale or contents change.
+
 The port defines its own API and performance targets. We consulted the slider, tabs, select,
 motion, input, text layout, cursor and Wayland transfer implementations at
 [f80b698](https://github.com/anomalyco/rune/tree/f80b6982dee46f375e208f601c5f97de2000d3cb).
@@ -204,6 +209,9 @@ toplevel is created by `Surface`.
    coordinates, including in pointer events.
    Text ranges are UTF-8 byte offsets into the supplied batch. Deliver
    `PlatformEvent.Resize(size, scale)` when the logical size or scale changes.
+   For Wayland keyboard events use `rune.platform_wayland.editor_shortcut(evdev, keysym, mods)`
+   to normalize Ctrl editing shortcuts on non-Latin layouts. Pass the Linux
+   evdev code (XKB code minus 8) and preserve the original text bytes.
 2. Forward input and focus changes. Send `PlatformEvent.PointerLeave` when
    the pointer leaves the pane. Capture continues across a leave. Use
    `PlatformEvent.PointerCancel` when a device disappears mid-gesture.
@@ -252,7 +260,10 @@ eventually the renderer. The device, pipeline and staging allocation survive
 across frames, including resizes. Readback waits for the GPU and copies to the
 CPU. For direct presentation to a Wayland surface already owned by a host,
 use one `rune.render_vulkan.Swapchain.new()` per surface. Supply the same
-display and surface to `present` each time. The host manages configure events,
+display and surface to `present` each time. For event loops use `try_present`
+to poll the previous submission fence and acquire an image without waiting
+on steady-state frames. On `Ok(false)` keep the damage pending and schedule
+a retry even if there is no more input. Creation and resize are synchronous. The host manages configure events,
 scaling and frame callbacks. Dispose the swapchain before destroying either
 Wayland object. Neither renderer creates a toplevel. There is no API for
 recording into a caller's Vulkan device or command buffer.
@@ -315,7 +326,9 @@ Pointer selection, Home, End, Up and Down use the shaped visual lines.
 Double-click selects a Unicode word and triple-click selects the visual line.
 Dragging extends the selection by words or lines. For fields such as an
 address bar, `UiStyle.select_all_on_double_click` selects the entire value
-on the second click.
+on the second click. Set `UiStyle.select_all_on_click` on an idle field to
+select the full value on primary press and keep it through release. Clear
+the option in the editing state to allow ordinary caret placement.
 Up and Down keep the original horizontal position through shorter lines.
 At a soft wrap the caret can stay on the preceding line's trailing edge.
 Ctrl+Home and Ctrl+End reach the document boundaries. Hold Shift to extend
@@ -478,6 +491,43 @@ from the committed scroll container, including input processed before dispatch.
 It returns `None` for missing targets and other node kinds. To reveal a group
 without adding a button or a tab stop, use `Frame.anchor_begin(target, style)`,
 close it with `Frame.end()` and call `Frame.reveal(target)`.
+
+### Variable-height rows inside a scroll view
+
+For an embedded `Surface`, keep a `rune.LazyList.new()` in the model and
+dispose it with the model. The list shares a vertical scroll view with
+other content. It reserves space for skipped rows and returns the indices
+to render. A row is one direct child of the section. Use a stable target
+for the section and a separate target for each row that needs measurement.
+
+```derp
+// Inside the scroll view, once per rebuild. All sizes are logical pixels.
+try s.rows.prepare(count, width, 24.0f32, 8.0f32);
+if count > 0usize {
+    let (first, stop) = try s.rows.begin(f, s.scroll, s.section, 0usize, count, 64.0f32);
+    for i in first..stop {
+        let target = s.targets[i];
+        try s.rows.track(i, target);
+        try f.anchor_begin(target, UiStyle {width: width, ..default});
+        try draw_row(f, i);
+        try f.end();
+    }
+    try s.rows.end(f);
+}
+```
+
+The example estimates 24 pixels per row with an 8 pixel gap and renders
+64 extra pixels on each side. Call `begin` and `end` again for other
+nonempty sections of the same index space. Rows of the estimated height
+can skip `track`. Call `invalidate(i)` when a row collapses back to that
+height. Appending rows preserves the cache. Call `clear()` before
+reordering or replacing the data.
+
+After `Surface.update`, check `s.rows.relayout(pane)` before taking pixels.
+When true, rebuild the view with the new measurements and scroll position.
+This also covers scrollbar jumps into previously skipped rows.
+For a standalone list of fixed-height rows with an application-controlled
+offset, use `visible_range` and `Frame.virtual_list_begin`.
 
 For a clipped panel, `Frame.layer_begin(target, style, opacity, inert)` applies
 opacity in [0, 1] to the composed subtree including its shadow. Close with

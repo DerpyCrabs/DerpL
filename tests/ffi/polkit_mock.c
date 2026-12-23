@@ -20,7 +20,11 @@ static void agent_class_init(AgentClass *klass) {
 }
 
 GObject *polkit_unix_session_new_for_process_sync(gint pid, gpointer cancel, GError **error) {
-    g_assert(pid == getpid() && !cancel && !error);
+    g_assert(!cancel && !error);
+    if (pid <= 0) {
+        return NULL;
+    }
+    g_assert(pid == getpid());
     return g_object_new(G_TYPE_OBJECT, NULL);
 }
 
@@ -30,13 +34,23 @@ const gchar *polkit_unix_session_get_session_id(GObject *session) {
 }
 
 GObject *polkit_unix_user_new(gint uid) {
+    if (uid < 0) {
+        return NULL;
+    }
     g_assert_cmpint(uid, ==, 12345);
     return g_object_new(G_TYPE_OBJECT, NULL);
 }
 
+const gchar *polkit_unix_user_get_name(GObject *identity) {
+    g_assert(G_IS_OBJECT(identity));
+    return "fixture-user";
+}
+
 Agent *polkit_agent_session_new(GObject *identity, const gchar *cookie) {
     g_assert(G_IS_OBJECT(identity));
-    g_assert_cmpstr(cookie, ==, "fixture");
+    if (!cookie || g_strcmp0(cookie, "fixture") != 0) {
+        return NULL;
+    }
     return g_object_new(agent_get_type(), NULL);
 }
 

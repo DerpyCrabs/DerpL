@@ -1,0 +1,242 @@
+// The reactor uniquely owns the client socket, producer state and one
+// bounded output buffer. No producer callback runs while bytes are pending.
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec, LinearVec};
+import std.core.storage.{Unstored};
+import std.core.time.{Instant, Duration};
+import std.linux.fd.{PollFd, POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL, poll_fds};
+import std.linux.net.{TcpStream};
+import std.linux.posix.{EINVAL, ENOMEM};
+import std.linux.reactor.{timeout_ms};
+import std.linux.time.{monotonic};
+import std.protocol.http.{write_chunk, write_final_chunk};
+
+const RDHUP: i16 = 8192i16;
+
+/// A waiting descriptor is borrowed from the owned state until the next
+/// callback. Park waits for a new client request on a persistent connection.
+pub enum PipeStep {
+    Send,
+    /// The source consumed data while buffering a response. Yield the turn.
+    Progress,
+    Wait(PollFd, Option[Instant]),
+    Park,
+    Finish,
+    Fail,
+}
+
+pub enum PipeExit { Complete, Disconnected, Timeout, SourceError, BufferLimit, Cancelled }
+
+pub linear struct PipeBuffer {
+    bytes: StrBuf,
+    limit: usize,
+    failed: bool,
+}
+
+impl PipeBuffer {
+    /// Append already framed output such as a response head.
+    pub fn write(inout self, bytes: Slice[u8]) -> bool can(Alloc) {
+        if self.failed || bytes.len() > self.limit - self.bytes.len() {
+            self.failed = true;
+        } else if let Err(_) = self.bytes.push_slice(bytes) { self.failed = true; }
+        return !self.failed;
+    }
+
+    /// Encode a nonempty HTTP/1.1 chunk. Empty input adds no bytes.
+    pub fn chunk(inout self, bytes: Slice[u8]) -> bool can(Alloc) {
+        if bytes.is_empty() { return !self.failed; }
+        let space = self.limit - self.bytes.len();
+        var digits = 1usize;
+        var size = bytes.len();
+        while size > 15usize { digits += 1usize; size = size >> 4usize; }
+        if self.failed || space < digits + 4usize || bytes.len() > space - digits - 4usize {
+            self.failed = true;
+        } else if let Err(_) = write_chunk(inout self.bytes, bytes) { self.failed = true; }
+        return !self.failed;
+    }
+
+    pub fn end_chunks(inout self) -> bool can(Alloc) {
+        if self.failed || self.limit - self.bytes.len() < 5usize { self.failed = true; }
+        else if let Err(_) = write_final_chunk(inout self.bytes) { self.failed = true; }
+        return !self.failed;
+    }
+}
+
+linear struct Pipe[linear T] {
+    socket: TcpStream,
+    state: T,
+    output: PipeBuffer,
+    offset: usize,
+    step: PipeStep,
+    expires: Instant,
+}
+
+impl[linear T] Pipe[T] {
+    fn client(self) -> PollFd {
+        let mask = if self.offset < self.output.bytes.len() { POLLOUT }
+            else if self.step == PipeStep.Park { POLLIN } else { 0i16 };
+        return PollFd.new(self.socket.borrow(), RDHUP | mask);
+    }
+
+    fn source(self) -> PollFd {
+        return match self.step { PipeStep.Wait(fd, _) => fd, _ => PollFd.ignored() };
+    }
+
+    fn deadline(self, now: Instant) -> Instant {
+        if self.output.bytes.is_empty() && (self.step == PipeStep.Send || self.step == PipeStep.Progress) { return now; }
+        if let PipeStep.Wait(_, alarm) = self.step {
+            if let Some(t) = alarm { if t.before(self.expires) { return t; } }
+        }
+        return self.expires;
+    }
+
+    // One pull and at most one nonblocking write per turn, even for an
+    // always-ready producer. A partial write retains the original suffix.
+    fn advance[cap E](inout self, now: Instant, idle: Duration, client: i16, source: i16,
+        pull: inout scoped fn(inout T, inout PipeBuffer, bool) -> PipeStep can(E))
+        -> Option[PipeExit] can(Ffi, Block, E) {
+        if (client & (POLLERR | POLLHUP | POLLNVAL | RDHUP)) != 0i16 { return Some(PipeExit.Disconnected); }
+        if !now.before(self.expires) { return Some(PipeExit.Timeout); }
+        if self.step == PipeStep.Park {
+            return if (client & POLLIN) != 0i16 { Some(PipeExit.Complete) } else { None };
+        }
+        if self.output.bytes.is_empty() {
+            var timer = false;
+            if let PipeStep.Wait(_, wake) = self.step {
+                if (source & POLLNVAL) != 0i16 { return Some(PipeExit.SourceError); }
+                if let Some(t) = wake { timer = !now.before(t); }
+                if source == 0i16 && !timer { return None; }
+            }
+            self.step = pull(inout self.state, inout self.output, timer);
+            if self.output.failed || self.output.bytes.failed() { return Some(PipeExit.BufferLimit); }
+            match self.step {
+                PipeStep.Fail => return Some(PipeExit.SourceError),
+                PipeStep.Progress => {
+                    if !self.output.bytes.is_empty() { return Some(PipeExit.SourceError); }
+                    self.expires = now.after(idle) ?? return Some(PipeExit.Timeout);
+                    return None;
+                },
+                PipeStep.Send => if self.output.bytes.is_empty() { return Some(PipeExit.SourceError); },
+                PipeStep.Finish => if self.output.bytes.is_empty() { return Some(PipeExit.Complete); },
+                PipeStep.Wait(fd, alarm) => {
+                    if !self.output.bytes.is_empty() || fd.fd < 0i32 && alarm == None { return Some(PipeExit.SourceError); }
+                    return None;
+                },
+                PipeStep.Park => {
+                    if !self.output.bytes.is_empty() { return Some(PipeExit.SourceError); }
+                    return None;
+                },
+            }
+        } else if (client & POLLOUT) == 0i16 { return None; }
+        let written = match self.socket.borrow().try_send(self.output.bytes.as_slice()[self.offset..]) {
+            Ok(Some(n)) => n,
+            Ok(None) => return None,
+            Err(_) => return Some(PipeExit.Disconnected),
+        };
+        if written == 0usize { return Some(PipeExit.Disconnected); }
+        self.expires = now.after(idle) ?? return Some(PipeExit.Timeout);
+        self.offset += written;
+        if self.offset == self.output.bytes.len() {
+            if self.step == PipeStep.Finish { return Some(PipeExit.Complete); }
+            self.output.bytes.clear();
+            self.offset = 0usize;
+        }
+        return None;
+    }
+
+    fn complete[cap E](own self, reason: PipeExit,
+        finish: inout scoped fn(own TcpStream, own T, PipeExit) can(E)) can(Alloc, Ffi, E) {
+        let Pipe { socket, state, output, .. } = move self;
+        let PipeBuffer { bytes, .. } = move output;
+        (move bytes).dispose();
+        finish(move socket, move state, reason);
+    }
+}
+
+/// A single owner polls producer descriptors, downstream sockets and the
+/// caller's listener, wake or cancellation descriptors in the same wait.
+pub linear struct PipeReactor[linear T] {
+    active: LinearVec[Pipe[T]],
+    waiting: Vec[PollFd],
+    capacity: usize,
+    max_output: usize,
+    idle: Duration,
+}
+
+impl[linear T] PipeReactor[T] {
+    pub fn new(capacity: usize, max_output: usize, idle_ms: u64) -> Result[PipeReactor[T], i32] {
+        let idle = Duration.from_ms(idle_ms) ?? return Err(EINVAL);
+        ensure(capacity > 0usize && max_output > 0usize && idle_ms > 0u64, EINVAL);
+        return Ok(PipeReactor::[T] { active: LinearVec::[Pipe[T]].new(), waiting: Vec::[PollFd].new(),
+            capacity, max_output, idle });
+    }
+
+    /// A failed submission returns both owners to the caller. A successful
+    /// one transfers them to exactly one completion, including shutdown.
+    pub fn handoff(inout self, own socket: TcpStream, own state: T) -> Result[(), (TcpStream, T)] can(Alloc, Ffi) {
+        let expiry = match monotonic() { Ok(now) => now.after(self.idle), Err(_) => None };
+        if self.active.len() >= self.capacity || expiry == None || self.active.reserve(1usize) != Ok(()) {
+            return Err((move socket, move state));
+        }
+        let item = Pipe::[T] { socket: move socket, state: move state,
+            output: PipeBuffer { bytes: StrBuf.new(), limit: self.max_output, failed: false },
+            offset: 0usize, step: PipeStep.Send, expires: expiry ?? Instant.at_ns(0u64) };
+        if let Err(failure) = self.active.push(move item) {
+            let Unstored { item: rejected, .. } = move failure;
+            let Pipe { socket: s, state: t, output, .. } = move rejected;
+            let PipeBuffer { bytes, .. } = move output;
+            (move bytes).dispose();
+            return Err((move s, move t));
+        }
+        return Ok(());
+    }
+
+    /// Handle one readiness batch. The last callback argument to pull is
+    /// true when the producer's optional monotonic alarm has expired.
+    pub fn poll[cap E, cap F](inout self, extra: MutSlice[PollFd],
+        pull: inout scoped fn(inout T, inout PipeBuffer, bool) -> PipeStep can(E),
+        finish: inout scoped fn(own TcpStream, own T, PipeExit) can(F))
+        -> Result[(), i32] can(Alloc, Ffi, Block, E, F) {
+        let count = self.active.len();
+        ensure(count > 0usize || extra.len() > 0usize, EINVAL);
+        self.waiting.clear();
+        try self.waiting.extend_from_slice(extra) else |e| return Err(ENOMEM);
+        let now = try monotonic();
+        var next: Option[Instant] = None;
+        for i in 0usize..count {
+            let info = self.active.with::[(PollFd, PollFd, Instant)](i, |p| {
+                return (p.client(), p.source(), p.deadline(now));
+            }) ?? return Err(EINVAL);
+            let (socket, source, deadline) = info;
+            try self.waiting.push(socket) else |e| return Err(ENOMEM);
+            try self.waiting.push(source) else |e| return Err(ENOMEM);
+            if next == None || deadline.before(next ?? now) { next = Some(deadline); }
+        }
+        let _ = try poll_fds(self.waiting.as_mut_slice(), try timeout_ms(next));
+        for i in 0usize..extra.len() { extra[i].revents = self.waiting.as_slice()[i].revents; }
+        let tick = try monotonic();
+        let idle = self.idle;
+        // Descending order means a swapped-in element has already run.
+        var left = count;
+        while left > 0usize {
+            left -= 1usize;
+            let at = extra.len() + left * 2usize;
+            let client = self.waiting.as_slice()[at].revents;
+            let source = self.waiting.as_slice()[at + 1usize].revents;
+            let done = self.active.with_mut::[Option[PipeExit]](left, |inout p| {
+                return p.advance(tick, idle, client, source, pull);
+            }) ?? return Err(EINVAL);
+            if let Some(reason) = done {
+                let item = match self.active.swap_remove(left) { Some(p) => move p, None => return Err(EINVAL) };
+                (move item).complete(reason, finish);
+            }
+        }
+        return Ok(());
+    }
+
+    pub fn stop[cap E](own self, finish: inout scoped fn(own TcpStream, own T, PipeExit) can(E)) can(Alloc, Ffi, E) {
+        let PipeReactor { active, waiting, .. } = move self;
+        (move waiting).dispose();
+        (move active).into_each(|own item| { (move item).complete(PipeExit.Cancelled, finish); });
+    }
+}

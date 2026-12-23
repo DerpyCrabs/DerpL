@@ -1,6 +1,7 @@
-"""Loopback peer with ephemeral trust roots and two TLS records."""
+"""Check plain HTTP linkage, HTTPS loopback and client identity."""
 from pathlib import Path
 import os
+import shutil
 import socket
 import ssl
 import subprocess
@@ -11,6 +12,27 @@ import time
 root = Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory() as work:
     path = Path(work)
+    # Exercise HTTP through the package graph, even on a host with OpenSSL.
+    # Reject build-time discovery as well as native dependencies in the ELF.
+    pkg_config = shutil.which("pkg-config")
+    assert pkg_config
+    guard = path / "pkg-config"
+    guard.write_text("""#!/bin/sh
+for arg do
+    case "$arg" in openssl|libssl|libcrypto) exit 1 ;; esac
+done
+exec "$REAL_PKG_CONFIG" "$@"
+""")
+    guard.chmod(0o755)
+    plain = path / "http"
+    env = dict(os.environ, PATH=str(path) + os.pathsep + os.environ["PATH"], REAL_PKG_CONFIG=pkg_config)
+    subprocess.run([sys.argv[1], "build", "--release", "--test", root / "libs/http_server",
+                    "--target-dir", path / "build", "-o", plain], env=env, check=True)
+    dynamic = subprocess.check_output(["readelf", "-d", plain], text=True)
+    assert "libssl.so" not in dynamic and "libcrypto.so" not in dynamic, dynamic
+    subprocess.run([plain], check=True)
+    subprocess.run([sys.argv[1], "test", root / "tests/tls/https", "--sanitize"], check=True)
+
     client, cert, key = path / "client", path / "cert.pem", path / "key.pem"
     subprocess.run([sys.argv[1], "build", root / "tests/tls/client.derp", "-I", root / "libs/tls",
                     "-lssl", "-lcrypto", "--sanitize", "-o", client], check=True)

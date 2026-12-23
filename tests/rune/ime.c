@@ -26,12 +26,18 @@ static void removed(void *data, struct wl_registry *r, uint32_t id) {}
 static const struct wl_registry_listener globals = {global, removed};
 typedef struct zwp_input_method_v2 Method;
 static int active;
+static int expect_password, password_hint;
 static uint32_t serial;
 static void activate(void *data, Method *im) { active = 1; }
 static void deactivate(void *data, Method *im) { active = 0; }
-static void surrounding(void *data, Method *im, const char *text, uint32_t cursor, uint32_t anchor) {}
+static void surrounding(void *data, Method *im, const char *text, uint32_t cursor, uint32_t anchor) {
+    if (expect_password && *text) exit(4);
+}
 static void cause(void *data, Method *im, uint32_t why) {}
-static void content(void *data, Method *im, uint32_t hint, uint32_t purpose) {}
+static void content(void *data, Method *im, uint32_t hint, uint32_t purpose) {
+    // text-input-v3 hidden_text + sensitive_data, purpose password.
+    password_hint = (hint & 0xc0) == 0xc0 && purpose == 8;
+}
 static void done(void *data, Method *im) { ++serial; }
 static void unavailable(void *data, Method *im) { exit(3); }
 static const struct zwp_input_method_v2_listener listener = {
@@ -97,12 +103,14 @@ int main(int argc, char **argv) {
         wl_display_disconnect(d);
         return 0;
     }
+    expect_password = argc == 2 && !strcmp(argv[1], "--expect-password");
     Method *im = zwp_input_method_manager_v2_get_input_method(manager, seat);
     zwp_input_method_v2_add_listener(im, &listener, NULL);
     assert(wl_display_roundtrip(d) >= 0);
     puts("ready");
     fflush(stdout);
     while (!active || !serial) assert(wl_display_dispatch(d) >= 0);
+    if (expect_password && !password_hint) return 5;
     zwp_input_method_v2_set_preedit_string(im, "ねこ", 6, 6);
     zwp_input_method_v2_commit(im, serial);
     assert(wl_display_roundtrip(d) >= 0);
