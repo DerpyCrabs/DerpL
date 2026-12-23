@@ -42,6 +42,30 @@ def project(*args, expected=0):
     return json.loads(p.stdout) if not expected else p.stderr
 
 
+def folded_bounds():
+    Path("derp.toml").write_text('[package]\nname="app"\nentry="app.derp"\ntest="suite.derp"\n')
+    Path("app.derp").write_text("fn main() {}\n")
+    Path("capacity.derp").write_text("pub const N: usize = 8usize;\npub fn unrelated_size() -> usize { return 1usize; }\n")
+    Path("suite.derp").write_text("""
+import capacity.{N as LIMIT, unrelated_size};
+struct Frame { bytes: [u8; LIMIT] }
+@test fn repeated() can(Panic) { let a = [0u8; LIMIT]; assert(a.len() == 4usize); }
+@test fn annotation() can(Panic) { assert(size_of::[[u8; LIMIT]]() == 4usize); }
+@test fn layout() can(Panic) { assert(size_of::[Frame]() == 4usize); }
+@test fn other() can(Panic) { assert(unrelated_size() == 1usize); }
+@test fn control() can(Panic) { assert(true); }
+""")
+    # A live function in the changed module must not hide a missing constant
+    # edge by selecting just one passing test.
+    broken = {"repeated", "annotation", "layout"}
+    assert query("N") == broken, query("N")
+    assert {"repeated", "annotation"} <= query("N", "callers")
+    for mode in [("test",), ("miri", "--test")]:
+        assert inventory(*mode, "--affected", "capacity.derp") == broken | {"other"}
+    rows = run("test", "--affected", "capacity.derp", "--json", expected=1).stdout.splitlines()
+    assert {r["name"] for r in map(json.loads, rows) if r.get("status") == "fail"} == broken
+
+
 def generic_bounds():
     Path("derp.toml").write_text('[package]\nname="app"\nentry="app.derp"\ntest="suite.derp"\n')
     Path("app.derp").write_text("fn main() {}\n")
@@ -185,7 +209,7 @@ pub fn through() -> i32 { return twice::[i32](apply(original)); }
         assert data["complete"], data
         return {case["name"] for case in data["tests"]}
 
-    assert checked_tests("derive_dispose.derp", "Dispose") == {"order_and_context"}
+    assert checked_tests("derive_dispose.derp", "Dispose") == {"order_and_context", "optional_owners"}
     assert checked_tests("global_fn_pointers.derp", "increment") == {"call_global_hooks"}
 
 
@@ -200,4 +224,7 @@ with tempfile.TemporaryDirectory() as work:
     Path("bounds").mkdir()
     os.chdir("bounds")
     generic_bounds()
+    Path("lengths").mkdir()
+    os.chdir("lengths")
+    folded_bounds()
 print("Verified reverse graph, affected tests, imported tests, Git discovery and fallback")
