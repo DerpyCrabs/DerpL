@@ -135,6 +135,11 @@ Struct predicates such as `struct Span invariant(self.lo <= self.hi) { lo: usize
 are checked at construction, direct field updates and function boundaries.
 [Verified bounds](tests/pass/verified_bounds.derp) combines checked dynamic
 indices, vector growth, loop invariants and float-to-integer conversions.
+[Bounded predicates](tests/pass/verify_quant_elide.derp) shows how a bound
+such as `i <= values.len()` makes every access in
+`forall k in 0usize..i { values[k] > 0u64 }` safe. The verifier also
+checks the predicate when the loop preserves the invariant. Keep the
+predicate pure so its evaluation cannot invalidate earlier facts.
 
 Run `bin/derp test --tag verify` for the verification suite. Use
 `DERP_VERIFY_CACHE_STATS=1 bin/derp verify libs/image/derp.toml` to check reuse.
