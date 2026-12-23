@@ -178,6 +178,8 @@ Constructor inputs are evaluated in source order. Once a linear input has been m
 
 On a bound type parameter `T`, `T.has_attr(name)` and `T.has_attr(name,key)` inspect the declaration of T itself. Primitive and structural types have no declaration attributes. They return false and do not inherit attributes from their elements. Reading a missing attribute argument is a compile-time error.
 
+`has_attr` tests presence, including a named argument set to `false`. Use `attr_bool` to read its value. A bare marker such as `@arg(path)` enables the flag. An explicit `@arg(path=false)` disables it. If a declaration supplies the same boolean key more than once, `attr_bool` reports DL2008.
+
 [Compile-time iteration](tests/pass/comptime_iteration.derp) over a constant string yields decoded `u8` bytes in source order. The index of a two-binding loop inside a `comptime fn` counts decoded bytes from zero. Escapes contribute a single byte, including embedded zeroes.
 
 Inside a scoped callback, `comptime for f in fields_of::[T]()` uses the enclosing specialization of T and visits the same fields as the enclosing function. See [scoped field reflection](tests/pass/comptime_scoped_fields.derp).
