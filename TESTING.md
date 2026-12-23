@@ -112,6 +112,28 @@ fn codec() -> Result[(),Counterexample] can(Alloc,Ffi,Block) {
 
 For hosted tests, `generated_bytes(count, min_len, max_len, shrink_limit, predicate)` reads the runner's `DERP_TEST_SEED` through `Test.seed()` and writes the reduced input to `counterexample.bin` with `Test.artifact`. A returned `Counterexample` records the seed, zero-based index, original and reduced values or lengths, reason and probe count. Rerun with the same `--seed` and `--exact` or call `std.linux.property.replay_bytes(path, |raw| roundtrip(raw))` on that file. File replay runs one predicate call without generating more inputs. Pure tests pass an explicit seed and can run under Miri.
 
+### Finding and replaying state-machine failures
+
+Start with [the counter and scheduler tests](tests/pass/model.derp). Implement `Model[State, Action]` and make each scheduling choice an explicit action. Include every field that can affect future behavior in `state_eq`. Use a stable hash for equal states. Enumerate enabled actions in a fixed order so that a saved choice keeps its meaning.
+
+1. Call `explore::[Machine, State, Action](Limits.new(states, depth, transitions), machine)` and defer disposal of the outcome. Require `is_exhaustive()` when checking a corrected model. On a limit, report the status and the explored state and transition counts.
+2. On `is_counterexample()`, pass `outcome.path()` to `encode_trace`. Keep the returned bytes with the model revision and inputs. `Test.artifact` can attach them to a failed hosted test. A zero-step failure identifies a broken initial state.
+3. Use `decode_trace` with that model, then pass the restored vector's slice to `replay` on a fresh target. Compare the observed resources as well as the returned result. The target's `apply` method supplies the actual effects and lock bound.
+
+The [Wayland queue model](libs/wayland_protocols/tests/configure_model.derp) explores configure and acknowledgement order. The [file transaction model](libs/edits/transaction_model.derp) restores a shortest failing path, applies it to two real files and checks the published bytes and partial rollback result.
+
+For fault injection, create a local `FaultPlan::[4, 32].new()`, check each `fail_point` or `fail_step` return value, and call the effectful path inside `with Fault = inout plan { ... }`. For example, `fail_point(FaultPoint.SyncFile, 1u64, FaultKind.Io(5i32))` fails the second file sync. Check `plan.dropped() == 0` before saving `records()`. Restore with `FaultPlan::[4, 32].from_records` and require both the same business outcome and `trace_eq`. See [write, sync and undo failures](libs/edits/edits_tests.derp) and [disconnect and timeout replay on loopback](libs/http_client/http_client_tests.derp).
+
+Run the examples from the SDK checkout.
+
+```sh
+bin/derp test tests/pass/model.derp --sanitize
+bin/derp test tests/pass/secret_and_fault.derp --sanitize
+bin/derp test libs/edits/derp.toml --sanitize
+bin/derp test libs/wayland_protocols/derp.toml --filter configure_queue_model
+bin/derp test libs/http_client/derp.toml --sanitize
+```
+
 ### Virtual time
 
 `std.core.test_time.VirtualTime::[N].new(start, wall)` combines a fixed clock with a bounded timer heap. Schedule or reschedule a `Target` after a `Duration` using `driver.schedule(target, delay)`, or remove it with `driver.cancel(target)`. `driver.advance_to(limit)` steps to the next deadline at or before the limit and returns `Ok(Some(id))`. The caller can reschedule between steps, including tied deadlines, which use registration order. Continue with the same limit until `Ok(None)` reaches the requested time. Reversed time and overflow return errors without moving either clock. For a clock-dependent evaluation bind a fresh snapshot with `let clock = driver.clock(); with Clock = clock { ... }`. See `tests/pass/property.derp` for executable examples.
