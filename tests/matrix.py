@@ -221,6 +221,7 @@ def run():
                             if manifest == media / "derp.toml":
                                 flags.append("-march=native")
                             check(test if i == 0 else f"{test}-{i}", compiler, "check", manifest, *flags,
+                                  "--target-dir", stage / "consumer-check-cache",
                                   cwd=project / variant["cwd"])
                             report["manifests"].setdefault(name, []).append(flags)
                 # The OS owns its crate inventory, freestanding profiles, Rust
