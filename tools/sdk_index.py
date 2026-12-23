@@ -479,7 +479,6 @@ def guide_catalog(compiler, std, sources):
         pass
     modules, packages, _ = catalog(compiler, std, sources, {})
     for module in modules.values():
-        module["symbols"] = [s for s in module["symbols"] if "parameters" in s]
         for symbol in module["symbols"]:
             symbol.pop("effect_paths", None)
             symbol.pop("direct_calls", None)
@@ -497,7 +496,7 @@ def guide_catalog(compiler, std, sources):
     return data
 
 
-def search(index, resource, mode, result, profile, allow, lock_level):
+def search(index, resource, mode, result, profile, allow, lock_level, *, include_declarations=False):
     if index["schema"] != 7:
         raise ValueError("Regenerate the SDK index")
     for name, module in index["modules"].items():
@@ -505,8 +504,24 @@ def search(index, resource, mode, result, profile, allow, lock_level):
             continue
         if profile == "no-alloc" and "--no-alloc" not in module["profile"]:
             continue
+
+        def describe(symbol, matches):
+            package = module.get("package")
+            evidence = {item[key] for item in symbol.get("examples", ()) for key in ("file", "entry_file", "suite_file")}
+            return dict(module=name, file=module["file"], matching_parameters=matches,
+                       source_version="sha256:" + module["sha256"],
+                       example_versions={key: index["example_versions"][key] for key in sorted(evidence)},
+                       profile=module["profile"], package=package,
+                       contract=index["packages"].get(package), **symbol)
+
         for symbol in module["symbols"]:
-            if "parameters" not in symbol or (allow is not None and not set(symbol["effects"]) <= allow):
+            if "parameters" not in symbol:
+                # A type or generator is not evidence that an operation can
+                # satisfy a capability budget or consume a given resource.
+                if include_declarations and all(v is None for v in (resource, mode, result, allow, lock_level)):
+                    yield describe(symbol, [])
+                continue
+            if allow is not None and not set(symbol["effects"]) <= allow:
                 continue
             if (allow is not None or lock_level is not None) and (symbol.get("projected_effects") or
                     any(v.get("propagated") for v in symbol.get("generic_parameters", []))):
@@ -538,13 +553,7 @@ def search(index, resource, mode, result, profile, allow, lock_level):
                     matches = [p["name"] for p in symbol["parameters"] if p["mode"] == mode]
                     if not matches:
                         continue
-            package = module.get("package")
-            evidence = {item[key] for item in symbol.get("examples", ()) for key in ("file", "entry_file", "suite_file")}
-            yield dict(module=name, file=module["file"], matching_parameters=matches,
-                       source_version="sha256:" + module["sha256"],
-                       example_versions={key: index["example_versions"][key] for key in sorted(evidence)},
-                       profile=module["profile"], package=package,
-                       contract=index["packages"].get(package), **symbol)
+            yield describe(symbol, matches)
 
 
 def matches_task(symbol, phrase):
@@ -615,7 +624,7 @@ def guide_rank(symbol, query):
 
 def guide(index, query, resource, mode, result, profile, allow, lock_level, limit=None):
     ranked = []
-    for match in search(index, resource, mode, result, profile, allow, lock_level):
+    for match in search(index, resource, mode, result, profile, allow, lock_level, include_declarations=True):
         rank = guide_rank(match, query)
         if rank is not None:
             ranked.append((rank, {**match, "import": import_statement(match)}))
@@ -628,18 +637,19 @@ def guide(index, query, resource, mode, result, profile, allow, lock_level, limi
 
 def format_guide(query, results):
     if not results:
-        return f"No matching SDK functions for {query!r}."
+        return f"No matching SDK declarations for {query!r}."
     blocks = []
     for item in results:
         label = f"{item['owner']}.{item['name']}" if item.get("owner") else item["name"]
-        effects = ", ".join([*item["effects"], *item.get("projected_effects", ()),
-                             *(p["name"] for p in item.get("generic_parameters", ()) if p.get("propagated"))]) or "none"
         lines = [
             f"{label}  [{item['module']}]",
             f"  {item['import']}",
             f"  signature: {item['signature']}",
-            f"  effects: {effects}",
         ]
+        if "parameters" in item:
+            effects = [*item["effects"], *item.get("projected_effects", ()),
+                       *(p["name"] for p in item.get("generic_parameters", ()) if p.get("propagated"))]
+            lines.append(f"  effects: {', '.join(effects) or 'none'}")
         doc = item.get("doc", "").strip()
         if doc:
             lines.append(f"  doc: {doc.splitlines()[0]}")

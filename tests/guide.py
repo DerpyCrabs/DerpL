@@ -56,6 +56,20 @@ with tempfile.TemporaryDirectory() as name:
     assert first["import"] == "import std.alloc.vec.{LinearVec};" and first["matching_parameters"] == ["val"]
     written = cache.stat().st_mtime_ns
     assert json.loads(cache.read_bytes())["version"] != "stale"
+    for query, module, name in (("Dispose", "std.core.dispose", "Dispose"),
+                                ("std.linux.cli.Command", "std.linux.cli", "Command"),
+                                ("Config", "std.linux.config", "Config")):
+        generator = guide("api", query, "--limit", "1")["results"][0]
+        assert generator["signature"] == f"pub comptime impl[T] {name}", generator
+        assert generator["import"] == f"import {module}.{{{name}}};"
+    commands = guide("Command", "--limit", "3")["results"]
+    assert {s["module"] for s in commands} == {"std.linux.cli", "std.linux.proc", "std.core.sink_channel"}
+    enum = run("guide", "api", "FaultPoint", "--profile", "no-alloc", "--limit", "1")
+    assert "import std.core.fault.{FaultPoint};" in enum and "pub enum FaultPoint" in enum, enum
+    assert "effects:" not in enum
+    for flag, value in (("--allow", "Alloc"), ("--mode", "own"), ("--resource", "StrBuf"),
+                        ("--result", "()"), ("--lock-level", "0")):
+        assert all("parameters" in row for row in guide("Dispose", flag, value)["results"])
     assert not guide("LinearVec.push", "--allow", "")["results"]
     assert not guide("LinearVec.push", "--profile", "no-alloc")["results"]
     assert guide("LinearVec.push_or_dispose")["results"][0]["projected_effects"] == ["T.dispose"]

@@ -331,6 +331,8 @@ Use the guide from any directory, including outside a package.
 ```bash
 bin/derp guide ownership
 bin/derp guide DL3002 --json
+bin/derp guide api std.linux.cli.Command
+bin/derp guide api FaultPoint
 bin/derp guide api LinearVec.push --mode own --allow Alloc
 bin/derp guide api "parse integer" --profile no-alloc --allow ''
 ```
