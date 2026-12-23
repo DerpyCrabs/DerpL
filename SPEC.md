@@ -582,6 +582,32 @@ A generic declaration can name a method requirement in its effect list. For exam
 
 `std.codec.messages.message(doc, locale, fallback, key)` borrows UTF-8 bytes from a TOML document. Locale tables use lowercase labels. The locale subset accepts up to 63 ASCII bytes with a 2–8 letter primary subtag and additional 2–8 character alphanumeric subtags joined by hyphens. Lookup tries increasingly general tags, then the fallback chain. An absent key gives None. An invalid table or a non-string value reports an error. This API has no global locale state.
 
+### Declarative commands
+
+`std.linux.cli.Command` derives a typed parser and a command descriptor from a struct. A program can dispatch several commands by their descriptors. Each parser receives the remaining arguments after the program has consumed the command name.
+
+```derp
+import std.core.dispose.{Dispose};
+import std.linux.cli.{Command};
+import std.alloc.str.{StrBuf};
+
+@command(name="push", about="Upload a file")
+@derive(Command, Dispose)
+linear struct Push {
+    @arg(positional) file: StrBuf,
+    @arg(short="o", path, help="Destination") output: Option[StrBuf],
+    @arg(env="PUSH_RETRIES", default="3") retries: u8,
+    @arg(short="v", conflicts="quiet") verbose: bool,
+    quiet: bool,
+}
+```
+
+`Push.parse_command(inout parser, program, inout message)` consumes a `CliParser` created with `from_env` or `from_slice`. The latter starts at the first supplied token. The result owns its strings. On error the parser releases partly constructed values and returns a `CliError`. A help request returns `CliError.Help`. Given `let info = Push.command_info();`, call `(info.help)(program, inout text)` for help or `(info.complete)(prefix, inout text)` for newline-separated option spellings. Neither operation consumes the parser.
+
+The field name supplies the long option unless `@arg(name="...")` overrides it. `short` takes one ASCII letter or digit. The names `--help` and `-h` are reserved. A boolean is a presence flag. A value is required unless optional or supplied by an environment variable or default. Explicit arguments take precedence over `env`, which takes precedence over `default`. Help displays the environment name. Use `show_env` only for values safe to disclose. Literal defaults appear in help. Integer conversion checks the destination range, floats must be finite, and `StrBuf` values require UTF-8 unless marked as a nonempty byte `path`.
+
+The parser accepts `--name=value`, `--name value`, `-o value` and attached short values. A standalone `--` ends option parsing. Positionals bind in declaration order. Required positionals precede optional ones. A `repeat` string collects occurrences separated by commas and a repeated positional must come last. Other duplicates are errors. `conflicts` names another argument by its long name and checks explicit occurrences in either order. The derive rejects ambiguous schemas. See the [executable examples](tests/pass/derive_command.derp).
+
 ### Typed configuration
 
 `std.linux.config.Config` derives a decoder over `LayeredConfig`. The struct defines the schema. Fields use their declared names unless `@config(key="...")` selects another key. Sections use dotted paths. A scalar at a section path is an error. An optional section is absent until at least one child key is supplied.

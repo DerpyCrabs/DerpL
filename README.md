@@ -305,6 +305,19 @@ bin/derp test libs/wayland_protocols --affected libs/wayland_protocols/configure
 bin/derp inspect libs/wayland_protocols --tests ConfigureQueue.new
 ```
 
+### Commands and configuration
+
+Declare options once with `@derive(Command)` from `std.linux.cli`.
+The generated `parse_command` reads a `CliParser`. The two callbacks on
+`command_info()` render help and list completions from the same fields.
+Use `@derive(Config)` from `std.linux.config` to validate layered settings
+and report all invalid fields with their source locations. Both derives
+work with `@derive(Dispose)` for structs that own strings or secrets.
+
+See the [command tests](tests/pass/derive_command.derp) for subcommands,
+flags and conflicts, and the [configuration tests](tests/pass/config_sources.derp)
+for nested sections, redacted errors and environment overrides.
+
 ### Tooling & Machine-Readable Output
 
 Use the guide from any directory, including outside a package.

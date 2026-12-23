@@ -48,6 +48,15 @@ The matrix bootstraps a compiler in a temporary directory. It records each
 command's exit status, duration and log name in `target/matrix/report.json`.
 The report is updated as each command finishes.
 
+For the full matrix, build the release references in the sibling
+`derp-llm-provider` and `DerpEcosystem/vendor/derp-media-server` directories
+with `cargo build --locked --release --target-dir target`. The gateway
+checks compare CLI and HTTP behavior, hold 16 concurrent streams, test
+cancellation and exact accounting, and exercise bridge errors on loopback.
+Use `bin/derp test tests/pass/derive_command.derp --sanitize` and
+`bin/derp test tests/pass/derive_config.derp --sanitize` for focused checks
+of parsing, validation, error cleanup and source reporting.
+
 With `git config core.hooksPath .githooks`, the pre-push hook runs the SDK
 once against a fresh PostgreSQL cluster. It sets `DERP_TEST_PG` for the
 run and rejects failures and skipped tests. The server listens only on a
