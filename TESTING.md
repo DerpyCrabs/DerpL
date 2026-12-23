@@ -1,5 +1,28 @@
 # Testing DerpL projects
 
+## Cortex-M4F
+
+Build the SDK with `compiler/build.sh`. Clang must include its ARM backend.
+The [cross test](tests/ffi/thumbv7em.sh) uses LLVM readelf, objdump and nm.
+
+```sh
+bin/derp test --tag embedded
+bin/derp build tests/fixtures/thumbv7em/abi.derp --target thumbv7em-none-eabihf \
+  --freestanding --no-alloc --obj --release -g -o target/abi.o
+llvm-readelf -h -A --stack-sizes target/abi.o
+llvm-objdump -d target/abi.o
+```
+
+The test checks ELF32, AAPCS VFP, register access and barriers, nested
+PRIMASK restoration, word atomics, function sections, debug information,
+layout, constant evaluation and rejection of unsupported operations.
+The target object is linked by the board project with a vector table,
+startup, memory layout and trap handler. `@max_stack` checks the static
+frame of a single function. Budget callees and interrupt nesting separately.
+Run portable tests on the host. A cross build does not execute MCU code.
+
+## Hosted tests
+
 Build the SDK with `compiler/build.sh`. Keep both executables in the same
 `bin` directory. Start with a file or a package.
 

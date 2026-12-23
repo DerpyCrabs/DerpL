@@ -106,7 +106,7 @@ DerpL compiles cleanly under `--freestanding --no-alloc` and provides first-clas
 - Zero-cost `distinct type` newtypes, `@repr(u8|u16|i32|u32|u64)` enums, `@repr(C)` / `@repr(transparent)` / `@align(N)` / `@offset(N)` / `@derive(Pod)`
 - Const-generic arithmetic (`[T; N + 1]`), in-place `out` initialization, and placement returns for large structs
 - `@max_stack(N)` compile-time stack-frame budgets checked via LLVM `.stack_sizes`
-- `@irq_handler` (forbids `Alloc`, `Block`, `IrqUnsafe`), `@naked`, `@abi(...)`, `@export("C") static`, `@used`, `@weak`, `global_asm`, inline `asm`, `--no-sse`, and `x86_64` / `aarch64` / `riscv64` freestanding targets
+- `@irq_handler` (forbids `Alloc`, `Block`, `IrqUnsafe`), `@naked`, `@abi(...)`, `@export("C") static`, `@used`, `@weak`, `global_asm`, inline `asm`, `--no-sse`, and `x86_64` / `aarch64` / `riscv64` / [`thumbv7em` (Cortex-M4F)](TESTING.md#cortex-m4f) freestanding targets
 
 ```derp
 distinct type PhysAddr = u64;
@@ -179,7 +179,7 @@ pub fn gauss_sum(n: u32) -> u32
 
 | Layer | Purpose | Allowed Dependencies |
 |---|---|---|
-| `std.core` | Portable streams, batching, scoped caches, resilience, fixed containers, sync (`Linear*` locks, `TicketLock`, `SeqLock`, `PerCpuSlot`, `WaitQueue`), crypto (`SHA-*`, `BLAKE3`, `ChaCha20-Poly1305`, `AES-128-GCM`, `AES-256-GCM`, `X25519`, `Ed25519`, `Argon2id`), `tar`, `elf`, `test`, `telemetry` | none (`--freestanding --no-alloc`) |
+| `std.core` | Portable streams, batching, scoped caches, resilience, fixed containers, sync (`Linear*` locks, `TicketLock`, `sync64.SeqLock`, `PerCpuSlot`, `WaitQueue`), crypto (`SHA-*`, `BLAKE3`, `ChaCha20-Poly1305`, `AES-128-GCM`, `AES-256-GCM`, `X25519`, `Ed25519`, `Argon2id`), `tar`, `elf`, `test`, `telemetry` | none (`--freestanding --no-alloc`) |
 | `std.kernel` | MMIO, addresses, DMA, `paging` (x86_64/AArch64/Sv48), `arch`, `alloc` (Bitmap/Buddy/Slab/Bump/FreeList), `bus` (PCIe ECAM), `virtio`, `acpi`, `fdt` | `std.core` |
 | `std.alloc` | `Allocator` / `AllocProvider` effect, `AllocVec`, `Vec`, `LinearVec`, `Deque`, `HashMap`, `OrderedMap`, `StrBuf`, `Arc` / `Weak` | `std.core` |
 | `std.codec` | JSON, streaming NDJSON, TOML, schemas/OpenAPI/[OpenRPC](libs/http_api/docs/rpc.md#openrpc)/TypeScript codegen, `base64`, localized messages | `std.core`, `std.alloc` |
