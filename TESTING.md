@@ -71,6 +71,11 @@ Run `bash tests/database/check.sh` for native and interpreted database
 coverage. Run `bash tests/database/pre_push.sh` to check the push gate
 against a temporary local Git remote.
 
+The SDK runs the Rune layer, cursor and window integration tests with
+`bin/derp test --exact rune:wayland`. This native sanitizer job uses a
+private socket pair and a real libwayland dispatch thread. The Rune unit
+suite runs under both the sanitizer and Miri.
+
 The graphics checks run a private Wayland compositor and Xwayland. The
 matrix requires a working Vulkan driver and can use Mesa Lavapipe. The
 native FFI checks use a test broker for seat requests and an in-memory GBM
