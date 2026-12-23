@@ -117,6 +117,59 @@ pub fn get() -> u32 { return public_version(); }
     assert set(affected["impacted_tests"]) == {"facade.derp::local", "suite.derp::external"}, affected
 
 
+def nested_package():
+    """A local change cannot hide a change to a sibling path dependency."""
+    git("init", "--quiet")
+    Path(".gitignore").write_text("target/\n")
+    shared = Path("shared")
+    shared.mkdir()
+    (shared / "derp.toml").write_text('[package]\nname="shared"\nentry="lib.derp"\n')
+    dep = shared / "lib.derp"
+    dep.write_text("pub fn external() -> u32 { return 1u32; }\n")
+    pkg = Path("nested app")
+    pkg.mkdir()
+    (pkg / "derp.toml").write_text(
+        '[package]\nname="app"\nentry="app.derp"\ntest="suite.derp"\n'
+        '[dependencies]\nshared = { path = "../shared" }\n')
+    (pkg / "app.derp").write_text("fn main() {}\n")
+    (pkg / "suite.derp").write_text("""\
+import local.{local_value};
+import shared.{external};
+import unused;
+@test fn local_case() can(Panic) { assert(local_value() == 1u32); }
+@test fn sibling_case() can(Panic) { assert(external() == 1u32); }
+@test fn sentinel() { assert(true); }
+""")
+    local = pkg / "local.derp"
+    local.write_text("pub fn local_value() -> u32 { return 1u32; }\n")
+    unused = pkg / "unused.derp"
+    unused.write_text("pub fn idle() -> u32 { return 0u32; }\n")
+    git("add", ".")
+    git("-c", "user.email=tests@localhost", "-c", "user.name=DerpL",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "base")
+    local.write_text(local.read_text() + "// edit\n")
+    assert inventory("test", pkg, "--affected") == {"local_case"}
+    dep.write_text(dep.read_text().replace("1u32", "2u32"))
+    git("add", str(dep))
+    for engine in (("test",), ("miri", "--test")):
+        selected = inventory(*engine, pkg, "--affected")
+        assert selected == {"local_case", "sibling_case"}, selected
+        # A known module without a proven test path forces the full suite,
+        # including when a second changed file does have a test path.
+        selected = inventory(*engine, pkg, "--affected", local, unused)
+        assert selected == {"local_case", "sibling_case", "sentinel"}, selected
+    result = run("test", pkg, "--affected", "--json", expected=1)
+    failures = [r["name"] for r in map(json.loads, result.stdout.splitlines()) if r.get("status") == "fail"]
+    assert failures == ["sibling_case"], failures
+    # A staged edit and its unstaged reversal cancel out in "git diff HEAD".
+    # Both sides of the index still count as changes.
+    dep.write_text(dep.read_text().replace("2u32", "1u32"))
+    assert inventory("test", pkg, "--affected") == {"local_case", "sibling_case"}
+    # Whitespace, including an embedded newline, is part of the untracked path.
+    (shared / "extra\nfile.derp").write_text("")
+    assert inventory("test", pkg, "--affected") == {"local_case", "sibling_case", "sentinel"}
+
+
 def exercise():
     Path("derp.toml").write_text('[package]\nname="app"\nentry="app.derp"\ntest="suite.derp"\n')
     Path("app.derp").write_text("fn main() -> i32 { return 0; }\n")
@@ -227,4 +280,7 @@ with tempfile.TemporaryDirectory() as work:
     Path("lengths").mkdir()
     os.chdir("lengths")
     folded_bounds()
+    Path("nested").mkdir()
+    os.chdir("nested")
+    nested_package()
 print("Verified reverse graph, affected tests, imported tests, Git discovery and fallback")
