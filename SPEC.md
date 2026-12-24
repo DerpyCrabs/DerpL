@@ -410,6 +410,8 @@ The `as` operator accepts conversions among scalar numeric types and bool, a pay
 
 Use one integer type for both operands and an explicit `as` cast for conversions. A shift count may have any integer type. An unsuffixed integer literal takes its type from context and otherwise defaults to `i32`. The magnitude of a literal must fit in 64 bits and its value must fit its type. The minus in `-128i8` is part of the signed value. Negating a variable is an operation. Integer constant parameters retain their declared type after specialization. The same type and range checks apply to integer patterns in `match` and `if let`, including alternatives and nested payloads. An explicit suffix must match the scrutinee type.
 
+Compile-time evaluation checks contextual integer literals before folding an operation, binding a local, assigning a value, passing an argument or returning a result. Reassignment preserves the integer type of a typed local. For example, on an ILP32 target `comptime { var x: usize = 0; x = 0xffffffff; x +% 1 }` evaluates to zero. Assigning `4294967296` to that local is an error. An explicit conversion such as `4294967296u64 as usize` takes the low 32 bits.
+
 For a float-to-integer cast, verification checks that truncation toward
 zero yields a value in the destination range. NaN and infinities fail this
 obligation. Ordered comparisons and casts share the IEEE-754 bits of a

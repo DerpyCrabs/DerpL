@@ -51,8 +51,35 @@ invalid() {
     reject "$1" check "$out/bad.derp" "${flags[@]}"
 }
 
+valid() {
+    printf '%s\n' "$1" > "$out/good.derp"
+    "$derp" check "$out/good.derp" "${flags[@]}"
+}
+
+valid 'static_assert(comptime { var x: usize = 0; x = 0xffffffff; (x +% 1) == 0 });'
+valid 'static_assert(comptime { var x: isize = 0; x = -2147483648; x == isize.MIN });'
+valid 'static_assert(comptime { var x: usize = 0; x = 4294967296 as usize; x == 0 });'
+valid 'comptime fn id_u(x: usize) -> usize { return x; } comptime fn id_i(x: isize) -> isize { return x; } static_assert((id_u(0xffffffff) +% 1) == 0); static_assert(id_i(-2147483648) == isize.MIN);'
+
 invalid 'integer literal does not fit' 'fn big() -> usize { return 4294967296; }'
 invalid 'negative integer literal does not fit' 'fn small() -> isize { return -2147483649isize; }'
+invalid 'integer literal does not fit' 'const X: usize = comptime { let x: usize = 4294967296; x };'
+invalid 'integer literal does not fit' 'const X: isize = comptime { let x: isize = 2147483648; x };'
+invalid 'negative integer literal does not fit' 'const X: isize = comptime { let x: isize = -2147483649; x };'
+invalid 'integer literal does not fit' 'comptime fn id(x: usize) -> usize { return x; } const X: usize = id(4294967296);'
+invalid 'integer literal does not fit' 'comptime fn id(x: isize) -> isize { return x; } const X: isize = id(2147483648);'
+invalid 'negative integer literal does not fit' 'comptime fn id(x: isize) -> isize { return x; } const X: isize = id(-2147483649);'
+invalid 'integer literal does not fit' 'comptime fn bad() -> usize { return 4294967296; } const X: usize = bad();'
+invalid 'integer literal does not fit' 'comptime fn bad() -> isize { return 2147483648; } const X: isize = bad();'
+invalid 'negative integer literal does not fit' 'comptime fn bad() -> isize { return -2147483649; } const X: isize = bad();'
+invalid 'integer literal does not fit' 'const X: usize = comptime { var x: usize = 0; x = 4294967296; x };'
+invalid 'negative integer literal does not fit' 'const X: isize = comptime { var x: isize = 0; x = -2147483649; x };'
+invalid 'shift amount out of range' 'const X: usize = comptime { var x: usize = 0; x = 1; x << 32u32 };'
+invalid 'integer literal does not fit' 'const X: usize = comptime { 0usize +% 4294967296 };'
+invalid 'integer literal does not fit' 'const X: bool = comptime { 4294967296 == 0usize };'
+invalid 'integer literal does not fit' 'const X: usize = comptime { var x: usize = 1; x += 4294967296; x };'
+invalid 'integer type mismatch' 'const X: usize = comptime { var x: usize = 1; x = 1u64; x };'
+invalid 'negative integer literal does not fit' 'const X: isize = comptime { let x: isize = -18446744073709551615; x };'
 invalid 'integer pattern does not fit' 'fn pattern(x: usize) -> bool { return match x { 4294967296 => true, _ => false }; }'
 invalid 'shift amount out of range' 'const X: usize = 1; const Y: usize = comptime { X << 32u32 };'
 invalid 'target object size limit' 'fn big() -> usize { return size_of::[[u32; 1073741824]](); }'
