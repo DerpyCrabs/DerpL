@@ -169,11 +169,11 @@ def run():
             check("database", compiler, "test", "--exact", "database:check")
             check("tls", compiler, "test", "--exact", "tls:check")
             check("dbus-private", "dbus-run-session", "--", compiler, "test", "libs/dbus/derp.toml", "--sanitize")
-            check("ffi", "bash", "tests/ffi/check.sh")
+            check("ffi", compiler, "test", "--exact", "ffi:host")
             for arch in ("x86_64", "aarch64"):
-                check("guest-" + arch, compiler, "test", "--exact", "guest-" + arch)
-            check("irq", "bash", "tests/ffi/irq.sh")
-            check("bindgen", py, "tests/bindgen/check.py")
+                check("guest-" + arch, compiler, "test", "--exact", f"qemu:guests::guest_{arch}")
+            check("irq", compiler, "test", "--exact", "qemu:guests::irq_guest")
+            check("bindgen", compiler, "test", "--exact", "bindgen:check")
             check("wayland-bindgen", py, "tests/wayland_bindgen/check.py")
             check("tools", compiler, "test", "--exact", "tools:check")
             check("wave4", compiler, "test", "--exact", "wave4")
@@ -200,7 +200,7 @@ def run():
                   "--compare-installed", stage / "packages")
             check("sdk-fixtures", compiler, "test", "--exact", "sdk:fixtures")
             if args.sdk_only:
-                check("rune", py, "tests/rune/check.py")
+                check("rune", compiler, "test", "--exact", "rune:live")
             else:
                 # Check the package entry and test graph in their actual
                 # plan contexts. A negative fixture is a compiler contract.
@@ -255,7 +255,10 @@ def run():
                 check("media-paths", compiler, "test", eco, "--exact", "media:path_parity")
                 check("gateway", compiler, "test", llm, "--json",
                       environment=dict(env, DERP_GATEWAY_REFERENCE=str(llm_ref)))
-                check("rune", py, "tests/rune/check.py", stage / "apps/derpecosystem-session", out / "desktop.ppm")
+                check("rune", compiler, "test", "--exact", "rune:live",
+                      environment=dict(env,
+                                       DERP_RUNE_SESSION=str(stage / "apps/derpecosystem-session"),
+                                       DERP_RUNE_DESKTOP_PPM=str(out / "desktop.ppm")))
                 check("fuzz-driver", compiler, "build", fuzz / "fuzz/derp.toml", "-o", stage / "fuzzer")
                 report["fuzz"] = dict(seed=211211, cases=5000)
                 check("fuzz-library", compiler, "test", fuzz, "--tag", "fuzz", "--seed", "211211")

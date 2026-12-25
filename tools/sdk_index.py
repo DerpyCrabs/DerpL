@@ -249,7 +249,7 @@ def matrix_check(entry):
         return "database"
     if entry.startswith("tests/ffi/"):
         return "ffi"
-    if entry.startswith(("tests/pass/", "tests/os_examples/", "tests/std", "tests/stress/")) or entry == "tools/test_runner.derp":
+    if entry.startswith(("tests/pass/", "tests/os_examples/", "tests/stress/")) or (entry.startswith("tests/") and entry.count("/") == 1) or entry == "tools/test_runner.derp":
         return "sdk"
     return {
         "compiler/main.derp": "interpreted",
@@ -273,13 +273,16 @@ def catalog(compiler, std, sources, samples):
         tasks.append((compiler, std, path, relative.parts[1], relative.as_posix(), [], None, []))
     libraries = sources / "libs"
     inventory = {p for p in libraries.rglob("*.derp")
-                 if not {"target", ".git", "tests"}.intersection(p.relative_to(libraries).parts[1:-1])}
+                 if not {"target", ".git", "tests", "compile_fail"}.intersection(p.relative_to(libraries).parts[1:-1])}
     for manifest in sorted(libraries.glob("*/derp.toml")):
         data = tomllib.loads(manifest.read_text())
         pkg = data["package"]
         if pkg["name"] != manifest.parent.name or not (manifest.parent / pkg["entry"]).is_file():
             raise ValueError(f"Invalid SDK entry in {manifest}")
-        contract = data["sdk"]
+        contract = data.get("sdk")
+        if contract is None:
+            inventory = {p for p in inventory if not p.is_relative_to(manifest.parent)}
+            continue
         if (contract.get("level") not in {"abi", "resource", "protocol", "service"}
                 or contract.get("profile") not in {"linux", "freestanding", "no-alloc"}
                 or any(not contract.get(k, "").strip() for k in ("errors", "scenario"))):
@@ -333,6 +336,9 @@ def catalog(compiler, std, sources, samples):
 def build(compiler, std, sources):
     samples = {p: [] for folder in ("tests", "tests/pass", "tests/os_examples", "tests/ffi", "tests/stress")
                for p in (sources / folder).glob("*.derp")}
+    for path in list(samples):
+        if path.parent.name in ("tests", "ffi") and re.search(r"^\s*import\s+testing\b", path.read_text(), re.M):
+            samples[path] = [*samples[path], "-I", sources / "libs/testing"]
     for entry, deps in FIXTURE_ENTRIES.items():
         samples[sources / entry] = [arg for dep in deps for arg in ("-I", sources / "libs" / dep)]
     samples[sources / "tests/fixtures/rune/client.derp"] = ["-I", sources / "libs/rune"]
@@ -518,7 +524,7 @@ def catalog_version(compiler, std, sources):
     digest = hashlib.sha256()
     paths = [compiler, Path(__file__), *sorted(std.rglob("*.derp"))]
     for folder, dirs, names in os.walk(sources / "libs"):
-        dirs[:] = sorted(d for d in dirs if d not in {"target", ".git", "tests"})
+        dirs[:] = sorted(d for d in dirs if d not in {"target", ".git", "tests", "compile_fail"})
         paths.extend(Path(folder) / f for f in sorted(names) if f == "derp.toml" or f.endswith(".derp"))
     for path in paths:
         digest.update(os.fsencode(path) + b"\0")

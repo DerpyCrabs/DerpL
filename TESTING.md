@@ -3,7 +3,7 @@
 ## Cortex-M4F
 
 Build the SDK with `compiler/build.sh`. Clang must include its ARM backend.
-The [cross test](tests/ffi/thumbv7em.sh) uses LLVM readelf, objdump and nm.
+The [cross test](tests/ffi/thumbv7em_tests.derp) uses LLVM readelf, objdump and nm.
 
 ```sh
 bin/derp test --tag embedded
@@ -380,13 +380,16 @@ tags = ["boot"]
 ### Hosted system tests
 
 `std.linux.test` builds on `std.linux.proc.Command` with explicit ownership.
-Use a fresh `Test.temp_dir()` for a workspace. `TempDir` provides `join(name)`
+Use a fresh `Test.temp_dir()` for a workspace, or `Test.short_temp_dir()` to
+allocate directly under `/tmp/dt-XXXXXX` (14 bytes, ignoring nested
+`DERP_TEST_TMP`) when creating Unix domain sockets subject to `UNIX_PATH_MAX`.
+`TempDir` provides `join(name)`
 for a single child name, `join_path(rel)` for validated relative paths,
 `mkdir(rel)`, `write_file(rel, data)` (creating parent directories as needed),
 `read_file(rel)` and `chmod(rel, mode)`. Close the directory after its workers.
 `close()` removes files and directories recursively and unlinks symlinks.
-In a native test, `DERP_TEST_TMP` provides the parent when available.
-The fallback is `/tmp`.
+In a native test, `DERP_TEST_TMP` provides the parent for `Test.temp_dir()`
+when available. The fallback is `/tmp`.
 
 ```derp
 import std.linux.proc.{Command, ExitStatus};
@@ -476,6 +479,7 @@ The project's `request_catalog` runs each implementation and appends the same ob
 - `Format.Text.expect(actual, expected)` compares bytes, including terminal newlines. Mismatches identify the first differing line and byte column, starting at one. Both excerpts are escaped.
 - `Format.Json.expect(actual, expected)` compares decoded values and ignores whitespace and object key order. It preserves array order and exact numeric tokens and rejects duplicate object members. The first difference includes its path, expected value and actual value. `compare(actual, expected, inout detail)` returns the diagnostic through the supplied buffer. Use `Format.Json.expect_ignoring(actual, expected, ignored_keys)` and `compare_ignoring(...)` to skip volatile object keys recursively, or `Format.Json.scrub(input, ignored_keys, inout out)` to re-serialize JSON with those keys removed.
 - `Format.Text.snapshot(actual, path)` and `Format.Json.snapshot(actual, path)` load an existing reference file. Failed reads and comparisons fail the check. Snapshot execution never creates or updates the reference.
+- `PpmImage` parses (`PpmImage.parse`, `PpmImage.read`), builds (`PpmImage.from_rgb`), encodes (`encode`), and queries (`pixel_rgb`, `count_rgb`, `as_rgb`) binary P6 PPM (RGB24, maxval 255) images in pure DerpL with zero external C linkage. `compare_rgb(actual, expected, width, height, max_channel_tol, max_diff_pixels)` and `compare_ppm(actual, expected, max_channel_tol, max_diff_pixels)` return an `ImageDiff` summary (`total_pixels`, `differing_pixels`, `max_channel_diff`, `mean_abs_diff_x1000`, `first_x`, `first_y`). On failure they print a diagnostic with dimensions, differing pixel count, max channel diff and first mismatch coordinates to stderr; `compare_ppm` also saves `actual.ppm` and `expected.ppm` via `Test.artifact` when `DERP_TEST_ARTIFACTS` is set.
 - `HttpMock.open()` binds an ephemeral IPv4 loopback listener. Start a client against `mock.address`. Each `mock.reply(ms, status, media, body, |req| ...)` checks one request and sends a response with an explicit content length and closes the connection. The callback borrows the method, target, headers and decoded body for up to 16 MiB of payload. A single monotonic deadline bounds accept, input and response writes. Join the client and check `(move mock).close()` to detect unexpected queued connections.
 - `HttpServer::[S].start(state, handler)` (and `start_http_server(handler)` for `Stateless` handlers) runs a concurrent multi-connection loopback HTTP/1.1 test server on an ephemeral port (`server.port()`). Handlers receive the borrowed `ObservedRequest` and an `inout HttpReply` supporting fixed responses (`send`, `send_headers`), chunked streaming (`start_stream`, `write_chunk`, `finish_stream`), raw socket I/O (`write_raw`, `read_raw`), connection control (`close_after`, `abort`) and shutdown polling (`is_cancelled`). Stop and join with `(move server).close()`.
 - Test HTTP client helpers `http_get(port, target, ms)`, `http_post(port, target, media, body, ms)` and `http_request(...)` return an owned `HttpResponse` (`status`, `body()`, `header(name)`). For SSE or chunked streaming endpoints, `http_open_stream(...)` returns an owned `HttpClientStream` supporting `read_some`, `read_line` and `close()`.

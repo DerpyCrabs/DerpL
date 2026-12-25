@@ -650,7 +650,7 @@ For `emit-rust-ffi`, an unannotated `i32` remains a number. `inout` remains init
 - `@ffi_out(0)` additionally promises that the final `inout` parameter is fully initialized on success. The caller supplies zeroed storage. The callee must accept it and must not retain its address. This is a trusted ABI contract. Atomic and opaque outputs do not get an owned result wrapper.
 - `@ffi_bytes(i)` identifies a zero-based consecutive byte pointer and usize pair, borrowed synchronously for this call. Mutability follows the pointer. Raw pairs without this annotation remain raw. There is no inferred callback lifetime.
 
-Run [the ABI checks](tests/ffi/check.sh) for Rust 2024 consumer tests and freestanding builds on both LP64 targets.
+Run [the ABI checks](tests/ffi/ffi_host_tests.derp) for Rust 2024 consumer tests and freestanding builds on both LP64 targets.
 
 Compile-time target queries (`target_arch()`, `target_os()`, `is_freestanding()`) resolve from the compiler's active `TargetInfo` inside `comptime if`, pruning dead platform branches before type checking and keying build caches and lockfiles by target.
 
