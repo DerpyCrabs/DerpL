@@ -4,7 +4,7 @@
 
 The [database scenarios](../persistence_tests.derp) and [queue tests](../tests/queue.derp) cover restart, rollback, duplicate offers,
 lease expiry, invalid payloads, retry budgets and named effects. Run
-`bash tests/database/check.sh` from the repository root for live PostgreSQL
+`bin/derp test --exact database:check` from the repository root for live PostgreSQL
 tests, including [independent workers](../../../tests/database/two_workers.derp).
 With the [Effect reference packages](../../../EFFECT_PARITY.md) and Node 22.13+
 with `node:sqlite`, run

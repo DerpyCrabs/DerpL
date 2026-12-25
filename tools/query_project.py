@@ -54,6 +54,38 @@ def discover(root: Path) -> tuple[list[Path], list[Path], str]:
     return sorted(entries), sorted(configs), catalog.hexdigest()
 
 
+def expand_job_vars(entry: str, flags: list[str]) -> list[str]:
+    if not any("$JOB_DIR" in f or "$JOB_PARENT" in f for f in flags):
+        return flags
+    trimmed = entry.rstrip("/") or "/"
+    job_dir = os.path.dirname(trimmed) or "."
+    job_parent = ".." if job_dir == "." else (os.path.dirname(job_dir) or ".")
+    return [f.replace("$JOB_PARENT", job_parent).replace("$JOB_DIR", job_dir) for f in flags]
+
+
+def inspect_safe_artifact_flags(flags: list[str]) -> tuple[str, ...]:
+    # Extract only flags safe and meaningful for `derp inspect`, skipping build-only
+    # flags like --lto=thin, --cflag, --no-sse, --alloc-prefix, --forbid-traps.
+    switches = {"--freestanding", "--no-alloc", "--verify-elide-checks", "--release",
+                "-g", "--debug", "-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"}
+    value_opts = {"-I", "-l", "-L", "--target", "--std-dir"}
+    skip_value_opts = {"--cflag", "--alloc-prefix", "--target-dir", "--cache-dir", "-o"}
+    out = []
+    values = iter(flags)
+    for option in values:
+        if not isinstance(option, str):
+            continue
+        if option in value_opts:
+            arg = next(values, None)
+            if isinstance(arg, str):
+                out.extend((option, arg))
+        elif option in skip_value_opts:
+            next(values, None)
+        elif option in switches or option.startswith(("-march=", "-mcpu=", "-mtune=")):
+            out.append(option)
+    return tuple(out)
+
+
 def plan_flags(plan: Path, flags: list[str]) -> tuple[str, ...]:
     # A test plan may contain commands and output flags. Only forward known
     # compiler inputs to inspection. Never run a job to build an index.
@@ -83,7 +115,8 @@ def plan_entries(derp: str, plan: Path):
         if entry is None:
             yield job, None
         else:
-            yield job, Entry(Path(os.path.abspath(plan.parent / entry)), plan.parent, plan_flags(plan, job["flags"]))
+            expanded = expand_job_vars(entry, job["flags"])
+            yield job, Entry(Path(os.path.abspath(plan.parent / entry)), plan.parent, plan_flags(plan, expanded))
 
 
 def version(path: Path) -> str:
@@ -150,7 +183,7 @@ def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
     symbols, references = {}, set()
     file_tests, symbol_tests = defaultdict(set), defaultdict(set)
     all_tests, opaque, other_jobs = set(), set(), []
-    targets, negative, negative_packages = set(), {}, {}
+    targets, negative, negative_packages, artifact_entries = set(), {}, {}, {}
     for plan in configs:
         if plan.name != "tests.toml":
             continue
@@ -164,6 +197,13 @@ def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
             targets.add(entry)
             if job["custom_context"]:
                 opaque.add(relative(plan))
+        plan_doc = tomllib.loads(plan.read_text())
+        for cfg in (plan_doc.get("artifacts") or {}).values():
+            if isinstance(cfg, dict) and isinstance(cfg.get("entry"), str) and cfg["entry"]:
+                art_path = Path(os.path.abspath(plan.parent / cfg["entry"]))
+                raw_flags = cfg.get("flags") if isinstance(cfg.get("flags"), list) else []
+                art_flags = inspect_safe_artifact_flags(expand_job_vars(cfg["entry"], raw_flags))
+                artifact_entries[art_path.resolve()] = Entry(art_path, plan.parent, art_flags)
     planned = {e.path.resolve() for e in targets}
     for path in packages:
         # Preserve the actual flags and working directory of each plan job.
@@ -181,6 +221,9 @@ def build_index(derp: str, root: Path, max_files: int = 0) -> dict:
             if main and (path.parent / main).resolve() in negative:
                 negative_packages[relative(path)] = negative[(path.parent / main).resolve()]
                 continue
+        if path.resolve() in artifact_entries:
+            targets.add(artifact_entries[path.resolve()])
+            continue
         targets.add(Entry(path, path.parent))
     entries = sorted(targets)
     if not entries:

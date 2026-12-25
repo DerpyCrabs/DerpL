@@ -162,7 +162,7 @@ This runs only `sql_diagnostic`. It compares the eleven reason classes,
 metadata, guards, codecs and driver classifiers. The SQLite check uses
 `SqliteClient` with an in-memory database. To compare live PostgreSQL
 errors with `PgConnection`, use the test setup from
-[the database suite](../../../tests/database/check.sh) with `DERP_TEST_PG=dbname=postgres`,
+[the database suite](../../../tests/database/database_check_tests.derp) with `DERP_TEST_PG=dbname=postgres`,
 `PGHOST` set to the absolute test socket directory, `PGUSER` and `PGPORT`.
 Other `DERP_TEST_PG` connection strings exercise only the DerpL live PostgreSQL path.
 

@@ -1,17 +1,17 @@
-import std.linux.posix.{errno_value, EINTR, EINVAL, ENOMEM, chdir};
+import std.linux.posix.{errno_value, EINTR, EAGAIN, EINVAL, ENOMEM, chdir, os_error};
 import std.linux.ffi.{CString, FfiError};
 pub import std.linux.posix.{page_size};
 // DerpL Standard Library: POSIX process, pipe, and environment helpers.
 
-import std.linux.fd.{OwnedFd, BorrowedFd};
+import std.linux.fd.{OwnedFd, BorrowedFd, PollFd, poll_fds, POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL, set_nonblocking};
 import std.core.storage.{MemErr};
 import std.alloc.mem.{alloc_bytes, free_bytes};
 import std.alloc.str.{StrBuf};
 import std.alloc.vec.{Vec};
 
-import std.core.io.{IoError};
+import std.core.io.{IoError, Operation, write_all as transfer_all};
 import std.core.time.{Instant};
-import std.linux.reactor.{CancelToken, Interest, Selector, Selection};
+import std.linux.reactor.{CancelToken, Interest, Selector, Selection, timeout_ms};
 
 @extern("C") fn getpid() -> i32;
 @extern("C") fn getppid() -> i32;
@@ -380,7 +380,7 @@ pub enum ProcessGroup { Inherit, New }
 
 pub enum Output { Stdout(usize), Stderr(usize), Exited(ExitStatus) }
 pub linear struct OutputReader {
-    pid: i32, process: OwnedFd, stdout: OwnedFd, stderr: OwnedFd,
+    pid: i32, process: OwnedFd, stdout: OwnedFd, stderr: OwnedFd, stdin: Option[OwnedFd],
     reading_out: bool, reading_err: bool, selector: Selector[3],
 }
 
@@ -391,11 +391,75 @@ fn terminate(pid: i32) -> Result[(), ProcErr] can(Ffi, Block) {
     return Ok(());
 }
 
+@repr(C)
+struct ZeroTimespec { tv_sec: i64, tv_nsec: i64 }
+@extern("C") fn pthread_sigmask(how: i32, set: *u64, old: *mut u64) -> i32;
+@extern("C") fn sigpending(set: *mut u64) -> i32;
+@extern("C") fn sigtimedwait(set: *u64, info: *mut u8, timeout: *ZeroTimespec) -> i32;
+
+// Write to a pipe without letting a broken-pipe SIGPIPE terminate the caller.
+fn write_pipe_nosigpipe(fd: i32, buf: *u8, len: usize) -> Result[usize, i32] can(RawPtr, Ffi) {
+    let bit = 1u64 << 12u32; // SIGPIPE (13)
+    var pipe_set = [0u64; 16];
+    pipe_set[0] = bit;
+    var old_set = [0u64; 16];
+    let masked = pthread_sigmask(0i32, raw_ptr(pipe_set[0]), raw_mut(inout old_set[0])) == 0i32;
+    var pending = [0u64; 16];
+    let was_pending = masked && sigpending(raw_mut(inout pending[0])) == 0i32 && (pending[0] & bit) != 0u64;
+    let rc = write(fd, buf, len);
+    let err = if rc < 0isize { errno_value() } else { 0i32 };
+    if masked {
+        if rc < 0isize && err == 32i32 && !was_pending {
+            let zero = ZeroTimespec { tv_sec: 0i64, tv_nsec: 0i64 };
+            while sigtimedwait(raw_ptr(pipe_set[0]), null_mut::[u8](), raw_ptr(zero)) < 0i32 && errno_value() == EINTR {}
+        }
+        let _ = pthread_sigmask(2i32, raw_ptr(old_set[0]), null_mut::[u64]());
+    }
+    if rc >= 0isize { return Ok(rc as usize); }
+    return Err(err);
+}
+
+fn write_pipe_chunk(fd: i32, data: Slice[u8]) -> Result[usize, IoError] can(Ffi, Block) {
+    if data.len() == 0usize { return Ok(0usize); }
+    let ptr = trust(RawPtr) { raw_ptr(data[0]) };
+    loop {
+        match trust(RawPtr) { write_pipe_nosigpipe(fd, ptr, data.len()) } {
+            Ok(n) => return Ok(n),
+            Err(code) => {
+                if code != EINTR { return Err(os_error(Operation.Write, code)); }
+            }
+        }
+    }
+}
+
 impl OutputReader {
+    /// Returns the child process PID (or 0 once `next` has returned `Output.Exited`).
+    pub fn pid(self) -> i32 {
+        return self.pid;
+    }
+
     // The pid is reserved until next returns Exited or close consumes the reader.
     pub fn signal_group(self, signal: i32) -> Result[(), ProcErr] can(Ffi) {
         ensure(self.pid > 0i32 && signal > 0i32, ProcErr.InvalidArgument);
         try kill_pid(-self.pid, signal) else |e| return Err(ProcErr.System(e));
+        return Ok(());
+    }
+
+    /// Write all bytes to the child's stdin pipe (only valid when spawned via `stream_with_stdin`).
+    pub fn write_stdin(self, data: Slice[u8]) -> Result[(), ProcErr] can(Ffi, Block) {
+        if let Some(s) = self.stdin {
+            let raw = s.raw_fd();
+            try transfer_all(data, |part| { return write_pipe_chunk(raw, part); }) else |e| return Err(ProcErr.Transfer(e));
+            return Ok(());
+        }
+        return Err(ProcErr.InvalidArgument);
+    }
+
+    /// Close the child's stdin pipe to deliver EOF. Idempotent if already closed or unpiped.
+    pub fn close_stdin(inout self) -> Result[(), ProcErr] can(Ffi, Block) {
+        if let Some(fd) = replace(inout self.stdin, None) {
+            try (move fd).close() else |e| return Err(ProcErr.Transfer(e));
+        }
         return Ok(());
     }
 
@@ -459,8 +523,113 @@ impl OutputReader {
         }
     }
 
+    fn collect_with_stdin(inout self, input: Slice[u8], limit: usize, deadline: Option[Instant], stop: CancelToken)
+        -> Result[CommandOutput, ProcErr] can(Alloc, Ffi, Block) {
+        ensure(self.pid > 0i32, ProcErr.InvalidArgument);
+        if input.len() == 0usize {
+            try self.close_stdin();
+            return self.collect(limit, deadline, stop);
+        }
+        let stdin_raw = match self.stdin {
+            Some(fd) => {
+                try set_nonblocking(fd.borrow(), true) else |code| return Err(ProcErr.System(code));
+                fd.raw_fd()
+            }
+            None => return Err(ProcErr.InvalidArgument),
+        };
+        var stdout = StrBuf.new();
+        errdefer (move stdout).dispose();
+        var stderr = StrBuf.new();
+        errdefer (move stderr).dispose();
+        var bytes = [0u8; 8192];
+        var left = limit;
+        var pos = 0usize;
+        var writing_in = true;
+        loop {
+            if !writing_in && !self.reading_out && !self.reading_err {
+                let sources = [Interest.read(self.process.borrow())];
+                let ready = try self.selector.wait(sources[0usize..1usize], deadline, stop.watch())
+                    else |code| return Err(ProcErr.System(code));
+                match ready {
+                    Selection.Cancelled => return Err(ProcErr.Cancelled),
+                    Selection.Timer => return Err(ProcErr.Timeout),
+                    Selection.Source(_) => {
+                        let code = try wait_for_child(self.pid);
+                        self.pid = 0i32;
+                        return Ok(CommandOutput {
+                            exit_code: match code { ExitStatus.Exited(n) => n, ExitStatus.Signaled(n, _) => -n },
+                            stdout: move stdout,
+                            stderr: move stderr,
+                        });
+                    }
+                }
+            }
+            let wait_ms = try timeout_ms(deadline) else |code| return Err(ProcErr.System(code));
+            var fds = [
+                PollFd.new(stop.borrow(), POLLIN),
+                if self.reading_out { PollFd.new(self.stdout.borrow(), POLLIN) } else { PollFd.ignored() },
+                if self.reading_err { PollFd.new(self.stderr.borrow(), POLLIN) } else { PollFd.ignored() },
+                if writing_in { PollFd { fd: stdin_raw, events: POLLOUT, revents: 0i16 } } else { PollFd.ignored() },
+            ];
+            let count = try poll_fds((inout fds).as_mut_slice(), wait_ms) else |code| return Err(ProcErr.System(code));
+            if (fds[0].revents & POLLNVAL) != 0i16 { return Err(ProcErr.System(9i32)); }
+            if fds[0].revents != 0i16 { return Err(ProcErr.Cancelled); }
+            if deadline != None && (try timeout_ms(deadline) else |code| return Err(ProcErr.System(code))) == 0i32 {
+                return Err(ProcErr.Timeout);
+            }
+            if count == 0usize { continue; }
+            if fds[1].revents != 0i16 {
+                if (fds[1].revents & POLLNVAL) != 0i16 { return Err(ProcErr.System(9i32)); }
+                let n = try self.stdout.borrow().read((inout bytes).as_mut_slice()) else |e| return Err(ProcErr.Transfer(e));
+                if n == 0usize {
+                    self.reading_out = false;
+                } else {
+                    ensure(n <= left, ProcErr.OutputLimit);
+                    try stdout.push_slice(bytes[0usize..n]) else |e| return Err(ProcErr.OutOfMemory);
+                    left -= n;
+                }
+            }
+            if fds[2].revents != 0i16 {
+                if (fds[2].revents & POLLNVAL) != 0i16 { return Err(ProcErr.System(9i32)); }
+                let n = try self.stderr.borrow().read((inout bytes).as_mut_slice()) else |e| return Err(ProcErr.Transfer(e));
+                if n == 0usize {
+                    self.reading_err = false;
+                } else {
+                    ensure(n <= left, ProcErr.OutputLimit);
+                    try stderr.push_slice(bytes[0usize..n]) else |e| return Err(ProcErr.OutOfMemory);
+                    left -= n;
+                }
+            }
+            if fds[3].revents != 0i16 {
+                if (fds[3].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0i16 {
+                    try self.close_stdin();
+                    writing_in = false;
+                } else if (fds[3].revents & POLLOUT) != 0i16 {
+                    match trust(RawPtr) { write_pipe_nosigpipe(stdin_raw, raw_ptr(input[pos]), input.len() - pos) } {
+                        Ok(n) => {
+                            pos += n;
+                            if pos == input.len() {
+                                try self.close_stdin();
+                                writing_in = false;
+                            }
+                        }
+                        Err(code) => {
+                            if code == 32i32 {
+                                try self.close_stdin();
+                                writing_in = false;
+                            } else if code != EINTR && code != EAGAIN {
+                                return Err(ProcErr.Transfer(os_error(Operation.Write, code)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn close(own self) -> Result[(), ProcErr] can(Ffi, Block) {
-        let OutputReader { pid, process, stdout, stderr, .. } = move self;
+        let OutputReader { pid, process, stdout, stderr, stdin, .. } = move self;
+        let d = if let Some(fd) = move stdin { (move fd).close() } else { Ok(()) };
         let reap = if pid > 0i32 { terminate(pid) } else { Ok(()) };
         let a = (move stdout).close();
         let b = (move stderr).close();
@@ -469,6 +638,7 @@ impl OutputReader {
         try a else |e| return Err(ProcErr.Transfer(e));
         try b else |e| return Err(ProcErr.Transfer(e));
         try c else |e| return Err(ProcErr.Transfer(e));
+        try d else |e| return Err(ProcErr.Transfer(e));
         return Ok(());
     }
 }
@@ -509,6 +679,16 @@ fn take_reader(own pipe: Pipe) -> Result[OwnedFd, ProcErr] can(Ffi) {
     return match OwnedFd.adopt(rfd) { Some(fd) => Ok(move fd), None => Err(ProcErr.PipeFailed) };
 }
 
+fn take_writer(own pipe: Pipe) -> Result[OwnedFd, ProcErr] can(Ffi) {
+    let Pipe { rfd, wfd } = move pipe;
+    if close(rfd) != 0i32 {
+        let code = errno_value();
+        let _ = close(wfd);
+        return Err(ProcErr.System(code));
+    }
+    return match OwnedFd.adopt(wfd) { Some(fd) => Ok(move fd), None => Err(ProcErr.PipeFailed) };
+}
+
 // ============================================================================
 // Ergonomic Command builder (no manual raw argv arrays or NUL terminators)
 // ============================================================================
@@ -541,6 +721,17 @@ impl Command {
         match self.data.push_slice(a) { Ok(_) => {}, Err(_) => return Err(ProcErr.OutOfMemory) }
         match self.data.push_byte(0u8) { Ok(_) => {}, Err(_) => return Err(ProcErr.OutOfMemory) }
         match self.arg_offs.push(off) { Ok(_) => {}, Err(_) => return Err(ProcErr.OutOfMemory) }
+        return Ok(());
+    }
+
+    pub fn args(inout self, items: Slice[Slice[u8]]) -> Result[(), ProcErr] can(Alloc) {
+        let data_len = self.data.len();
+        let arg_len = self.arg_offs.len();
+        errdefer {
+            self.data.truncate(data_len);
+            while self.arg_offs.len() > arg_len { let _ = self.arg_offs.pop(); }
+        }
+        for item in items { try self.arg(item); }
         return Ok(());
     }
 
@@ -669,19 +860,57 @@ impl Command {
     }
 
     pub fn stream_in(self, directory: Option[Slice[u8]]) -> Result[OutputReader, ProcErr] can(Alloc, Ffi, Block) {
-        let input = open(c_literal("/dev/null"), 0x80000i32, 0u32);
-        ensure(input >= 0i32, ProcErr.System(errno_value()));
-        defer { let _ = close(input); }
-        let out = try output_pipe();
+        return self.stream_internal(directory, false);
+    }
+
+    pub fn stream_with_stdin(self, directory: Option[Slice[u8]]) -> Result[OutputReader, ProcErr] can(Alloc, Ffi, Block) {
+        return self.stream_internal(directory, true);
+    }
+
+    fn stream_internal(self, directory: Option[Slice[u8]], pipe_stdin: bool) -> Result[OutputReader, ProcErr] can(Alloc, Ffi, Block) {
+        let devnull = if pipe_stdin {
+            -1i32
+        } else {
+            let fd = open(c_literal("/dev/null"), 0x80000i32, 0u32);
+            ensure(fd >= 0i32, ProcErr.System(errno_value()));
+            fd
+        };
+        defer { if devnull >= 0i32 { let _ = close(devnull); } }
+        let in_pipe: Option[Pipe] = if pipe_stdin { Some(try output_pipe()) } else { None };
+        let stdin_fd = if let Some(p) = in_pipe { p.read_fd() } else { devnull };
+        let out = match output_pipe() {
+            Ok(p) => move p,
+            Err(e) => {
+                if let Some(p) = move in_pipe { (move p).close(); }
+                return Err(e);
+            }
+        };
         let err_pipe = match output_pipe() {
             Ok(p) => move p,
-            Err(e) => { (move out).close(); return Err(e); }
+            Err(e) => {
+                (move out).close();
+                if let Some(p) = move in_pipe { (move p).close(); }
+                return Err(e);
+            }
         };
-        let pid = match self.launch(ProcessGroup.New, directory, [input, out.write_fd(), err_pipe.write_fd()], false) {
+        let pid = match self.launch(ProcessGroup.New, directory, [stdin_fd, out.write_fd(), err_pipe.write_fd()], false) {
             Ok(p) => p,
-            Err(e) => { (move out).close(); (move err_pipe).close(); return Err(e.kind); }
+            Err(e) => {
+                (move out).close();
+                (move err_pipe).close();
+                if let Some(p) = move in_pipe { (move p).close(); }
+                return Err(e.kind);
+            }
         };
         errdefer { let _ = terminate(pid); }
+        let stdin = match move in_pipe {
+            Some(p) => match take_writer(move p) {
+                Ok(fd) => Some(move fd),
+                Err(e) => { (move out).close(); (move err_pipe).close(); return Err(e); }
+            },
+            None => None,
+        };
+        errdefer { if let Some(fd) = move stdin { let _ = (move fd).close(); } }
         let stdout = match take_reader(move out) {
             Ok(fd) => move fd,
             Err(e) => { (move err_pipe).close(); return Err(e); }
@@ -693,24 +922,48 @@ impl Command {
             Some(fd) => move fd, None => return Err(ProcErr.System(errno_value())),
         };
         return Ok(OutputReader { pid: pid, process: move process, stdout: move stdout, stderr: move stderr,
-            reading_out: true, reading_err: true, selector: Selector::[3].new() });
+            stdin: move stdin, reading_out: true, reading_err: true, selector: Selector::[3].new() });
     }
 
     // One byte budget shared by the two streams. Call stream() for
     // incremental consumption or to impose a deadline and cancellation.
     pub fn output(self, limit: usize) -> Result[CommandOutput, ProcErr] can(Alloc, Ffi, Block) {
-        return self.output_until(limit, None);
+        return self.output_in(None, limit, None);
     }
 
     /// The absolute deadline covers both output streams and the exit wait.
     /// On timeout close the reader, terminate the process group and reap.
     pub fn output_until(self, limit: usize, deadline: Option[Instant]) -> Result[CommandOutput, ProcErr] can(Alloc, Ffi, Block) {
+        return self.output_in(None, limit, deadline);
+    }
+
+    pub fn output_in(self, directory: Option[Slice[u8]], limit: usize, deadline: Option[Instant]) -> Result[CommandOutput, ProcErr] can(Alloc, Ffi, Block) {
         let stop = try CancelToken.new() else |code| return Err(ProcErr.System(code));
-        var reader = match self.stream() {
+        var reader = match self.stream_in(directory) {
             Ok(r) => move r,
             Err(e) => { let _ = (move stop).close(); return Err(e); }
         };
         let result = reader.collect(limit, deadline, stop);
+        let closed = (move reader).close();
+        let released = (move stop).close();
+        let value = try move result;
+        errdefer (move value).dispose();
+        try closed;
+        try released else |e| return Err(ProcErr.Transfer(e));
+        return Ok(move value);
+    }
+
+    pub fn output_with_stdin(self, input: Slice[u8], limit: usize, deadline: Option[Instant]) -> Result[CommandOutput, ProcErr] can(Alloc, Ffi, Block) {
+        return self.output_with_stdin_in(None, input, limit, deadline);
+    }
+
+    pub fn output_with_stdin_in(self, directory: Option[Slice[u8]], input: Slice[u8], limit: usize, deadline: Option[Instant]) -> Result[CommandOutput, ProcErr] can(Alloc, Ffi, Block) {
+        let stop = try CancelToken.new() else |code| return Err(ProcErr.System(code));
+        var reader = match self.stream_with_stdin(directory) {
+            Ok(r) => move r,
+            Err(e) => { let _ = (move stop).close(); return Err(e); }
+        };
+        let result = reader.collect_with_stdin(input, limit, deadline, stop);
         let closed = (move reader).close();
         let released = (move stop).close();
         let value = try move result;

@@ -28,11 +28,13 @@ Build the SDK with `compiler/build.sh`. Keep both executables in the same
 
 ```sh
 bin/derp test tests/pass/property.derp
+bin/derp test tests/pass/expect_trap.derp --sanitize -j 4 --timeout-ms 15000
 bin/derp test libs/testing --sanitize
 bin/derp test tests/pass/property.derp --engine native,miri --seed 717 --json
+bin/derp test tests/pass/system_test.derp -- --custom-flag value
 bin/derp test --tag sdk --list
 bin/derp test --exact 'pass:allocator.derp::allocator' --repeat 3
-bin/derp test --tag fail -j 4
+bin/derp test --tag fail -j 4 --case-jobs 4 --case-timeout-ms 30000
 bin/derp test --failed
 ```
 
@@ -90,8 +92,8 @@ tools on `PATH` or under `target/pg/usr/bin`. Commits do not start a database
 or run the full SDK suite.
 
 Direct SDK runs can skip PostgreSQL tests when `DERP_TEST_PG` is unset.
-Run `bash tests/database/check.sh` for native and interpreted database
-coverage. Run `bash tests/database/pre_push.sh` to check the push gate
+Run `bin/derp test --exact database:check` for native and interpreted database
+coverage. Run `bin/derp test --exact database:pre-push` to check the push gate
 against a temporary local Git remote.
 
 The SDK runs the Rune layer, cursor and window integration tests with
@@ -109,7 +111,7 @@ check matches the suite path and test name against passing results, including
 tests imported by a package. A reference can be inside a conditional or a
 callback. To measure which branches ran, use `tools/coverage.py`.
 
-Run `python3 tests/guide.py bin/derp` to exercise built-in topics and API
+Run `bin/derp test --exact guide` to exercise built-in topics and API
 queries outside a project. It checks stale cache replacement, ownership
 and effect filters, import suggestions, visibility, default fields,
 compile-time errors and live borrow diagnostics.
@@ -118,7 +120,50 @@ compile-time errors and live borrow diagnostics.
 
 An `@test` declaration is a concrete standalone function with no arguments, no unbound services, and a return type of `()` or `Result[(), E]` with a non-linear error. Test entries may request ordinary capabilities. A test succeeds on normal unit return or `Ok(())`. A returned `Err` fails and reports the error type and scalar or variant details. The harness never follows pointers in diagnostic values. Inside an `@test`, `test_skip("requires DERP_TEST_PG"); return;` records a skipped test. Supply a string literal of 1–1024 bytes without NUL. The caller still returns normally, so deferred cleanup runs. An error, trap, leak or abnormal exit takes precedence over a requested skip.
 
-Use `--exact NAME` to select one whole name or `--filter TEXT` for substring matching. Both output modes run each native test in a fresh child process with `DERP_TEST_NAME` set. On Linux an unjoined direct child or a live descendant at teardown fails the test. The supervisor reaps already exited detached grandchildren without charging them to the test. Miri creates new guest memory for each test. A trap cannot suppress later results. The native and Miri JSON records use `status: "skip"` with the reason in `error` for skipped cases. A summary includes `skipped` only when nonzero. An all-skipped run has no passes and exits successfully. A selection containing no tests at all fails unless listing.
+Use `--exact NAME` to select one whole name or `--filter TEXT` for substring matching. Both output modes run each native test in a fresh child process with `DERP_TEST_NAME` set. Pass `-j N` / `--jobs N` / `--case-jobs N` (up to 64 workers) to run native cases concurrently, each in its own isolated temporary directory and process group. Pass `--timeout-ms N` to bound each case; on expiry the harness kills the case's process group, sweeps descendants and reports `timeout after N ms` without stopping sibling cases. Pass `-- <args...>` after test options to forward arbitrary arguments to `std.linux.args` inside test cases. On Linux an unjoined direct child or a live descendant at teardown fails the test. The supervisor reaps already exited detached grandchildren without charging them to the test. Miri creates new guest memory for each test. A trap cannot suppress later results. The native and Miri JSON records use `status: "skip"` with the reason in `error` for skipped cases. A summary includes `skipped` only when nonzero. An all-skipped run has no passes and exits successfully. A selection containing no tests at all fails unless listing.
+
+### Expected traps (`@expect_trap`)
+
+Attach `@expect_trap` or `@expect_trap("substring")` to a standalone `@test` function (including parameterized `@case` functions) to assert that the test aborts via a DerpL runtime trap (`assert`, `assert_eq`, `panic`, bounds check, division by zero, etc.) rather than returning normally.
+
+```derp
+@test
+@expect_trap("division by zero")
+fn div_by_zero_traps() {
+    var denom = 0i32;
+    let _ = 42i32 / denom;
+}
+
+@test
+@expect_trap("assertion failed")
+@case("zero", 0i32)
+@case("neg", -1i32)
+fn positive_only(x: i32) {
+    assert(x > 0i32);
+}
+```
+
+- `@expect_trap` without `@test` fails compilation with `DL2002`. Duplicate `@expect_trap` attributes, non-string arguments, named arguments, multiple arguments, empty strings, strings over 1,024 bytes, or strings containing NUL fail with `DL1003`.
+- When a substring is provided, the trap message must contain that substring; mismatches report `trap message mismatch`. Returning normally (or returning `Err` without trapping) fails with `expected trap did not occur`.
+- Non-trap fatal signals such as `SIGSEGV` are never accepted as expected traps and fail with `signal N`. Unreaped child processes and timeouts still fail the case.
+- Calling `test_skip(...)` and returning before trapping records a normal `skip` in both native and Miri runs.
+- Both native execution and `derp miri --test` support `@expect_trap` with matching pass/fail/skip semantics.
+
+### Package test build settings (`[test]` in `derp.toml`)
+
+A package manifest may declare a `[test]` table with test-only C/linker inputs:
+
+```toml
+[test]
+c_sources = ["tests/mock_driver.c"]
+cflags = ["-DMOCK_MODE=1"]
+ldflags = ["-Wl,--export-dynamic"]
+libs = ["m"]
+lib_dirs = ["tests/lib"]
+pkg_config = ["sqlite3"]
+```
+
+These settings apply only to `derp test` builds and are hashed into the native test cache key. Normal `derp build` and `derp run` invocations ignore `[test]` completely. Unknown or invalid keys in `[test]` fail with `DL1003`.
 
 ### Named examples
 
@@ -188,15 +233,41 @@ to the plan's parent. In a plan, `entry` names a file or package manifest.
 Use a package manifest to bypass any nested plan.
 
 ```toml
+[artifacts.mock_server]
+entry = "tools/mock_server.derp"
+flags = ["--release"]
+
+[artifacts.schema_bundle]
+command = ["sh", "-ec", "cat schemas/*.json > \"$DERP_ARTIFACT_OUT\""]
+output = "target/schema_bundle.json"
+
+[fixtures.api_server]
+command = ["$DERP_ARTIFACT_MOCK_SERVER", "--dir", "$DERP_FIXTURE_DIR"]
+needs = ["mock_server"]
+ready_file = "$DERP_FIXTURE_DIR/ready"
+ready_output = "listening"
+export_env = ["API_SOCKET=$DERP_FIXTURE_DIR/api.sock"]
+timeout_ms = 15000
+
 [tests.parser]
 entry = "tests/parser.derp"
 tags = ["unit"]
 sanitize = true
 engines = ["native", "miri"]
+case_jobs = 4
+case_timeout_ms = 15000
+args = ["--strict"]
+
+[tests.api_integration]
+entry = "tests/api_tests.derp"
+needs = ["schema_bundle"]
+fixtures = ["api_server"]
+tags = ["integration"]
 
 [tests.errors]
-include = "tests/fail/*.derp"
+include = "tests/fail/**/*.derp"
 kind = "compile-fail"
+flags = ["-I", "$JOB_DIR", "-I", "$JOB_PARENT"]
 tags = ["negative"]
 
 [tests.board]
@@ -208,11 +279,42 @@ tags = ["boot"]
 ```
 
 * Use exactly one of `entry`, `include` and `command`. An include expands
-  one star per path component in sorted order. A match produces
-  `group:relative/path` starting with the first wildcard component.
-  A trailing `derp.toml` contributes only its parent. Use `exclude` with
-  exact paths such as `["tests/fail/special.derp"]` to configure a matched
-  file separately. Empty globs and unmatched or duplicate exclusions fail.
+  one `*` per path component or `**` recursively across zero or more
+  directories (skipping hidden `.`-prefixed directories and `target/`) in
+  sorted order. A match produces `group:relative/path` starting with the
+  first wildcard component. A trailing `derp.toml` contributes only its
+  parent. Use `exclude` with exact paths such as
+  `["tests/fail/special.derp"]` to configure a matched file separately.
+  Empty globs and unmatched or duplicate exclusions fail.
+* In non-external suites, compiler `flags` expand `$JOB_DIR` (the matched
+  job's parent directory) and `$JOB_PARENT` (that directory's parent) per
+  expanded job, letting recursive `**` suites add per-file `-I` paths.
+* `[artifacts.<name>]` declares a buildable prerequisite using either
+  `entry` (with optional `flags`) or `command`, plus optional `output`,
+  `env` and `timeout_ms` (default 300,000 ms). Selected jobs and fixtures
+  declare dependencies with `needs = ["name", ...]`. Only artifacts needed
+  by selected jobs or active fixtures are built, once per run (in parallel
+  when multiple are needed); unused artifacts are skipped. During build,
+  `DERP_ARTIFACT_OUT` holds the output path. Dependent jobs and fixtures
+  receive `DERP_ARTIFACT_<UPPER_NAME>` (mapping `-`, `.` and `:` to `_`) in
+  their environment, and external `command` arguments plus fixture fields
+  expand `$DERP_ARTIFACT_<UPPER_NAME>`. An artifact failure fails dependent
+  jobs and fixtures with the build error (saved under
+  `<run>/artifacts-logs/<name>/`) while leaving independent jobs unaffected.
+* `[fixtures.<name>]` declares a long-lived background service managed by
+  the runner with `command`, optional `needs`, `ready_file`, `ready_output`,
+  `env`, `export_env` and `timeout_ms` (default 15,000 ms). Each active
+  fixture gets a private temporary directory exported as `DERP_FIXTURE_DIR`
+  (and expanded via `$DERP_FIXTURE_DIR` in `command`, `ready_file`, `env`
+  and `export_env`). Only fixtures referenced by selected jobs'
+  `fixtures = [...]` are started. The runner waits for `ready_file` (regular
+  file, socket or FIFO) and/or `ready_output` (substring on stdout or stderr)
+  and detects early exits before readiness. Exported variables from
+  `export_env` are injected into dependent jobs. On completion — whether
+  jobs pass or fail — all fixtures receive `SIGTERM` (with a 1,500 ms grace
+  window) followed by `SIGKILL`, their temporary directories are removed,
+  and on failure or crash their logs are preserved under
+  `<run>/fixtures/<name>/`.
 * `--list` lists selected jobs without launching them. `--list-all` also
   includes manual suites. In JSON, `test_entry` gives the path for native
   and Miri jobs, with `flags` relative to the plan directory. Other jobs
@@ -229,12 +331,15 @@ tags = ["boot"]
   `native,miri` requires matching names, order, outcomes and skip reasons.
   The two reports share a timeout. Sanitizers apply to native builds.
   A paired job stores the interpreter's report under `miri/`.
-* `flags` supplies additional compiler arguments. `prefix` wraps the
-  executable with an argument vector, e.g. `["dbus-run-session", "--"]`.
-  `env` takes an array of `"NAME=value"` strings. Commands are literal argv,
-  with `"$DERP"` recognized in the executable position. A command returning
-  zero succeeds. Set `report = "test"` to require native schema 1 JSON lines
-  as well. Project plans and commands execute trusted code.
+* `flags` supplies additional compiler arguments. Native suites also accept
+  `case_jobs`, `case_timeout_ms` and `args = [...]` (forwarded after `--`
+  to test cases); CLI `--case-jobs N` and `--case-timeout-ms N` override
+  plan values. `prefix` wraps the executable with an argument vector, e.g.
+  `["dbus-run-session", "--"]`. `env` takes an array of `"NAME=value"`
+  strings. Commands are literal argv, with `"$DERP"` recognized in the
+  executable position. A command returning zero succeeds. Set
+  `report = "test"` to require native schema 1 JSON lines as well. Project
+  plans and commands execute trusted code.
 * `-j N` bounds concurrent jobs. Equal nonempty `resource` names serialize
   jobs within one invocation. A resource name does not lock another runner
   or reserve a machine outside the process. A job has a 300,000 ms default
@@ -253,25 +358,32 @@ tags = ["boot"]
   A direct case run emits `test` or `miri` rows followed by its case summary.
   Always check the process exit code.
 * Inspect `target/test-results/run-*/<index>-<attempt>/result.json`.
-  Completed failures and external commands retain captured output logs.
-  A timeout kills the process group and discards partial output. Write
-  incremental diagnostics to the artifact directory to preserve them.
-  The runner removes its temporary tree even on timeout.
+  Completed failures, timeouts and external commands retain captured
+  `stdout.log` and `stderr.log`. A timeout kills the process group, preserves
+  partial captured output in the attempt logs and `error` field, and removes
+  its temporary tree.
   `--failed` intersects selection with job names from the most recent
   execution in this project. Listing leaves that history intact.
 * Compiler suites also support `kind` values `check`, `compile-fail`,
   `miri-fail`, `verify`, `verify-fail`, `bootstrap` and `auto`.
   The last mode builds object-only examples when their source lacks
-  `@test`. A compile failure fixture's first line lists required diagnostics,
-  e.g. `// expect-error: DL2002@7:9 instantiation@11:0, DL2001@8:4`.
+  `@test`. A negative fixture may place normal leading comments and blank
+  lines before its expectation directive (`// expect-error:`, `// error:`,
+  `// expect:` or `// expect-verify-error:`), e.g.
+  `// expect-error: DL2002@7:9 instantiation@11:0, DL2001@8:4`.
   Every occurrence needs its own match, in any order. Zero represents a
-  missing coordinate. See [the SDK plan](tests.toml) for executable examples.
+  missing coordinate. In `compile-fail` suites, fixtures specifying `DL5001`
+  or `// expect-verify-error:` are automatically executed with `derp verify`
+  and checked for a real verifier counterexample. See [the SDK plan](tests.toml)
+  for executable examples.
 
 ### Hosted system tests
 
 `std.linux.test` builds on `std.linux.proc.Command` with explicit ownership.
-Use a fresh `Test.temp_dir()` for a workspace. `TempDir.join(name)` returns
-an owned path for a single child. Close the directory after its workers.
+Use a fresh `Test.temp_dir()` for a workspace. `TempDir` provides `join(name)`
+for a single child name, `join_path(rel)` for validated relative paths,
+`mkdir(rel)`, `write_file(rel, data)` (creating parent directories as needed),
+`read_file(rel)` and `chmod(rel, mode)`. Close the directory after its workers.
 `close()` removes files and directories recursively and unlinks symlinks.
 In a native test, `DERP_TEST_TMP` provides the parent when available.
 The fallback is `/tmp`.
@@ -300,11 +412,20 @@ fn readiness() -> Result[(), Failure] can(Alloc, Block, Ffi) {
 }
 ```
 
-* `Test.run(cmd, cwd, label, ms)` expects exit zero. `Test.spawn` returns a
-  linear `Worker` in a new process group. `cwd` is optional and affects only
-  the worker. `signal` targets the group. `wait(ms)` retains ownership even
-  after exit or timeout. Consume the worker with `expect(status, ms)` or
-  `close()`. The latter terminates a live group and reaps its leader.
+* `Test.run(cmd, cwd, label, ms)` expects exit zero.
+  `Test.run_output(cmd, cwd, label, ms)` and
+  `Test.run_output_with_stdin(cmd, cwd, input, label, ms)` run a bounded
+  command and return its owned `CommandOutput` (exit code, stdout and stderr
+  up to 64 MiB). `Test.spawn` and `Test.spawn_stdin` return a linear `Worker`
+  in a new process group (`spawn_stdin` pipes stdin for `worker.write_stdin`
+  and `worker.close_stdin`). `cwd` is optional and affects only the worker.
+  `worker.pid()` returns the worker's PID and `signal` targets its process
+  group. `wait(ms)` retains ownership even after exit or timeout. Consume the
+  worker with `expect(status, ms)` or `close()`. The latter terminates a live
+  group and reaps its leader.
+* `Test.free_port()` binds and releases an ephemeral IPv4 loopback port (`127.0.0.1:0`)
+  and returns the assigned `u16` port number for subprocesses that require an
+  explicit listen port.
 * `wait_marker(path, ms)` checks for a nonempty regular file.
   `wait_output(bytes, ms)` searches either stream. Both detect premature exit.
   Waits drain pipes while active and retain the last 64 KiB of each stream.
@@ -351,10 +472,13 @@ fn compare_catalogs() -> Result[(),Failure] can(Alloc,Ffi,Block) {
 
 The project's `request_catalog` runs each implementation and appends the same observation to a fresh buffer. Errors from either invocation fail the test. The project validates and removes volatile fields before comparison. On mismatch the harness writes both observations to the test's artifact directory as `reference` and `candidate`. Only compare data suitable for inclusion in the report.
 
+- `assert_contains(haystack, needle)` and `assert_not_contains(haystack, needle)` verify byte substrings and print escaped excerpts on failure.
 - `Format.Text.expect(actual, expected)` compares bytes, including terminal newlines. Mismatches identify the first differing line and byte column, starting at one. Both excerpts are escaped.
-- `Format.Json.expect(actual, expected)` compares decoded values and ignores whitespace and object key order. It preserves array order and exact numeric tokens and rejects duplicate object members. The first difference includes its path, expected value and actual value. `compare(actual, expected, inout detail)` returns the diagnostic through the supplied buffer.
+- `Format.Json.expect(actual, expected)` compares decoded values and ignores whitespace and object key order. It preserves array order and exact numeric tokens and rejects duplicate object members. The first difference includes its path, expected value and actual value. `compare(actual, expected, inout detail)` returns the diagnostic through the supplied buffer. Use `Format.Json.expect_ignoring(actual, expected, ignored_keys)` and `compare_ignoring(...)` to skip volatile object keys recursively, or `Format.Json.scrub(input, ignored_keys, inout out)` to re-serialize JSON with those keys removed.
 - `Format.Text.snapshot(actual, path)` and `Format.Json.snapshot(actual, path)` load an existing reference file. Failed reads and comparisons fail the check. Snapshot execution never creates or updates the reference.
-- `HttpMock.open()` binds an ephemeral IPv4 loopback listener. Start a client against `mock.address`. Each `mock.reply(ms, status, media, body, |req| ...)` checks one request and sends a response with an explicit content length and closes the connection. The callback borrows the method, target, headers and decoded body for up to 8 MiB of payload. A single monotonic deadline bounds accept, input and response writes. Join the client and check `(move mock).close()` to detect unexpected queued connections.
+- `HttpMock.open()` binds an ephemeral IPv4 loopback listener. Start a client against `mock.address`. Each `mock.reply(ms, status, media, body, |req| ...)` checks one request and sends a response with an explicit content length and closes the connection. The callback borrows the method, target, headers and decoded body for up to 16 MiB of payload. A single monotonic deadline bounds accept, input and response writes. Join the client and check `(move mock).close()` to detect unexpected queued connections.
+- `HttpServer::[S].start(state, handler)` (and `start_http_server(handler)` for `Stateless` handlers) runs a concurrent multi-connection loopback HTTP/1.1 test server on an ephemeral port (`server.port()`). Handlers receive the borrowed `ObservedRequest` and an `inout HttpReply` supporting fixed responses (`send`, `send_headers`), chunked streaming (`start_stream`, `write_chunk`, `finish_stream`), raw socket I/O (`write_raw`, `read_raw`), connection control (`close_after`, `abort`) and shutdown polling (`is_cancelled`). Stop and join with `(move server).close()`.
+- Test HTTP client helpers `http_get(port, target, ms)`, `http_post(port, target, media, body, ms)` and `http_request(...)` return an owned `HttpResponse` (`status`, `body()`, `header(name)`). For SSE or chunked streaming endpoints, `http_open_stream(...)` returns an owned `HttpClientStream` supporting `read_some`, `read_line` and `close()`.
 - `Postgres.start()` requires `initdb` and `postgres` in PATH. It initializes a temporary cluster and supervises the foreground server until it reports readiness. The server accepts connections only on a private Unix socket. Call `pg.apply(inout cmd)` on each child command and connect to database `postgres`. This sets the private host, port, user and database and unsets inherited service and host-address settings. Check `(move pg).close()` after finishing the workload, including when the workload fails. It requests fast shutdown, waits for exit and removes the private cluster.
 - `Command.unset_env(key)` removes one inherited variable in the child process. Calls to `env` and `unset_env` are applied in declaration order across command launch modes.
 
@@ -398,11 +522,16 @@ The adapter bounds the remote compile at 60 seconds and the suite at 40 seconds.
 
 ## HTTP and optional TLS
 
-Run `python3 tests/tls/check.py bin/derp` on Linux with readelf, pkg-config
+Run `bin/derp test --exact tls:check` on Linux with readelf, pkg-config
 and OpenSSL installed. The plain HTTP build rejects OpenSSL pkg-config
 queries and checks the executable's dynamic dependencies. The script runs
 the plain server suite, the separate [HTTPS package](tests/tls/https/derp.toml)
-and a client against a Python TLS peer with ephemeral trust roots.
+and a client against a TLS peer with ephemeral trust roots.
 Run `bin/derp test libs/tls --sanitize` for provider-specific tests including
 mutual authentication and `bin/derp test libs/http_client --sanitize` for
 client integration.
+
+The `tls.test_tls` module provides reusable TLS test fixtures for DerpL suites:
+
+- `generate_ec_cert(dir, label, cn, san, inout key_path, inout cert_path)` generates an ephemeral self-signed P-256 EC certificate and key (with optional `subjectAltName`), and `append_cert_bundle(cert_path, bundle_path)` appends PEM certificates to a trust bundle.
+- `TlsPeer.start(config, handler)` and `TlsPeer.start_sequence(configs, handler)` run a loopback TLS server on an ephemeral port (`peer.port()`), accepting connections on a background thread and recording SNI values across both succeeded and failed handshakes. Use `peer.wait_processed(count, timeout_ms)` to synchronize and `(move peer).close()` to retrieve an owned `TlsPeerReport` (`accepted`, `failed_handshakes`, `snis`, `sni_count()`, `sni_eq(index, expected)`).

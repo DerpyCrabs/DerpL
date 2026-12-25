@@ -128,11 +128,14 @@ def run():
             with pipewire_session(env) as private:
                 check("sdk", compiler, "test", "--tag", "sdk", "--json",
                       "--std-dir", stage / "std", environment=private)
-                check("interpreted", py, "tests/interpreted.py", compiler, out / "sdk.log", environment=private)
-            report["execution"] = json.loads((out / "interpreted.log").read_bytes())
+                check("interpreted", compiler, "test", "--exact", "interpreted", "--json",
+                      environment=dict(private, DERP_SDK_LOG=str(out / "sdk.log")))
+            interpreted_events = [json.loads(line) for line in (out / "interpreted.log").read_text().splitlines() if line.strip()]
+            report["execution"] = next((e for e in reversed(interpreted_events) if e.get("kind") == "summary"),
+                                       {"events": interpreted_events})
             check("language-contracts", py, "tests/language_contracts.py", compiler)
             check("integer-semantics", py, "tests/integer_semantics.py", compiler)
-            check("verifier-differential", py, "tests/verifier_differential.py", compiler)
+            check("verifier-differential", compiler, "test", "--exact", "verifier:differential")
             check("solver-agreement", "uv", "run", "--no-project", "tests/solver_agreement.py", "--derp", compiler)
             check("verifier-core-soundness", "uv", "run", "--no-project", "proofs/verifier_core_soundness.py")
             check("verified-theorems", compiler, "verify", "examples/verified_theorems.derp")
@@ -149,14 +152,22 @@ def run():
             if not any(row.startswith("[") and json.loads(row) == json.loads(sample.read_text())["drivers"] for row in observed):
                 raise ValueError("JSON CLI output differs from fixture")
             check("sdk-index", py, stage / "tools/sdk_index.py", "--derp", compiler, "--sources", root, "-o", out / "sdk-index.json")
-            for suite in ("cli_contract", "runner_contract", "guide", "affected", "check_incremental", "check_locked"):
-                check(suite, py, f"tests/{suite}.py", compiler)
+            for label, exact in (
+                ("cli_contract", "cli-contract"),
+                ("runner_contract", "runner-contract"),
+                ("guide", "guide"),
+                ("affected", "affected"),
+                ("check_incremental", "incremental"),
+                ("check_locked", "locked"),
+            ):
+                check(label, compiler, "test", "--exact", exact)
             check("autonomy", py, stage / "tools/autonomy.py", "--derp", compiler, "--sources", root,
                   "--reference", "-o", out / "autonomy.json")
             report["autonomy"] = json.loads((out / "autonomy.json").read_bytes())
-            check("autonomy-controls", py, "tests/autonomy/check.py", stage / "tools/autonomy.py", compiler)
-            check("database", "bash", "tests/database/check.sh")
-            check("tls", py, "tests/tls/check.py", compiler)
+            check("autonomy-controls", compiler, "test", "--exact", "autonomy:controls",
+                  environment=dict(env, DERP_AUTONOMY_TOOL=str(stage / "tools/autonomy.py")))
+            check("database", compiler, "test", "--exact", "database:check")
+            check("tls", compiler, "test", "--exact", "tls:check")
             check("dbus-private", "dbus-run-session", "--", compiler, "test", "libs/dbus/derp.toml", "--sanitize")
             check("ffi", "bash", "tests/ffi/check.sh")
             for arch in ("x86_64", "aarch64"):
@@ -164,8 +175,8 @@ def run():
             check("irq", "bash", "tests/ffi/irq.sh")
             check("bindgen", py, "tests/bindgen/check.py")
             check("wayland-bindgen", py, "tests/wayland_bindgen/check.py")
-            check("tools", py, "tests/tools/check.py")
-            check("wave4", py, "tests/wave4.py", compiler)
+            check("tools", compiler, "test", "--exact", "tools:check")
+            check("wave4", compiler, "test", "--exact", "wave4")
             check("vscode-ext", "node", "editors/vscode-derplang/test_ext.mjs")
             index = json.loads((out / "sdk-index.json").read_text())
             packages = index["packages"]
@@ -187,7 +198,7 @@ def run():
                     level=package["level"], profile=package["profile"])
             check("package-sources", py, stage / "tools/sdk_index.py", "--sources", root,
                   "--compare-installed", stage / "packages")
-            check("sdk-fixtures", py, "tests/sdk_fixtures.py", compiler)
+            check("sdk-fixtures", compiler, "test", "--exact", "sdk:fixtures")
             if args.sdk_only:
                 check("rune", py, "tests/rune/check.py")
             else:
@@ -236,29 +247,22 @@ def run():
                 check("ecosystem", "bash", eco / "scripts/test.sh")
                 check("desktop-build", "bash", eco / "scripts/build.sh")
                 check("session", stage / "apps/derpecosystem-session", "--self-test")
-                check("desktop-live", py, "tests/desktop/check.py", stage / "apps/derpecosystem-session")
-                check("media-http", py, media / "http_test.py", stage / "apps/derp-media-server", media_ref)
-                check("media-paths", py, media / "path_parity.py")
-                check("gateway", compiler, "build", llm / "derp.toml", "--release", "-o", stage / "gateway")
-                check("gateway-native", compiler, "test", llm, "--tag", "native", "--json")
-                check("gateway-parity", py, llm / "tests/parity.py", stage / "gateway", llm_ref)
-                check("gateway-cli", py, llm / "tests/cli.py", stage / "gateway", llm_ref)
-                check("gateway-events", "bash", llm / "tests/events.sh")
-                check("gateway-service", py, llm / "tests/service.py", stage / "gateway")
-                check("gateway-reactor", py, llm / "tests/reactor.py", stage / "gateway")
-                check("gateway-lifecycle", py, llm / "tests/lifecycle.py", stage / "gateway")
-                check("gateway-plan", py, llm / "tests/concurrent_plan.py", stage / "gateway", llm_ref)
-                check("gateway-bridge", py, llm / "tests/bridge.py", stage / "gateway")
-                check("gateway-bridge-errors", py, llm / "tests/bridge_errors.py", stage / "gateway", llm_ref)
-                check("relay", compiler, "build", llm / "bench/derp.toml", "--release", "-o", stage / "relay")
-                check("stream", py, llm / "tests/stream.py", stage / "relay")
+                check("desktop-live", compiler, "test", "--exact", "desktop:live",
+                      environment=dict(env, DERP_DESKTOP_SESSION=str(stage / "apps/derpecosystem-session")))
+                check("media-http", compiler, "test", eco, "--exact", "media:http_contract",
+                      environment=dict(env, DERP_ARTIFACT_MEDIA_SERVER=str(stage / "apps/derp-media-server"),
+                                       DERP_MEDIA_SERVER_REFERENCE=str(media_ref)))
+                check("media-paths", compiler, "test", eco, "--exact", "media:path_parity")
+                check("gateway", compiler, "test", llm, "--json",
+                      environment=dict(env, DERP_GATEWAY_REFERENCE=str(llm_ref)))
                 check("rune", py, "tests/rune/check.py", stage / "apps/derpecosystem-session", out / "desktop.ppm")
                 check("fuzz-driver", compiler, "build", fuzz / "fuzz/derp.toml", "-o", stage / "fuzzer")
                 report["fuzz"] = dict(seed=211211, cases=5000)
                 check("fuzz-library", compiler, "test", fuzz, "--tag", "fuzz", "--seed", "211211")
                 if "5000 cases (0 failed, 46 families)" not in (out / "fuzz-library.log").read_text():
                     raise RuntimeError("native suite did not run the expected cases")
-            check("sdk-query", py, "tests/sdk_query.py", out / "sdk-index.json", out)
+            check("sdk-query", compiler, "test", "--exact", "sdk:query",
+                  environment=dict(env, DERP_SDK_INDEX=str(out / "sdk-index.json")))
             missing = {e["matrix_check"] for m in index["modules"].values()
                        for s in m["symbols"] for e in s["examples"]} - results.keys()
             if missing:

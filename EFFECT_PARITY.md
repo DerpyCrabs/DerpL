@@ -667,7 +667,7 @@ failure and lifetime cases in each area.
   both exporters at one local collector, including a retry after HTTP 429.
   [Persistence workers](tests/database/recovery.derp) compete across
   processes and recover after death during publication or acknowledgement.
-  The workflow process test in `bash tests/database/check.sh` kills a live
+  The workflow process test in `bin/derp test --exact database:check` kills a live
   worker, checks its replacement and interrupts a second active worker. In
   the immediate interruption fixture the reference memory engine invokes
   the same compensation twice. DerpL journals one acknowledged named action.
@@ -849,7 +849,7 @@ failure and lifetime cases in each area.
   behavioural equivalence, recovery under failure, ownership, cancellation and
   application performance separately before claiming parity.
 
-Live SQL tests use `bash tests/database/check.sh`. The process recovery test
+Live SQL tests use `bin/derp test --exact database:check`. The process recovery test
 creates its own temporary PostgreSQL cluster. [AI streaming](bench/ai_stream),
 [queue](bench/persistent_queue), [resolver](bench/resolver) and [STM](bench/stm) benchmarks cover specific
 workloads. Their results do not establish end-to-end application performance.

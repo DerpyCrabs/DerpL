@@ -624,6 +624,6 @@ pipeline failure, connection reuse, deadlines and cancellation.
    connection without sending a cancel request.
 
 Pipeline mode requires libpq 14 or newer and asynchronous cancel dispatch
-requires libpq 17 or newer. Run `bash tests/database/check.sh` from the repository
+requires libpq 17 or newer. Run `bin/derp test --exact database:check` from the repository
 root with PostgreSQL tools available. Native tests exercise the asynchronous
 protocol. The synchronous SQL tests also run under Miri.

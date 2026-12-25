@@ -1,0 +1,517 @@
+// TLS test fixtures: self-signed EC certificate generation and loopback TLS peers
+// with SNI recording across both succeeded and failed handshakes.
+import std.alloc.arc.{Arc};
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.core.net.{SocketAddr};
+import std.core.storage.{Unstored};
+import std.core.text.{slice_eq};
+import std.core.time.{Duration};
+import std.linux.fd.{set_nonblocking};
+import std.linux.fs.{File, O_APPEND, O_CREAT, O_WRONLY, read_to_strbuf};
+import std.linux.net.{Reuse, TcpListener};
+import std.linux.posix.{errno_value, EAGAIN, EINTR, Rejected};
+import std.linux.proc.{Command};
+import std.linux.reactor.{CancelToken, Interest, OwnedCancellation, WaitError, wait_for};
+import std.linux.thread.{ResultHandle, spawn_result};
+import std.linux.time.{deadline_after_ms, monotonic, sleep};
+import std.linux.tls_stream.{TlsErr, TlsStream};
+import tls.{ObservedSni, TlsServerConfig};
+
+const HANDSHAKE_TIMEOUT_MS: u64 = 5000u64;
+
+fn valid_label(label: Slice[u8]) -> bool {
+    if label.is_empty() || slice_eq(label, ".") || slice_eq(label, "..") { return false; }
+    for b in label {
+        if b == 0u8 || b == '/' { return false; }
+    }
+    return true;
+}
+
+// Generate a self-signed P-256 EC certificate and unencrypted private key inside `dir`.
+// When `san` is non-empty, passes `-addext subjectAltName=<san>`; when empty, creates a CN-only cert.
+pub fn generate_ec_cert(
+    dir: Slice[u8],
+    label: Slice[u8],
+    cn: Slice[u8],
+    san: Slice[u8],
+    inout key_path: StrBuf,
+    inout cert_path: StrBuf,
+) -> Result[(), TlsErr] can(Alloc, Ffi, Block) {
+    ensure(!dir.is_empty() && valid_label(label) && !cn.is_empty(), TlsErr.ContextFailed);
+    key_path.clear();
+    cert_path.clear();
+    key_path.append(dir);
+    key_path.append("/");
+    key_path.append(label);
+    key_path.append(".key.pem");
+    cert_path.append(dir);
+    cert_path.append("/");
+    cert_path.append(label);
+    cert_path.append(".cert.pem");
+    ensure(!key_path.failed() && !cert_path.failed(), TlsErr.OutOfMemory);
+
+    var subj = StrBuf.new(); defer (move subj).dispose();
+    subj.append("/CN=");
+    subj.append(cn);
+    ensure(!subj.failed(), TlsErr.OutOfMemory);
+
+    var cmd = try Command.new("openssl") else |e| return Err(TlsErr.ContextFailed);
+    defer (move cmd).dispose();
+    for arg in [
+        "req", "-x509", "-nodes", "-newkey", "ec",
+        "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-days", "1", "-subj", subj.as_slice(),
+    ] {
+        try cmd.arg(arg) else |e| return Err(TlsErr.ContextFailed);
+    }
+    if !san.is_empty() {
+        var ext = StrBuf.new(); defer (move ext).dispose();
+        ext.append("subjectAltName=");
+        ext.append(san);
+        ensure(!ext.failed(), TlsErr.OutOfMemory);
+        try cmd.arg("-addext") else |e| return Err(TlsErr.ContextFailed);
+        try cmd.arg(ext.as_slice()) else |e| return Err(TlsErr.ContextFailed);
+    }
+    for arg in ["-keyout", key_path.as_slice(), "-out", cert_path.as_slice()] {
+        try cmd.arg(arg) else |e| return Err(TlsErr.ContextFailed);
+    }
+    let output = try cmd.output(65536usize) else |e| return Err(TlsErr.ContextFailed);
+    defer (move output).dispose();
+    ensure(output.exit_code == 0i32, TlsErr.ContextFailed);
+    return Ok(());
+}
+
+// Append a PEM certificate file into a trust bundle file (creating the bundle if needed).
+pub fn append_cert_bundle(cert_path: Slice[u8], bundle_path: Slice[u8]) -> Result[(), TlsErr] can(Alloc, Ffi, Block) {
+    let pem = try read_to_strbuf(cert_path) else |e| return Err(TlsErr.IoFailed);
+    defer (move pem).dispose();
+    let file = try File.open(bundle_path, O_CREAT | O_WRONLY | O_APPEND, 384u32) else |e| return Err(TlsErr.IoFailed);
+    let wrote = file.write_all(pem.as_slice());
+    let closed = (move file).close();
+    try wrote else |e| return Err(TlsErr.IoFailed);
+    try closed else |e| return Err(TlsErr.IoFailed);
+    return Ok(());
+}
+
+@trusted_send
+pub linear struct TlsPeerReport {
+    pub accepted: usize,
+    pub failed_handshakes: usize,
+    pub snis: LinearVec[ObservedSni],
+    pub error: Option[TlsErr],
+}
+
+impl TlsPeerReport {
+    pub fn sni_count(self) -> usize {
+        return self.snis.len();
+    }
+
+    pub fn sni_eq(self, index: usize, expected: Option[Slice[u8]]) -> bool {
+        return self.snis.with::[bool](index, |obs| {
+            return match (obs.as_option(), expected) {
+                (Some(a), Some(b)) => slice_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+        }) ?? false;
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let TlsPeerReport { accepted: _, failed_handshakes: _, snis, error: _ } = move self;
+        (move snis).dispose();
+    }
+}
+
+linear struct PeerSingleJob {
+    listener: TcpListener,
+    stop: OwnedCancellation,
+    config: TlsServerConfig,
+    processed: Arc[AtomicUsize],
+    handler: fn(TlsStream, ObservedSni) -> Result[(), TlsErr] can(Alloc, Ffi, Block, LockLevel <= 65535),
+}
+
+fn bump_processed(counter: Arc[AtomicUsize]) {
+    let _ = counter.with::[usize](|c| { return c.fetch_add(1usize, Ordering.Release); });
+}
+
+fn run_single_peer(own job: PeerSingleJob) -> TlsPeerReport can(Alloc, Ffi, Block, LockLevel <= 65535) {
+    let PeerSingleJob { listener, stop, config, processed, handler } = move job;
+    defer { let _ = (move listener).close(); }
+    defer { let _ = (move stop).close(); }
+    defer (move config).dispose();
+    defer (move processed).dispose();
+
+    var report = TlsPeerReport {
+        accepted: 0usize,
+        failed_handshakes: 0usize,
+        snis: LinearVec::[ObservedSni].new(),
+        error: None,
+    };
+
+    loop {
+        match wait_for(Interest.read(listener.borrow()), stop.watch(), None) {
+            Ok(_) => {},
+            Err(WaitError.Cancelled) => break,
+            Err(e) => {
+                if report.error == None { report.error = Some(TlsErr.Wait(e)); }
+                break;
+            },
+        }
+        let sock = match listener.accept() {
+            Ok(s) => move s,
+            Err(_) => {
+                let code = errno_value();
+                if code == EAGAIN || code == EINTR { continue; }
+                if report.error == None { report.error = Some(TlsErr.IoFailed); }
+                break;
+            },
+        };
+        let deadline = match deadline_after_ms(HANDSHAKE_TIMEOUT_MS) {
+            Ok(d) => Some(d),
+            Err(_) => None,
+        };
+        var sni = ObservedSni.new();
+        match config.accept_with_sni(move sock, deadline, stop.watch(), inout sni) {
+            Ok(stream) => {
+                report.accepted += 1usize;
+                let res = handler(stream, sni);
+                let _ = (move stream).close();
+                if let Err(e) = res {
+                    if report.error == None { report.error = Some(e); }
+                }
+                if let Err(_) = report.snis.push_or_dispose(move sni) {
+                    if report.error == None { report.error = Some(TlsErr.OutOfMemory); }
+                }
+                bump_processed(processed);
+            },
+            Err(TlsErr.Wait(WaitError.Cancelled)) => {
+                (move sni).dispose();
+                break;
+            },
+            Err(TlsErr.HandshakeFailed) => {
+                report.failed_handshakes += 1usize;
+                if let Err(_) = report.snis.push_or_dispose(move sni) {
+                    if report.error == None { report.error = Some(TlsErr.OutOfMemory); }
+                }
+                bump_processed(processed);
+            },
+            Err(e) => {
+                if report.error == None { report.error = Some(e); }
+                if let Err(_) = report.snis.push_or_dispose(move sni) {
+                    if report.error == None { report.error = Some(TlsErr.OutOfMemory); }
+                }
+                bump_processed(processed);
+            },
+        }
+    }
+    return move report;
+}
+
+linear struct PeerSequenceJob {
+    listener: TcpListener,
+    stop: OwnedCancellation,
+    configs: LinearVec[TlsServerConfig],
+    processed: Arc[AtomicUsize],
+    handler: fn(usize, TlsStream, ObservedSni) -> Result[(), TlsErr] can(Alloc, Ffi, Block, LockLevel <= 65535),
+}
+
+fn run_sequence_peer(own job: PeerSequenceJob) -> TlsPeerReport can(Alloc, Ffi, Block, LockLevel <= 65535) {
+    let PeerSequenceJob { listener, stop, configs, processed, handler } = move job;
+    defer { let _ = (move listener).close(); }
+    defer { let _ = (move stop).close(); }
+    defer (move processed).dispose();
+    var configs_mut = move configs;
+    defer (move configs_mut).dispose();
+
+    var report = TlsPeerReport {
+        accepted: 0usize,
+        failed_handshakes: 0usize,
+        snis: LinearVec::[ObservedSni].new(),
+        error: None,
+    };
+
+    var index = 0usize;
+    while !configs_mut.is_empty() {
+        match wait_for(Interest.read(listener.borrow()), stop.watch(), None) {
+            Ok(_) => {},
+            Err(WaitError.Cancelled) => break,
+            Err(e) => {
+                if report.error == None { report.error = Some(TlsErr.Wait(e)); }
+                break;
+            },
+        }
+        let sock = match listener.accept() {
+            Ok(s) => move s,
+            Err(_) => {
+                let code = errno_value();
+                if code == EAGAIN || code == EINTR { continue; }
+                if report.error == None { report.error = Some(TlsErr.IoFailed); }
+                break;
+            },
+        };
+        let cfg = match configs_mut.remove(0usize) {
+            Some(c) => move c,
+            None => {
+                let _ = (move sock).close();
+                break;
+            },
+        };
+        defer (move cfg).dispose();
+        let deadline = match deadline_after_ms(HANDSHAKE_TIMEOUT_MS) {
+            Ok(d) => Some(d),
+            Err(_) => None,
+        };
+        var sni = ObservedSni.new();
+        match cfg.accept_with_sni(move sock, deadline, stop.watch(), inout sni) {
+            Ok(stream) => {
+                report.accepted += 1usize;
+                let res = handler(index, stream, sni);
+                let _ = (move stream).close();
+                if let Err(e) = res {
+                    if report.error == None { report.error = Some(e); }
+                }
+                if let Err(_) = report.snis.push_or_dispose(move sni) {
+                    if report.error == None { report.error = Some(TlsErr.OutOfMemory); }
+                }
+                bump_processed(processed);
+            },
+            Err(TlsErr.Wait(WaitError.Cancelled)) => {
+                (move sni).dispose();
+                break;
+            },
+            Err(TlsErr.HandshakeFailed) => {
+                report.failed_handshakes += 1usize;
+                if let Err(_) = report.snis.push_or_dispose(move sni) {
+                    if report.error == None { report.error = Some(TlsErr.OutOfMemory); }
+                }
+                bump_processed(processed);
+            },
+            Err(e) => {
+                if report.error == None { report.error = Some(e); }
+                if let Err(_) = report.snis.push_or_dispose(move sni) {
+                    if report.error == None { report.error = Some(TlsErr.OutOfMemory); }
+                }
+                bump_processed(processed);
+            },
+        }
+        index += 1usize;
+    }
+    return move report;
+}
+
+pub linear struct TlsPeer {
+    pub address: SocketAddr,
+    stop: CancelToken,
+    processed: Arc[AtomicUsize],
+    thread: ResultHandle[TlsPeerReport],
+}
+
+fn bind_loopback_listener() -> Result[(TcpListener, SocketAddr), TlsErr] can(Ffi, Block) {
+    let listener = try TcpListener.bind(SocketAddr.loopback(0u16), Reuse.Address) else |e| return Err(TlsErr.IoFailed);
+    if let Err(_) = set_nonblocking(listener.borrow(), true) {
+        let _ = (move listener).close();
+        return Err(TlsErr.IoFailed);
+    }
+    let address = match listener.local_addr() {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = (move listener).close();
+            return Err(TlsErr.IoFailed);
+        },
+    };
+    return Ok((move listener, address));
+}
+
+impl TlsPeer {
+    pub fn start(
+        own config: TlsServerConfig,
+        handler: fn(TlsStream, ObservedSni) -> Result[(), TlsErr] can(Alloc, Ffi, Block, LockLevel <= 65535),
+    ) -> Result[TlsPeer, TlsErr] can(Alloc, Ffi, Block) {
+        let (listener, address) = match bind_loopback_listener() {
+            Ok(pair) => move pair,
+            Err(e) => { (move config).dispose(); return Err(e); },
+        };
+        let stop = match CancelToken.new() {
+            Ok(s) => move s,
+            Err(_) => {
+                let _ = (move listener).close();
+                (move config).dispose();
+                return Err(TlsErr.IoFailed);
+            },
+        };
+        let peer_stop = match stop.watch().duplicate() {
+            Ok(c) => move c,
+            Err(_) => {
+                let _ = (move stop).close();
+                let _ = (move listener).close();
+                (move config).dispose();
+                return Err(TlsErr.IoFailed);
+            },
+        };
+        let processed = match Arc::[AtomicUsize].new(AtomicUsize.new(0usize)) {
+            Ok(a) => move a,
+            Err(_) => {
+                let _ = (move peer_stop).close();
+                let _ = (move stop).close();
+                let _ = (move listener).close();
+                (move config).dispose();
+                return Err(TlsErr.OutOfMemory);
+            },
+        };
+        let worker_processed = match processed.clone() {
+            Some(c) => move c,
+            None => {
+                (move processed).dispose();
+                let _ = (move peer_stop).close();
+                let _ = (move stop).close();
+                let _ = (move listener).close();
+                (move config).dispose();
+                return Err(TlsErr.OutOfMemory);
+            },
+        };
+        let job = PeerSingleJob {
+            listener: move listener,
+            stop: move peer_stop,
+            config: move config,
+            processed: move worker_processed,
+            handler: handler,
+        };
+        let thread = match spawn_result::[PeerSingleJob, TlsPeerReport](move job, run_single_peer) {
+            Ok(h) => move h,
+            Err(rejected) => {
+                let Rejected { item, code: _ } = move rejected;
+                let PeerSingleJob { listener: l, stop: s, config: c, processed: p, handler: _ } = move item;
+                let _ = (move l).close();
+                let _ = (move s).close();
+                (move c).dispose();
+                (move p).dispose();
+                (move processed).dispose();
+                let _ = (move stop).close();
+                return Err(TlsErr.IoFailed);
+            },
+        };
+        return Ok(TlsPeer {
+            address: address,
+            stop: move stop,
+            processed: move processed,
+            thread: move thread,
+        });
+    }
+
+    pub fn start_sequence(
+        own configs: LinearVec[TlsServerConfig],
+        handler: fn(usize, TlsStream, ObservedSni) -> Result[(), TlsErr] can(Alloc, Ffi, Block, LockLevel <= 65535),
+    ) -> Result[TlsPeer, TlsErr] can(Alloc, Ffi, Block) {
+        let (listener, address) = match bind_loopback_listener() {
+            Ok(pair) => move pair,
+            Err(e) => { (move configs).dispose(); return Err(e); },
+        };
+        let stop = match CancelToken.new() {
+            Ok(s) => move s,
+            Err(_) => {
+                let _ = (move listener).close();
+                (move configs).dispose();
+                return Err(TlsErr.IoFailed);
+            },
+        };
+        let peer_stop = match stop.watch().duplicate() {
+            Ok(c) => move c,
+            Err(_) => {
+                let _ = (move stop).close();
+                let _ = (move listener).close();
+                (move configs).dispose();
+                return Err(TlsErr.IoFailed);
+            },
+        };
+        let processed = match Arc::[AtomicUsize].new(AtomicUsize.new(0usize)) {
+            Ok(a) => move a,
+            Err(_) => {
+                let _ = (move peer_stop).close();
+                let _ = (move stop).close();
+                let _ = (move listener).close();
+                (move configs).dispose();
+                return Err(TlsErr.OutOfMemory);
+            },
+        };
+        let worker_processed = match processed.clone() {
+            Some(c) => move c,
+            None => {
+                (move processed).dispose();
+                let _ = (move peer_stop).close();
+                let _ = (move stop).close();
+                let _ = (move listener).close();
+                (move configs).dispose();
+                return Err(TlsErr.OutOfMemory);
+            },
+        };
+        let job = PeerSequenceJob {
+            listener: move listener,
+            stop: move peer_stop,
+            configs: move configs,
+            processed: move worker_processed,
+            handler: handler,
+        };
+        let thread = match spawn_result::[PeerSequenceJob, TlsPeerReport](move job, run_sequence_peer) {
+            Ok(h) => move h,
+            Err(rejected) => {
+                let Rejected { item, code: _ } = move rejected;
+                let PeerSequenceJob { listener: l, stop: s, configs: c, processed: p, handler: _ } = move item;
+                let _ = (move l).close();
+                let _ = (move s).close();
+                (move c).dispose();
+                (move p).dispose();
+                (move processed).dispose();
+                let _ = (move stop).close();
+                return Err(TlsErr.IoFailed);
+            },
+        };
+        return Ok(TlsPeer {
+            address: address,
+            stop: move stop,
+            processed: move processed,
+            thread: move thread,
+        });
+    }
+
+    pub fn port(self) -> u16 {
+        return self.address.port;
+    }
+
+    pub fn processed_count(self) -> usize {
+        return self.processed.with::[usize](|c| { return c.load(Ordering.Acquire); });
+    }
+
+    pub fn wait_processed(self, count: usize, timeout_ms: u64) -> Result[(), TlsErr] can(Ffi, Block) {
+        let end = try deadline_after_ms(timeout_ms) else |e| return Err(TlsErr.Wait(WaitError.System(e)));
+        loop {
+            if self.processed_count() >= count { return Ok(()); }
+            let now = try monotonic() else |e| return Err(TlsErr.Wait(WaitError.System(e)));
+            if !now.before(end) { return Err(TlsErr.Wait(WaitError.Timeout)); }
+            let _ = sleep(Duration.from_ns(2000000u64));
+        }
+    }
+
+    pub fn close(own self) -> Result[TlsPeerReport, TlsErr] can(Alloc, Ffi, Block) {
+        let TlsPeer { address: _, stop, processed, thread } = move self;
+        let cancelled = stop.cancel();
+        let joined = (move thread).join();
+        (move processed).dispose();
+        let closed_stop = (move stop).close();
+        let report = try (move joined) else |code| {
+            let _ = cancelled;
+            let _ = closed_stop;
+            return Err(TlsErr.IoFailed);
+        };
+        if let Err(_) = cancelled {
+            (move report).dispose();
+            let _ = closed_stop;
+            return Err(TlsErr.IoFailed);
+        }
+        if let Err(_) = closed_stop {
+            (move report).dispose();
+            return Err(TlsErr.IoFailed);
+        }
+        return Ok(move report);
+    }
+}
