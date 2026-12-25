@@ -47,7 +47,8 @@ with tempfile.TemporaryDirectory() as name:
         assert data["topic"] == topic and data["text"], data
     assert not cache.exists()
     run("guide", "api", expected=2)
-    run("guide", "api", "a", "b", expected=2)
+    safe_sql = run("guide", "api", "safe", "sql", "--limit", "5")
+    assert "register_unsafe" not in safe_sql, safe_sql
     run("guide", "--unknown", expected=2)
     cache.parent.mkdir(exist_ok=True)
     cache.write_text('{"version":"stale","modules":{}}')

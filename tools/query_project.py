@@ -103,19 +103,23 @@ def name(node: dict) -> str:
 
 
 def test_reach(graph: dict, files: list[str]) -> tuple[list[int], list[str]]:
-    # Propagate sets of test roots through the actual caller relation. Source
-    # locations belong to templates, but distinct instances have distinct edges.
+    # Propagate sets of test roots transitively through all caller/source/template
+    # edges so multi-hop reverse dependencies and pasted expressions reach every test.
     nodes = graph["nodes"]
     reached = [0] * len(nodes)
-    children = [[] for _ in nodes]
+    children = [set() for _ in nodes]
     for edge in graph["edges"]:
         if not all(0 <= edge[k] < len(nodes) for k in ("caller", "target", "source")):
             raise ValueError("invalid dependency endpoint")
-        children[edge["caller"]].append(edge["target"])
+        children[edge["caller"]].add(edge["target"])
+        if edge["source"] != edge["caller"]:
+            children[edge["caller"]].add(edge["source"])
     tests, queue = [], deque()
     for i, node in enumerate(nodes):
         if not 0 <= node["module"] < len(files) or not 0 <= node["template"] < len(nodes):
             raise ValueError("invalid declaration")
+        if node["template"] != i:
+            children[i].add(node["template"])
         if node["test"]:
             reached[i] = 1 << len(tests)
             tests.append(f"{files[node['module']]}::{name(node)}")

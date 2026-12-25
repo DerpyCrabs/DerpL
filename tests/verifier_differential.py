@@ -289,27 +289,49 @@ pub fn indirect(x: u32) -> u32 {
         "private callee escaping in static struct literal must retain requires check"
     print("Elision fail-closed: static struct-literal fn escape retained requires check", flush=True)
 
-    # Negative 3: Infeasible requires aborts check elision across the compilation.
+    # Negative 3: Infeasible requires disables elision in the offending function
+    # while independent cleanly-verified functions still elide checks (per-function elision).
     inf_src = work / "elide_infeasible.derp"
-    inf_src.write_text("""pub fn bogus(x: u8) -> u8 requires(x == 0u8 && x == 1u8) { return x; }
+    inf_src.write_text("""pub fn bogus(x: u32) -> u32 requires(x == 0u32 && x == 1u32) { return 10u32 / x; }
 pub fn safe_div(a: u32, b: u32) -> u32 requires(b != 0u32) { return a / b; }
 """)
     c_inf = work / "elide_infeasible.c"
     subprocess.run([DERP, "emit-c", "--verify-elide-checks", inf_src, "-o", c_inf], check=True, timeout=30)
-    assert "dl_div_u32" in fn_body(c_inf.read_text(), "safe_div"), \
-        "infeasible requires must abort check elision"
-    print("Elision fail-closed: infeasible requires aborted check elision", flush=True)
+    assert "dl_div_u32" in fn_body(c_inf.read_text(), "bogus"), \
+        "infeasible requires must retain runtime checks in the offending function"
+    assert "dl_div_u32" not in fn_body(c_inf.read_text(), "safe_div"), \
+        "independent cleanly-verified function should still elide proven checks"
+    print("Elision per-function fail-closed: infeasible requires retained checks in bogus only", flush=True)
 
-    # Negative 4: Assume-dependent proof aborts check elision across the compilation.
+    # Negative 4: Assume-dependent proof disables elision in the assuming function only.
     asm_src = work / "elide_assume.derp"
     asm_src.write_text("""pub fn assumed_div(x: u32) -> u32 can(Assume) { assume(x != 0u32); return 10u32 / x; }
 pub fn safe_div(a: u32, b: u32) -> u32 requires(b != 0u32) { return a / b; }
 """)
     c_asm = work / "elide_assume.c"
     subprocess.run([DERP, "emit-c", "--verify-elide-checks", asm_src, "-o", c_asm], check=True, timeout=30)
-    assert "dl_div_u32" in fn_body(c_asm.read_text(), "safe_div"), \
-        "assume-dependent proof must abort check elision"
-    print("Elision fail-closed: assume-dependent proof aborted check elision", flush=True)
+    assert "dl_div_u32" in fn_body(c_asm.read_text(), "assumed_div"), \
+        "assume-dependent proof must retain runtime checks in the assuming function"
+    assert "dl_div_u32" not in fn_body(c_asm.read_text(), "safe_div"), \
+        "independent cleanly-verified function should still elide proven checks"
+    print("Elision per-function fail-closed: assume-dependent proof retained checks in assumed_div only", flush=True)
+
+    # Negative 5: Extern C call mutating an addr_taken local must havoc it and block unsound elision.
+    ext_src = work / "elide_extern_havoc.derp"
+    ext_src.write_text("""@extern("C") fn mutate_u32(p: *mut u32) can(Ffi);
+
+pub fn ext_div() -> u32 can(Ffi) {
+    var d: u32 = 2u32;
+    let p = trust(RawPtr) { raw_mut(inout d) };
+    mutate_u32(p);
+    return 10u32 / d;
+}
+""")
+    c_ext = work / "elide_extern_havoc.c"
+    subprocess.run([DERP, "emit-c", "--verify-elide-checks", ext_src, "-o", c_ext], check=True, timeout=30)
+    assert "dl_div_u32" in fn_body(c_ext.read_text(), "ext_div"), \
+        "extern C call taking raw_mut(&d) must havoc d and retain dl_div_u32"
+    print("Elision soundness: extern C addr_taken mutation retained dl_div_u32", flush=True)
 
 
 def main():

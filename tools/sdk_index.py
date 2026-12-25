@@ -40,7 +40,7 @@ def source_details(item, source, lines, offsets):
     comments = []
     while line and lines[line - 1].lstrip().startswith("//"):
         line -= 1
-        comments.append(lines[line].strip()[2:].lstrip())
+        comments.append(lines[line].strip().lstrip("/").lstrip())
     item["doc"] = "\n".join(reversed(comments))
     contracts = item["contracts"] = {"requires": [], "ensures": []}
     start = offsets[item["line"] - 1]
@@ -121,6 +121,61 @@ def checked_calls(task):
     return path, output
 
 
+REEXPORT_STMT = re.compile(r"\bpub\s+import\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*\{([^}]*)\}\s*;", re.S)
+
+
+def strip_comments(source):
+    return re.sub(r"//[^\n]*|/\*.*?\*/", " ", source, flags=re.S)
+
+
+def extract_module_doc(lines):
+    """Collect module-level header comments from the preamble without stealing a declaration's doc."""
+    preamble = []
+    pending = []
+    in_import = False
+    for raw in lines:
+        stripped = raw.strip()
+        if in_import:
+            if ";" in stripped:
+                in_import = False
+            continue
+        if not stripped:
+            if pending:
+                preamble.extend(pending)
+                pending = []
+            continue
+        if stripped.startswith("//"):
+            pending.append(stripped.lstrip("/").lstrip())
+            continue
+        if stripped.startswith(("import ", "pub import ")):
+            if pending:
+                preamble.extend(pending)
+                pending = []
+            if ";" not in stripped:
+                in_import = True
+            continue
+        # First non-import declaration reached; drop pending comments attached to it.
+        break
+    return "\n".join(line for line in preamble if line)
+
+
+def extract_reexports(source):
+    reexports = []
+    cleaned = strip_comments(source)
+    for match in REEXPORT_STMT.finditer(cleaned):
+        subpath = match.group(1)
+        for part in match.group(2).split(","):
+            entry = part.strip()
+            if not entry:
+                continue
+            alias_parts = re.split(r"\s+as\s+", entry)
+            orig = alias_parts[0].strip()
+            alias = alias_parts[1].strip() if len(alias_parts) == 2 else orig
+            if orig.isidentifier() and alias.isidentifier():
+                reexports.append([subpath, orig, alias])
+    return reexports
+
+
 def module_details(module, layer, flags, relative, symbols):
     raw = module.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
@@ -136,8 +191,15 @@ def module_details(module, layer, flags, relative, symbols):
         if "parameters" in item:
             item["transfers"] = [p["name"] for p in item["parameters"] if p["mode"] == "own"]
         source_details(item, source, lines, offsets)
-    return dict(layer=layer, profile=flags, file=relative,
-                sha256=digest, symbols=symbols)
+    details = dict(layer=layer, profile=flags, file=relative,
+                   sha256=digest, symbols=symbols)
+    module_doc = extract_module_doc(lines)
+    if module_doc:
+        details["doc"] = module_doc
+    reexports = extract_reexports(source)
+    if reexports:
+        details["reexports"] = reexports
+    return details
 
 
 # Fixtures with their own temporary servers, databases or reference engines.
@@ -556,23 +618,128 @@ def search(index, resource, mode, result, profile, allow, lock_level, *, include
             yield describe(symbol, matches)
 
 
-def matches_task(symbol, phrase):
-    # Include parameter names and the documented operation as well as the API name.
-    text = " ".join((symbol["module"], symbol["signature"], symbol["doc"]))
-    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text).casefold()
-    terms = re.findall(r"[^\W_]+", phrase.casefold())
-    return bool(terms) and all(term in text for term in terms)
+CONSTRUCTOR_NAMES = frozenset({
+    "new", "parse", "checked", "empty", "nil", "default", "open", "create", "connect", "take",
+})
 
 
-def import_statement(symbol):
+def word_tokens(text):
+    if not text:
+        return []
+    expanded = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", expanded)
+    return [t.casefold() for t in re.findall(r"[^\W_]+", expanded)]
+
+
+def token_match_penalty(term, token_set):
+    if term in token_set:
+        return 0
+    if len(term) >= 3 and any(tok.startswith(term) for tok in token_set):
+        return 1
+    return None
+
+
+def all_terms_match(terms, token_set):
+    total = 0
+    for term in terms:
+        penalty = token_match_penalty(term, token_set)
+        if penalty is None:
+            return None
+        total += penalty
+    return total
+
+
+def facade_reexports(index):
+    """Map (defining_module, symbol_name) -> (package_root, exported_name) for package facade re-exports."""
+    modules = index.get("modules", {})
+    by_module = {}
+    for mod_name, mod in modules.items():
+        pkg = mod.get("package")
+        entries = {}
+        for subpath, orig, alias in mod.get("reexports", ()):
+            if pkg and f"{pkg}.{subpath}" in modules:
+                target_mod = f"{pkg}.{subpath}"
+            else:
+                target_mod = subpath
+            entries[alias] = (target_mod, orig)
+        if entries:
+            by_module[mod_name] = entries
+    facades = {}
+    for pkg in index.get("packages", {}):
+        if pkg not in by_module:
+            continue
+        for alias, (src_mod, orig) in by_module[pkg].items():
+            seen = {(pkg, alias)}
+            cur_mod, cur_name = src_mod, orig
+            while (cur_mod, cur_name) not in seen and cur_mod in by_module and cur_name in by_module[cur_mod]:
+                seen.add((cur_mod, cur_name))
+                cur_mod, cur_name = by_module[cur_mod][cur_name]
+            if cur_mod == pkg or cur_mod.startswith(pkg + "."):
+                facades.setdefault((cur_mod, cur_name), (pkg, alias))
+    return facades
+
+
+def decl_kind_rank(symbol):
+    if "parameters" not in symbol:
+        sig = symbol.get("signature", "")
+        if sig.startswith("pub const "):
+            return 3
+        return 0
+    owner = symbol.get("owner") or ""
+    if not owner:
+        return 1
+    name = symbol["name"]
+    params = symbol["parameters"]
+    has_self = any(p.get("name") == "self" for p in params)
+    if not has_self or name in CONSTRUCTOR_NAMES or name.startswith("from_"):
+        return 2
+    return 4
+
+
+def module_scope_tier(symbol, facades):
+    module = symbol["module"]
+    if module.startswith("std."):
+        return 0
+    package = symbol.get("package")
     target = symbol.get("owner") or symbol["name"]
-    return f"import {symbol['module']}.{{{target}}};"
+    if package and (module == package or (module, target) in facades):
+        return 1
+    padded = f".{module}."
+    if ".src." in padded or ".internal." in padded:
+        return 3
+    return 2
 
 
-def guide_rank(symbol, query):
+def matches_task(symbol, phrase, module_doc=""):
+    # Match whole tokens (or 3+ char prefixes) across symbol, module and package SDK metadata.
+    contract = symbol.get("contract") or {}
+    text = " ".join((
+        symbol["module"],
+        symbol["signature"],
+        symbol.get("doc", ""),
+        module_doc,
+        contract.get("scenario", ""),
+        contract.get("errors", ""),
+    ))
+    token_set = set(word_tokens(text))
+    terms = word_tokens(phrase)
+    return bool(terms) and all_terms_match(terms, token_set) is not None
+
+
+def import_statement(symbol, facades=None):
+    target = symbol.get("owner") or symbol["name"]
+    module = symbol["module"]
+    if facades and (module, target) in facades:
+        facade_mod, exported = facades[(module, target)]
+        return f"import {facade_mod}.{{{exported}}};"
+    return f"import {module}.{{{target}}};"
+
+
+def guide_rank(symbol, query, module_doc="", facades=None):
     q = query.strip()
     if not q:
         return None
+    facades = facades or {}
     q_cf = q.casefold()
     q_dot = q_cf.replace("::", ".")
     name = symbol["name"]
@@ -585,54 +752,95 @@ def guide_rank(symbol, query):
     qualified = f"{module}.{owner_method or name}"
     qualified_cf = qualified.casefold()
     module_name_cf = f"{module}.{name}".casefold()
+    kind_rank = decl_kind_rank(symbol)
+    scope_tier = module_scope_tier(symbol, facades)
+    mod_seg_exact = module.rsplit(".", 1)[-1].casefold() == q_dot
     tie = (len(name), module, owner, name, symbol["line"])
 
     if not any(ch.isspace() for ch in q):
         if q_dot == qualified_cf or q_dot == module_name_cf:
-            return (0, int(q.replace("::", ".") != qualified), *tie)
+            return (0, scope_tier, kind_rank, int(q.replace("::", ".") != qualified), *tie)
         if owner_method_cf and q_dot == owner_method_cf:
-            return (1, int(q.replace("::", ".") != owner_method), *tie)
+            return (1, scope_tier, kind_rank, int(q.replace("::", ".") != owner_method), *tie)
         if q_dot == name_cf:
-            return (2, int(q != name), *tie)
-        if name_cf.startswith(q_dot) or (owner_method_cf and owner_method_cf.startswith(q_dot)):
-            return (3, 0, *tie)
-        if qualified_cf.startswith(q_dot):
-            return (3, 1, *tie)
-        if q_dot in name_cf or (owner_method_cf and q_dot in owner_method_cf):
-            return (4, 0, *tie)
+            return (2, kind_rank, scope_tier, int(not mod_seg_exact), int(q != name), *tie)
+        if name_cf.startswith(q_dot):
+            return (3, 0, kind_rank, scope_tier, int(not mod_seg_exact), *tie)
+        if mod_seg_exact and kind_rank == 0:
+            return (3, 1, kind_rank, scope_tier, 0, *tie)
+        if owner_method_cf and owner_method_cf.startswith(q_dot):
+            return (3, 2, kind_rank, scope_tier, 0, *tie)
+        if qualified_cf.startswith(q_dot) or mod_seg_exact:
+            return (3, 3, kind_rank, scope_tier, 0, *tie)
         if "." in q_dot:
             left, right = q_dot.rsplit(".", 1)
             if left and right and owner_cf and left in owner_cf and right in name_cf:
-                return (4, 1, *tie)
+                return (4, 1, 0, kind_rank, scope_tier, *tie)
             if left and right and left in module.casefold() and (right in name_cf or (owner_method_cf and right in owner_method_cf)):
-                return (4, 2, *tie)
-        if q_dot in qualified_cf:
-            return (4, 3, *tie)
+                return (4, 2, 0, kind_rank, scope_tier, *tie)
+        q_terms = word_tokens(q)
+        if q_terms:
+            name_toks = set(word_tokens(name))
+            pen = all_terms_match(q_terms, name_toks)
+            if pen is not None:
+                return (4, 0, pen, kind_rank, scope_tier, *tie)
+            if owner:
+                ident_toks = name_toks | set(word_tokens(owner))
+                pen = all_terms_match(q_terms, ident_toks)
+                if pen is not None:
+                    return (4, 3, pen, kind_rank, scope_tier, *tie)
 
-    if matches_task(symbol, q):
-        terms = re.findall(r"[^\W_]+", q_cf)
-        ident_text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", f"{owner} {name}").casefold()
-        if all(term in ident_text for term in terms):
-            sub = 0
-        elif any(term in ident_text for term in terms):
-            sub = 1
-        else:
-            sub = 2
-        return (5, sub, *tie)
-    return None
+    terms = word_tokens(q)
+    if not terms:
+        return None
+    ident_toks = set(word_tokens(f"{owner} {name}"))
+    sym_toks = ident_toks | set(word_tokens(symbol["signature"])) | set(word_tokens(symbol.get("doc", "")))
+    mod_toks = sym_toks | set(word_tokens(module)) | set(word_tokens(module_doc))
+    contract = symbol.get("contract") or {}
+    pkg_toks = mod_toks | set(word_tokens(contract.get("scenario", ""))) | set(word_tokens(contract.get("errors", "")))
+    pkg_pen = all_terms_match(terms, pkg_toks)
+    if pkg_pen is None:
+        return None
+    ident_pen = all_terms_match(terms, ident_toks)
+    if ident_pen is not None:
+        return (5, 0, ident_pen, scope_tier, kind_rank, *tie)
+    any_ident = any(token_match_penalty(t, ident_toks) is not None for t in terms)
+    mod_pen = all_terms_match(terms, mod_toks)
+    if mod_pen is not None and any_ident:
+        sym_pen = all_terms_match(terms, sym_toks)
+        return (5, 1, mod_pen, scope_tier, kind_rank, int(sym_pen is None), *tie)
+    if mod_pen is not None:
+        return (5, 2, mod_pen, scope_tier, kind_rank, *tie)
+    return (5, 3, pkg_pen, scope_tier, kind_rank, *tie)
 
 
 def guide(index, query, resource, mode, result, profile, allow, lock_level, limit=None):
+    facades = facade_reexports(index)
+    modules = index.get("modules", {})
     ranked = []
     for match in search(index, resource, mode, result, profile, allow, lock_level, include_declarations=True):
-        rank = guide_rank(match, query)
+        module_doc = modules.get(match["module"], {}).get("doc", "")
+        rank = guide_rank(match, query, module_doc=module_doc, facades=facades)
         if rank is not None:
-            ranked.append((rank, {**match, "import": import_statement(match)}))
+            ranked.append((rank, {**match, "import": import_statement(match, facades)}))
     ranked.sort(key=lambda item: item[0])
     results = [item for _, item in ranked]
     if limit is not None:
         results = results[:limit]
     return results
+
+
+def first_sentence(doc):
+    paragraph = re.split(r"\n\s*\n", doc.strip(), maxsplit=1)[0]
+    collapsed = " ".join(paragraph.split())
+    if not collapsed:
+        return ""
+    match = re.search(r"(?<!\be\.g)(?<!\bi\.e)[.!?](?=\s|$)", collapsed)
+    if match:
+        return collapsed[:match.end()]
+    if len(collapsed) > 240:
+        return collapsed[:237].rstrip() + "..."
+    return collapsed
 
 
 def format_guide(query, results):
@@ -650,9 +858,19 @@ def format_guide(query, results):
             effects = [*item["effects"], *item.get("projected_effects", ()),
                        *(p["name"] for p in item.get("generic_parameters", ()) if p.get("propagated"))]
             lines.append(f"  effects: {', '.join(effects) or 'none'}")
-        doc = item.get("doc", "").strip()
+            transfers = item.get("transfers") or ()
+            if transfers:
+                lines.append(f"  transfers (own): {', '.join(transfers)}")
+            contracts = item.get("contracts") or {}
+            if contracts.get("requires"):
+                reqs = [" ".join(expr.split()) for expr in contracts["requires"]]
+                lines.append(f"  requires: {'; '.join(reqs)}")
+            if contracts.get("ensures"):
+                enss = [" ".join(expr.split()) for expr in contracts["ensures"]]
+                lines.append(f"  ensures: {'; '.join(enss)}")
+        doc = first_sentence(item.get("doc", ""))
         if doc:
-            lines.append(f"  doc: {doc.splitlines()[0]}")
+            lines.append(f"  doc: {doc}")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -768,10 +986,12 @@ def main():
                 print(format_guide(args.guide, results))
             return
         draft = draft_functions(args.suggest.read_text()) if args.suggest else None
+        modules = index.get("modules", {})
         for match in search(index, args.resource, args.mode, args.result, args.profile, allow, args.lock_level):
             if draft is not None and (match.get("owner") or match["name"] not in draft):
                 continue
-            if args.find is None or matches_task(match, args.find):
+            module_doc = modules.get(match["module"], {}).get("doc", "")
+            if args.find is None or matches_task(match, args.find, module_doc=module_doc):
                 print(json.dumps(match, sort_keys=True))
         return
     compiler = args.derp.resolve(strict=True)

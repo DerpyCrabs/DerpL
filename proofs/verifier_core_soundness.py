@@ -163,6 +163,172 @@ THEOREMS = {
 (assert (not (=> (Reach x0) (Prop x0))))
 (check-sat)
 """,
+    "T7_bvrange_add_sub_soundness": """
+(set-logic ALL)
+; Soundness of BvRange unsigned addition and subtraction no-wrap interval transfer rules
+; matching SmtCtx.mk_binop / mk_no_overflow in compiler/verify.derp (full 64-bit BV).
+(declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 64))
+(declare-const x_lo (_ BitVec 64))
+(declare-const x_hi (_ BitVec 64))
+(declare-const y_lo (_ BitVec 64))
+(declare-const y_hi (_ BitVec 64))
+
+(define-fun in_range () Bool
+  (and (bvule x_lo x) (bvule x x_hi)
+       (bvule y_lo y) (bvule y y_hi)))
+
+; Addition transfer: x_hi <= max - y_hi => no wrap & [x_lo+y_lo, x_hi+y_hi]
+(define-fun add_guard () Bool (bvule x_hi (bvsub #xffffffffffffffff y_hi)))
+(define-fun add_sum () (_ BitVec 64) (bvadd x y))
+(define-fun add_ok () Bool
+  (and (bvuge add_sum x)
+       (bvule (bvadd x_lo y_lo) add_sum)
+       (bvule add_sum (bvadd x_hi y_hi))))
+
+; Subtraction transfer: x_lo >= y_hi => no underflow & [x_lo-y_hi, x_hi-y_lo]
+(define-fun sub_guard () Bool (bvuge x_lo y_hi))
+(define-fun sub_diff () (_ BitVec 64) (bvsub x y))
+(define-fun sub_ok () Bool
+  (and (bvuge x y)
+       (bvule (bvsub x_lo y_hi) sub_diff)
+       (bvule sub_diff (bvsub x_hi y_lo))))
+
+(assert in_range)
+(assert (not (and (=> add_guard add_ok) (=> sub_guard sub_ok))))
+(check-sat)
+""",
+    "T8_bvrange_shift_mask_soundness": """
+(set-logic ALL)
+; Soundness of BvRange bitwise-AND mask, logical right shift (bvlshr), and
+; no-overflow logical left shift (bvshl) transfer rules in compiler/verify.derp.
+(declare-const x (_ BitVec 8))
+(declare-const y (_ BitVec 8))
+(declare-const x_lo (_ BitVec 8))
+(declare-const x_hi (_ BitVec 8))
+(declare-const y_lo (_ BitVec 8))
+(declare-const y_hi (_ BitVec 8))
+(declare-const k (_ BitVec 8))
+
+(define-fun in_range () Bool
+  (and (bvule x_lo x) (bvule x x_hi)
+       (bvule y_lo y) (bvule y y_hi)))
+
+; Mask rule: (bvand x y) in [0, min(x_hi, y_hi)]
+(define-fun mask_ok () Bool
+  (and (bvule (bvand x y) x_hi)
+       (bvule (bvand x y) y_hi)))
+
+; Logical right shift rule: for k < 8, bvlshr is monotone in x
+(define-fun lshr_guard () Bool (bvult k (_ bv8 8)))
+(define-fun lshr_ok () Bool
+  (and (bvule (bvlshr x_lo k) (bvlshr x k))
+       (bvule (bvlshr x k) (bvlshr x_hi k))))
+
+; Logical left shift rule: for 0 < k < 8 and (x_hi >> (8 - k)) == 0,
+; bvshl does not shift out any set bit and is monotone in x
+(define-fun shl_guard () Bool
+  (and (bvult (_ bv0 8) k)
+       (bvult k (_ bv8 8))
+       (= (bvlshr x_hi (bvsub (_ bv8 8) k)) (_ bv0 8))))
+(define-fun shl_ok () Bool
+  (and (= (bvlshr (bvshl x k) k) x)
+       (bvule (bvshl x_lo k) (bvshl x k))
+       (bvule (bvshl x k) (bvshl x_hi k))))
+
+(assert in_range)
+(assert (not (and mask_ok (=> lshr_guard lshr_ok) (=> shl_guard shl_ok))))
+(check-sat)
+""",
+    "T9_bv_to_lia_exact_rewrites_soundness": """
+(set-logic ALL)
+; Soundness of BV-to-LIA exact rewrite rules in build_vc_lia_smt2 (compiler/verify.derp):
+; modular wrap-around for bvadd/bvsub/bvneg/bvnot, signed two's-complement decoding,
+; sign extension (8->16 bit), and signed addition/subtraction overflow predicates.
+(declare-const x Int)
+(declare-const y Int)
+
+(assert (and (<= 0 x) (<= x 255)))
+(assert (and (<= 0 y) (<= y 255)))
+
+; Modular add/sub/neg rewrites emitted by build_vc_lia_smt2
+(define-fun lia_add () Int (let ((s (+ x y))) (ite (< s 256) s (- s 256))))
+(define-fun lia_sub () Int (let ((d (- x y))) (ite (>= d 0) d (+ d 256))))
+(define-fun lia_neg () Int (ite (= x 0) 0 (- 256 x)))
+(define-fun lia_not () Int (- 255 x))
+
+; Signed 8-bit decoding (write_lia_signed) and 8->16 sign extension (ENK_SEXT)
+(define-fun sx () Int (ite (< x 128) x (- x 256)))
+(define-fun sy () Int (ite (< y 128) y (- y 256)))
+(define-fun sext16 () Int (ite (< x 128) x (+ x 65280)))
+(define-fun sext16_s () Int (ite (< sext16 32768) sext16 (- sext16 65536)))
+
+; Exactness against canonical mathematical mod 256 and signed semantics
+(define-fun add_exact () Bool (= lia_add (mod (+ x y) 256)))
+(define-fun sub_exact () Bool (= lia_sub (mod (- x y) 256)))
+(define-fun neg_exact () Bool (= lia_neg (mod (- 256 x) 256)))
+(define-fun not_exact () Bool (and (<= 0 lia_not) (<= lia_not 255) (= (- 255 lia_not) x)))
+(define-fun sext_exact () Bool (and (<= 0 sext16) (<= sext16 65535) (= sext16_s sx)))
+
+; Signed add no-overflow predicate (ENK_OVF_SADD):
+; (-128 <= sx + sy < 128) iff signed decoding of wrapped 8-bit sum equals exact (sx + sy)
+(define-fun sum_s () Int (ite (< lia_add 128) lia_add (- lia_add 256)))
+(define-fun ovf_sadd_lia () Bool (and (<= (- 128) (+ sx sy)) (< (+ sx sy) 128)))
+(define-fun ovf_sadd_exact () Bool (= ovf_sadd_lia (= sum_s (+ sx sy))))
+
+(assert (not (and add_exact sub_exact neg_exact not_exact sext_exact ovf_sadd_exact)))
+(check-sat)
+""",
+    "T10_bv_to_lia_bitwise_abstraction_soundness": """
+(set-logic ALL)
+; Soundness of BV-to-LIA bitwise over-approximation axioms in build_vc_lia_smt2 (compiler/verify.derp):
+; Every concrete BV result for bvand/bvor/bvlshr satisfies abs_mode 1..3, and
+; power-of-two mask (bvand a (2^k - 1)) equals zero-extended low-k extract.
+(declare-const a (_ BitVec 8))
+(declare-const b (_ BitVec 8))
+
+(define-fun and_res () (_ BitVec 8) (bvand a b))
+(define-fun or_res () (_ BitVec 8) (bvor a b))
+(define-fun lshr_res () (_ BitVec 8) (bvlshr a b))
+
+; abs_mode == 1 (bvand): res <= a && res <= b
+(define-fun abs_and_ok () Bool (and (bvule and_res a) (bvule and_res b)))
+; abs_mode == 2 (bvor): a <= res && b <= res
+(define-fun abs_or_ok () Bool (and (bvule a or_res) (bvule b or_res)))
+; abs_mode == 3 (bvlshr): res <= a
+(define-fun abs_lshr_ok () Bool (bvule lshr_res a))
+; Power-of-two mask (bvand a 15) equals low 4 bits (which equals a mod 16 in Int)
+(define-fun mask_ok () Bool (= (bvand a (_ bv15 8)) ((_ zero_extend 4) ((_ extract 3 0) a))))
+
+(assert (not (and abs_and_ok abs_or_ok abs_lshr_ok mask_ok)))
+(check-sat)
+""",
+    "T11_bv_to_lia_divrem_abstraction_soundness": """
+(set-logic ALL)
+; Soundness of BV-to-LIA division/remainder over-approximation axioms (abs_mode 4 & 5)
+; and BvRange udiv/urem bounds in build_vc_lia_smt2 / mk_binop (compiler/verify.derp).
+(declare-const a (_ BitVec 6))
+(declare-const b (_ BitVec 6))
+(declare-const x_lo (_ BitVec 6))
+(declare-const x_hi (_ BitVec 6))
+
+; abs_mode == 4 (bvudiv): b > 0 => (bvudiv a b) <= a
+(define-fun abs_udiv_ok () Bool (=> (bvugt b (_ bv0 6)) (bvule (bvudiv a b) a)))
+; abs_mode == 5 (bvurem): b > 0 => (bvurem a b) < b
+(define-fun abs_urem_ok () Bool (=> (bvugt b (_ bv0 6)) (bvult (bvurem a b) b)))
+; Exact mask rewrite in build_vc_lia_smt2: (bvand a (2^k - 1)) == (bvurem a 2^k) for k=4
+(define-fun mask_mod_ok () Bool (= (bvand a (_ bv15 6)) (bvurem a (_ bv16 6))))
+; BvRange udiv/urem transfer for a in [x_lo, x_hi] and b > 0
+(define-fun rng_guard () Bool (and (bvule x_lo a) (bvule a x_hi) (bvugt b (_ bv0 6))))
+(define-fun rng_divrem_ok () Bool
+  (and (bvule (bvudiv x_lo b) (bvudiv a b))
+       (bvule (bvudiv a b) (bvudiv x_hi b))
+       (bvule (bvurem a b) x_hi)
+       (bvule (bvurem a b) (bvsub b (_ bv1 6)))))
+
+(assert (not (and abs_udiv_ok abs_urem_ok mask_mod_ok (=> rng_guard rng_divrem_ok))))
+(check-sat)
+""",
 }
 
 

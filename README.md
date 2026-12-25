@@ -272,7 +272,7 @@ For [fiber diagnostics](std/linux/fiber_diagnostics.derp), create a tracker with
 
 `settle` yields up to ten turns. A scoped `watch` reports a live snapshot once per quiet period. The tracker keeps the latest 100 unjoined defects. To exclude defects already reported by a region, pass `DiagnosticCause.capture(exit as dyn FiberExit)`’s successful value to the defect reader. The reader compares projected `SpanValue` values, so distinct opaque payloads can compare equal. Exceeding the requested live capacity or eight reasons in a retained cause makes reads fail with `EOVERFLOW`. Group waits report up to 32 child IDs together. Larger groups report the child currently being awaited.
 
-Run `bin/derp test libs/ai --sanitize` for local provider fixtures and `bash tests/database/check.sh` for a disposable PostgreSQL instance. The [service contracts](SPEC.md#service-composition) describe scheduling, ownership and replay.
+Run `bin/derp test libs/ai --sanitize` for local provider fixtures and `bash tests/database/check.sh` for a disposable PostgreSQL instance. The [service contracts](docs/sdk/service_composition.md) describe scheduling, ownership and replay.
 
 ---
 
@@ -353,7 +353,8 @@ Topics and diagnostics are built into the compiler. API lookup uses Python 3 and
 
 ## Documentation & Layout
 
-- [SPEC.md](SPEC.md) — complete language specification
+- [SPEC.md](SPEC.md) — core language specification
+- [docs/sdk/](docs/sdk/) — modular SDK & subsystem specifications ([service composition](docs/sdk/service_composition.md), [AI/RPC/telemetry](docs/sdk/ai_rpc_telemetry.md), [SQL & workflows](docs/sdk/sql_and_workflows.md), [HTTP & streaming](docs/sdk/http_and_streaming.md), [selected modules](docs/sdk/selected_modules.md))
 - [ARCHITECTURE.md](ARCHITECTURE.md) — compiler architecture, MIR, and C23 codegen
 - [compiler/](compiler) — self-hosted compiler, LSP, and compressed C23 bootstrap seed
 - [std/](std) & [libs/](libs) — standard library and official packages
