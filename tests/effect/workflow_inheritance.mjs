@@ -74,7 +74,7 @@ const deps = ['workflow','workflow_proxy','sql','sqlite','postgres','persistence
   'http_client','tls','compress','websocket'].flatMap(name => ['-I', 'libs/' + name])
 const output = execFileSync(process.env.DERP || 'bin/derp', [
   'miri','--test','tests/effect/workflow_inheritance.derp', ...deps,
-  '-lpq','-lsqlite3','-lcurl','-lssl','-lcrypto','-lz','-ldeflate','--filter','workflow_inheritance'
+  '-lpq','-lsqlite3','-lcurl','-lssl','-lcrypto','-lz','-ldeflate'
 ], { encoding: 'utf8', cwd: fileURLToPath(new URL('../..',import.meta.url)) })
 assert.match(output,/^PASS workflow_inheritance$/m)
 const replies = output.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))

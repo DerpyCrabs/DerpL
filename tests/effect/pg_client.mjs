@@ -274,7 +274,7 @@ try {
   // PQconnectStartParams and PQftype are outside the Miri libpq bridge.
   env.DERP_PG_TEST_SECRET = password
   const child = spawnSync(process.env.DERP || 'bin/derp', ['test', 'libs/sql/tests/pg_services.derp', '-I', 'libs/sql',
-    '-I', 'libs/postgres', '-I', 'libs/sqlite', '-I', 'libs/tls', '-lpq', '-lssl', '-lcrypto', '-lsqlite3', '--filter', 'effect_pg_services'],
+    '-I', 'libs/postgres', '-I', 'libs/sqlite', '-I', 'libs/tls', '-lpq', '-lssl', '-lcrypto', '-lsqlite3'],
   { env, encoding: 'utf8', timeout: 90000 })
   delete env.DERP_PG_TEST_SECRET
   assert.equal(child.status, 0, child.stdout + child.stderr)

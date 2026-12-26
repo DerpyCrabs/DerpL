@@ -79,7 +79,7 @@ const expected = reference(JS)
 assert.deepEqual(reference(TS),expected)
 // Miri does not implement the OpenSSL digest, HMAC and PBKDF2 entry points.
 const run = spawnSync(process.env.DERP || 'bin/derp',['test','-I','libs/postgres','-lpq','-lcrypto',
-  'libs/postgres/auth_tests.derp','--filter','pg_auth'],{encoding:'utf8',timeout:60000})
+  'libs/postgres/auth_tests.derp'],{encoding:'utf8',timeout:60000})
 if (run.error) throw run.error
 assert.equal(run.status,0,run.stdout + run.stderr)
 assert.match(run.stdout,/^PASS pg_auth$/m)

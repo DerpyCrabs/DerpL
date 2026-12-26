@@ -170,7 +170,7 @@ const deps = ['workflow','workflow_proxy','sql','sqlite','postgres','persistence
   'http_client','tls','compress','websocket'].flatMap(name => ['-I', 'libs/' + name])
 const result = spawnSync(process.env.DERP || 'bin/derp', [
   'miri','--test','tests/effect/workflow_bindings.derp', ...deps,
-  '-lpq','-lsqlite3','-lcurl','-lssl','-lcrypto','-lz','-ldeflate','--filter','workflow_bindings'
+  '-lpq','-lsqlite3','-lcurl','-lssl','-lcrypto','-lz','-ldeflate'
 ], { encoding: 'utf8', cwd: fileURLToPath(new URL('../..',import.meta.url)) })
 if (result.status !== 0) throw Error(result.stdout + result.stderr)
 assert.match(result.stdout, /^PASS workflow_bindings$/m)

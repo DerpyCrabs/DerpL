@@ -166,8 +166,10 @@ int fixture_damage_area(const struct drm_mode_rect *rect) {
     return (rect->x2 - rect->x1) * (rect->y2 - rect->y1);
 }
 
-// A batch and the single-head commits can fail independently.
-static unsigned commit_index, accepted_commits, next_blob;
+// Only the wake-mask fixture scripts busy commits. Other tests rely on
+// the normal invalid-descriptor failure to check rollback of properties.
+static int commit_index = -1;
+static unsigned accepted_commits, next_blob;
 static int live_blobs;
 void fixture_accept_commits(unsigned mask) { commit_index = 0; accepted_commits = mask; }
 int fixture_live_blobs(void) { return live_blobs; }
@@ -185,6 +187,10 @@ int drmModeDestroyPropertyBlob(int fd, uint32_t id) {
 }
 int drmModeAtomicCommit(int fd, const drmModeAtomicReqPtr req, uint32_t flags, void *data) {
     assert(fd == -1 && req && commit_index < 32);
+    if (commit_index < 0) {
+        errno = EBADF;
+        return -1;
+    }
     if (accepted_commits & (1u << commit_index++)) return 0;
     errno = EBUSY;
     return -1;

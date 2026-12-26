@@ -30,10 +30,10 @@ async function listen(address,accept) {
   await new Promise((ok,fail) => server.once('error',fail).listen(address,ok))
   return server.address()
 }
-async function run(file,filter,options) {
-  const cmd = ['test',file,'-I','libs/postgres','-lpq','-lssl','-lcrypto',...options,'--filter',filter]
+async function run(file,expected,options) {
+  const cmd = ['test',file,'-I','libs/postgres','-lpq','-lssl','-lcrypto',...options]
   const { stdout } = await promisify(execFile)(env.DERP || 'bin/derp',cmd,{ env,timeout:90000 }).finally(() => peers.check())
-  assert.ok(stdout.includes('PASS '+filter),stdout)
+  assert.ok(stdout.includes('PASS '+expected),stdout)
   process.stdout.write(stdout)
 }
 try {

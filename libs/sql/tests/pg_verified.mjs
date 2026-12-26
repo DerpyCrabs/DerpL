@@ -178,8 +178,7 @@ try {
   const { dates, required } = await reference(readFileSync(root,'utf8'))
   writeFileSync(join(dir,'pg_dump'), `#!${process.execPath}\n(${observeDump.toString()})()\n`, { mode: 0o700 })
   const child = spawnSync(process.env.DERP || 'bin/derp', ['test','libs/sql/tests/pg_verified.derp',
-    '-I','libs/sql','-I','libs/postgres','-I','libs/sqlite','-I','libs/tls','-lpq','-lssl','-lcrypto','-lsqlite3',
-    '--filter','pg_verified'], { encoding: 'utf8', timeout: 90000, env: { ...env, PATH: dir + ':' + env.PATH,
+    '-I','libs/sql','-I','libs/postgres','-I','libs/sqlite','-I','libs/tls','-lpq','-lssl','-lcrypto','-lsqlite3'], { encoding: 'utf8', timeout: 90000, env: { ...env, PATH: dir + ':' + env.PATH,
       DERP_DUMP_DIR: dir, DERP_DUMP_ROOT: root, DERP_DUMP_WRONG_CA: readFileSync(other,'utf8'),
       DERP_DUMP_URL: url, DERP_DUMP_SOCKET: join(dir,'.s.PGSQL.' + port), PGPASSWORD: 'ignored' } })
   if (child.error) throw child.error

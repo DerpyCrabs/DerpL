@@ -296,8 +296,7 @@ try {
     ...await hookParents(false),...await hookParents(true),...await overlap(),await replacementTraces()]
   // PgResolved.open_wire calls PQconnectStartParams, outside the Miri bridge.
   const child = spawnSync(process.env.DERP || 'bin/derp',['test','libs/sql/tests/pg_trace.derp',
-    '-I','libs/sql','-I','libs/postgres','-I','libs/sqlite','-I','libs/tls','-lpq','-lssl','-lcrypto','-lsqlite3',
-    '--filter','pg_statement_trace'],{ env: { ...env, DERP_SQL_TRACE_DIR: host },encoding:'utf8',timeout:90000 })
+    '-I','libs/sql','-I','libs/postgres','-I','libs/sqlite','-I','libs/tls','-lpq','-lssl','-lcrypto','-lsqlite3'],{ env: { ...env, DERP_SQL_TRACE_DIR: host },encoding:'utf8',timeout:90000 })
   if (child.error) throw child.error
   assert.equal(child.status,0,child.stdout + child.stderr)
   for (const line of child.stdout.split(/\r?\n/)) if (line.startsWith('PASS ')) console.log(line)

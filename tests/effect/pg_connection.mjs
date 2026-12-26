@@ -312,7 +312,7 @@ try {
   assert.deepEqual(await run(PgConnectionTs),expected)
   // Miri's libpq adapter lacks PQconninfoParse, PQconnectStartParams and PQconnectPoll.
   const { stdout:output } = await promisify(execFile)('bin/derp',['test','-I','libs/postgres','-lpq','-lssl','-lcrypto',
-    'libs/postgres/connection_tests.derp','--filter','pg_connection'],{
+    'libs/postgres/connection_tests.derp'],{
     env:{ ...env,DERP_PG_GATE:gate,DERP_PG_REFUSE:refuse,DERP_PG_FRAGMENT:fragment,DERP_PG_SOCKET:socket,DERP_PG_CERT:cert,DERP_PG_URI:uri,DERP_PG_SECRET:secret },
     encoding:'utf8',timeout:60000
   })

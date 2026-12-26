@@ -34,6 +34,7 @@ await E.runPromise(E.gen(function* () {
       yield* Deferred.succeed(first,undefined)
       yield* Deferred.await(finish)
     }
+    if (n === 2) return yield* E.fail(n*10 + (yield* Tenant))
     if (n === 3) {
       yield* Deferred.succeed(third,undefined)
       yield* Deferred.await(release)
@@ -45,7 +46,8 @@ await E.runPromise(E.gen(function* () {
   const abandoned = yield* start(get(1,1))
   yield* Deferred.await(first)
   yield* Fiber.interrupt(abandoned)
-  const b = yield* get(2,2)
+  const b = yield* E.flip(get(2,2))
+  assert.equal(b,22)
   const blocked = yield* start(get(3,3))
   yield* Deferred.await(third)
   const joined = yield* start(get(1,9))

@@ -178,7 +178,7 @@ try {
   for (const layer of layers) expected.push(...await Effect.runPromise(Effect.provide(prepare, layer)))
   const output = execFileSync(process.env.DERP || 'bin/derp', ['miri', '--test', '-I', 'libs/persistence',
     '-I', 'libs/sql', '-I', 'libs/postgres', '-I', 'libs/sqlite',
-    'libs/persistence/tests/kv_adapters.derp', '--filter', 'kv_adapters'], { cwd: root, env, encoding: 'utf8', timeout: 90000 })
+    'libs/persistence/tests/kv_adapters.derp'], { cwd: root, env, encoding: 'utf8', timeout: 90000 })
   assert.match(output, /^PASS kv_adapters$/m)
   assert.ok(output.split('\n').includes(expected.join('/')), output + ' expected ' + expected.join('/'))
   checkTree(tree, opened[1], outside)

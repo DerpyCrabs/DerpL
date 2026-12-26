@@ -127,7 +127,7 @@ console.log(index % 2 ? 'INSERT INTO history;' : 'CREATE TABLE fixture;')
       assert(escape.stdout.includes('failed (1 error(s))'))
     }
     const child = spawn(derp, ['test', `libs/sql/tests/${suite}.derp`, ...includes,
-      '-lpq', '-lssl', '-lcrypto', '-lsqlite3', '--filter', suite], { env, encoding: 'utf8', timeout: 90000 })
+      '-lpq', '-lssl', '-lcrypto', '-lsqlite3'], { env, encoding: 'utf8', timeout: 90000 })
     let output = ''
     child.stdout.on('data', chunk => { output += chunk.toString() })
     child.stderr.pipe(process.stderr, { end: false })

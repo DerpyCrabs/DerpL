@@ -44,6 +44,14 @@ Native suites, including sanitized ones, reuse compiled binaries in
 to select a cache directory relative to the caller, even for an external
 plan. Use `bin/derp clean` with the same settings to clear that cache.
 
+Run `bin/derp test --exact incremental` to exercise native dependency
+invalidation, same-timestamp edits and test selection on cache hits.
+For timing a single suite, pass `--stats` and use the same `--target-dir`
+on the first and subsequent invocations. Phase timings go to stderr.
+Large native suites with `--sanitize` can compile in separate units. To
+compare layouts, use `--single-unit` and `--modular` with the same suite
+and sanitizer flags. The two layouts use distinct artifact cache entries.
+
 ## Selecting tests after a change
 
 Run these commands from a package with a `derp.toml` file.
@@ -75,8 +83,21 @@ The matrix bootstraps a compiler in a temporary directory. It records each
 command's exit status, duration and log name in `target/matrix/report.json`.
 The report is updated as each command finishes.
 
+Run `bin/derp test --exact bootstrap:self_host_fixed_point` to check the
+installed compiler. The runner emits the full compiler C source and compiles
+it with Clang at `-O2` with warnings as errors. If available, `ccache` can
+reuse the object across private job directories. The runner always links
+the second compiler, runs it and compares both C files byte for byte.
+Set `CCACHE_DISABLE=1` to force a fresh object.
+
+For the SDK and full matrices, install both Effect reference trees in
+`target/effect-reference` and `target/effect-google-reference` using the
+pinned commands in [EFFECT_PARITY.md](EFFECT_PARITY.md). The matrix installs
+and compares every local package in dependency order. A package contributes
+public declarations to the SDK index when it has an `[sdk]` contract.
+
 For the full matrix, build the release references in the sibling
-`derp-llm-provider` and `DerpEcosystem/vendor/derp-media-server` directories
+`derp-llm-provider` and `derp-media-server` directories
 with `cargo build --locked --release --target-dir target`. The gateway
 checks compare CLI and HTTP behavior, hold 16 concurrent streams, test
 cancellation and exact accounting, and exercise bridge errors on loopback.
@@ -84,7 +105,13 @@ Use `bin/derp test tests/pass/derive_command.derp --sanitize` and
 `bin/derp test tests/pass/derive_config.derp --sanitize` for focused checks
 of parsing, validation, error cleanup and source reporting.
 
-With `git config core.hooksPath .githooks`, the pre-push hook runs the SDK
+With `git config core.hooksPath .githooks`, pre-commit runs the raw pointer
+audit, the verification suite and the staged file checks concurrently.
+Up to four tasks can run at once. Each non-test entry also has to compile
+to a private object file. Run `git hook run pre-commit` to check the index
+without committing.
+
+The pre-push hook runs the SDK
 once against a fresh PostgreSQL cluster. It sets `DERP_TEST_PG` for the
 run and rejects failures and skipped tests. The server listens only on a
 private Unix socket and is removed on exit. Install the PostgreSQL server
@@ -105,6 +132,17 @@ The graphics checks run a private Wayland compositor and Xwayland. The
 matrix requires a working Vulkan driver and can use Mesa Lavapipe. The
 native FFI checks use a test broker for seat requests and an in-memory GBM
 backend. They do not switch the active terminal or reconfigure a monitor.
+
+The SDK respects `VK_DRIVER_FILES` and `VK_ICD_FILENAMES`. With neither set,
+the isolated Vulkan tests look for Mesa Lavapipe in `target/lavapipe/usr`.
+When `rune:live` requires Vulkan on the private pixman compositor, it
+prefers Lavapipe even with a hardware driver selected. This compositor
+cannot import hardware GPU buffers. Vulkan is still required.
+The test plan starts the graphics suites with
+`VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1` and `__GL_APPLICATION_PROFILE=0`.
+This keeps driver caches visible to LeakSanitizer and excludes NVIDIA desktop
+profiles from the test process. Leak detection stays enabled. For direct
+sanitized package runs outside the plan, pass these settings to the command.
 
 The SDK index links each public declaration to test entry points. The final
 check matches the suite path and test name against passing results, including
@@ -148,6 +186,10 @@ fn positive_only(x: i32) {
 - Non-trap fatal signals such as `SIGSEGV` are never accepted as expected traps and fail with `signal N`. Unreaped child processes and timeouts still fail the case.
 - Calling `test_skip(...)` and returning before trapping records a normal `skip` in both native and Miri runs.
 - Both native execution and `derp miri --test` support `@expect_trap` with matching pass/fail/skip semantics.
+
+`harness_skip_reporting` checks both skip cases in nested native and Miri
+runs. It validates the case names, reasons and summary counts so every skip
+in the outer SDK report still fails the push gate.
 
 ### Package test build settings (`[test]` in `derp.toml`)
 
@@ -340,7 +382,18 @@ tags = ["boot"]
   executable position. A command returning zero succeeds. Set
   `report = "test"` to require native schema 1 JSON lines as well. Project
   plans and commands execute trusted code.
-* `-j N` bounds concurrent jobs. Equal nonempty `resource` names serialize
+* `-j N` bounds concurrent jobs. With `-j 1` the runner follows plan order.
+  When both kinds of work are ready, the parallel runner aims to use half
+  the workers for native sanitizer packages and the rest for other jobs.
+  A large package can run two Clang processes. Mixing the queues spreads
+  memory use across the run. Either queue can use all available workers.
+  Jobs with a named resource stay in the regular queue.
+* Parallel proof and check-elision jobs
+  share the solver budget of one verifier (up to 16 online CPUs), with
+  at least one worker per job. Set `DERP_VERIFY_JOBS` in the environment
+  or a job's `env` to choose that verifier's worker count. A single job
+  uses the standalone verifier's default.
+* Equal nonempty `resource` names serialize
   jobs within one invocation. A resource name does not lock another runner
   or reserve a machine outside the process. A job has a 300,000 ms default
   timeout and a combined 64 MiB output budget. `--repeat N` repeats each

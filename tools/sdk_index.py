@@ -249,7 +249,7 @@ def matrix_check(entry):
         return "database"
     if entry.startswith("tests/ffi/"):
         return "ffi"
-    if entry.startswith(("tests/pass/", "tests/os_examples/", "tests/stress/")) or (entry.startswith("tests/") and entry.count("/") == 1) or entry == "tools/test_runner.derp":
+    if entry.startswith(("tests/pass/", "tests/os_examples/", "tests/stress/", "tests/fixtures/rune/wayland/")) or (entry.startswith("tests/") and entry.count("/") == 1) or entry == "tools/test_runner.derp":
         return "sdk"
     return {
         "compiler/main.derp": "interpreted",
@@ -343,6 +343,8 @@ def build(compiler, std, sources):
         samples[sources / entry] = [arg for dep in deps for arg in ("-I", sources / "libs" / dep)]
     samples[sources / "tests/fixtures/rune/client.derp"] = ["-I", sources / "libs/rune"]
     samples[sources / "tests/fixtures/rune/xwayland.derp"] = ["-I", sources / "libs/xcb"]
+    samples[sources / "tests/fixtures/rune/wayland/lifecycle.derp"] = [
+        arg for dep in ("rune", "wayland", "wayland_protocols") for arg in ("-I", sources / "libs" / dep)]
     samples[sources / "tests/ffi/desktop.derp"] = ["-I", sources / "libs/input", "-I", sources / "libs/seat_input"]
     samples[sources / "tests/ffi/gst_pipeline.derp"] = ["-I", sources / "libs/gstreamer"]
     samples[sources / "tests/ffi/wayland_events.derp"] = ["-I", sources / "libs/wayland"]
@@ -591,8 +593,13 @@ def search(index, resource, mode, result, profile, allow, lock_level, *, include
                 continue
             if allow is not None and not set(symbol["effects"]) <= allow:
                 continue
-            if (allow is not None or lock_level is not None) and (symbol.get("projected_effects") or
-                    any(v.get("propagated") for v in symbol.get("generic_parameters", []))):
+            # A callback's inferred capability set does not erase the
+            # declaration's own lock bound. A capability budget still needs
+            # a fully known effect set.
+            if (allow is not None or lock_level is not None) and symbol.get("projected_effects"):
+                continue
+            if (allow is not None or (lock_level is not None and not symbol["lock_bound"])) and any(
+                    v.get("propagated") for v in symbol.get("generic_parameters", [])):
                 continue
             generics = {v["name"] for v in symbol.get("generic_parameters", []) if v["kind"] != "effect"}
             bindings = {}

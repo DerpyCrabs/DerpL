@@ -56,7 +56,7 @@ const miri = process.argv.includes('--miri')
 if (miri) console.error('sql_interrupt requires native threads for SQLite cancellation')
 const output = execFileSync(process.env.DERP || 'bin/derp', [
   'test','tests/database/sql_interrupt.derp','-I','libs/postgres','-I','libs/sqlite','-I','libs/sql',
-  '-lpq','-lsqlite3',...(miri ? [] : ['--sanitize']),'--filter','sql_interrupt'
+  '-lpq','-lsqlite3',...(miri ? [] : ['--sanitize'])
 ], {
   cwd: fileURLToPath(new URL('../..',import.meta.url)), encoding: 'utf8',
   env: { ...process.env, DERP_SQL_INTERRUPT: trace }

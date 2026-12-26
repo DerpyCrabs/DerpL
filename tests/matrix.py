@@ -10,6 +10,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import tomllib
 
 @contextmanager
 def pipewire_session(env):
@@ -48,7 +49,7 @@ eco = projects / "DerpEcosystem-DerpL"
 media = eco / "vendor/derp-media-server"
 llm = projects / "derp-llm-provider-derp"
 fuzz = projects / "DerpL-fuzzers"
-reference = projects / "DerpEcosystem/vendor/derp-media-server"
+reference = projects / "derp-media-server"
 media_ref = reference / "target/release/derp-media-server"
 llm_ref = projects / "derp-llm-provider/target/release/derp-llm-provider"
 out = root / "target/matrix"
@@ -73,6 +74,16 @@ def write_json(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
     tmp.replace(path)
+
+
+def checked_linkage(index_path, results):
+    with index_path.open("rb") as stream:
+        index = json.load(stream)
+    missing = {e["matrix_check"] for m in index["modules"].values()
+               for s in m["symbols"] for e in s["examples"]} - results.keys()
+    if missing:
+        raise RuntimeError(f"unverified SDK example suites: {sorted(missing)}")
+    return index["linkage"]
 
 
 def run():
@@ -100,6 +111,10 @@ def run():
             if not shutil.which("qemu-system-aarch64") and (qemu / "bin/qemu-system-aarch64").is_file():
                 env["PATH"] = str(qemu / "bin") + os.pathsep + env["PATH"]
                 env["QEMU_MODULE_DIR"] = str(qemu / "lib/qemu")
+
+            # Installed packages and ports run outside the SDK test plan.
+            graphics = dict(env, __GL_APPLICATION_PROFILE="0",
+                            VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING="1")
 
             def check(name, *command, environment=env, cwd=None):
                 log = out / (name + ".log")
@@ -178,12 +193,14 @@ def run():
             check("tools", compiler, "test", "--exact", "tools:check")
             check("wave4", compiler, "test", "--exact", "wave4")
             check("vscode-ext", "node", "editors/vscode-derplang/test_ext.mjs")
-            index = json.loads((out / "sdk-index.json").read_text())
-            packages = index["packages"]
-            graph = TopologicalSorter({k: v["dependencies"] for k, v in packages.items()})
+            # Compare-installed checks every local package. Only packages with
+            # an [sdk] contract also contribute to the public API index.
+            packages = {p.parent.name: tomllib.loads(p.read_text())
+                        for p in sorted((root / "libs").glob("*/derp.toml"))}
+            graph = TopologicalSorter({k: v.get("dependencies", {}) for k, v in packages.items()})
             report["packages"] = {}
             for lib in graph.static_order():
-                package = packages[lib]
+                package = packages[lib]["package"]
                 check("package-" + lib, compiler, "pkg", "install", root / "libs" / lib)
                 manifest = stage / "packages" / lib / package["version"] / "derp.toml"
                 flags = ("-O0",) if lib in ("ai", "http_api") else ()
@@ -192,10 +209,13 @@ def run():
                 if lib == "pipewire":
                     with pipewire_session(env) as private:
                         check(*command, environment=private)
+                elif lib in ("rune", "vk_compositor"):
+                    check(*command, environment=graphics)
                 else:
                     check(*command)
+                contract = packages[lib].get("sdk", {})
                 report["packages"][lib] = dict(version=package["version"],
-                    level=package["level"], profile=package["profile"])
+                    level=contract.get("level"), profile=contract.get("profile"))
             check("package-sources", py, stage / "tools/sdk_index.py", "--sources", root,
                   "--compare-installed", stage / "packages")
             check("sdk-fixtures", compiler, "test", "--exact", "sdk:fixtures")
@@ -207,10 +227,10 @@ def run():
                 report["manifests"] = {}
                 for project in (bird, messenger, eco, llm, fuzz):
                     label = project.relative_to(projects).as_posix().replace("/", "-")
-                    index = stage / f"consumer-{label}.json"
+                    project_index = stage / f"consumer-{label}.json"
                     check("index-" + label, py, stage / "tools/query_project.py", "index", project,
-                          "--derp", compiler, "-o", index)
-                    inventory = json.loads(index.read_text())
+                          "--derp", compiler, "-o", project_index)
+                    inventory = json.loads(project_index.read_text())
                     entries = sorted(folder / "derp.toml" for folder, files in source_dirs(project)
                                      if "derp.toml" in files)
                     if not entries:
@@ -242,8 +262,7 @@ def run():
                 for name, project in (("derpbird", bird), ("derpmessenger", messenger)):
                     check(name, "dbus-run-session", "--", compiler, "test",
                           "derp.toml", "--sanitize", "--json", cwd=project,
-                          environment=dict(env, __GL_APPLICATION_PROFILE="0",
-                                           VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING="1"))
+                          environment=graphics)
                 check("ecosystem", "bash", eco / "scripts/test.sh")
                 check("desktop-build", "bash", eco / "scripts/build.sh")
                 check("session", stage / "apps/derpecosystem-session", "--self-test")
@@ -266,11 +285,7 @@ def run():
                     raise RuntimeError("native suite did not run the expected cases")
             check("sdk-query", compiler, "test", "--exact", "sdk:query",
                   environment=dict(env, DERP_SDK_INDEX=str(out / "sdk-index.json")))
-            missing = {e["matrix_check"] for m in index["modules"].values()
-                       for s in m["symbols"] for e in s["examples"]} - results.keys()
-            if missing:
-                raise RuntimeError(f"unverified SDK example suites: {sorted(missing)}")
-            report["linkage"] = index["linkage"]
+            report["linkage"] = checked_linkage(out / "sdk-index.json", results)
         report["status"] = "passed"
     except (OSError, ValueError, RuntimeError) as e:
         report.update(status="failed", reason=str(e))
