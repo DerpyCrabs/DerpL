@@ -329,6 +329,220 @@ THEOREMS = {
 (assert (not (and abs_udiv_ok abs_urem_ok mask_mod_ok (=> rng_guard rng_divrem_ok))))
 (check-sat)
 """,
+    "T12_unsigned_interval_comparisons": """
+(set-logic QF_BV)
+; SmtCtx.mk_binop uses inclusive endpoints. Interchanging x and y
+; gives the other two comparisons. No arithmetic on endpoints is needed.
+(declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 64))
+(declare-const xl (_ BitVec 64))
+(declare-const xh (_ BitVec 64))
+(declare-const yl (_ BitVec 64))
+(declare-const yh (_ BitVec 64))
+(assert (and (bvule xl x) (bvule x xh) (bvule yl y) (bvule y yh)))
+(assert (not (and
+    (=> (bvult xh yl) (and (bvult x y) (not (bvuge x y)) (distinct x y)))
+    (=> (bvuge xl yh) (and (not (bvult x y)) (bvuge x y)))
+    (=> (and (= xl xh) (= yl yh) (= xl yl)) (= x y)))))
+(check-sat)
+""",
+    "T13_quantified_successor_range": """
+(set-logic QF_LIA)
+; Membership equivalence for arbitrary predicates, for both forall and
+; exists. The endpoints of the integer domain may be signed or unsigned
+; and any width. Model the successor wrapping at the maximum explicitly.
+(declare-const minimum Int)
+(declare-const maximum Int)
+(declare-const lo Int)
+(declare-const last Int)
+(declare-const k Int)
+(assert (and (<= minimum lo maximum) (<= minimum last maximum) (<= minimum k maximum)))
+(define-fun hi () Int (ite (= last maximum) minimum (+ last 1)))
+(assert (not (= (and (<= lo k) (< k hi))
+                (and (< lo hi) (or (= k last) (and (<= lo k) (< k last)))))))
+(check-sat)
+""",
+    "T14_unsigned_multiplication_threshold": """
+(set-logic QF_NIA)
+; Euclidean division of the largest representable value by a positive
+; factor c gives q and r. The threshold is valid for any word width.
+(declare-const c Int)
+(declare-const x Int)
+(declare-const y Int)
+(declare-const q Int)
+(declare-const r Int)
+(declare-const max_value Int)
+(assert (and (> c 0) (>= x 0) (>= q 0) (>= r 0) (< r c)))
+(assert (and (>= y 0) (<= y c)))
+(assert (= max_value (+ (* q c) r)))
+(assert (not (and (= (<= (* x c) max_value) (<= x q))
+                  (=> (<= x q) (<= (* x y) max_value)))))
+(check-sat)
+""",
+    "T15_unsigned_quotient_guards": """
+(set-logic QF_NIA)
+; For d > 0, q = floor(limit / d). Division by zero is checked
+; separately. Even an unconstrained quotient cannot overflow x * 0.
+(declare-const limit Int)
+(declare-const max_value Int)
+(declare-const d Int)
+(declare-const x Int)
+(declare-const q Int)
+(declare-const r Int)
+(assert (and (>= limit 0) (<= limit max_value) (>= x 0) (>= d 0) (>= q 0)))
+(assert (=> (> d 0) (and (= limit (+ (* q d) r)) (>= r 0) (< r d))))
+(assert (not (and (=> (>= d 2) (<= (* 2 q) limit))
+                  (=> (<= x q) (<= (* x d) max_value)))))
+(check-sat)
+""",
+    "T16_modular_product_bounds": """
+(set-logic QF_NIA)
+; The upper bound holds even if the full product wraps many times.
+; A positive factor preserves the lower bound only without wraparound.
+(declare-const x Int)
+(declare-const y Int)
+(declare-const hi Int)
+(declare-const modulus Int)
+(declare-const wraps Int)
+(declare-const product Int)
+(assert (and (>= x 0) (>= y 0) (<= x hi) (> modulus 0) (>= wraps 0)))
+(assert (and (>= product 0) (< product modulus)))
+(assert (= (* x y) (+ (* wraps modulus) product)))
+(assert (not (and (<= product (* hi y))
+                  (=> (and (> x 0) (< (* x y) modulus)) (<= y product)))))
+(check-sat)
+""",
+    "T17_checked_access_successor": """
+(set-logic QF_BV)
+; The bounds check itself must be proved on entry. Only the outgoing
+; path of this block carries the bound. A different predecessor at the
+; join can still reach the successor with an arbitrary index.
+(declare-const entry Bool)
+(declare-const edge Bool)
+(declare-const other Bool)
+(declare-const i (_ BitVec 64))
+(declare-const length (_ BitVec 64))
+(declare-const goal Bool)
+(define-fun valid () Bool (bvult i length))
+(define-fun checked () Bool (=> entry valid))
+(define-fun original () Bool (or other (and entry edge)))
+(define-fun after () Bool (or other (and entry valid edge)))
+(assert (not (= (and checked (=> original goal))
+                (and checked (=> after goal)))))
+(check-sat)
+""",
+    "T18_half_width_unsigned_product": """
+(set-logic QF_NIA)
+; With base = 2^(width/2), the full-width modulus is base^2.
+; Prove the bound and the nonzero implication only under both guards.
+(declare-const base Int)
+(declare-const x Int)
+(declare-const y Int)
+(assert (> base 1))
+(define-fun limit () Int (- base 1))
+(define-fun product () Int (* x y))
+(assert (and (<= 0 x limit) (<= 0 y limit)))
+(assert (not (and (< product (* base base))
+                  (<= product (* limit limit))
+                  (or (= x 0) (= y 0) (> product 0)))))
+(check-sat)
+""",
+    "T19_unsigned_remainder_low_bits": """
+(set-logic QF_BV)
+; The remainder is at most divisor - 1, which fits in the mask.
+; Prove the identity for every unsigned value up to the mask.
+(declare-const mask (_ BitVec 64))
+(declare-const r (_ BitVec 64))
+(assert (bvule r mask))
+(assert (= (bvand mask (bvadd mask (_ bv1 64))) (_ bv0 64)))
+(assert (not (= (bvand r mask) r)))
+(check-sat)
+""",
+    "T20_signed_product_endpoints": """
+(set-logic QF_NIA)
+; A signed word with sign bit of weight S represents [-S, S-1].
+; xn and yn bound the magnitudes of the negative operands.
+(declare-const S Int)
+(declare-const xn Int)
+(declare-const xp Int)
+(declare-const yn Int)
+(declare-const yp Int)
+(declare-const x Int)
+(declare-const y Int)
+(assert (and (> S 0) (>= xn 0) (>= xp 0) (>= yn 0) (>= yp 0)))
+(assert (and (<= (- xn) x xp) (<= (- yn) y yp)))
+(assert (and (< (* xn yn) S) (< (* xp yp) S)
+             (<= (* xn yp) S) (<= (* xp yn) S)))
+(assert (not (and (<= (- S) (* x y)) (< (* x y) S))))
+(check-sat)
+""",
+    "T21_high_mask_rounds_down": """
+(set-logic QF_BV)
+; All 65 alignments of a 64-bit word, including both endpoint masks.
+(declare-const x (_ BitVec 64))
+(assert (not (and
+""" + "\n".join(
+        f"  (= (bvand x (_ bv{(1 << 64) - (1 << k)} 64)) "
+        f"(bvshl (bvlshr x (_ bv{k} 64)) (_ bv{k} 64)))" for k in range(65)
+    ) + """
+)))
+(check-sat)
+""",
+    "T22_remainder_distance": """
+(set-logic QF_NIA)
+; Write each dividend as its quotient times d plus its remainder.
+; No restrictions on quotients or remainders are needed for this lemma.
+(declare-const d Int)
+(declare-const q Int)
+(declare-const p Int)
+(declare-const r Int)
+(declare-const s Int)
+(define-fun x () Int (+ (* q d) r))
+(define-fun y () Int (+ (* p d) s))
+(define-fun gap () Int (- (- x r) (- y s)))
+(assert (>= d 0))
+(assert (not (or (= gap 0) (= gap d) (= gap (- d))
+                 (>= gap (* 2 d)) (<= gap (* (- 2) d)))))
+(check-sat)
+""",
+    "T23_array_read_through_stores_and_joins": """
+(set-logic QF_AUFBV)
+(declare-const a (Array (_ BitVec 64) (_ BitVec 32)))
+(declare-const b (Array (_ BitVec 64) (_ BitVec 32)))
+(declare-const i (_ BitVec 64))
+(declare-const j (_ BitVec 64))
+(declare-const v (_ BitVec 32))
+(declare-const c Bool)
+(assert (not (and
+    (= (select (store a j v) i) (ite (= i j) v (select a i)))
+    (= (select (ite c a b) i) (ite c (select a i) (select b i))))))
+(check-sat)
+""",
+    "T24_bitwise_integer_relations": """
+(set-logic QF_LIA)
+; Induct over bit positions. All five sums start at zero. Adding
+; the next bit of any nonnegative weight preserves these relations
+; over unbounded integers, including a carry out of the top bit.
+(declare-const a Int)
+(declare-const b Int)
+(declare-const both Int)
+(declare-const either Int)
+(declare-const diff Int)
+(declare-const x Bool)
+(declare-const y Bool)
+(declare-const w Int)
+(define-fun add_bit ((n Int) (bit Bool)) Int (+ n (ite bit w 0)))
+(define-fun inv ((p Int) (q Int) (u Int) (v Int) (d Int)) Bool
+    (and (<= u p) (<= u q) (<= p v) (<= q v)
+         (= (+ p q) (+ v u)) (= (+ p q) (+ d (* 2 u)))))
+(assert (>= w 0))
+(assert (inv a b both either diff))
+(assert (not (and (inv 0 0 0 0 0)
+    (inv (add_bit a x) (add_bit b y)
+         (add_bit both (and x y)) (add_bit either (or x y))
+         (add_bit diff (xor x y))))))
+(check-sat)
+""",
 }
 
 

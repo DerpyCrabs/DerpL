@@ -49,7 +49,7 @@ def replay(path):
         if verdict is not None:
             raise ValueError(f"{path}: unexpected command after check-sat")
         output = command.invoke(solver, parser.getSymbolManager()).strip()
-        if command.getCommandName() == "check-sat":
+        if command.getCommandName() in ("check-sat", "check-sat-assuming"):
             verdict = output
         elif output:
             raise ValueError(f"{path}: {output}")

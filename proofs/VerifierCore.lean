@@ -1,17 +1,12 @@
 /-
   Formal Soundness Specification of the DerpL MIR Verifier Core (Lean 4)
   ======================================================================
-  Defines a small-step/big-step operational semantics for a core fragment of DerpL MIR
-  (bitvector arithmetic, checked division/bounds, branches, inductive loops with
-  unsigned decreasing measures, and check elision) and states/proves:
-    1. Symbolic VC soundness (`vc_sound`)
-    2. Loop-cut inductive rule soundness (`loop_rule_sound`)
-    3. Check-elision observational equivalence (`elision_preserves_semantics`)
-    4. Unconditional `assume`-guard soundness (`assume_guard_sound`)
+  This model covers guarded execution, inductive loops with a decreasing
+  natural-number measure, assume guards and alias havoc.
+  Check it with `lean proofs/VerifierCore.lean`.
 
-  Machine-checked on every CI run via `uv run --no-project proofs/verifier_core_soundness.py`
-  (Z3 + cvc5 with Alethe proof certificates); this Lean 4 module mirrors the exact core
-  model for external proof-assistant checking (`lake build` / `lean proofs/VerifierCore.lean`).
+  The release matrix separately checks the SMT rules, including fixed-width
+  arithmetic and quantifiers, with `uv run --no-project proofs/verifier_core_soundness.py`.
 -/
 
 namespace DerpL.VerifierCore

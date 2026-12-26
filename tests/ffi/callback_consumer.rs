@@ -10,6 +10,12 @@ unsafe extern "C" fn observe(event: *const Event) -> dl_callback_unit {
 }
 
 fn main() {
+    let mut counter = contracts::make_counter(true).unwrap();
+    assert_eq!(contracts::take_counter(&mut counter), u64::MAX - 1);
+    assert_eq!(contracts::take_counter(&mut counter), 7);
+    let mut empty = contracts::make_counter(false).unwrap();
+    assert_eq!(contracts::take_counter(&mut empty), 7);
+
     let bank = Counters {
         tag: 1,
         flags: 2,

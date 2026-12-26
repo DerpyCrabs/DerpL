@@ -2,7 +2,9 @@
 
 ## Bootstrap
 
-Run [compiler/build.sh](compiler/build.sh) from a source checkout. The trust root consists of Clang, the build environment and the [pinned C snapshot](compiler/seed.sha256). The checksum detects corruption. Review the snapshot with the source that produced it. The script builds the seed, a first compiler from the current DerpL sources and a release compiler. Each stage has its own cache. Both compilers must emit identical C for the current compiler with line directives disabled. Only then does the script build the test runner and install both tools in `bin`.
+Run [compiler/build.sh](compiler/build.sh) from a source checkout. The trust root consists of Clang, the build environment and the [pinned C snapshot](compiler/seed.sha256). The checksum detects corruption. Review the snapshot with the source that produced it.
+
+Clang builds the temporary seed at O1 with function inlining disabled. The seed then builds the first compiler from current sources in parallel at O1. That compiler produces the single-unit release compiler. Each stage has its own cache. Both compilers must emit identical C for the current compiler with line directives disabled. Only then does the script build the release test runner and install both tools in `bin`.
 
 For a change the seed cannot parse, first use a development compiler that understands the changed language and library layout. Run `compiler/refresh_seed.sh path/to/derp`. It compiles the new snapshot and checks that it reproduces itself before updating the compressed source and checksum. Recheck with the clean bootstrap.
 
@@ -36,18 +38,76 @@ The [driver](compiler/main.derp) resolves `TargetInfo` (`triple`, `arch`, `os`, 
 
 Compiler tables must stop on failed growth before publishing an index. `require_storage` checks fallible vector and buffer appends. Index-returning arenas already stop on allocation failure.
 
+The loader indexes local import names after resolving public re-exports. Specialization and semantic checks share the resulting module and original name. The AST indexes methods and attributes by owner in source order. The checker uses the same ordering for nested closure captures, including when a later capture belongs to an outer closure. An effect slot is identified by its owner, method, lexical binding and effect key. Signature buckets narrow the candidates for indirect calls and scoped callback typedefs. Structural comparison and the applicable effect checks still decide each match.
+
+Checks that only need diagnostics reuse the MIR workspace after each body. Cross-function write summaries, outstanding loans and effect constraints survive until the graph has been checked. Native generation retains full MIR through emission, then releases the AST, checker and MIR before object compilation. Stack-size diagnostics keep the symbol, source location and byte budget needed to inspect the linked file.
+
+For hosted executables and native tests the C emitter schedules declarations and bodies from entry points, retained symbols and emitted references, including callbacks in global initializers and generated dispatch thunks. Declarations and definitions use separate buffers so newly discovered references never require moving the existing output. All bodies still undergo semantic and ownership checks. Explicit `emit-c`, modular builds, libraries, freestanding targets, assembly inputs, stack-size checks and trap inspection keep complete definitions.
+
+On a native artifact miss, modular builds group bodies by module for incremental reuse. Large sanitizer test suites group whole functions by emitted size because one module can contain most of the specializations. Each unit shares the declarations and runtime preamble. Only the root unit defines global state and the test harness. At most two Clang jobs compile sanitized units concurrently per compiler process.
+
 [MIR](compiler/mir.derp) lowers cleanup (`defer`, `errdefer`, `out` destination initialization, `with` handler scopes), performs dataflow analysis (linearity, `out`-parameter full initialization on normal exit and linear rollback on `Err` exit, scoped borrows, view escape, storage origin), and records state inspection markers. Linear initialization and scoped borrows use changed blocks and reach a fixed point before diagnostics are issued. The CLI and LSP both check MIR.
 
 `inspect --state` is error-tolerant: even when MIR dataflow reports borrow or linearity errors (`DL300x`/`DL310x`), the lowered state markers (live bindings, `must_consume` obligations, pending cleanups, active loans) are still emitted so agents can diagnose and fix errors in a single turn. Diagnostics carry machine-applicable `edits` verified against `source_version` SHA-256 digests (`derp fix`), and `--json` is supported uniformly across `check`, `verify`, `test`, `miri`, `build`, and `dump-mir`.
 
 [Verification](compiler/verify.derp), [interpretation](compiler/miri/engine.derp) and [C emission](compiler/codegen/c23.derp) are separate consumers. `derp verify --json` emits Z3 counterexamples for satisfiable negated conditions. Infeasible `requires` entries (`infeasible`) and unknown results fail verification with no counterexample. An explicit `assume` is guarded in SMT so the verifier retries successful proofs without the assumption, distinguishes `conditional` results, and aborts `--verify-elide-checks` when any proof is conditional, infeasible, or fails. Raw-pointer writes keep runtime checks in that body, and static/const initializer escapes preserve private callee `requires` checks. Bounded quantifiers (`forall`/`exists` over `..` or `..=`) lower to executable loops in MIR/C23/MIRI and are translated directly into SMT-LIB2 quantifiers by the verifier; `old(expr)` inside `ensures(...)` snapshots pre-body state at function entry (and uses pre-call state at modular call sites).
 
-Verifier assurance runs across five layers:
+The verifier interns identical terms within a function outside quantifier
+binders. It discharges unsigned comparisons from inclusive ranges and
+recognizes mandatory branch guards such as `x <= limit / y` before `x * y`.
+Constant division and remainder use the same fixed-width evaluator as
+compile-time expressions. Division by zero and signed overflow keep their
+own obligations. For an unsigned remainder with a positive constant
+divisor the verifier exposes the known zero high bits to the bit-vector
+solver, even when the comparison against the divisor folds to true.
+For signed products, the verifier bounds negative and positive magnitudes
+separately. Opposite signs can produce the signed minimum. Equal signs
+must fit below the sign bit. This covers a sign-extended coordinate
+multiplied by a widened unsigned index or its successor.
+Entry feasibility uses `check-sat-assuming` with the entry path and
+the complete precondition prefix. Exact proof queries assert reachability
+and the negated property together so the solver can simplify them jointly.
+An index check keeps its original proof
+obligation. At the end of the block its successful bound joins the path
+condition on outgoing edges only. This applies to body blocks dominated
+by the function entry, outside the `requires` prefix, and stops once an
+`assume` guard appears. A half-open quantified range ending in
+`last + 1` can be split into the prefix and a single instance at `last`.
+The nonempty-range test accounts for signed and unsigned wraparound.
+
+Outside quantifiers a read can look through array stores and branch
+joins. A store changes the read exactly when their indices agree. Both
+arms of a join use the same read index. Each read visits at most 64
+distinct stores or joins, reusing shared subexpressions. It retains an
+ordinary SMT array select for any unexpanded suffix.
+
+The linear integer abstraction overapproximates bit-vector executions.
+For example, when both factors fit in half the unsigned word width, their
+product fits in the full width and is positive if both factors are nonzero.
+The solver receives this fact as an implication guarded by both bounds.
+For an unsigned bit pattern, a mask of low bits selects a remainder and
+its complement rounds down to the same power-of-two alignment. Other
+ANDs share an uninterpreted function so equal operands produce equal
+results. The unsigned integer sum of two bit patterns is their OR plus
+their AND, or their XOR plus twice their AND. The linear encoding uses
+these equalities before any reduction to the source width, preserving
+the carry even for two 64-bit operands.
+For a common divisor `d`, the values `x - (x % d)` are multiples
+of `d`. Comparing each to the first one preserves exact distances of
+zero and one period while allowing any distance of at least two periods.
+Each worker isolates its linear queries with SMT-LIB `push` and `pop`,
+including all declarations. Exact queries start from a reset solver.
+Only an unsatisfiable negated goal discharges a condition at this stage.
+Every other result goes to the exact encoding. Identical pending queries
+share a verdict after a byte comparison excluding the location comment.
+Each site retains its own diagnostic, SMT dump and check-elision decision.
+
+The verifier has five independent checks.
 - `python3 tests/integer_semantics.py` exhaustively checks every `u8`/`i8` pair (65,536 pairs) and unary/cast input across MIRI, the MIRI integer evaluator, C23 (guarded, elided, and native overflow under UBSan), and universal SMT equivalence across all integer widths (`u8`..`isize`).
 - `bin/derp test --exact verifier:differential` replays Z3 counterexamples directly in MIRI and sanitized C23 binaries and verifies both positive check elision and fail-closed elision rejection.
 - `bin/derp test --exact verifier:mutation` mutates both verified programs and `compiler/verify.derp` itself to measure mutation kill rate across the verification test suite.
 - `uv run --no-project tests/solver_agreement.py` replays uncached SMT-LIB 2.6 queries across Z3 and cvc5 with internal model checking, proof checking, and Alethe proof certificate validation.
-- `uv run --no-project proofs/verifier_core_soundness.py` (mirrored in Lean 4 at [VerifierCore.lean](proofs/VerifierCore.lean)) machine-checks the core soundness theorems (branch merge, check-elision observational equivalence, inductive loop rule, alias havoc, and `assume`-guard soundness) in both Z3 and cvc5/Alethe.
+- `uv run --no-project proofs/verifier_core_soundness.py` checks the core proof rules in both Z3 and cvc5/Alethe, including interval bounds, widened products, quantified prefixes and propagation of successful index checks. [VerifierCore.lean](proofs/VerifierCore.lean) separately models check elision, the loop rule, alias havoc and `assume` guards.
 
 ## C23 Lowering Invariants
 

@@ -129,7 +129,7 @@ fn zero_page(out dst: Page) {
 
 ### Formal Verification (Z3) & MIRI
 
-Functions can attach `requires`, `ensures`, `invariant`, and `decreases` clauses verified automatically by Z3 via `bin/derp verify`, with `--verify-elide-checks` to strip proven-safe bounds and overflow checks. `bin/derp miri` interprets MIR directly to catch undefined behavior, aliasing violations, data races and leaks. [Hosted execution](SPEC.md#63-miri-execution) can perform real I/O and call native libraries. Only run trusted programs.
+Functions can attach `requires`, `ensures`, `invariant`, and `decreases` clauses. `bin/derp verify` proves simple conditions from value ranges and branch guards, then submits the remaining obligations to Z3. Use `--verify-elide-checks` to strip proven-safe bounds and overflow checks. `bin/derp miri` interprets MIR directly to catch undefined behavior, aliasing violations, data races and leaks. [Hosted execution](SPEC.md#63-miri-execution) can perform real I/O and call native libraries. Only run trusted programs.
 
 Struct predicates such as `struct Span invariant(self.lo <= self.hi) { lo: usize, hi: usize }`
 are checked at construction, direct field updates and function boundaries.
@@ -143,8 +143,11 @@ predicate pure so its evaluation cannot invalidate earlier facts.
 
 Run `bin/derp test --tag verify` for the verification suite. Use
 `DERP_VERIFY_CACHE_STATS=1 bin/derp verify libs/image/derp.toml` to check reuse.
-Add `--no-verify-cache` only for an independent solver run.
-`DERP_VERIFY_CACHE_STATS=1` reports solver calls and hits. A query key includes
+Add `--no-verify-cache` to bypass the disk cache. The statistics include
+local proofs (`local`), duplicate requests within the batch (`shared`),
+disk cache hits (`hits`, `model_hits`) and queries sent to Z3 (`solver_calls`).
+The query count includes linear arithmetic attempts, exact bit-vector
+fallbacks, model requests and assumption rechecks. A query key includes
 the solver version, time limit and SMT input through that obligation.
 Moving a diagnostic line preserves its key. A change to a premise or goal
 invalidates it. Unknown results are retried. In JSON output, failed solver
