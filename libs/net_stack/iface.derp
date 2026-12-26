@@ -1,0 +1,1205 @@
+// Freestanding Interface polling engine, generational SocketHandle registry
+// backed by LinearSlotMap, and Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCPv4 dispatch
+// over the abstract NetDevice interface.
+
+import std.alloc.vec.{ Vec };
+import std.alloc.deque.{ Deque };
+import std.alloc.slot_map.{ TypedHandle, LinearSlotMap };
+import std.core.storage.{ Unstored };
+import eth.{
+    ETH_HEADER_LEN, MIN_FRAME_LEN, MAX_FRAME_LEN, ETHERTYPE_IPV4, ETHERTYPE_ARP,
+    NetError, InstantMs, DurationMs, ChecksumOffload, MacAddr, EthHeader, FrameBuf, NetDevice,
+    parse_eth, emit_eth
+};
+import ipv4.{
+    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, IPV4_DEFAULT_TTL,
+    Ipv4Addr, Ipv4Cidr, Endpoint, Ipv4Header, Ipv4RouteTable,
+    parse_ipv4, emit_ipv4, build_icmp_echo_reply
+};
+import arp.{
+    ARP_OP_REQUEST, ARP_OP_REPLY, ArpCache,
+    parse_arp, build_arp_request_frame, build_arp_reply_frame, build_gratuitous_arp_frame
+};
+import udp.{
+    UDP_HEADER_LEN, UdpPacket, UdpSocket, parse_udp, emit_udp
+};
+import tcp_wire.{
+    TCP_MIN_HEADER_LEN, TCP_RST, TCP_ACK, TcpHeader, parse_tcp, emit_tcp
+};
+import tcp_state.{ CLOSED, LISTEN };
+import tcp_socket.{ TcpSocket, TcpTxSegment };
+import dhcpv4.{
+    DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DhcpClient, DhcpRetryConfig, DhcpEvent, DhcpConfig
+};
+
+pub const SOCKET_KIND_TCP: u8 = 1u8;
+pub const SOCKET_KIND_UDP: u8 = 2u8;
+
+const MAX_POLL_RX_BUDGET: usize = 64usize;
+const MAX_TCP_BURST_PER_SOCKET: usize = 64usize;
+const MAX_TX_QUEUE: usize = 64usize;
+
+// Private-field generational handle: only Interface can construct one,
+// preventing forgery, cross-kind confusion, and use-after-close across slot reuse.
+pub struct SocketHandle {
+    index: u32,
+    generation: u32,
+    kind: u8,
+}
+
+impl SocketHandle {
+    pub fn index(self) -> u32 { return self.index; }
+    pub fn generation(self) -> u32 { return self.generation; }
+    pub fn is_tcp(self) -> bool { return self.kind == SOCKET_KIND_TCP; }
+    pub fn is_udp(self) -> bool { return self.kind == SOCKET_KIND_UDP; }
+    pub fn eq(self, other: SocketHandle) -> bool {
+        return self.index == other.index && self.generation == other.generation && self.kind == other.kind;
+    }
+}
+
+struct TcpSlotMeta {
+    generation: u32,
+    retired: bool,
+    inner: Option[TypedHandle[TcpSocket]],
+}
+
+struct UdpSlotMeta {
+    generation: u32,
+    retired: bool,
+    inner: Option[TypedHandle[UdpSocket]],
+}
+
+pub struct InterfaceConfig {
+    pub mac: MacAddr,
+    pub random_seed: u64 = 1u64,
+    pub ip_cidr: Option[Ipv4Cidr] = None,
+    pub default_route: Option[Ipv4Addr] = None,
+}
+
+pub enum PollIngressResult {
+    None,
+    PacketProcessed,
+    SocketStateChanged,
+}
+
+pub enum PollResult {
+    Idle,
+    Progressed,
+}
+
+fn prng_step(inout state: u64) -> u64 {
+    var x = if state == 0u64 { 0x9e3779b97f4a7c15u64 } else { state };
+    x ^= x >> 12u32;
+    x ^= x << 25u32;
+    x ^= x >> 27u32;
+    state = x;
+    return x *% 0x2545f4914f6cdd1du64;
+}
+
+pub linear struct Interface {
+    mac: MacAddr,
+    routes: Ipv4RouteTable,
+    arp: ArpCache,
+    dhcp: Option[DhcpClient],
+    tcp_map: LinearSlotMap[TcpSocket],
+    tcp_meta: Vec[TcpSlotMeta],
+    udp_map: LinearSlotMap[UdpSocket],
+    udp_meta: Vec[UdpSlotMeta],
+    tx_queue: Deque[FrameBuf],
+    ip_ident: u16,
+    prng: u64,
+    last_now_ms: u64,
+}
+
+impl Interface {
+    pub fn new(cfg: InterfaceConfig) -> Result[Interface, NetError] {
+        if !cfg.mac.is_unicast() {
+            return Err(NetError.InvalidConfig);
+        }
+        var routes = Ipv4RouteTable.new();
+        if let Some(c) = cfg.ip_cidr {
+            if c.prefix_len > 32u8 || !c.address.is_unicast() {
+                return Err(NetError.InvalidConfig);
+            }
+            routes.cidr = Some(c);
+        }
+        if let Some(gw) = cfg.default_route {
+            try routes.set_default_route(gw);
+        }
+        let seed = if cfg.random_seed == 0u64 { 0x517cc1b727220a95u64 } else { cfg.random_seed };
+        return Ok(Interface {
+                mac: cfg.mac,
+                routes: routes,
+                arp: ArpCache.new(),
+                dhcp: None,
+                tcp_map: LinearSlotMap::[TcpSocket].new(),
+                tcp_meta: Vec::[TcpSlotMeta].new(),
+                udp_map: LinearSlotMap::[UdpSocket].new(),
+                udp_meta: Vec::[UdpSlotMeta].new(),
+                tx_queue: Deque::[FrameBuf].new(),
+                ip_ident: 1u16,
+                prng: seed,
+                last_now_ms: 0u64,
+            });
+    }
+
+    pub fn mac_address(self) -> MacAddr { return self.mac; }
+    pub fn ip_cidr(self) -> Option[Ipv4Cidr] { return self.routes.cidr; }
+    pub fn ip_addr(self) -> Option[Ipv4Addr] { return self.routes.local_addr(); }
+    pub fn default_route(self) -> Option[Ipv4Addr] { return self.routes.default_gateway; }
+    pub fn arp_entry_count(self) -> usize { return self.arp.entry_count(); }
+
+    pub fn update_ip_addrs(inout self, cidr: Option[Ipv4Cidr]) {
+        self.routes.cidr = cidr;
+    }
+
+    pub fn set_default_route(inout self, gw: Ipv4Addr) -> Result[(), NetError] {
+        return self.routes.set_default_route(gw);
+    }
+
+    pub fn clear_default_route(inout self) {
+        self.routes.clear_default_route();
+    }
+
+    pub fn send_gratuitous_arp(inout self) -> bool can(Alloc) {
+        let Some(ip) = self.routes.local_addr() else { return false; };
+        var fb = FrameBuf.empty();
+        let Some(n) = build_gratuitous_arp_frame(self.mac, ip, fb.data.as_mut_slice()) else {
+            return false;
+        };
+        fb.len = n;
+        return self.enqueue_tx_frame(fb);
+    }
+
+    pub fn enable_dhcp(inout self, now: InstantMs) {
+        let seed = prng_step(inout self.prng);
+        self.dhcp = Some(DhcpClient.new(self.mac, seed, now.ms));
+    }
+
+    pub fn disable_dhcp(inout self) {
+        self.dhcp = None;
+    }
+
+    pub fn dhcp_set_retry_config(inout self, cfg: DhcpRetryConfig) {
+        if let Some(d0) = self.dhcp {
+            var d = d0;
+            d.set_retry_config(cfg);
+            self.dhcp = Some(d);
+        }
+    }
+
+    pub fn dhcp_retry_config(self) -> Option[DhcpRetryConfig] {
+        return match self.dhcp {
+            Some(d) => Some(d.retry_config()),
+            None => None,
+        };
+    }
+
+    pub fn dhcp_poll_event(inout self) -> DhcpEvent {
+        let Some(d0) = self.dhcp else { return DhcpEvent.None; };
+        var d = d0;
+        let ev = d.poll_event();
+        self.dhcp = Some(d);
+        return ev;
+    }
+
+    pub fn dhcp_apply_event(inout self, ev: DhcpEvent) -> Result[(), NetError] {
+        match ev {
+            DhcpEvent.None => return Ok(()),
+            DhcpEvent.Deconfigured => {
+                self.routes.clear_default_route();
+                self.routes.cidr = None;
+                return Ok(());
+            },
+            DhcpEvent.Configured(cfg) => {
+                self.routes.clear_default_route();
+                self.routes.cidr = Some(cfg.address);
+                if let Some(gw) = cfg.router {
+                    try self.routes.set_default_route(gw);
+                }
+                return Ok(());
+            },
+        }
+    }
+
+    fn next_iss(inout self) -> u32 {
+        return (prng_step(inout self.prng) & 0xffffffffu64) as u32;
+    }
+
+    fn next_ip_ident(inout self) -> u16 {
+        let id = self.ip_ident;
+        self.ip_ident = id +% 1u16;
+        return id;
+    }
+
+    fn enqueue_tx_frame(inout self, fb: FrameBuf) -> bool can(Alloc) {
+        if self.tx_queue.len() >= MAX_TX_QUEUE {
+            return false;
+        }
+        match self.tx_queue.push(fb) {
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+    }
+
+    // ========================================================================
+    // Generational TCP Socket Registry
+    // ========================================================================
+
+    fn resolve_tcp(self, handle: SocketHandle) -> Option[TypedHandle[TcpSocket]] {
+        if !handle.is_tcp() {
+            return None;
+        }
+        let idx = handle.index as usize;
+        if idx >= self.tcp_meta.len() {
+            return None;
+        }
+        let Some(m) = self.tcp_meta.get(idx) else {
+            return None;
+        };
+        if m.retired || m.generation != handle.generation {
+            return None;
+        }
+        return m.inner;
+    }
+
+    pub fn add_tcp(inout self, own sock: TcpSocket) -> Result[SocketHandle, NetError] can(Alloc) {
+        let th = match self.tcp_map.insert(move sock) {
+            Ok(h) => h,
+            Err(unstored) => {
+                let Unstored { reason: _, item } = move unstored;
+                (move item).dispose();
+                return Err(NetError.OutOfMemory);
+            },
+        };
+        let count = self.tcp_meta.len();
+        for i in 0usize..count {
+            let Some(m) = self.tcp_meta.get(i) else { continue; };
+            let is_free = !m.retired && match m.inner { None => true, Some(_) => false };
+            if is_free {
+                let updated = TcpSlotMeta { generation: m.generation, retired: false, inner: Some(th) };
+                let _ = self.tcp_meta.set(i, updated);
+                return Ok(SocketHandle { index: i as u32, generation: m.generation, kind: SOCKET_KIND_TCP });
+            }
+        }
+        let entry = TcpSlotMeta { generation: 1u32, retired: false, inner: Some(th) };
+        match self.tcp_meta.push(entry) {
+            Ok(_) => return Ok(SocketHandle { index: count as u32, generation: 1u32, kind: SOCKET_KIND_TCP }),
+            Err(_) => {
+                if let Some(s) = self.tcp_map.remove(th) {
+                    (move s).dispose();
+                }
+                return Err(NetError.OutOfMemory);
+            },
+        }
+    }
+
+    pub fn remove_tcp(inout self, handle: SocketHandle) -> Result[TcpSocket, NetError] can(Alloc) {
+        let Some(th) = self.resolve_tcp(handle) else {
+            return Err(NetError.InvalidHandle);
+        };
+        let idx = handle.index as usize;
+        let Some(m) = self.tcp_meta.get(idx) else {
+            return Err(NetError.InvalidHandle);
+        };
+        let next_retired = m.generation == u32.MAX;
+        let next_gen = if next_retired { m.generation } else { m.generation + 1u32 };
+        let _ = self.tcp_meta.set(idx, TcpSlotMeta { generation: next_gen, retired: next_retired, inner: None });
+        match self.tcp_map.remove(th) {
+            Some(s) => return Ok(move s),
+            None => return Err(NetError.InvalidHandle),
+        }
+    }
+
+    pub fn close_and_remove_tcp(inout self, handle: SocketHandle) -> Result[(), NetError] can(Alloc) {
+        let sock = try self.remove_tcp(handle);
+        (move sock).dispose();
+        return Ok(());
+    }
+
+    pub fn tcp_connect(inout self, handle: SocketHandle, remote: Endpoint, local_port: u16, now: InstantMs) -> Result[(), NetError] {
+        let Some(local_ip) = self.routes.local_addr() else { return Err(NetError.WouldBlock); };
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        let iss = self.next_iss();
+        let local_ep = Endpoint.new(local_ip, local_port);
+        return match self.tcp_map.with_mut::[Result[(), NetError]](th, |inout s| s.connect(local_ep, remote, iss, now.ms)) {
+            Some(r) => r,
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_listen(inout self, handle: SocketHandle, port: u16, now: InstantMs) -> Result[(), NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with_mut::[Result[(), NetError]](th, |inout s| s.listen(port, now.ms)) {
+            Some(r) => r,
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_send(inout self, handle: SocketHandle, data: Slice[u8]) -> Result[usize, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with_mut::[Result[usize, NetError]](th, |inout s| s.send_slice(data)) {
+            Some(r) => r,
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_recv(inout self, handle: SocketHandle, out: MutSlice[u8], now: InstantMs) -> Result[usize, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with_mut::[Result[usize, NetError]](th, |inout s| s.recv_slice(out, now.ms)) {
+            Some(r) => r,
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_close(inout self, handle: SocketHandle, now: InstantMs) -> Result[(), NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with_mut::[()](th, |inout s| { s.close(now.ms); }) {
+            Some(_) => Ok(()),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_abort(inout self, handle: SocketHandle, now: InstantMs) -> Result[(), NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with_mut::[()](th, |inout s| { s.abort(now.ms); }) {
+            Some(_) => Ok(()),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_set_nagle(inout self, handle: SocketHandle, enabled: bool) -> Result[(), NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with_mut::[()](th, |inout s| { s.set_nagle_enabled(enabled); }) {
+            Some(_) => Ok(()),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_set_inactivity_timeout(inout self, handle: SocketHandle, timeout_ms: u32) -> Result[(), NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with_mut::[()](th, |inout s| { s.set_inactivity_timeout(timeout_ms); }) {
+            Some(_) => Ok(()),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_state(self, handle: SocketHandle) -> Result[u32, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[u32](th, |s| s.state()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_can_recv(self, handle: SocketHandle) -> Result[bool, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[bool](th, |s| s.can_recv()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_may_recv(self, handle: SocketHandle) -> Result[bool, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[bool](th, |s| s.may_recv()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_may_send(self, handle: SocketHandle) -> Result[bool, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[bool](th, |s| s.may_send()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_can_send(self, handle: SocketHandle) -> Result[bool, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[bool](th, |s| s.can_send()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_recv_capacity(self, handle: SocketHandle) -> Result[usize, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[usize](th, |s| s.recv_capacity()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_send_capacity(self, handle: SocketHandle) -> Result[usize, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[usize](th, |s| s.send_capacity()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_recv_queue(self, handle: SocketHandle) -> Result[usize, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[usize](th, |s| s.recv_queue()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_send_queue(self, handle: SocketHandle) -> Result[usize, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[usize](th, |s| s.send_queue()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_window_scale_enabled(self, handle: SocketHandle) -> Result[bool, NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[bool](th, |s| s.window_scale_enabled()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_endpoints(self, handle: SocketHandle) -> Result[Option[(Endpoint, Endpoint)], NetError] {
+        let Some(th) = self.resolve_tcp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.tcp_map.with::[Option[(Endpoint, Endpoint)]](th, |s| {
+                let Some(l) = s.local_endpoint() else { return None; };
+                let Some(r) = s.remote_endpoint() else { return None; };
+                return Some((l, r));
+            }) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn tcp_tuple_occupied(self, local: Ipv4Addr, local_port: u16, remote: Endpoint) -> bool {
+        let local_ep = Endpoint.new(local, local_port);
+        for i in 0usize..self.tcp_meta.len() {
+            let Some(m) = self.tcp_meta.get(i) else { continue; };
+            if let Some(th) = m.inner {
+                let hit = self.tcp_map.with::[bool](th, |s| {
+                        if s.state() == CLOSED {
+                            return false;
+                        }
+                        if s.state() == LISTEN {
+                            return s.matches_listener(local, local_port);
+                        }
+                        return s.matches_tuple(local_ep, remote);
+                    });
+                if let Some(true) = hit {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // ========================================================================
+    // Generational UDP Socket Registry
+    // ========================================================================
+
+    fn resolve_udp(self, handle: SocketHandle) -> Option[TypedHandle[UdpSocket]] {
+        if !handle.is_udp() {
+            return None;
+        }
+        let idx = handle.index as usize;
+        if idx >= self.udp_meta.len() {
+            return None;
+        }
+        let Some(m) = self.udp_meta.get(idx) else {
+            return None;
+        };
+        if m.retired || m.generation != handle.generation {
+            return None;
+        }
+        return m.inner;
+    }
+
+    pub fn add_udp(inout self, own sock: UdpSocket) -> Result[SocketHandle, NetError] can(Alloc) {
+        let th = match self.udp_map.insert(move sock) {
+            Ok(h) => h,
+            Err(unstored) => {
+                let Unstored { reason: _, item } = move unstored;
+                (move item).dispose();
+                return Err(NetError.OutOfMemory);
+            },
+        };
+        let count = self.udp_meta.len();
+        for i in 0usize..count {
+            let Some(m) = self.udp_meta.get(i) else { continue; };
+            let is_free = !m.retired && match m.inner { None => true, Some(_) => false };
+            if is_free {
+                let updated = UdpSlotMeta { generation: m.generation, retired: false, inner: Some(th) };
+                let _ = self.udp_meta.set(i, updated);
+                return Ok(SocketHandle { index: i as u32, generation: m.generation, kind: SOCKET_KIND_UDP });
+            }
+        }
+        let entry = UdpSlotMeta { generation: 1u32, retired: false, inner: Some(th) };
+        match self.udp_meta.push(entry) {
+            Ok(_) => return Ok(SocketHandle { index: count as u32, generation: 1u32, kind: SOCKET_KIND_UDP }),
+            Err(_) => {
+                if let Some(s) = self.udp_map.remove(th) {
+                    (move s).dispose();
+                }
+                return Err(NetError.OutOfMemory);
+            },
+        }
+    }
+
+    pub fn remove_udp(inout self, handle: SocketHandle) -> Result[UdpSocket, NetError] can(Alloc) {
+        let Some(th) = self.resolve_udp(handle) else {
+            return Err(NetError.InvalidHandle);
+        };
+        let idx = handle.index as usize;
+        let Some(m) = self.udp_meta.get(idx) else {
+            return Err(NetError.InvalidHandle);
+        };
+        let next_retired = m.generation == u32.MAX;
+        let next_gen = if next_retired { m.generation } else { m.generation + 1u32 };
+        let _ = self.udp_meta.set(idx, UdpSlotMeta { generation: next_gen, retired: next_retired, inner: None });
+        match self.udp_map.remove(th) {
+            Some(s) => return Ok(move s),
+            None => return Err(NetError.InvalidHandle),
+        }
+    }
+
+    pub fn close_and_remove_udp(inout self, handle: SocketHandle) -> Result[(), NetError] can(Alloc) {
+        let sock = try self.remove_udp(handle);
+        (move sock).dispose();
+        return Ok(());
+    }
+
+    pub fn udp_bind(inout self, handle: SocketHandle, port: u16) -> Result[(), NetError] {
+        let Some(th) = self.resolve_udp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.udp_map.with_mut::[Result[(), NetError]](th, |inout s| s.bind(port)) {
+            Some(r) => r,
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn udp_send_slice(inout self, handle: SocketHandle, payload: Slice[u8], dst: Endpoint) -> Result[(), NetError] can(Alloc) {
+        let Some(th) = self.resolve_udp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.udp_map.with_mut::[Result[(), NetError]](th, |inout s| s.send_slice(payload, dst)) {
+            Some(r) => r,
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn udp_recv(inout self, handle: SocketHandle, out: MutSlice[u8]) -> Result[Option[(Endpoint, usize)], NetError] can(Alloc) {
+        let Some(th) = self.resolve_udp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.udp_map.with_mut::[Result[Option[(Endpoint, usize)], NetError]](th, |inout s| s.recv(out)) {
+            Some(r) => r,
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn udp_can_recv(self, handle: SocketHandle) -> Result[bool, NetError] {
+        let Some(th) = self.resolve_udp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.udp_map.with::[bool](th, |s| s.can_recv()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn udp_send_queue(self, handle: SocketHandle) -> Result[usize, NetError] {
+        let Some(th) = self.resolve_udp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.udp_map.with::[usize](th, |s| s.send_queue()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn udp_local_port(self, handle: SocketHandle) -> Result[u16, NetError] {
+        let Some(th) = self.resolve_udp(handle) else { return Err(NetError.InvalidHandle); };
+        return match self.udp_map.with::[u16](th, |s| s.local_port()) {
+            Some(v) => Ok(v),
+            None => Err(NetError.InvalidHandle),
+        };
+    }
+
+    pub fn udp_port_occupied(self, port: u16) -> bool {
+        for i in 0usize..self.udp_meta.len() {
+            let Some(m) = self.udp_meta.get(i) else { continue; };
+            if let Some(th) = m.inner {
+                if let Some(true) = self.udp_map.with::[bool](th, |s| s.local_port() == port) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // ========================================================================
+    // Internal Frame Assembly & Transmission Helpers
+    // ========================================================================
+
+    fn send_or_arp_queue[D: NetDevice](
+        inout self,
+        inout dev: D,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        inout fb: FrameBuf,
+        now_ms: u64,
+    ) -> bool can(Alloc) {
+        if fb.len < MIN_FRAME_LEN || fb.len > MAX_FRAME_LEN {
+            return false;
+        }
+        if dst_ip.is_broadcast() {
+            let _ = emit_eth(
+                EthHeader { dst: MacAddr.broadcast(), src: self.mac, ethertype: ETHERTYPE_IPV4 },
+                fb.data.as_mut_slice(),
+            );
+            if !dev.tx_frame(fb.as_slice()) {
+                let _ = self.enqueue_tx_frame(fb);
+                return false;
+            }
+            return true;
+        }
+        let Some(next_hop) = self.routes.next_hop(dst_ip) else {
+            return false;
+        };
+        if let Some(dst_mac) = self.arp.lookup(next_hop, now_ms) {
+            let _ = emit_eth(
+                EthHeader { dst: dst_mac, src: self.mac, ethertype: ETHERTYPE_IPV4 },
+                fb.data.as_mut_slice(),
+            );
+            if !dev.tx_frame(fb.as_slice()) {
+                let _ = self.enqueue_tx_frame(fb);
+                return false;
+            }
+            return true;
+        }
+        let _ = emit_eth(
+            EthHeader { dst: MacAddr.zero(), src: self.mac, ethertype: ETHERTYPE_IPV4 },
+            fb.data.as_mut_slice(),
+        );
+        let need_req = self.arp.enqueue_pending(next_hop, fb, now_ms);
+        if need_req {
+            var arp_fb = FrameBuf.empty();
+            if let Some(alen) = build_arp_request_frame(self.mac, src_ip, next_hop, arp_fb.data.as_mut_slice()) {
+                arp_fb.len = alen;
+                if !dev.tx_frame(arp_fb.as_slice()) {
+                    let _ = self.enqueue_tx_frame(arp_fb);
+                }
+            }
+        }
+        return true;
+    }
+
+    fn queue_ipv4_rst(
+        inout self,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        has_ack: bool,
+        offload: ChecksumOffload,
+        dst_mac: MacAddr,
+    ) can(Alloc) {
+        var fb = FrameBuf.empty();
+        let hdr = TcpHeader {
+            src_port: src_port,
+            dst_port: dst_port,
+            seq: seq,
+            ack: ack,
+            flags: if has_ack { TCP_RST | TCP_ACK } else { TCP_RST },
+            window: 0u16,
+            ..default
+        };
+        let empty_payload: [u8; 0] = [];
+        let tcp_off = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN;
+        let Some(tcp_len) = emit_tcp(
+            src_ip,
+            dst_ip,
+            hdr,
+            empty_payload[..],
+            !offload.tx_tcp_udp,
+            fb.data.as_mut_slice()[tcp_off..],
+        ) else {
+            return;
+        };
+        let total_ip = IPV4_MIN_HEADER_LEN + tcp_len;
+        let ip_hdr = Ipv4Header {
+            total_len: total_ip as u16,
+            ident: self.next_ip_ident(),
+            protocol: IP_PROTO_TCP,
+            src: src_ip,
+            dst: dst_ip,
+            ..default
+        };
+        if !emit_ipv4(ip_hdr, !offload.tx_ipv4, fb.data.as_mut_slice()[ETH_HEADER_LEN..]) {
+            return;
+        }
+        if !emit_eth(
+            EthHeader { dst: dst_mac, src: self.mac, ethertype: ETHERTYPE_IPV4 },
+            fb.data.as_mut_slice(),
+        ) {
+            return;
+        }
+        fb.len = ETH_HEADER_LEN + total_ip;
+        let _ = self.enqueue_tx_frame(fb);
+    }
+
+    // ========================================================================
+    // Public Polling Engine (smoltcp-parity split + combined API)
+    // ========================================================================
+
+    pub fn poll_maintenance(inout self, now: InstantMs) {
+        if now.ms > self.last_now_ms {
+            self.last_now_ms = now.ms;
+        }
+        self.arp.expire(now.ms);
+        for i in 0usize..self.tcp_meta.len() {
+            let Some(m) = self.tcp_meta.get(i) else { continue; };
+            if let Some(th) = m.inner {
+                let _ = self.tcp_map.with_mut::[()](th, |inout s| { let _ = s.tick(now.ms); });
+            }
+        }
+        if let Some(d0) = self.dhcp {
+            var d = d0;
+            d.tick(now.ms);
+            self.dhcp = Some(d);
+        }
+    }
+
+    pub fn poll_ingress_single[D: NetDevice](inout self, now: InstantMs, inout dev: D) -> PollIngressResult can(Alloc) {
+        if now.ms > self.last_now_ms {
+            self.last_now_ms = now.ms;
+        }
+        var raw = FrameBuf.empty();
+        let Some(frame_len) = dev.rx_frame(raw.data.as_mut_slice()) else {
+            return PollIngressResult.None;
+        };
+        if frame_len < MIN_FRAME_LEN || frame_len > MAX_FRAME_LEN {
+            return PollIngressResult.PacketProcessed;
+        }
+        let frame = raw.data[..frame_len];
+        let Some(eth_hdr) = parse_eth(frame) else {
+            return PollIngressResult.PacketProcessed;
+        };
+        if !eth_hdr.dst.eq(self.mac) && !eth_hdr.dst.is_broadcast() {
+            return PollIngressResult.PacketProcessed;
+        }
+        let offload = dev.checksum_offload();
+
+        // ---- ARP ----
+        if eth_hdr.ethertype == ETHERTYPE_ARP {
+            let Some(arp_pkt) = parse_arp(frame[ETH_HEADER_LEN..]) else {
+                return PollIngressResult.PacketProcessed;
+            };
+            self.arp.insert(arp_pkt.spa, arp_pkt.sha, now.ms);
+            for _ in 0usize..8usize {
+                let Some(resolved_fb) = self.arp.pop_resolved(arp_pkt.spa, arp_pkt.sha) else {
+                    break;
+                };
+                let _ = self.enqueue_tx_frame(resolved_fb);
+            }
+            if arp_pkt.oper == ARP_OP_REQUEST {
+                if let Some(my_ip) = self.routes.local_addr() {
+                    if arp_pkt.tpa.eq(my_ip) {
+                        var reply = FrameBuf.empty();
+                        if let Some(rlen) = build_arp_reply_frame(self.mac, my_ip, arp_pkt.sha, arp_pkt.spa, reply.data.as_mut_slice()) {
+                            reply.len = rlen;
+                            let _ = self.enqueue_tx_frame(reply);
+                        }
+                    }
+                }
+            }
+            return PollIngressResult.PacketProcessed;
+        }
+
+        // ---- IPv4 ----
+        if eth_hdr.ethertype != ETHERTYPE_IPV4 {
+            return PollIngressResult.PacketProcessed;
+        }
+        let Some(parsed_ip) = parse_ipv4(frame[ETH_HEADER_LEN..], !offload.rx_ipv4) else {
+            return PollIngressResult.PacketProcessed;
+        };
+        let ip_hdr = parsed_ip.header;
+        if ip_hdr.is_fragmented() {
+            return PollIngressResult.PacketProcessed;
+        }
+        if let Some(cidr) = self.routes.cidr {
+            if cidr.contains(ip_hdr.src) && eth_hdr.src.is_unicast() {
+                self.arp.insert(ip_hdr.src, eth_hdr.src, now.ms);
+            }
+        }
+
+        let ip_payload = frame[(ETH_HEADER_LEN + parsed_ip.payload_start)..(ETH_HEADER_LEN + parsed_ip.payload_end)];
+
+        // ---- ICMP Echo Request ----
+        if ip_hdr.protocol == IP_PROTO_ICMP {
+            if !self.routes.accepts_dst(ip_hdr.dst) {
+                return PollIngressResult.PacketProcessed;
+            }
+            let Some(my_ip) = self.routes.local_addr() else {
+                return PollIngressResult.PacketProcessed;
+            };
+            var reply_fb = FrameBuf.empty();
+            let icmp_off = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN;
+            if let Some(icmp_len) = build_icmp_echo_reply(ip_payload, reply_fb.data.as_mut_slice()[icmp_off..]) {
+                let total_ip = IPV4_MIN_HEADER_LEN + icmp_len;
+                let rep_ip = Ipv4Header {
+                    total_len: total_ip as u16,
+                    ident: self.next_ip_ident(),
+                    protocol: IP_PROTO_ICMP,
+                    src: my_ip,
+                    dst: ip_hdr.src,
+                    ..default
+                };
+                if emit_ipv4(rep_ip, !offload.tx_ipv4, reply_fb.data.as_mut_slice()[ETH_HEADER_LEN..])
+                && emit_eth(
+                    EthHeader { dst: eth_hdr.src, src: self.mac, ethertype: ETHERTYPE_IPV4 },
+                    reply_fb.data.as_mut_slice(),
+                ) {
+                    reply_fb.len = ETH_HEADER_LEN + total_ip;
+                    let _ = self.enqueue_tx_frame(reply_fb);
+                }
+            }
+            return PollIngressResult.PacketProcessed;
+        }
+
+        // ---- UDP (including DHCPv4 client on port 68) ----
+        if ip_hdr.protocol == IP_PROTO_UDP {
+            let Some(udp_hdr) = parse_udp(ip_hdr.src, ip_hdr.dst, ip_payload, !offload.rx_tcp_udp) else {
+                return PollIngressResult.PacketProcessed;
+            };
+            let udp_payload = ip_payload[UDP_HEADER_LEN..(udp_hdr.length as usize)];
+            if udp_hdr.dst_port == DHCP_CLIENT_PORT && udp_hdr.src_port == DHCP_SERVER_PORT {
+                if let Some(d0) = self.dhcp {
+                    var d = d0;
+                    let changed = d.on_packet(udp_payload, now.ms);
+                    self.dhcp = Some(d);
+                    if changed {
+                        return PollIngressResult.SocketStateChanged;
+                    }
+                    return PollIngressResult.PacketProcessed;
+                }
+            }
+            if !self.routes.accepts_dst(ip_hdr.dst) {
+                return PollIngressResult.PacketProcessed;
+            }
+            let src_ep = Endpoint.new(ip_hdr.src, udp_hdr.src_port);
+            for i in 0usize..self.udp_meta.len() {
+                let Some(m) = self.udp_meta.get(i) else { continue; };
+                if let Some(th) = m.inner {
+                    let delivered = self.udp_map.with_mut::[bool](th, |inout s| {
+                            if s.matches_dst(ip_hdr.dst, udp_hdr.dst_port) {
+                                return s.push_rx(src_ep, udp_payload);
+                            }
+                            return false;
+                        });
+                    if let Some(true) = delivered {
+                        return PollIngressResult.SocketStateChanged;
+                    }
+                }
+            }
+            return PollIngressResult.PacketProcessed;
+        }
+
+        // ---- TCP ----
+        if ip_hdr.protocol == IP_PROTO_TCP {
+            if !self.routes.accepts_dst(ip_hdr.dst) || ip_hdr.dst.is_broadcast() {
+                return PollIngressResult.PacketProcessed;
+            }
+            let Some(parsed_tcp) = parse_tcp(ip_hdr.src, ip_hdr.dst, ip_payload, !offload.rx_tcp_udp) else {
+                return PollIngressResult.PacketProcessed;
+            };
+            let tcp_hdr = parsed_tcp.header;
+            let tcp_payload = ip_payload[parsed_tcp.payload_start..];
+            let local_ep = Endpoint.new(ip_hdr.dst, tcp_hdr.dst_port);
+            let remote_ep = Endpoint.new(ip_hdr.src, tcp_hdr.src_port);
+
+            // Pass 1: exact 4-tuple match.
+            var matched: Option[TypedHandle[TcpSocket]] = None;
+            for i in 0usize..self.tcp_meta.len() {
+                let Some(m) = self.tcp_meta.get(i) else { continue; };
+                if let Some(th) = m.inner {
+                    if let Some(true) = self.tcp_map.with::[bool](th, |s| s.matches_tuple(local_ep, remote_ep)) {
+                        matched = Some(th);
+                        break;
+                    }
+                }
+            }
+
+            // Pass 2: passive listener match on destination port.
+            if let None = matched {
+                for i in 0usize..self.tcp_meta.len() {
+                    let Some(m) = self.tcp_meta.get(i) else { continue; };
+                    if let Some(th) = m.inner {
+                        if let Some(true) = self.tcp_map.with::[bool](th, |s| s.matches_listener(ip_hdr.dst, tcp_hdr.dst_port)) {
+                            matched = Some(th);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(th) = matched {
+                let iss = self.next_iss();
+                let changed = self.tcp_map.with_mut::[bool](th, |inout s| {
+                        return s.on_segment(local_ep, remote_ep, tcp_hdr, tcp_payload, iss, now.ms);
+                    });
+                if let Some(true) = changed {
+                    return PollIngressResult.SocketStateChanged;
+                }
+                return PollIngressResult.PacketProcessed;
+            }
+
+            // Unmatched TCP segment: send RST unless incoming segment itself has RST.
+            if !tcp_hdr.is_rst() {
+                if tcp_hdr.is_ack() {
+                    self.queue_ipv4_rst(
+                        ip_hdr.dst, ip_hdr.src, tcp_hdr.dst_port, tcp_hdr.src_port,
+                        tcp_hdr.ack, 0u32, false, offload, eth_hdr.src,
+                    );
+                } else {
+                    let seg_len = (tcp_payload.len() as u32)
+                    + (if tcp_hdr.is_syn() { 1u32 } else { 0u32 })
+                    + (if tcp_hdr.is_fin() { 1u32 } else { 0u32 });
+                    self.queue_ipv4_rst(
+                        ip_hdr.dst, ip_hdr.src, tcp_hdr.dst_port, tcp_hdr.src_port,
+                        0u32, tcp_hdr.seq +% seg_len, true, offload, eth_hdr.src,
+                    );
+                }
+            }
+            return PollIngressResult.PacketProcessed;
+        }
+
+        return PollIngressResult.PacketProcessed;
+    }
+
+    pub fn poll_egress[D: NetDevice](inout self, now: InstantMs, inout dev: D) -> PollResult can(Alloc) {
+        if now.ms > self.last_now_ms {
+            self.last_now_ms = now.ms;
+        }
+        var progressed = false;
+        let offload = dev.checksum_offload();
+
+        // 1. Flush queued control / ARP / ICMP / resolved frames in strict FIFO order.
+        while self.tx_queue.len() > 0usize {
+            let Some(fb) = self.tx_queue.pop() else { break; };
+            if fb.len >= MIN_FRAME_LEN && fb.len <= MAX_FRAME_LEN {
+                if !dev.tx_frame(fb.as_slice()) {
+                    match self.tx_queue.push_front(fb) {
+                        Ok(_) => {},
+                        Err(_) => {},
+                    }
+                    return if progressed { PollResult.Progressed } else { PollResult.Idle };
+                }
+                progressed = true;
+            }
+        }
+
+        // 2. ARP pending request retries.
+        if let Some(my_ip) = self.routes.local_addr() {
+            for _ in 0usize..8usize {
+                let Some(target_ip) = self.arp.next_due_retry(now.ms) else { break; };
+                var arp_fb = FrameBuf.empty();
+                if let Some(alen) = build_arp_request_frame(self.mac, my_ip, target_ip, arp_fb.data.as_mut_slice()) {
+                    arp_fb.len = alen;
+                    if !dev.tx_frame(arp_fb.as_slice()) {
+                        let _ = self.enqueue_tx_frame(arp_fb);
+                        return PollResult.Progressed;
+                    }
+                    progressed = true;
+                }
+            }
+        }
+
+        // 3. DHCPv4 outbound packets.
+        if let Some(d0) = self.dhcp {
+            var d = d0;
+            var dhcp_buf = [0u8; 576];
+            if let Some((src_ip, dst_ip, dhcp_len)) = d.poll_tx(now.ms, dhcp_buf.as_mut_slice()) {
+                self.dhcp = Some(d);
+                var fb = FrameBuf.empty();
+                let udp_off = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN;
+                if let Some(udp_len) = emit_udp(
+                    src_ip, dst_ip, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+                    dhcp_buf[..dhcp_len], !offload.tx_tcp_udp,
+                    fb.data.as_mut_slice()[udp_off..],
+                ) {
+                    let total_ip = IPV4_MIN_HEADER_LEN + udp_len;
+                    let ip_hdr = Ipv4Header {
+                        total_len: total_ip as u16,
+                        ident: self.next_ip_ident(),
+                        protocol: IP_PROTO_UDP,
+                        src: src_ip,
+                        dst: dst_ip,
+                        ..default
+                    };
+                    if emit_ipv4(ip_hdr, !offload.tx_ipv4, fb.data.as_mut_slice()[ETH_HEADER_LEN..]) {
+                        fb.len = ETH_HEADER_LEN + total_ip;
+                        let _ = self.send_or_arp_queue(inout dev, src_ip, dst_ip, inout fb, now.ms);
+                        progressed = true;
+                    }
+                }
+            } else {
+                self.dhcp = Some(d);
+            }
+        }
+
+        // 4. UDP outbound datagrams.
+        if let Some(my_ip) = self.routes.local_addr() {
+            for i in 0usize..self.udp_meta.len() {
+                let Some(m) = self.udp_meta.get(i) else { continue; };
+                let Some(th) = m.inner else { continue; };
+                for _ in 0usize..16usize {
+                    var src_port = 0u16;
+                    let pkt_opt = self.udp_map.with_mut::[Option[UdpPacket]](th, |inout s| {
+                            src_port = s.local_port();
+                            return s.pop_tx();
+                        });
+                    let Some(inner_pkt) = move pkt_opt else { break; };
+                    let Some(pkt) = move inner_pkt else { break; };
+                    let UdpPacket { peer, payload } = move pkt;
+                    let fits_mtu = payload.len() <= (MAX_FRAME_LEN - ETH_HEADER_LEN - IPV4_MIN_HEADER_LEN - UDP_HEADER_LEN);
+                    if fits_mtu {
+                        var fb = FrameBuf.empty();
+                        let udp_off = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN;
+                        if let Some(udp_len) = emit_udp(
+                            my_ip, peer.addr, src_port, peer.port,
+                            payload.as_slice(), !offload.tx_tcp_udp,
+                            fb.data.as_mut_slice()[udp_off..],
+                        ) {
+                            let total_ip = IPV4_MIN_HEADER_LEN + udp_len;
+                            let ip_hdr = Ipv4Header {
+                                total_len: total_ip as u16,
+                                ident: self.next_ip_ident(),
+                                protocol: IP_PROTO_UDP,
+                                src: my_ip,
+                                dst: peer.addr,
+                                ..default
+                            };
+                            if emit_ipv4(ip_hdr, !offload.tx_ipv4, fb.data.as_mut_slice()[ETH_HEADER_LEN..]) {
+                                fb.len = ETH_HEADER_LEN + total_ip;
+                                let _ = self.send_or_arp_queue(inout dev, my_ip, peer.addr, inout fb, now.ms);
+                                progressed = true;
+                            }
+                        }
+                    }
+                    (move payload).dispose();
+                }
+            }
+        }
+
+        // 5. TCP outbound segments (bursting up to cwnd/window per poll).
+        var seg_payload = [0u8; 1460];
+        for i in 0usize..self.tcp_meta.len() {
+            let Some(m) = self.tcp_meta.get(i) else { continue; };
+            let Some(th) = m.inner else { continue; };
+            for _ in 0usize..MAX_TCP_BURST_PER_SOCKET {
+                let sp = seg_payload.as_mut_slice();
+                let tx_opt = self.tcp_map.with_mut::[Option[TcpTxSegment]](th, |inout s| {
+                        return s.poll_tx(now.ms, sp);
+                    });
+                let Some(Some(seg)) = tx_opt else { break; };
+                var fb = FrameBuf.empty();
+                let tcp_off = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN;
+                if let Some(tcp_len) = emit_tcp(
+                    seg.local_addr, seg.remote_addr, seg.header,
+                    seg_payload[..seg.payload_len], !offload.tx_tcp_udp,
+                    fb.data.as_mut_slice()[tcp_off..],
+                ) {
+                    let total_ip = IPV4_MIN_HEADER_LEN + tcp_len;
+                    let ip_hdr = Ipv4Header {
+                        total_len: total_ip as u16,
+                        ident: self.next_ip_ident(),
+                        protocol: IP_PROTO_TCP,
+                        src: seg.local_addr,
+                        dst: seg.remote_addr,
+                        ..default
+                    };
+                    if emit_ipv4(ip_hdr, !offload.tx_ipv4, fb.data.as_mut_slice()[ETH_HEADER_LEN..]) {
+                        fb.len = ETH_HEADER_LEN + total_ip;
+                        let sent = self.send_or_arp_queue(inout dev, seg.local_addr, seg.remote_addr, inout fb, now.ms);
+                        progressed = true;
+                        if !sent {
+                            return PollResult.Progressed;
+                        }
+                    }
+                }
+            }
+        }
+
+        return if progressed { PollResult.Progressed } else { PollResult.Idle };
+    }
+
+    pub fn poll[D: NetDevice](inout self, now: InstantMs, inout dev: D) -> PollResult can(Alloc) {
+        self.poll_maintenance(now);
+        var progressed = false;
+        for _ in 0usize..MAX_POLL_RX_BUDGET {
+            match self.poll_ingress_single(now, inout dev) {
+                PollIngressResult.None => break,
+                PollIngressResult.PacketProcessed | PollIngressResult.SocketStateChanged => {
+                    progressed = true;
+                },
+            }
+        }
+        match self.poll_egress(now, inout dev) {
+            PollResult.Progressed => progressed = true,
+            PollResult.Idle => {},
+        }
+        return if progressed { PollResult.Progressed } else { PollResult.Idle };
+    }
+
+    pub fn poll_at(self, now: InstantMs) -> Option[InstantMs] {
+        if self.tx_queue.len() > 0usize {
+            return Some(now);
+        }
+        var best = u64.MAX;
+        var found = false;
+
+        if let Some(w) = self.arp.next_wake_ms() {
+            best = w;
+            found = true;
+        }
+        if let Some(d) = self.dhcp {
+            if let Some(w) = d.next_wake_ms(now.ms) {
+                if !found || w < best {
+                    best = w;
+                    found = true;
+                }
+            }
+        }
+        for i in 0usize..self.udp_meta.len() {
+            let Some(m) = self.udp_meta.get(i) else { continue; };
+            if let Some(th) = m.inner {
+                if let Some(true) = self.udp_map.with::[bool](th, |s| s.send_packet_count() > 0usize) {
+                    return Some(now);
+                }
+            }
+        }
+        for i in 0usize..self.tcp_meta.len() {
+            let Some(m) = self.tcp_meta.get(i) else { continue; };
+            if let Some(th) = m.inner {
+                if let Some(Some(w)) = self.tcp_map.with::[Option[u64]](th, |s| s.next_wake_ms(now.ms)) {
+                    if !found || w < best {
+                        best = w;
+                        found = true;
+                    }
+                }
+            }
+        }
+        if found {
+            return Some(InstantMs.new(best));
+        }
+        return None;
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Interface { tcp_map, tcp_meta, udp_map, udp_meta, tx_queue, .. } = move self;
+        (move tcp_map).dispose();
+        (move tcp_meta).dispose();
+        (move udp_map).dispose();
+        (move udp_meta).dispose();
+        (move tx_queue).dispose();
+    }
+}
