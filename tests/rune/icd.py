@@ -20,7 +20,11 @@ def sanitized(env):
     if Path(env.get("VK_DRIVER_FILES", "")).name == "lvp_icd.json":
         preload = os.pathsep.join(filter(None, ["libvulkan_lvp.so", env.get("LD_PRELOAD")]))
         return dict(env, LD_PRELOAD=preload)
-    return env
+    # Keep module names visible at the end of a Vulkan run. Match only
+    # the NVIDIA allocations reproduced by vulkan_lifetime.c.
+    suppressions = Path(__file__).resolve().with_name("nvidia.lsan")
+    options = ":".join(filter(None, [f"suppressions={suppressions}", "print_suppressions=0", env.get("LSAN_OPTIONS")]))
+    return dict(env, VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING="1", LSAN_OPTIONS=options)
 
 
 def window_args():

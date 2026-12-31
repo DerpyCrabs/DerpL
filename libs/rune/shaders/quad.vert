@@ -23,12 +23,13 @@ layout(location=5) flat out vec4 axis;
 layout(location=6) flat out vec4 texBounds;
 layout(location=7) flat out vec4 style;
 layout(location=8) flat out vec4 shade;
+layout(location=9) out vec2 localImage;
 
 const vec2 vertices[6] = vec2[](vec2(0,0), vec2(1,0), vec2(0,1),
                                 vec2(0,1), vec2(1,0), vec2(1,1));
 void main() {
     box = rect;
-    corners = clamp(radii, 0.0, 0.5 * min(rect.z, rect.w));
+    corners = (params.x == 7.0 || params.x == 8.0 || params.x == 5.0 || params.x == 9.0) ? radii : clamp(radii, 0.0, 0.5 * min(rect.z, rect.w));
     bounds = clip;
     first = color;
     last = endColor;
@@ -43,5 +44,35 @@ void main() {
         halfSize = max(halfSize + shadow.z, vec2(0)) + 4.0 * params.z;
     }
     vec2 p = center + (2.0 * vertices[gl_VertexIndex] - 1.0) * (halfSize + 0.5);
+    // The second triangle of the six-vertex instance degenerates to C.
+    if (params.x == 5.0)
+        p = gl_VertexIndex == 0 ? rect.xy : gl_VertexIndex == 1 ? rect.zw : params.yz;
+    // A clipped layer keeps the full sampling extent in rect.
+    if (params.x == 7.0 && params.w == 1.0)
+        p = gl_VertexIndex == 0 ? gradient.xy : gl_VertexIndex == 1 ? gradient.zw : params.yz;
+    localImage = vertices[gl_VertexIndex] * rect.zw;
+    if (params.x == 6.0)
+        p = rect.xy + mat2(gradient.xy, gradient.zw) * localImage;
+    if (params.x == 9.0) {
+        vec2 u = gradient.xy, v = gradient.zw;
+        vec2 corner = vertices[gl_VertexIndex];
+        float area = abs(u.x * v.y - u.y * v.x);
+        if (params.z == 0.0 && area > 0.0) {
+            // Project the half-pixel square onto both inverse axes. Cover
+            // the fringe without drawing the whole AABB of a long diagonal.
+            float fringe = params.w != 0.0 ? 0.55 : 0.5;
+            vec2 pad = fringe * vec2(abs(v.x) + abs(v.y), abs(u.x) + abs(u.y)) / area;
+            if (max(pad.x, pad.y) < 1.0) {
+                vec2 t = corner + (2.0 * corner - 1.0) * pad;
+                p = rect.xy + t.x * u + t.y * v;
+            } else {
+                // Very thin or nearly parallel sides have an ill-conditioned inverse.
+                vec2 lo = min(u, vec2(0)) + min(v, vec2(0)) - fringe;
+                p = rect.xy + lo + corner * (abs(u) + abs(v) + 2.0 * fringe);
+            }
+        } else {
+            p = rect.xy + corner.x * u + corner.y * v;
+        }
+    }
     gl_Position = vec4(2.0 * p / target.extent - 1.0, 0.0, 1.0);
 }

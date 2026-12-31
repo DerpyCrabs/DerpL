@@ -9,6 +9,11 @@ from DerpUI. To import the 700 face again, run `woff2_decompress` on
 DerpUI's `assets/fonts/Inter-Bold.woff2` and pass the resulting TTF to
 `pack_assets.py --bold`. The usual `--check` uses the embedded font.
 
+Wayland `Window.present` requests a frame callback. For animation ticks
+without a new buffer, call `Window.request_frame` on a mapped window.
+Both methods share one pending callback. On completion `frame_pending()`
+becomes false and `poll` reports `PlatformEvent.RedrawRequested`.
+
 In automatic mode a Wayland window remembers a failed Vulkan loader or device
 probe and uses Pixman for subsequent frames. Surface, swapchain and submission
 failures still allow another attempt. Explicit Vulkan requests always probe.
@@ -253,12 +258,52 @@ damage rectangles across narrow gutters so a row of animated tiles can be
 repainted in one pass. See the executable
 [editing fixture](../../tests/fixtures/rune/client.derp) for the retained path.
 
+For incremental RGBA8 drawing, create a `rune.render_vulkan.RasterSurface`
+with `new()`, then call `reset(size, opaque)` on a hardware device.
+Live raster surfaces share one Vulkan device and RGBA8 pipeline. Each
+owns its attachment, command pool, fence and mapped storage. Disposing
+the last surface releases the shared device independently of windows.
+Each reset clears the attachment and discards pending draws. `fill` and
+`triangle` accept linear colors and use source-over or destination-out.
+`clear` replaces a rectangle with packed RGBA bytes.
+`upload_rgba(bytes, stride, flip)` replaces the whole image through a
+Vulkan buffer transfer. The stride counts bytes, the last row needs no
+padding and `flip` reverses the input row order. `read(inout bytes)`
+submits pending draws, waits and returns the raw attachment in top-down
+row order. Alpha conversion belongs to the caller. Dispose the surface
+when finished.
+
+`draw_webgl(vert, frag, vertices, indices, uniforms, attributes, count, mode, viewport, scissor, opaque)`
+accepts trusted Vulkan 1.1 SPIR-V from a shader compiler. Both modules must
+use `main`, no push constants, and Vulkan clip depth. An optional uniform
+buffer at set 0 binding 0 is visible to both stages. Supply its complete
+std140 bytes in multiples of 16 up to 16 KiB, or an empty slice for
+descriptor-free shaders. The fragment shader writes color at location zero. Each vertex packs
+one float32 vec4 per consecutive location starting at zero, up to 16.
+Pass an empty index slice to draw consecutive vertices, or exactly `count`
+little-endian uint16 indices for indexed drawing without primitive restart.
+Modes 0 through 6 draw points, lines, a line loop, a line strip, triangles,
+a triangle strip and a triangle fan. Point shaders must write gl_PointSize.
+Both rectangles use lower-left x, y, width and height. Clip the scissor to
+the attachment before calling. Opaque draws preserve the attachment alpha.
+The call waits for completion and returns false on invalid draw parameters
+or Vulkan errors. It does not validate arbitrary SPIR-V binaries.
+
 For owned GPU snapshots, keep a `rune.render_vulkan.Offscreen.new()` and
 call `renderer.readback(frame, inout engine, bytes)` from the frame callback.
-It returns an owned vector of straight RGBA bytes. Dispose each result and
+For time-sensitive hosts, `renderer.prepare(viewport, scale)` can open the
+device and allocate the target before the first frame. It submits no work.
+`readback` returns an owned vector of straight RGBA bytes. Dispose each result and
 eventually the renderer. The device, pipeline and staging allocation survive
 across frames, including resizes. Readback waits for the GPU and copies to the
-CPU. For direct presentation to a Wayland surface already owned by a host,
+CPU. The BGRA8 conversion swaps red and blue in blocks of eight opaque pixels.
+Partial alpha uses rounded division per channel, and zero alpha skips division.
+Between independent sessions, `renderer.clear_scene()` releases textures,
+glyphs, layers, staging memory and the previous target. The next frame uses the
+same device and pipelines. The host owns the text engine and any readback results
+and disposes them separately.
+
+For direct presentation to a Wayland surface already owned by a host,
 use one `rune.render_vulkan.Swapchain.new()` per surface. Supply the same
 display and surface to `present` each time. For event loops use `try_present`
 to poll the previous submission fence and acquire an image without waiting
@@ -830,7 +875,7 @@ to the subshell. The session bus for live controls is created by the harness.
   export WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
   export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
   export DBUS_SYSTEM_BUS_ADDRESS=disabled:
-  LSAN_OPTIONS=exitcode=0 RUNE_REQUIRE_VULKAN=1 python tests/rune/check.py
+  RUNE_REQUIRE_VULKAN=1 tests/rune/with-lsan.sh bin/derp test libs/rune --sanitize
   python tests/rune/bench.py --base 744cce0 --cpu 2 --scenes-only
   python tests/rune/bench.py --readback
   python tests/rune/bench.py --stress
@@ -850,10 +895,12 @@ creation/destruction cycles and no Rune code produced the same totals.
 Restricting EGL and D-Bus removed the stress-run report. The short NVIDIA
 IME client still reported 732 bytes in 16 allocations at exit. A standalone
 reproducer and loader address mappings implicated NVIDIA glcore, glsi,
-glvkspirv and gpucomp modules. Hardware interactive checks with
-`LSAN_OPTIONS=exitcode=0` retain the diagnostics and count only as functional
-tests. Neither those checks nor unrestricted hardware readback count as clean
-leak tests.
+glvkspirv and gpucomp modules. Run sanitized Vulkan clients through
+`tests/rune/with-lsan.sh COMMAND [ARG ...]`. This keeps ICDs loaded long
+enough for LeakSanitizer to identify stack frames. The shared
+`tests/rune/nvidia.lsan` file excludes only NVIDIA glcore and glsi stacks.
+Other leaks remain fatal. The Python fixture harness uses the same exclusions
+for hardware clients. Run the command directly for unsuppressed diagnostics.
 
 For the two Vulkan instance lifetimes in the sanitized unit suite, the RTX 4090
 run passed all 55 tests and then failed LSan at exit with
@@ -892,3 +939,24 @@ The rectangle includes the scroll displacement and is not clipped. A missing
 or hidden target returns `None`.
 
 Text shaping follows Unicode Emoji_Presentation by default. Explicit VS15 and VS16 selectors request text and emoji presentation respectively. Color depends on the system fonts.
+
+### Vulkan device selection and triangles
+
+Use `Offscreen.hardware_only()` for readback, or call
+`Window.require_vulkan_hardware()` before presenting with `BackendKind.Vulkan`.
+Device selection accepts integrated, discrete and virtual GPUs. CPU and unknown
+devices are skipped, including when a shared device is already warm. Selection
+is lazy. Submission fails when no eligible device is available. The default
+constructors continue to accept software Vulkan for tests.
+
+`DrawCmd.triangle(a, b, c, color)` fills a triangle in logical coordinates
+with the current clip, in painter order. Vulkan rasterizes either winding.
+An optional `gradient` uses the same coordinate system as a rectangle's
+gradient and spans adjacent triangles without restarting at their edges.
+Pixman returns `PaintError.Invalid` for this Vulkan-only primitive.
+
+For a repeating Vulkan image, set `DrawCmd.image_tile` to `Some(Size{...})`
+with positive logical dimensions. The pattern starts at the command rectangle's
+origin and repeats within that rectangle in one instance. Sampling uses nearest
+texels within the source UV region, including for dedicated textures. Pixman
+rejects tiled commands. Ordinary images retain their existing filtering.
