@@ -1,24 +1,26 @@
 import std.alloc.map.{HashMap};
+import std.core.net.{IpAddr};
 import std.alloc.slot_map.{SlotMap, TypedHandle};
 import std.linux.ffi.{slice_ptr, cstr_to_slice, CString};
 import std.linux.secret.{SecretBuf, zeroize_strbuf};
-// HTTP/1.1 over std.linux.net and TLS, plus streaming HTTP/2 via libcurl multi.
+// HTTP/1.1 and HTTP/2 over std.linux.net and TLS, plus libcurl multi.
 // Handles Content-Length, Transfer-Encoding: chunked, Connection: close, and timeouts.
 
 import std.alloc.str.{StrBuf};
-import std.core.text.{slice_eq, slice_eq_ascii_ci};
+import std.core.text.{slice_eq, slice_eq_ascii_ci, slice_find_byte, is_valid_utf8};
 import std.protocol.http1.{HEAD_LIMIT, HeadDecoder, BodyDecoder, Framing, HttpErr, Role,
-    find_header, next_header, valid_header_name, valid_header_value, valid_upgrade};
-import std.protocol.http.{feed_head, write_chunk, write_final_chunk};
+    find_header, next_header, valid_header_name, valid_header_value, valid_upgrade,
+    find_browser_header, next_browser_header, valid_browser_header_value};
+import std.protocol.http.{feed_head, feed_browser_response_head, write_chunk, write_final_chunk};
 import std.core.time.{Instant};
-import std.linux.time.{monotonic, deadline_after_ms};
+import std.linux.time.{monotonic, monotonic_ns, deadline_after_ms};
 import std.linux.reactor.{timeout_ms as remaining_ms};
 import std.linux.mutex.{Mutex, OnceLock};
 import std.linux.posix.{Rejected};
 import std.linux.reactor.{Cancellation, Interest, WaitError, wait_for, Selector, Selection};
 import std.alloc.vec.{Vec, LinearVec};
-import std.alloc.mem.{alloc_bytes, free_bytes};
-import std.core.storage.{Unstored};
+import std.alloc.mem.{alloc_bytes, free_bytes, copy_bytes, alloc_typed, free_typed};
+import std.core.storage.{Unstored, replace};
 import std.core.io.{IoError, Operation, Reason};
 import std.core.fault.{Fault, FaultPoint, FaultKind, Decision, NoFault};
 import std.linux.posix.{fault_errno};
@@ -28,11 +30,15 @@ import std.linux.thread.{ThreadPool};
 import std.linux.queue.{AsyncQueue};
 import std.linux.concurrency.{Unsent};
 import std.core.stream.{Overflow};
-import std.protocol.url.{parse_url};
+import std.protocol.url.{parse_url, UrlParts};
+import proxy.{environment_proxy};
 import std.protocol.multipart.{MultipartWriter, MultipartError};
-import tls.{TlsClientConfig};
+import tls.{TlsClientConfig,http_alpn};
+import http2.{H2};
 import std.linux.tls_stream.{TlsStream, TlsErr};
 import compress.{gzip_decompress, zlib_decompress, deflate_decompress, CompressErr};
+pub import public_suffix.{is_ip_literal, is_public_suffix, public_suffix, registrable_domain, same_site_hosts};
+pub import cookie.{Cookie, CookieContext, CookieJar, SameSite, parse_cookie_date};
 
 pub enum HttpClientErr {
     Capacity, Synchronization(i32),
@@ -59,6 +65,10 @@ pub linear struct HttpClientResponse {
 impl HttpClientResponse {
     pub fn header(self, name: Slice[u8]) -> Option[Slice[u8]] {
         return find_header(self.headers.as_slice(), name);
+    }
+
+    pub fn browser_header(self, name: Slice[u8]) -> Option[Slice[u8]] {
+        return find_browser_header(self.headers.as_slice(),name);
     }
 
 }
@@ -175,7 +185,7 @@ const IDLE_CAPACITY: usize = 64usize;
 struct IdlePoll { fd: i32, events: i16, revents: i16 }
 @extern("C") fn poll(fds: *mut IdlePoll, n: usize, ms: i32) -> i32;
 @derive(std.core.dispose.Dispose)
-linear struct IdleConnection { key: StrBuf, socket: Connection, at: Instant }
+linear struct IdleConnection { key: StrBuf, socket: Connection, h2: H2, at: Instant }
 linear struct LocalPeer { socket: OwnedFd }
 
 impl LocalPeer {
@@ -185,8 +195,47 @@ impl LocalPeer {
     }
 }
 
+// Configured OpenSSL SSL_CTX instances are immutable and thread-safe for
+// concurrent SSL_new/handshake calls across threads in OpenSSL 1.1+/3.x.
+@trusted_send
+@trusted_sync
+linear struct CachedTlsConfig {
+    ptr: *mut TlsClientConfig,
+}
+
+impl CachedTlsConfig {
+    fn new(own cfg: TlsClientConfig) -> Result[CachedTlsConfig, TlsClientConfig] can(Alloc) {
+        let ptr = alloc_typed::[TlsClientConfig](1usize);
+        if ptr_is_null(ptr) { return Err(move cfg); }
+        trust(RawPtr) { *ptr = move cfg; }
+        return Ok(CachedTlsConfig { ptr: ptr });
+    }
+
+    fn handshake(self, own tcp: TcpStream, host: Slice[u8], deadline: Option[Instant], stop: Cancellation)
+        -> Result[TlsStream, TlsErr] can(Alloc, Ffi, Block)
+    {
+        return trust(RawPtr) { (*self.ptr).handshake(move tcp, host, deadline, stop) };
+    }
+
+    fn dispose(own self) can(Alloc, Ffi) {
+        let CachedTlsConfig { ptr } = move self;
+        let cfg = trust(RawPtr) {
+            let c = *ptr;
+            free_typed::[TlsClientConfig](ptr);
+            move c
+        };
+        (move cfg).dispose();
+    }
+}
+
+linear struct NetworkPool {
+    idle: Mutex[LinearVec[IdleConnection]],
+    tls_plain: OnceLock[CachedTlsConfig],
+    tls_alpn: OnceLock[CachedTlsConfig],
+}
+
 enum PoolBackend {
-    Network(Mutex[LinearVec[IdleConnection]]),
+    Network(NetworkPool),
     Local(Arc[AsyncQueue[LocalPeer,(),(),1]]),
 }
 
@@ -288,10 +337,17 @@ impl HttpPool {
                 return Err(HttpClientErr.Synchronization(code));
             }
         };
-        return Ok(HttpPool { backend: PoolBackend.Network(move idle) });
+        return Ok(HttpPool {
+            backend: PoolBackend.Network(NetworkPool {
+                idle: move idle,
+                tls_plain: OnceLock::[CachedTlsConfig].new(),
+                tls_alpn: OnceLock::[CachedTlsConfig].new(),
+            }),
+        });
     }
 
-    fn take(idle: Mutex[LinearVec[IdleConnection]], key: Slice[u8]) -> Option[Connection] can(Alloc, Block, Ffi) {
+    fn take(idle: Mutex[LinearVec[IdleConnection]], key: Slice[u8], allow_h2: bool, require_h2: bool,
+            inout session: H2) -> Option[Connection] can(Alloc, Block, Ffi) {
         let now = match monotonic() { Ok(t) => t, Err(_) => return None };
         loop {
             let item = idle.with::[Option[IdleConnection]](|inout list| {
@@ -300,42 +356,55 @@ impl HttpPool {
                     i -= 1usize;
                     let age = now.since(list.at[i].at);
                     let expired = match age { Some(d) => d.as_secs() >= 60u64, None => true };
-                    if expired || list.at[i].key.eq_slice(key) { return list.swap_remove(i); }
+                    let compatible = if list.at[i].h2.active() { allow_h2 } else { !require_h2 };
+                    if expired || (compatible && list.at[i].key.eq_slice(key)) { return list.swap_remove(i); }
                 }
                 return None;
             });
             let entry = match move item { Some(v) => move v, None => return None };
-            let IdleConnection { key: origin, socket, at } = move entry;
+            let IdleConnection { key: origin, socket, h2, at } = move entry;
             let expired = match now.since(at) { Some(d) => d.as_secs() >= 60u64, None => true };
             (move origin).dispose();
             var fd = IdlePoll { fd: socket.descriptor(), events: 1i16, revents: 0i16 };
-            if !expired && trust(RawPtr) { poll(raw_mut(inout fd), 1usize, 0i32) } == 0i32 { return Some(move socket); }
+            if !expired && trust(RawPtr) { poll(raw_mut(inout fd), 1usize, 0i32) } == 0i32 {
+                (move replace(inout session,move h2)).dispose();
+                return Some(move socket);
+            }
+            (move h2).dispose();
             (move socket).dispose();
         }
     }
 
     pub fn recycle(self, own response: StreamingResponse) can(Alloc, Block, Ffi) {
-        if !response.decoder.is_done() || !response.persistent || response.cursor != response.end {
+        let complete = if response.h2.active() {
+            response.h2_consumed && response.h2.reusable()
+        } else { response.decoder.is_done() && response.cursor == response.end };
+        if !complete || !response.persistent {
             (move response).dispose();
             return;
         }
         let stamp = match monotonic() { Ok(t) => t, Err(_) => { (move response).dispose(); return; } };
-        let StreamingResponse { socket, origin, raw, buffer, .. } = move response;
+        let StreamingResponse { socket, origin, raw, buffer, h2, .. } = move response;
+        var session = move h2;
+        if session.active() { session.reset_stream(); }
         (move raw).dispose();
         (move buffer).dispose();
-        let entry = IdleConnection { socket: move socket, key: move origin, at: stamp };
+        let entry = IdleConnection { socket: move socket, h2: move session, key: move origin, at: stamp };
         match self.backend {
             PoolBackend.Local(_) => (move entry).dispose(),
-            PoolBackend.Network(idle) => recycle_idle(idle,move entry),
+            PoolBackend.Network(net) => recycle_idle(net.idle,move entry),
         }
     }
 
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let HttpPool { backend } = move self;
         match move backend {
-            PoolBackend.Network(idle) => {
+            PoolBackend.Network(net) => {
+                let NetworkPool { idle, tls_plain, tls_alpn } = move net;
                 let entries = (move idle).into_inner();
                 (move entries).dispose();
+                if let Some(c) = (move tls_plain).into_inner() { (move c).dispose(); }
+                if let Some(c) = (move tls_alpn).into_inner() { (move c).dispose(); }
             }
             PoolBackend.Local(queue) => (move queue).dispose(),
         }
@@ -368,11 +437,26 @@ impl HttpFailure{
 }
 
 pub linear struct StreamingResponse {
+    /// Absolute monotonic nanoseconds for this attempt. Reused sockets
+    /// have no connection samples. Zero denotes an absent event.
+    pub connect_start_ns: u64,
+    pub secure_connection_start_ns: u64,
+    pub connect_end_ns: u64,
+    pub request_start_ns: u64,
+    /// Monotonic time of the first informational head, or zero when absent.
+    pub first_interim_response_start_ns: u64,
+    h2:H2,
+    h2_body_pos: usize = 0usize,
+    h2_wire_pos: usize = 0usize,
+    h2_consumed: bool = false,
+    awaiting_reused_head: bool,
+    browser_headers: bool = false,
     pub failure_reason:ProtocolFailure,
     origin:StrBuf,persistent:bool,
     pub status: u16,
     raw: StrBuf,
     header_start: usize,
+    reason_len: usize,
     socket: Connection,
     buffer: Vec[u8],
     cursor: usize,
@@ -395,16 +479,28 @@ impl StreamingResponse {
         var buffer = Vec::[u8].new();
         errdefer (move buffer).dispose();
         try buffer.extend_from_slice(body) else |e| return Err(HttpClientErr.OutOfMemory);
-        return Ok(StreamingResponse { failure_reason: ProtocolFailure.NoFailure,origin: StrBuf.new(),persistent: false,
-            status,raw: move raw,header_start: 0usize,socket: Connection.Buffered,buffer: move buffer,
+        return Ok(StreamingResponse { awaiting_reused_head:false,failure_reason: ProtocolFailure.NoFailure,origin: StrBuf.new(),persistent: false,browser_headers:false,
+            connect_start_ns:0u64,secure_connection_start_ns:0u64,connect_end_ns:0u64,request_start_ns:0u64,
+            status,first_interim_response_start_ns:0u64,raw: move raw,header_start: 0usize,reason_len: 0usize,socket: Connection.Buffered,buffer: move buffer,h2:H2.empty(),
+            h2_body_pos: 0usize,h2_wire_pos: 0usize,h2_consumed:false,
             cursor: 0usize,end: body.len(),start: 0usize,chunk_len: 0usize,decoder });
     }
 
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let StreamingResponse { origin, socket, buffer, raw, .. } = move self;
+        let StreamingResponse { origin, socket, buffer, raw, h2, .. } = move self;
+        (move h2).dispose();
         (move origin).dispose();(move socket).dispose();
         (move buffer).dispose();
         (move raw).dispose();
+    }
+
+    /// https://www.rfc-editor.org/rfc/rfc9112#section-4
+    /// Return the received reason phrase verbatim. Buffered transports
+    /// without a status line have an empty reason, even for known statuses.
+    pub fn reason(self) -> Slice[u8] {
+        if self.reason_len == 0usize { return ""; }
+        let end = self.header_start - 2usize;
+        return self.raw.as_slice()[end-self.reason_len..end];
     }
 
     pub fn headers(self) -> Slice[u8] {
@@ -414,6 +510,7 @@ impl StreamingResponse {
     }
 
     pub fn header(self, name: Slice[u8]) -> Option[Slice[u8]] {
+        if self.browser_headers { return find_browser_header(self.headers(),name); }
         return find_header(self.headers(), name);
     }
 
@@ -490,29 +587,171 @@ impl StreamingResponse {
     }
 
     fn read_head(inout self, method: Slice[u8], upgrade: bool, deadline: Option[Instant], stop: Cancellation) -> Result[(), HttpClientErr] can(Alloc, Ffi, Block) {
+        return self.read_head_hints(method,upgrade,deadline,stop,|fields| {});
+    }
+
+    fn read_head_hints(inout self, method: Slice[u8], upgrade: bool, deadline: Option[Instant], stop: Cancellation,
+        hints: inout scoped fn(Slice[u8]) can(Alloc,Block,Ffi)) -> Result[(), HttpClientErr] can(Alloc, Ffi, Block) {
+        if self.h2.active() {
+            while !self.h2.ready { try self.h2_receive_hints(stop,deadline,hints); }
+            self.status = self.h2.status;
+            self.first_interim_response_start_ns = self.h2.first_interim_ns;
+            self.raw.append(self.h2.fields.as_slice());
+            if self.raw.is_empty() { self.raw.append("\r\n"); }
+            self.raw.append("\r\n");
+            ensure(!self.raw.failed(),HttpClientErr.OutOfMemory);
+            return Ok(());
+        }
         let role = if upgrade { Role.UpgradeResponse } else if slice_eq(method, "HEAD") { Role.HeadResponse } else { Role.Response };
         var budget = HEAD_LIMIT;
         var scanner = HeadDecoder.new(budget);
+        var first_byte_ns = 0u64;
+        var saw_hints = false;
         while true {
             if try self.fill(deadline, stop) == 0usize { return Err(self.invalid(HttpErr.IncompleteHeader)); }
-            let (used, parsed) = try feed_head(inout scanner, inout self.raw,
-                self.buffer.as_slice()[self.cursor..self.end], role) else |e| return Err(self.invalid(e));
+            if first_byte_ns == 0u64 { first_byte_ns = monotonic_ns(); }
+            // Even a partial status line or an informational response rules out stale reuse.
+            self.awaiting_reused_head = false;
+            let bytes = self.buffer.as_slice()[self.cursor..self.end];
+            let previous = self.raw.len();
+            let (used, parsed) = try (if self.browser_headers {
+                feed_browser_response_head(inout scanner,inout self.raw,bytes,role)
+            } else { feed_head(inout scanner,inout self.raw,bytes,role) }) else |e| return Err(self.invalid(e));
             self.cursor = self.cursor + used;
-            budget = budget - used;
+            // Informational and final responses share the storage limit.
+            // LF normalization may have stored more than the wire length.
+            budget -= self.raw.len()-previous;
             let head = match parsed { Some(h) => h, None => continue };
-            if head.status < 200u16 && head.status != 101u16 {
+            if head.status >= 100u16 && head.status < 200u16 && head.status != 101u16 {
+                self.first_interim_response_start_ns = first_byte_ns;
+                if head.status == 103u16 && !saw_hints {
+                    saw_hints = true;
+                    hints(head.headers(self.raw.as_slice()));
+                }
                 ensure(budget > 0usize, HttpClientErr.ResponseTooLarge);
                 scanner = HeadDecoder.new(budget);
                 self.raw.clear();
                 continue;
             }
             self.header_start = head.line_size;
+            self.reason_len = head.reason(self.raw.as_slice()).len();
             self.status = head.status;
             self.persistent = head.keep_alive;
             self.decoder = try BodyDecoder.new(head.framing, 18446744073709551615u64) else |e| return Err(self.invalid(e));
             return Ok(());
         }
         return Err(HttpClientErr.InvalidResponse);
+    }
+
+    pub fn is_http2(self) -> bool { return self.h2.active(); }
+
+    fn h2_flush(inout self,stop:Cancellation,deadline:Option[Instant]) -> Result[(),HttpClientErr] can(Alloc,Ffi,Block) {
+        while self.h2_wire_pos < self.h2.wire.len() || (try self.h2.output() else |e| return Err(HttpClientErr.InvalidResponse)) {
+            try self.socket.send(self.h2.wire.as_slice()[self.h2_wire_pos..],0usize,stop,deadline);
+            self.h2.wire.clear();
+            self.h2_wire_pos = 0usize;
+        }
+        return Ok(());
+    }
+
+    fn h2_receive(inout self,stop:Cancellation,deadline:Option[Instant]) -> Result[(),HttpClientErr] can(Alloc,Ffi,Block) {
+        try self.h2_input(stop,deadline);
+        return self.h2_flush(stop,deadline);
+    }
+
+    fn h2_notify_hints(inout self,hints: inout scoped fn(Slice[u8]) can(Alloc,Block,Ffi)) can(Alloc,Block,Ffi) {
+        if let Some(fields) = self.h2.take_early_hints() {
+            // As in headers(), CRLF separates fields but does not trail the last one.
+            if fields.is_empty() { hints(""); }
+            else { hints(fields.as_slice()[..fields.len()-2usize]); }
+            (move fields).dispose();
+        }
+    }
+
+    fn h2_receive_hints(inout self,stop:Cancellation,deadline:Option[Instant],
+        hints: inout scoped fn(Slice[u8]) can(Alloc,Block,Ffi)) -> Result[(),HttpClientErr] can(Alloc,Ffi,Block) {
+        try self.h2_input(stop,deadline);
+        self.h2_notify_hints(hints);
+        return self.h2_flush(stop,deadline);
+    }
+
+    fn h2_input(inout self,stop:Cancellation,deadline:Option[Instant]) -> Result[(),HttpClientErr] can(Alloc,Ffi,Block) {
+        if self.h2_body_pos > 0usize && self.h2_body_pos >= self.h2.body.len() {
+            self.h2.body.clear();
+            self.h2_body_pos = 0usize;
+        }
+        let n = try self.socket.read(self.buffer.as_mut_slice(),stop,deadline);
+        if n == 0usize { return Err(self.invalid(HttpErr.IncompleteHeader)); }
+        self.awaiting_reused_head = false;
+        try self.h2.input(self.buffer.as_slice()[..n]) else |e| return Err(HttpClientErr.InvalidResponse);
+        return Ok(());
+    }
+
+    fn h2_submit(inout self,bytes:Slice[u8],end:bool,stop:Cancellation,deadline:Option[Instant]) -> Result[(),HttpClientErr] can(Alloc,Ffi,Block) {
+        try self.h2.submit(bytes,end) else |e| return Err(HttpClientErr.InvalidResponse);
+        return self.h2_flush(stop,deadline);
+    }
+
+    fn h2_send(inout self,bytes:Slice[u8],end:bool,stop:Cancellation,deadline:Option[Instant]) -> Result[(),HttpClientErr] can(Alloc,Ffi,Block) {
+        try self.h2_submit(bytes,end,stop,deadline);
+        // A blocked upload needs WINDOW_UPDATE. Retain any response DATA
+        // received concurrently until the reader consumes it.
+        while self.h2.sending { try self.h2_receive(stop,deadline); }
+        return Ok(());
+    }
+
+    fn h2_chunk(inout self,wait:bool,stop:Cancellation,deadline:Option[Instant]) -> Result[BodyStep,HttpClientErr] can(Alloc,Ffi,Block) {
+        self.start = 0usize;
+        self.chunk_len = 0usize;
+        // try_chunk can return DATA with WINDOW_UPDATE still queued, or
+        // Wait partway through a write. Resume output before blocking on a
+        // peer that may have exhausted its credit (RFC 9113 §6.9).
+        if wait && !self.h2.done && self.h2_body_pos >= self.h2.body.len() {
+            try self.h2_flush(stop,deadline);
+        }
+        while self.h2_body_pos >= self.h2.body.len() {
+            if !self.h2.body.is_empty() {
+                self.h2.body.clear();
+                self.h2_body_pos = 0usize;
+            }
+            if self.h2.done {
+                self.h2_consumed = true;
+                return Ok(BodyStep.Done);
+            }
+            if wait { try self.h2_receive(stop,deadline); continue; }
+            while self.h2_wire_pos < self.h2.wire.len() || (try self.h2.output() else |e| return Err(HttpClientErr.InvalidResponse)) {
+                let Connection.Secure(tls) = self.socket else { return Err(HttpClientErr.Configure); };
+                let n = try tls.write(self.h2.wire.as_slice()[self.h2_wire_pos..]) else |e| {
+                    if e.reason == Reason.WouldBlock { return Ok(BodyStep.Wait(tls.retry_poll_fd(e))); }
+                    return Err(HttpClientErr.Transfer(e));
+                };
+                ensure(n > 0usize,HttpClientErr.InvalidResponse);
+                self.h2_wire_pos += n;
+                if self.h2_wire_pos >= self.h2.wire.len() {
+                    self.h2.wire.clear();
+                    self.h2_wire_pos = 0usize;
+                }
+            }
+            match try self.socket.try_read(self.buffer.as_mut_slice()) {
+                ReadStep.Wait(fd) => return Ok(BodyStep.Wait(fd)),
+                ReadStep.Bytes(n) => {
+                    ensure(n > 0usize,HttpClientErr.InvalidResponse);
+                    try self.h2.input(self.buffer.as_slice()[..n]) else |e| return Err(HttpClientErr.InvalidResponse);
+                }
+            }
+        }
+        let avail = self.h2.body.len() - self.h2_body_pos;
+        let cap = self.buffer.len();
+        let n = if avail < cap { avail } else { cap };
+        let data = self.h2.body.as_slice()[self.h2_body_pos..self.h2_body_pos + n];
+        trust(RawPtr) { copy_bytes(self.buffer.as_mut_ptr(), slice_ptr(data), n); }
+        self.h2_body_pos += n;
+        if self.h2_body_pos >= self.h2.body.len() {
+            self.h2.body.clear();
+            self.h2_body_pos = 0usize;
+        }
+        self.chunk_len = n;
+        return Ok(BodyStep.Data);
     }
 
     // Returned data remains valid up to the next mutable operation or close.
@@ -552,7 +791,8 @@ impl StreamingResponse {
         return Ok(false);
     }
 
-    pub fn try_chunk(inout self) -> Result[BodyStep, HttpClientErr] can(Ffi, Block) {
+    pub fn try_chunk(inout self) -> Result[BodyStep, HttpClientErr] can(Alloc,Ffi, Block) {
+        if self.h2.active() { return self.h2_chunk(false,Cancellation.none(),None); }
         self.chunk_len = 0usize;
         self.start = 0usize;
         while !self.decoder.is_done() {
@@ -567,10 +807,14 @@ impl StreamingResponse {
         return Ok(BodyStep.Done);
     }
 
-    pub fn read_chunk_fault(inout self, stop: Cancellation, idle_ms: u64) -> Result[usize, HttpClientErr] can(Ffi, Block, Fault) {
+    pub fn read_chunk_fault(inout self, stop: Cancellation, idle_ms: u64) -> Result[usize, HttpClientErr] can(Alloc,Ffi, Block, Fault) {
         self.chunk_len = 0usize;
         self.start = 0usize;
         let deadline = try after_ms(idle_ms);
+        if self.h2.active() {
+            let _ = try self.h2_chunk(true,stop,deadline);
+            return Ok(self.chunk_len);
+        }
         while !self.decoder.is_done() {
             let count = try self.fill_fault(deadline, stop);
             if try self.decode_step(count == 0usize) {
@@ -580,7 +824,7 @@ impl StreamingResponse {
         return Ok(0usize);
     }
 
-    pub fn read_chunk(inout self, stop: Cancellation, idle_ms: u64) -> Result[usize, HttpClientErr] can(Ffi, Block) {
+    pub fn read_chunk(inout self, stop: Cancellation, idle_ms: u64) -> Result[usize, HttpClientErr] can(Alloc,Ffi, Block) {
         var none = NoFault {};
         let out = with Fault = inout none { self.read_chunk_fault(stop, idle_ms) };
         return out;
@@ -600,12 +844,24 @@ pub struct Request {
     pub default_headers: bool = true,
     pub bearer: Option[Slice[u8]] = None,
     pub expected_ip: Slice[u8] = "",
+    /// Require a fresh direct TCP peer accepted before TLS or request bytes.
+    pub accept_peer: Option[fn(IpAddr) -> bool] = None,
     pub timeout_ms: u64 = 30000u64,
     pub max_redirects: u32 = 0u32,
     pub extra_headers: Option[Slice[Header]] = None,
     // Encoders can lend a contiguous block alongside caller-supplied fields.
     // Parse and validate every row before writing either HTTP transport.
     pub header_block: Slice[u8] = "",
+    /// Fetch ByteString field values and browser HTTP/1.1 persistence signaling.
+    pub browser_headers: bool = false,
+    /// Require ALPN h2 before writing request fields or data on HttpPool.
+    pub require_http2: bool = false,
+    /// Opt in to environment HTTP proxies on the native HttpPool transport.
+    pub use_env_proxy: bool = false,
+    /// HTTPS proxy for a ws: CONNECT tunnel. TLS authenticates the proxy.
+    pub websocket_https_proxy: Slice[u8] = "",
+    /// Ordered, distinct WebSocket protocol tokens separated by ", ".
+    pub websocket_protocols: Slice[u8] = "",
     pub auto_decompress: bool = false,
 }
 
@@ -634,7 +890,8 @@ fn each_header[cap E](request: Request,
     }
     var pos = 0usize;
     while pos < request.header_block.len() {
-        let field = try next_header(request.header_block[pos..]) else |e| return Err(HttpClientErr.InvalidHeader);
+        let block = request.header_block[pos..];
+        let field = try (if request.browser_headers { next_browser_header(block) } else { next_header(block) }) else |e| return Err(HttpClientErr.InvalidHeader);
         ensure(field.consumed > field.raw.len(), HttpClientErr.InvalidHeader);
         try visit(field.name, field.value);
         pos += field.consumed;
@@ -646,7 +903,11 @@ fn validate_request(request: Request) -> Result[(), HttpClientErr] {
     ensure(valid_header_name(request.method) && valid_header_value(request.media), HttpClientErr.InvalidHeader);
     if let Some(token) = request.bearer { ensure(valid_header_value(token), HttpClientErr.InvalidHeader); }
     return each_header(request, |name, value| {
-        ensure(valid_header_name(name) && valid_header_value(value), HttpClientErr.InvalidHeader);
+        ensure(valid_header_name(name), HttpClientErr.InvalidHeader);
+        if !valid_header_value(value) {
+            ensure(request.browser_headers && valid_browser_header_value(value) &&
+                !slice_eq_ascii_ci(name,"Trailer") && !slice_eq_ascii_ci(name,"TE"), HttpClientErr.InvalidHeader);
+        }
         for reserved in ["Host", "Content-Length", "Transfer-Encoding", "Connection", "Upgrade", "Proxy-Authorization"] {
             ensure(!slice_eq_ascii_ci(name, reserved), HttpClientErr.InvalidHeader);
         }
@@ -717,31 +978,129 @@ fn after_ms(ms: u64) -> Result[Option[Instant], HttpClientErr] can(Ffi) {
     return Ok(Some(due));
 }
 
+// https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
+// CONNECT carries only the destination authority. No origin headers or body.
+fn plain_tunnel(tcp: TcpStream, host: Slice[u8], port: u16, deadline: Option[Instant], stop: Cancellation)
+        -> Result[(),HttpClientErr] can(Alloc,Ffi,Block) {
+    try tcp.set_nonblocking(true) else |e| return Err(HttpClientErr.Configure);
+    return tunnel(host,port,|bytes| {
+        var pos = 0usize;
+        while pos < bytes.len() {
+            try check_deadline(deadline,stop);
+            match tcp.write(bytes[pos..]) {
+                Ok(n) => { ensure(n > 0usize,HttpClientErr.ConnectFailed); pos += n; }
+                Err(e) => {
+                    ensure(e.reason == Reason.WouldBlock,HttpClientErr.Transfer(e));
+                    try wait_for(Interest.write(tcp.borrow()),stop,deadline) else |w| return Err(wait_error(w));
+                }
+            }
+        }
+        return Ok(());
+    },|dst| read_tunnel(tcp,dst,deadline,stop));
+}
+
+fn read_tunnel(tcp: TcpStream, dst: MutSlice[u8], deadline: Option[Instant], stop: Cancellation)
+        -> Result[usize,HttpClientErr] can(Ffi,Block) {
+    loop {
+        try check_deadline(deadline,stop);
+        let n = try tcp.read(dst) else |e| {
+            ensure(e.reason == Reason.WouldBlock,HttpClientErr.Transfer(e));
+            try wait_for(Interest.read(tcp.borrow()),stop,deadline) else |w| return Err(wait_error(w));
+            continue;
+        };
+        return Ok(n);
+    }
+}
+
+fn tunnel(host: Slice[u8], port: u16,
+        send: scoped fn(Slice[u8]) -> Result[(),HttpClientErr] can(Ffi,Block),
+        receive: scoped fn(MutSlice[u8]) -> Result[usize,HttpClientErr] can(Ffi,Block))
+        -> Result[(),HttpClientErr] can(Alloc,Ffi,Block) {
+    var authority = StrBuf.new();
+    defer (move authority).dispose();
+    let ipv6 = slice_find_byte(host,':') != None;
+    if ipv6 { authority.append("["); }
+    authority.append(host);
+    if ipv6 { authority.append("]"); }
+    try fmt_into(inout authority,":{}",port) else |e| return Err(HttpClientErr.OutOfMemory);
+    var head = StrBuf.new();
+    defer (move head).dispose();
+    try fmt_into(inout head,"CONNECT {} HTTP/1.1\r\nHost: {}\r\n\r\n",authority.as_slice(),authority.as_slice())
+        else |e| return Err(HttpClientErr.OutOfMemory);
+    try send(head.as_slice());
+    // Both TLS and WebSocket handshakes start with a client message.
+    head.clear();
+    var budget = HEAD_LIMIT;
+    var decoder = HeadDecoder.new(budget);
+    var buf = [0u8; 2048];
+    loop {
+        let n = try receive((inout buf).as_mut_slice());
+        ensure(n > 0usize,HttpClientErr.ConnectFailed);
+        var start = 0usize;
+        while start < n {
+            let (used,parsed) = try feed_head(inout decoder,inout head,buf[start..n],Role.HeadResponse)
+                else |e| return Err(HttpClientErr.InvalidResponse);
+            start += used;
+            budget -= used;
+            if let Some(reply) = parsed {
+                if reply.status >= 100u16 && reply.status < 200u16 && reply.status != 101u16 {
+                    ensure(budget > 0usize,HttpClientErr.ResponseTooLarge);
+                    decoder = HeadDecoder.new(budget);
+                    head.clear();
+                    continue;
+                }
+                ensure(reply.status >= 200u16 && reply.status < 300u16 && start == n,HttpClientErr.ConnectFailed);
+                return Ok(());
+            }
+        }
+    }
+}
+
 impl HttpPool {
-    fn connect(self, key: Slice[u8], host: Slice[u8], port: u16, https: bool, expected_ip: Slice[u8], deadline: Option[Instant],
-               stop: Cancellation, inout cause: Option[TcpConnectErr]) -> Result[Connection, HttpClientErr] can(Alloc, Ffi, Block) {
+    fn connect(self, key: Slice[u8], host: Slice[u8], port: u16, https: bool, request: Request,
+               proxy: Option[UrlParts], endpoint: Slice[u8], negotiate:bool, deadline: Option[Instant],
+               stop: Cancellation, inout cause: Option[TcpConnectErr], allow_reuse: bool, inout reused: bool,
+               allow_h2_reuse: bool, inout h2: H2,
+               inout connect_start_ns: u64, inout secure_connection_start_ns: u64) -> Result[Connection, HttpClientErr] can(Alloc, Ffi, Block) {
         try check_deadline(deadline, stop);
+        let restricted = match request.accept_peer { Some(_) => true, None => false };
+        if restricted { ensure(proxy == None,HttpClientErr.Configure); }
         match self.backend {
-            PoolBackend.Local(queue) => return local_socket(queue,deadline,stop),
-            PoolBackend.Network(idle) => {
-                if let Some(conn) = HttpPool.take(idle,key) { return Ok(move conn); }
+            PoolBackend.Local(queue) => {
+                ensure(!restricted,HttpClientErr.Configure);
+                return local_socket(queue,deadline,stop);
+            }
+            PoolBackend.Network(net) => {
+                if allow_reuse && !restricted {
+                    if let Some(conn) = HttpPool.take(net.idle,key,allow_h2_reuse,request.require_http2,inout h2) {
+                        reused = true;
+                        return Ok(move conn);
+                    }
+                }
             }
         }
         let max_connect = try deadline_after_ms(10000u64) else |e| return Err(HttpClientErr.Clock(e));
         let end = match deadline { Some(t) => if t.before(max_connect) { t } else { max_connect }, None => max_connect };
-        let tcp = match TcpStream.connect_host(host, port, Some(end), stop) {
+        let peer = match proxy { Some(p) => p.host(endpoint), None => host };
+        let peer_port = match proxy { Some(p) => p.effective_port(endpoint), None => port };
+        connect_start_ns = monotonic_ns();
+        let tcp = match TcpStream.connect_host(peer, peer_port, Some(end), stop) {
             Ok(v) => move v,
             Err(e) => {
                 cause = Some(e);
                 return Err(match e { TcpConnectErr.Wait(w) => wait_error(w), _ => HttpClientErr.ConnectFailed });
             }
         };
-        if expected_ip.len() > 0usize {
+        let expected_ip = request.expected_ip;
+        if restricted || expected_ip.len() > 0usize {
             var ip_buf = [0u8; 64];
             let matched = match tcp.peer_addr() {
-                Ok(addr) => match addr.ip.format_into(ip_buf.as_mut_slice()) {
-                    Some(n) => slice_eq(ip_buf[..n], expected_ip),
-                    None => false,
+                Ok(addr) => {
+                    let accepted = match request.accept_peer { Some(check) => check(addr.ip), None => true };
+                    accepted && (expected_ip.is_empty() || match addr.ip.format_into(ip_buf.as_mut_slice()) {
+                        Some(n) => slice_eq(ip_buf[..n], expected_ip),
+                        None => false,
+                    })
                 },
                 Err(_) => false,
             };
@@ -750,17 +1109,91 @@ impl HttpPool {
                 return Err(HttpClientErr.ConnectFailed);
             }
         }
-        if https {
-            let cfg = match TlsClientConfig.new_default() {
-                Ok(c) => move c,
-                Err(_) => { let _ = (move tcp).close(); return Err(HttpClientErr.TlsFailed); }
+        let secure_proxy = !request.websocket_https_proxy.is_empty();
+        if https || secure_proxy {
+            if proxy != None && !secure_proxy {
+                if let Err(e) = plain_tunnel(tcp,host,port,Some(end),stop) {
+                    let _ = (move tcp).close();
+                    return Err(e);
+                }
+            }
+            let PoolBackend.Network(net) = self.backend else {
+                let _ = (move tcp).close();
+                return Err(HttpClientErr.Configure);
             };
-            defer (move cfg).dispose();
-            let tls = match cfg.handshake(move tcp, host, Some(end), stop) {
-                Ok(s) => move s, Err(TlsErr.Wait(e)) => return Err(wait_error(e)),
-                Err(_) => return Err(HttpClientErr.TlsFailed),
+            let cached_ok = if negotiate {
+                net.tls_alpn.get_or_try_init(|| {
+                    var cfg = match TlsClientConfig.new_default() {
+                        Ok(c) => move c,
+                        Err(_) => return Err(1i32),
+                    };
+                    if cfg.set_alpn(http_alpn()) != Ok(()) {
+                        (move cfg).dispose();
+                        return Err(1i32);
+                    }
+                    return match CachedTlsConfig.new(move cfg) {
+                        Ok(c) => Ok(move c),
+                        Err(c) => { (move c).dispose(); Err(1i32) },
+                    };
+                }, |unused| {})
+            } else {
+                net.tls_plain.get_or_try_init(|| {
+                    let cfg = match TlsClientConfig.new_default() {
+                        Ok(c) => move c,
+                        Err(_) => return Err(1i32),
+                    };
+                    return match CachedTlsConfig.new(move cfg) {
+                        Ok(c) => Ok(move c),
+                        Err(c) => { (move c).dispose(); Err(1i32) },
+                    };
+                }, |unused| {})
             };
-            return Ok(Connection.Secure(move tls));
+            if cached_ok != Ok(()) {
+                let _ = (move tcp).close();
+                return Err(HttpClientErr.TlsFailed);
+            }
+            let host_sni = if secure_proxy { peer } else { host };
+            var tcp_opt: Option[TcpStream] = Some(move tcp);
+            defer { if let Some(t) = move tcp_opt { let _ = (move t).close(); } }
+            var handshake_ok: Option[TlsStream] = None;
+            var handshake_err: Option[TlsErr] = None;
+            var tls_start = 0u64;
+            if negotiate {
+                let _ = net.tls_alpn.with_ref(|cached| {
+                    if let Some(sock) = replace(inout tcp_opt, None) {
+                        tls_start = monotonic_ns();
+                        match cached.handshake(move sock, host_sni, Some(end), stop) {
+                            Ok(s) => { if let Some(prev) = replace(inout handshake_ok, Some(move s)) { let _ = (move prev).close(); } }
+                            Err(e) => { handshake_err = Some(e); }
+                        }
+                    }
+                });
+            } else {
+                let _ = net.tls_plain.with_ref(|cached| {
+                    if let Some(sock) = replace(inout tcp_opt, None) {
+                        tls_start = monotonic_ns();
+                        match cached.handshake(move sock, host_sni, Some(end), stop) {
+                            Ok(s) => { if let Some(prev) = replace(inout handshake_ok, Some(move s)) { let _ = (move prev).close(); } }
+                            Err(e) => { handshake_err = Some(e); }
+                        }
+                    }
+                });
+            }
+            let tls = match move handshake_ok {
+                Some(s) => move s,
+                None => return Err(match handshake_err {
+                    Some(TlsErr.Wait(e)) => wait_error(e),
+                    _ => HttpClientErr.TlsFailed,
+                }),
+            };
+            secure_connection_start_ns = tls_start;
+            let conn = Connection.Secure(move tls);
+            errdefer (move conn).dispose();
+            if secure_proxy {
+                try tunnel(host,port,|bytes| conn.send(bytes,0usize,stop,Some(end)),
+                    |dst| conn.read(dst,stop,Some(end)));
+            }
+            return Ok(move conn);
         }
         let _ = tcp.set_nodelay(true);
         if let Err(_) = tcp.borrow().set_nonblocking(true) { let _ = (move tcp).close(); return Err(HttpClientErr.Configure); }
@@ -769,13 +1202,35 @@ impl HttpPool {
 
     pub fn stream(self, request: Request, stop: Cancellation, inout cause: HttpFailure)
         -> Result[StreamingResponse, HttpClientErr] can(Alloc, Ffi, Block) {
+        return self.stream_hints(request,stop,inout cause,|fields| {});
+    }
+
+    /// Borrow the first 103 field section per hop, even if empty, in headers() format.
+    pub fn stream_hints(self, request: Request, stop: Cancellation, inout cause: HttpFailure,
+        hints: inout scoped fn(Slice[u8]) can(Alloc,Block,Ffi))
+        -> Result[StreamingResponse, HttpClientErr] can(Alloc, Ffi, Block) {
         cause = HttpFailure.new();
         let deadline = try after_ms(request.timeout_ms);
         var target = try Target.new(request);
         defer (move target).dispose();
+        var allow_reuse = true;
         loop {
-            var response = try self.begin(request, target, None, Negotiation.Plain, stop, deadline, inout cause.connect);
-            if let Err(e) = response.read_head(target.method(request), false, deadline, stop) {
+            var response = try self.begin(request, target, None, Negotiation.Plain, allow_reuse, stop, deadline, inout cause.connect,hints);
+            if let Err(e) = response.read_head_hints(target.method(request), false, deadline, stop, hints) {
+                // https://www.rfc-editor.org/rfc/rfc9112#section-9.3.1
+                // The peer can close after the idle poll. Replay a bodyless GET
+                // once on a fresh socket under the original request deadline.
+                let eof = match e {
+                    HttpClientErr.InvalidResponse => response.failure_reason == ProtocolFailure.ClosedBeforeHead,
+                    HttpClientErr.Transfer(io) => io.operation == Operation.Read && io.reason == Reason.Eof,
+                    _ => false,
+                };
+                if eof && response.awaiting_reused_head && slice_eq(request.method,"GET") && request.body.is_empty() {
+                    (move response).dispose();
+                    try check_deadline(deadline,stop);
+                    allow_reuse = false;
+                    continue;
+                }
                 cause.protocol = response.failure_reason;
                 (move response).dispose();
                 return Err(e);
@@ -796,13 +1251,21 @@ impl HttpPool {
     pub fn upload[cap E](self, request: Request, stop: Cancellation, inout cause: HttpFailure,
         next: inout scoped fn(inout StrBuf) -> Result[bool, HttpClientErr] can(E), length: Option[u64])
         -> Result[StreamingResponse, HttpClientErr] can(Alloc, Ffi, Block, E) {
+        return self.upload_hints(request,stop,inout cause,next,length,|fields| {});
+    }
+
+    /// As in stream_hints, including 103 received while waiting for HTTP/2 flow control.
+    pub fn upload_hints[cap E](self, request: Request, stop: Cancellation, inout cause: HttpFailure,
+        next: inout scoped fn(inout StrBuf) -> Result[bool, HttpClientErr] can(E), length: Option[u64],
+        hints: inout scoped fn(Slice[u8]) can(Alloc,Block,Ffi))
+        -> Result[StreamingResponse, HttpClientErr] can(Alloc, Ffi, Block, E) {
         cause = HttpFailure.new();
         ensure(request.body.is_empty() && request.max_redirects == 0, HttpClientErr.Configure);
         let deadline = try after_ms(request.timeout_ms);
         let target = try Target.new(request);
         defer (move target).dispose();
         let framing = match length { Some(n) => Framing.Length(n), None => Framing.Chunked };
-        var response = try self.begin(request, target, Some(framing), Negotiation.Plain, stop, deadline, inout cause.connect);
+        var response = try self.begin(request, target, Some(framing), Negotiation.Plain, true, stop, deadline, inout cause.connect,hints);
         errdefer (move response).dispose();
         var chunk = StrBuf.new();
         defer (move chunk).dispose();
@@ -818,7 +1281,7 @@ impl HttpPool {
                 if let PoolBackend.Local(_) = self.backend {
                     if let Connection.Plain(socket) = response.socket {
                         if shutdown_fd(socket.borrow(),1i32) == Ok(()) &&
-                            response.read_head(request.method,false,deadline,stop) == Ok(()) &&
+                            response.read_head_hints(request.method,false,deadline,stop,hints) == Ok(()) &&
                             response.status == 400u16 && slice_eq(response.header(LOCAL_REQUEST_ERROR) ?? "","TruncatedBody") {
                             cause.local_request = Some(source);
                         }
@@ -827,6 +1290,20 @@ impl HttpPool {
                 return Err(source);
             };
             ensure(!chunk.failed(), HttpClientErr.OutOfMemory);
+            if response.h2.active() {
+                let end = checked_add(sent,chunk.len()) ?? return Err(HttpClientErr.Capacity);
+                if let Some(expected) = length {
+                    ensure(end as u64 <= expected && (more || end as u64 == expected),HttpClientErr.Configure);
+                }
+                ensure(more || chunk.is_empty(),HttpClientErr.Configure);
+                if !chunk.is_empty() || !more {
+                    try response.h2_submit(chunk.as_slice(),!more,stop,deadline);
+                    while response.h2.sending { try response.h2_receive_hints(stop,deadline,hints); }
+                }
+                sent = end;
+                if !more { break; }
+                continue;
+            }
             if let Some(expected) = length {
                 if !more {
                     ensure(chunk.is_empty() && sent as u64 == expected, HttpClientErr.Configure);
@@ -852,14 +1329,15 @@ impl HttpPool {
             sent = end;
             if !more { break; }
         }
-        try response.read_head(request.method, false, deadline, stop) else |e| {
+        try response.read_head_hints(request.method, false, deadline, stop, hints) else |e| {
             cause.protocol = response.failure_reason;
             return Err(e);
         };
         return Ok(move response);
     }
 
-    fn begin(self, request: Request, target: Target, upload: Option[Framing], switch: Negotiation, stop: Cancellation, deadline: Option[Instant], inout cause: Option[TcpConnectErr])
+    fn begin(self, request: Request, target: Target, upload: Option[Framing], switch: Negotiation, allow_reuse: bool, stop: Cancellation, deadline: Option[Instant], inout cause: Option[TcpConnectErr],
+        hints: inout scoped fn(Slice[u8]) can(Alloc,Block,Ffi))
         -> Result[StreamingResponse, HttpClientErr] can(Alloc, Ffi, Block) {
         let method = target.method(request);
         let url = target.url.as_slice();
@@ -872,16 +1350,50 @@ impl HttpPool {
         for b in url { ensure(b > 32u8 && b != 127u8, HttpClientErr.InvalidUrl); }
         let host = parts.host(url);
         let port = if https && !parts.has_port { 443u16 } else { parts.effective_port(url) };
+        // RFC 9113 §8.3.1. Never include userinfo in :authority or Host.
+        let raw_authority = parts.authority(url);
+        let authority:Slice[u8] = match slice_find_byte(raw_authority,'@') {
+            Some(at) => raw_authority[at+1usize..], None => raw_authority,
+        };
         let path = parts.path(url);
         let query = parts.query(url);
+        var endpoint = StrBuf.new();
+        defer (move endpoint).dispose();
+        let secure_proxy = !request.websocket_https_proxy.is_empty();
+        let proxy = if secure_proxy {
+            ensure(upgrade && !https && !request.use_env_proxy,HttpClientErr.Configure);
+            try endpoint.push_slice(request.websocket_https_proxy) else |e| return Err(HttpClientErr.OutOfMemory);
+            let raw = endpoint.as_slice();
+            let p = parse_url(raw) ?? return Err(HttpClientErr.Configure);
+            ensure(slice_eq_ascii_ci(p.scheme(raw),"https") && slice_find_byte(raw,'@') == None &&
+                slice_eq(p.path(raw),"/") && slice_find_byte(raw,'?') == None && slice_find_byte(raw,'#') == None &&
+                p.effective_port(raw) != 0u16,HttpClientErr.Configure);
+            Some(p)
+        } else if request.use_env_proxy { try environment_proxy(host,port,https,inout endpoint) } else { None };
+        // A proxy peer cannot prove a pinned origin IP.
+        if proxy != None { ensure(request.expected_ip.is_empty() && parts.userinfo_len == 0usize,HttpClientErr.Configure); }
         var req = StrBuf.new();
         defer (move req).dispose();
-        try fmt_into(inout req, "{} {}", method, if path.len() > 0usize { path } else { "/" }) else |e| return Err(HttpClientErr.OutOfMemory);
+        // https://www.rfc-editor.org/rfc/rfc9112#section-3.2.2 — absolute-form outside a tunnel.
+        if proxy != None && !https && !secure_proxy {
+            // https://websockets.spec.whatwg.org/#opening-handshake step 1.
+            try fmt_into(inout req, "{} http://{}{}", method,authority,path) else |e| return Err(HttpClientErr.OutOfMemory);
+        } else {
+            try fmt_into(inout req, "{} {}", method,path) else |e| return Err(HttpClientErr.OutOfMemory);
+        }
         if query.len() > 0usize { try fmt_into(inout req, "?{}", query) else |e| return Err(HttpClientErr.OutOfMemory); }
-        try fmt_into(inout req, " HTTP/1.1\r\nHost: {}\r\n", parts.authority(url)) else |e| return Err(HttpClientErr.OutOfMemory);
+        let path_end = req.len();
+        req.append(" HTTP/1.1\r\n");
+        let fields_start = req.len();
+        try fmt_into(inout req, "Host: {}\r\n", authority) else |e| return Err(HttpClientErr.OutOfMemory);
         if request.default_headers { req.append("User-Agent: DerpL-HttpClient/0.1\r\nAccept: */*\r\n"); }
         match switch {
-            Negotiation.Plain => {}
+            Negotiation.Plain => {
+                // https://www.rfc-editor.org/rfc/rfc9112#section-9.3
+                // Browsers explicitly advertise persistence even though it
+                // is the HTTP/1.1 default. The H2 encoder omits this hop field.
+                if request.browser_headers { req.append("Connection: keep-alive\r\n"); }
+            }
             Negotiation.Protocol(protocol) => {
                 req.append("Connection: Upgrade\r\nUpgrade: ");
                 req.append(protocol);
@@ -891,6 +1403,10 @@ impl HttpPool {
                 req.append("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ");
                 req.append(key);
                 req.append("\r\n");
+                if !request.websocket_protocols.is_empty() {
+                    try fmt_into(inout req, "Sec-WebSocket-Protocol: {}\r\n", request.websocket_protocols)
+                        else |e| return Err(HttpClientErr.OutOfMemory);
+                }
             }
         }
         if target.credentials {
@@ -917,6 +1433,7 @@ impl HttpPool {
                 try fmt_into(inout req, "Content-Length: {}\r\n", body.len()) else |e| return Err(HttpClientErr.OutOfMemory);
             },
         }
+        let fields_end = req.len();
         req.append("\r\n");
         let separate = body.len() > 16384usize;
         if !separate { req.append(body); }
@@ -924,21 +1441,80 @@ impl HttpPool {
         var origin = StrBuf.new();
         errdefer (move origin).dispose();
         try fmt_into(inout origin, "{}://{}:{}", scheme, host, port) else |e| return Err(HttpClientErr.OutOfMemory);
+        if proxy != None {
+            try fmt_into(inout origin," via {}",endpoint.as_slice()) else |e| return Err(HttpClientErr.OutOfMemory);
+        }
         if request.expected_ip.len() > 0usize {
             try fmt_into(inout origin, "@{}", request.expected_ip) else |e| return Err(HttpClientErr.OutOfMemory);
         }
         let key = try origin.completed() else |e| return Err(HttpClientErr.OutOfMemory);
         let empty = try BodyDecoder.new(Framing.Length(0u64), 0u64) else |e| return Err(HttpClientErr.InvalidResponse);
-        let socket = try self.connect(key, host, port, https, request.expected_ip, deadline, stop, inout cause);
-        errdefer (move socket).dispose();
-        try socket.send(head, 0usize, stop, deadline);
-        if separate { try socket.send(body, head.len(), stop, deadline); }
-        let buffer = try Vec::[u8].filled(READ_SIZE, 0u8) else |e| return Err(HttpClientErr.OutOfMemory);
-        return Ok(StreamingResponse {
-            failure_reason: ProtocolFailure.NoFailure, status: 0, origin: move origin, persistent: false,
-            raw: StrBuf.new(), header_start: 0usize, socket: move socket, buffer: move buffer,
-            start: 0, chunk_len: 0, cursor: 0, end: 0, decoder: empty,
-        });
+        var negotiate = https && match switch { Negotiation.Protocol(_) => false, _ => true };
+        // Keep the existing per-pool origin, proxy and peer boundaries.
+        // WebSocket negotiation and streaming uploads own their connection.
+        let pool_h2 = negotiate && !upgrade && slice_eq(method,"GET") && body.is_empty() &&
+            match upload { None => true, _ => false } && match request.accept_peer { None => true, _ => false };
+        var reuse = allow_reuse;
+        loop {
+            var reused = false;
+            var connect_start_ns = 0u64;
+            var secure_connection_start_ns = 0u64;
+            var h2 = H2.empty();
+            errdefer (move h2).dispose();
+            let socket = try self.connect(key, host, port, https, request, proxy, endpoint.as_slice(),
+                negotiate, deadline, stop, inout cause, reuse, inout reused, pool_h2, inout h2,
+                inout connect_start_ns, inout secure_connection_start_ns);
+            let connect_end_ns = if connect_start_ns != 0u64 { monotonic_ns() } else { 0u64 };
+            errdefer (move socket).dispose();
+            var selected = StrBuf.new();
+            defer (move selected).dispose();
+            if let Connection.Secure(tls) = socket {
+                try tls.selected_alpn(inout selected) else |e| return Err(HttpClientErr.TlsFailed);
+            }
+            let buffer = try Vec::[u8].filled(READ_SIZE, 0u8) else |e| return Err(HttpClientErr.OutOfMemory);
+            var stream = StreamingResponse {
+                connect_start_ns, secure_connection_start_ns, connect_end_ns, request_start_ns:0u64,
+                first_interim_response_start_ns:0u64,
+                awaiting_reused_head:reused, failure_reason: ProtocolFailure.NoFailure, status: 0, origin: StrBuf.new(), persistent: false, browser_headers:request.browser_headers,h2:move h2,
+                h2_body_pos: 0usize, h2_wire_pos: 0usize, h2_consumed:false,
+                raw: StrBuf.new(), header_start: 0usize, reason_len: 0usize, socket: move socket, buffer: move buffer,
+                start: 0, chunk_len: 0, cursor: 0, end: 0, decoder: empty,
+            };
+            errdefer (move stream).dispose();
+            if selected.eq_slice("h2") {
+                if !stream.h2.active() {
+                    try stream.h2.start() else |e| return Err(HttpClientErr.Configure);
+                    try stream.h2_flush(stop,deadline);
+                }
+                stream.persistent = pool_h2;
+                if upgrade {
+                    // RFC 8441 §3. Only retry before submitting any request.
+                    while !stream.h2.settings { try stream.h2_receive(stop,deadline); }
+                    if !stream.h2.extended_connect() {
+                        (move stream).dispose();
+                        negotiate = false;
+                        reuse = false;
+                        continue;
+                    }
+                }
+                let end = !upgrade && body.is_empty() && match upload { None => true, _ => false };
+                try stream.h2.request(method,authority,head[method.len()+1usize..path_end],
+                    head[fields_start..fields_end],upgrade,end) else |e| return Err(HttpClientErr.InvalidHeader);
+                stream.request_start_ns = monotonic_ns();
+                try stream.h2_flush(stop,deadline);
+                if !body.is_empty() {
+                    try stream.h2_submit(body,true,stop,deadline);
+                    while stream.h2.sending { try stream.h2_receive_hints(stop,deadline,hints); }
+                }
+            } else {
+                ensure(!request.require_http2,HttpClientErr.Configure);
+                stream.request_start_ns = monotonic_ns();
+                try stream.socket.send(head, 0usize, stop, deadline);
+                if separate { try stream.socket.send(body, head.len(), stop, deadline); }
+            }
+            (move replace(inout stream.origin,move origin)).dispose();
+            return Ok(move stream);
+        }
     }
 
     pub fn collect(self, request: Request, stop: Cancellation, inout cause: HttpFailure, idle_ms: u64, limit: usize)
@@ -950,7 +1526,7 @@ impl HttpPool {
         try resp.headers.push_slice(stream.headers()) else |e| return Err(HttpClientErr.OutOfMemory);
         try stream.collect_body(stop, idle_ms, limit, inout cause, inout resp.body);
         if request.auto_decompress && !slice_eq(request.method, "HEAD") {
-            let _ = try decompress_response(inout resp, limit);
+            let _ = try decode_response(inout resp,limit,request.browser_headers);
         }
         return Ok(move resp);
     }
@@ -1061,6 +1637,8 @@ impl StreamClient {
     pub fn stream[cap E](inout self, request: Request, stop: Cancellation,
         sink: inout scoped fn(u16, Slice[u8]) -> bool can(E)) -> Result[u16, HttpClientErr] can(Alloc, Block, Ffi, E) {
         let deadline = try after_ms(request.timeout_ms);
+        ensure(!request.browser_headers && !request.require_http2,HttpClientErr.Configure);
+        if let Some(_) = request.accept_peer { return Err(HttpClientErr.Configure); }
         var target = try Target.new(request); defer (move target).dispose();
         var location = StrBuf.new(); defer (move location).dispose();
         loop {
@@ -1970,11 +2548,11 @@ fn trim_http_ws(s: Slice[u8]) -> Slice[u8] {
 
 // A repeated Content-Encoding is equivalent to a comma-separated list.
 // Leave an unsupported chain intact instead of decoding just its first field.
-fn single_encoding(headers: Slice[u8]) -> Result[Option[Slice[u8]], HttpClientErr] {
+fn single_encoding(headers: Slice[u8], browser: bool) -> Result[Option[Slice[u8]], HttpClientErr] {
     var found: Option[Slice[u8]] = None;
     var pos = 0usize;
     while pos < headers.len() {
-        let field = try next_header(headers[pos..]) else |e| return Err(HttpClientErr.InvalidResponse);
+        let field = try (if browser { next_browser_header(headers[pos..]) } else { next_header(headers[pos..]) }) else |e| return Err(HttpClientErr.InvalidResponse);
         pos += field.consumed;
         if slice_eq_ascii_ci(field.name, "Content-Encoding") {
             if found != None { return Ok(None); }
@@ -1984,12 +2562,12 @@ fn single_encoding(headers: Slice[u8]) -> Result[Option[Slice[u8]], HttpClientEr
     return Ok(found);
 }
 
-fn decoded_headers(headers: Slice[u8], size: usize) -> Result[StrBuf, HttpClientErr] can(Alloc) {
+fn decoded_headers(headers: Slice[u8], size: usize, browser: bool) -> Result[StrBuf, HttpClientErr] can(Alloc) {
     var out = StrBuf.new();
     errdefer (move out).dispose();
     var pos = 0usize;
     while pos < headers.len() {
-        let field = try next_header(headers[pos..]) else |e| return Err(HttpClientErr.InvalidResponse);
+        let field = try (if browser { next_browser_header(headers[pos..]) } else { next_header(headers[pos..]) }) else |e| return Err(HttpClientErr.InvalidResponse);
         pos += field.consumed;
         if slice_eq_ascii_ci(field.name, "Content-Encoding") || slice_eq_ascii_ci(field.name, "Content-Length")
             || slice_eq_ascii_ci(field.name, "Transfer-Encoding") || slice_eq_ascii_ci(field.name, "Trailer") { continue; }
@@ -2003,8 +2581,16 @@ fn decoded_headers(headers: Slice[u8], size: usize) -> Result[StrBuf, HttpClient
 /// Decode a single gzip, x-gzip or deflate coding. On success, the headers
 /// describe the decoded body. Unsupported codings and failures leave it intact.
 pub fn decompress_response(inout resp: HttpClientResponse, max_output_bytes: usize) -> Result[bool, HttpClientErr] can(Alloc, Ffi) {
-    if resp.status < 200u16 || resp.status == 204u16 || resp.status == 304u16 { return Ok(false); }
-    let enc = match try single_encoding(resp.headers.as_slice()) {
+    return decode_response(inout resp,max_output_bytes,false);
+}
+
+pub fn decompress_browser_response(inout resp: HttpClientResponse, max_output_bytes: usize) -> Result[bool, HttpClientErr] can(Alloc, Ffi) {
+    return decode_response(inout resp,max_output_bytes,true);
+}
+
+fn decode_response(inout resp: HttpClientResponse, max_output_bytes: usize, browser: bool) -> Result[bool, HttpClientErr] can(Alloc, Ffi) {
+    if (resp.status >= 100u16 && resp.status < 200u16) || resp.status == 204u16 || resp.status == 304u16 { return Ok(false); }
+    let enc = match try single_encoding(resp.headers.as_slice(),browser) {
         Some(v) => v,
         None => return Ok(false),
     };
@@ -2025,290 +2611,13 @@ pub fn decompress_response(inout resp: HttpClientResponse, max_output_bytes: usi
         return Ok(false);
     }
     errdefer (move decoded).dispose();
-    let headers = try decoded_headers(resp.headers.as_slice(), decoded.len());
+    let headers = try decoded_headers(resp.headers.as_slice(),decoded.len(),browser);
     (move replace::[StrBuf](inout resp.headers, move headers)).dispose();
     (move replace::[StrBuf](inout resp.body, move decoded)).dispose();
     return Ok(true);
 }
 
-// --- CookieJar (RFC 6265 Set-Cookie parser & Cookie header builder) ---
-
-fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { return b + 32u8; }
-    return b;
-}
-
-fn strbuf_lower(s: Slice[u8]) -> Result[StrBuf, HttpClientErr] can(Alloc) {
-    var out = StrBuf.new();
-    errdefer (move out).dispose();
-    for b in s {
-        try out.push_byte(ascii_lower_byte(b)) else |e| return Err(HttpClientErr.OutOfMemory);
-    }
-    return Ok(move out);
-}
-
-fn parse_signed_i64(s: Slice[u8]) -> Option[i64] {
-    let t = trim_http_ws(s);
-    if t.len() == 0usize { return None; }
-    var neg = false;
-    var i: usize = 0usize;
-    if t[0usize] == '-' { neg = true; i = 1usize; }
-    else if t[0usize] == '+' { i = 1usize; }
-    if i >= t.len() { return None; }
-    var acc: u64 = 0u64;
-    while i < t.len() {
-        let b = t[i];
-        if b < '0' || b > '9' { return None; }
-        let d = (b - '0') as u64;
-        let m = checked_mul(acc, 10u64) ?? return None;
-        acc = checked_add(m, d) ?? return None;
-        i += 1usize;
-    }
-    if neg {
-        if acc > (i64.MAX as u64) { return Some(i64.MIN); }
-        return Some(0i64 - (acc as i64));
-    }
-    if acc > (i64.MAX as u64) { return Some(i64.MAX); }
-    return Some(acc as i64);
-}
-
-fn domain_matches(host: Slice[u8], cookie_domain: Slice[u8]) -> bool {
-    if cookie_domain.len() == 0usize { return false; }
-    if slice_eq_ascii_ci(host, cookie_domain) { return true; }
-    if host.len() <= cookie_domain.len() { return false; }
-    let off = host.len() - cookie_domain.len();
-    if host[off - 1usize] != '.' { return false; }
-    return slice_eq_ascii_ci(host[off..], cookie_domain);
-}
-
-fn path_matches(req_path: Slice[u8], cookie_path: Slice[u8]) -> bool {
-    if cookie_path.len() == 0usize || slice_eq(cookie_path, "/") { return true; }
-    if req_path.len() < cookie_path.len() { return false; }
-    if !slice_eq(req_path[..cookie_path.len()], cookie_path) { return false; }
-    if req_path.len() == cookie_path.len() { return true; }
-    if cookie_path[cookie_path.len() - 1usize] == '/' { return true; }
-    return req_path[cookie_path.len()] == '/';
-}
-
-@derive(std.core.dispose.Dispose)
-pub linear struct Cookie {
-    pub name: StrBuf,
-    pub value: StrBuf,
-    pub domain: StrBuf,
-    pub path: StrBuf,
-    pub secure: bool,
-    pub http_only: bool,
-    pub expires_unix: Option[i64],
-}
-
-@derive(std.core.dispose.Dispose)
-pub linear struct CookieJar {
-    cookies: LinearVec[Cookie],
-}
-
-impl CookieJar {
-    pub fn new() -> CookieJar {
-        return CookieJar { cookies: LinearVec::[Cookie].new() };
-    }
-
-    pub fn len(self) -> usize {
-        return self.cookies.len();
-    }
-
-    fn find_cookie(self, name: Slice[u8], domain: Slice[u8], path: Slice[u8]) -> Option[usize] {
-        var i: usize = 0usize;
-        while i < self.cookies.len() {
-            var matched = false;
-            let _ = self.cookies.with::[()](i, |c: Cookie| {
-                if slice_eq(c.name.as_slice(), name)
-                    && slice_eq_ascii_ci(c.domain.as_slice(), domain)
-                    && slice_eq(c.path.as_slice(), path) {
-                    matched = true;
-                }
-            });
-            if matched { return Some(i); }
-            i += 1usize;
-        }
-        return None;
-    }
-
-    pub fn store_set_cookie(
-        inout self,
-        set_cookie_header: Slice[u8],
-        default_domain: Slice[u8],
-        default_path: Slice[u8],
-        now_unix: i64
-    ) -> Result[(), HttpClientErr] can(Alloc) {
-        // Split first segment "name=value" from attributes separated by ';'.
-        var semi: usize = 0usize;
-        while semi < set_cookie_header.len() && set_cookie_header[semi] != ';' {
-            semi += 1usize;
-        }
-        let pair = trim_http_ws(set_cookie_header[..semi]);
-        var eq: usize = 0usize;
-        while eq < pair.len() && pair[eq] != '=' { eq += 1usize; }
-        if eq == 0usize || eq >= pair.len() { return Err(HttpClientErr.InvalidHeader); }
-
-        let name_s = trim_http_ws(pair[..eq]);
-        let val_s = trim_http_ws(pair[eq + 1usize..]);
-        if name_s.len() == 0usize { return Err(HttpClientErr.InvalidHeader); }
-
-        var domain_s = default_domain;
-        var path_s: Slice[u8] = if default_path.len() > 0usize { default_path } else { "/" };
-        var secure = false;
-        var http_only = false;
-        var expires_unix: Option[i64] = None;
-        var delete_now = false;
-
-        var pos = semi;
-        while pos < set_cookie_header.len() {
-            if set_cookie_header[pos] == ';' { pos += 1usize; }
-            var next = pos;
-            while next < set_cookie_header.len() && set_cookie_header[next] != ';' {
-                next += 1usize;
-            }
-            let attr = trim_http_ws(set_cookie_header[pos..next]);
-            if attr.len() > 0usize {
-                var aeq: usize = 0usize;
-                while aeq < attr.len() && attr[aeq] != '=' { aeq += 1usize; }
-                let aname = trim_http_ws(attr[..aeq]);
-                let aval = if aeq < attr.len() { trim_http_ws(attr[aeq + 1usize..]) } else { "" };
-                if slice_eq_ascii_ci(aname, "Domain") {
-                    if aval.len() > 0usize {
-                        domain_s = if aval[0usize] == '.' { aval[1usize..] } else { aval };
-                    }
-                } else if slice_eq_ascii_ci(aname, "Path") {
-                    if aval.len() > 0usize && aval[0usize] == '/' {
-                        path_s = aval;
-                    }
-                } else if slice_eq_ascii_ci(aname, "Secure") {
-                    secure = true;
-                } else if slice_eq_ascii_ci(aname, "HttpOnly") {
-                    http_only = true;
-                } else if slice_eq_ascii_ci(aname, "Max-Age") {
-                    if let Some(secs) = parse_signed_i64(aval) {
-                        if secs <= 0i64 {
-                            delete_now = true;
-                        } else {
-                            expires_unix = Some(now_unix +% secs);
-                        }
-                    }
-                }
-            }
-            pos = next;
-        }
-
-        var domain_buf = try strbuf_lower(domain_s);
-        errdefer (move domain_buf).dispose();
-
-        if delete_now {
-            if let Some(idx) = self.find_cookie(name_s, domain_buf.as_slice(), path_s) {
-                if let Some(old) = self.cookies.remove(idx) { (move old).dispose(); }
-            }
-            (move domain_buf).dispose();
-            return Ok(());
-        }
-
-        var name_buf = try StrBuf.from_slice(name_s) else |e| return Err(HttpClientErr.OutOfMemory);
-        errdefer (move name_buf).dispose();
-        var val_buf = try StrBuf.from_slice(val_s) else |e| return Err(HttpClientErr.OutOfMemory);
-        errdefer (move val_buf).dispose();
-        var path_buf = try StrBuf.from_slice(path_s) else |e| return Err(HttpClientErr.OutOfMemory);
-        errdefer (move path_buf).dispose();
-
-        let existing = self.find_cookie(name_buf.as_slice(), domain_buf.as_slice(), path_buf.as_slice());
-        let cookie = Cookie {
-            name: move name_buf,
-            value: move val_buf,
-            domain: move domain_buf,
-            path: move path_buf,
-            secure: secure,
-            http_only: http_only,
-            expires_unix: expires_unix,
-        };
-
-        if let Some(idx) = existing {
-            match self.cookies.replace(idx, move cookie) {
-                Ok(old) => (move old).dispose(),
-                Err(rejected) => { (move rejected).dispose(); return Err(HttpClientErr.OutOfMemory); }
-            }
-            return Ok(());
-        }
-        if let Err(u) = self.cookies.push(move cookie) {
-            let Unstored { item, reason: _ } = move u;
-            (move item).dispose();
-            return Err(HttpClientErr.OutOfMemory);
-        }
-        return Ok(());
-    }
-
-    pub fn store_response_cookies(
-        inout self,
-        response: HttpClientResponse,
-        request_url: Slice[u8],
-        now_unix: i64
-    ) -> Result[usize, HttpClientErr] can(Alloc) {
-        let parsed = match parse_url(request_url) { Some(p) => p, None => return Err(HttpClientErr.InvalidUrl) };
-        let host = parsed.host(request_url);
-        let raw_path = parsed.path(request_url);
-        let path = if raw_path.len() > 0usize { raw_path } else { "/" };
-        let hdrs = response.headers.as_slice();
-        var count: usize = 0usize;
-        var pos: usize = 0usize;
-        while pos < hdrs.len() {
-            var end = pos;
-            while end < hdrs.len() && hdrs[end] != 10u8 { end += 1usize; }
-            let line = trim_http_ws(hdrs[pos..end]);
-            var colon: usize = 0usize;
-            while colon < line.len() && line[colon] != ':' { colon += 1usize; }
-            if colon < line.len() {
-                let hname = trim_http_ws(line[..colon]);
-                if slice_eq_ascii_ci(hname, "Set-Cookie") {
-                    let hval = trim_http_ws(line[colon + 1usize..]);
-                    try self.store_set_cookie(hval, host, path, now_unix);
-                    count += 1usize;
-                }
-            }
-            pos = if end < hdrs.len() { end + 1usize } else { end };
-        }
-        return Ok(count);
-    }
-
-    pub fn build_cookie_header(
-        self,
-        host: Slice[u8],
-        path: Slice[u8],
-        is_secure: bool,
-        now_unix: i64
-    ) -> Result[StrBuf, HttpClientErr] can(Alloc) {
-        var out = StrBuf.new();
-        errdefer (move out).dispose();
-        let req_path: Slice[u8] = if path.len() > 0usize { path } else { "/" };
-        var i: usize = 0usize;
-        var failed = false;
-        while i < self.cookies.len() {
-            let _ = self.cookies.with::[()](i, |c: Cookie| {
-                if failed { return; }
-                if let Some(exp) = c.expires_unix {
-                    if now_unix >= exp { return; }
-                }
-                if c.secure && !is_secure { return; }
-                if !domain_matches(host, c.domain.as_slice()) { return; }
-                if !path_matches(req_path, c.path.as_slice()) { return; }
-                if out.len() > 0usize {
-                    if let Err(_) = out.push_slice("; ") { failed = true; return; }
-                }
-                if let Err(_) = out.push_slice(c.name.as_slice()) { failed = true; return; }
-                if let Err(_) = out.push_byte('=') { failed = true; return; }
-                if let Err(_) = out.push_slice(c.value.as_slice()) { failed = true; return; }
-            });
-            if failed { return Err(HttpClientErr.OutOfMemory); }
-            i += 1usize;
-        }
-        return Ok(move out);
-    }
-
-}
+// --- CookieJar (RFC 6265bis) re-exported from cookie.derp & public_suffix.derp ---
 
 // --- Multipart form-data Request Body Builder (backed by std.protocol.multipart.MultipartWriter) ---
 
@@ -2499,11 +2808,11 @@ impl HttpPool {
     pub fn upgrade(self, request: Request, protocol: Slice[u8], stop: Cancellation, inout cause: HttpFailure)
         -> Result[StreamingResponse, HttpClientErr] can(Alloc, Block, Ffi) {
         cause = HttpFailure.new();
-        ensure(request.max_redirects == 0u32 && valid_upgrade(protocol), HttpClientErr.Configure);
+        ensure(!request.browser_headers && request.max_redirects == 0u32 && valid_upgrade(protocol), HttpClientErr.Configure);
         let deadline = try after_ms(request.timeout_ms);
         let target = try Target.new(request);
         defer (move target).dispose();
-        var response = try self.begin(request, target, None, Negotiation.Protocol(protocol), stop, deadline, inout cause.connect);
+        var response = try self.begin(request, target, None, Negotiation.Protocol(protocol), true, stop, deadline, inout cause.connect,|fields| {});
         errdefer (move response).dispose();
         try response.read_head(request.method, true, deadline, stop) else |e| {
             cause.protocol = response.failure_reason;
@@ -2553,7 +2862,8 @@ impl Upgraded {
 
 // HTTP/1.1 WebSocket upgrade. Retain bytes already read past the 101 head.
 // An upgraded socket is never returned to the HTTP connection cache.
-import websocket.{WsRole, WsSession, WsEventKind, FrameError, generate_client_key, parse_server_handshake};
+import websocket.{WsRole, WsSession, WsState, WsEventKind, FrameError, generate_client_key, parse_server_handshake,
+    send_fragment, OP_CONTINUATION, OP_BINARY, OP_TEXT};
 import std.linux.rand.{fill_bytes};
 
 pub enum UpgradeError { Http(HttpClientErr), Rejected(u16) }
@@ -2561,8 +2871,51 @@ pub enum WebSocketMessage { Pending, Text, Binary, Close(u16) }
 
 @derive(std.core.dispose.Dispose)
 pub linear struct WebSocket {
-    stream: StreamingResponse, session: WsSession, scratch: Vec[u8],
+    stream: StreamingResponse, session: WsSession,
     input: StrBuf, cursor: usize, output: StrBuf, limit: usize, waiting: bool,
+}
+
+// RFC 6455 §4.1 item 10. HTTP tokens are case-sensitive here.
+fn offers_protocol(list: Slice[u8], token: Slice[u8]) -> bool {
+    var pos = 0usize;
+    while pos < list.len() {
+        let rest = list[pos..];
+        let n = slice_find_byte(rest, ',') ?? rest.len();
+        if slice_eq(rest[..n], token) { return true; }
+        pos += n + 2usize;
+    }
+    return false;
+}
+
+fn valid_protocols(list: Slice[u8]) -> bool {
+    var pos = 0usize;
+    while pos < list.len() {
+        let rest = list[pos..];
+        let n = slice_find_byte(rest, ',') ?? rest.len();
+        if !valid_header_name(rest[..n]) || offers_protocol(list[..pos], rest[..n]) { return false; }
+        if n == rest.len() { return true; }
+        if rest.len() - n < 3usize || rest[n + 1usize] != ' ' { return false; }
+        pos += n + 2usize;
+    }
+    return true;
+}
+
+// https://websockets.spec.whatwg.org/#opening-handshake — fail if an offer
+// was ignored. RFC 6455 §§4.1, 11.3.4 prohibit unsolicited or repeated selections.
+fn check_ws_selection(headers: Slice[u8], offered: Slice[u8]) -> Result[(), HttpClientErr] {
+    var selected = false;
+    var pos = 0usize;
+    while pos < headers.len() {
+        let h = try next_header(headers[pos..]) else |e| return Err(HttpClientErr.InvalidResponse);
+        pos += h.consumed;
+        ensure(!slice_eq_ascii_ci(h.name, "Sec-WebSocket-Extensions"), HttpClientErr.InvalidResponse);
+        if slice_eq_ascii_ci(h.name, "Sec-WebSocket-Protocol") {
+            ensure(!selected && offers_protocol(offered, h.value), HttpClientErr.InvalidResponse);
+            selected = true;
+        }
+    }
+    ensure(selected || offered.is_empty(), HttpClientErr.InvalidResponse);
+    return Ok(());
 }
 
 fn ws_error(e: FrameError) -> HttpClientErr {
@@ -2574,13 +2927,22 @@ fn ws_error(e: FrameError) -> HttpClientErr {
 }
 
 impl HttpPool {
-    /// Dial ws:// or wss:// with a GET request. The caller can supply ordinary
+    /// Dial ws:// or wss:// with GET or extended CONNECT. The caller can supply ordinary
     /// HTTP headers and bearer authentication. Redirects and extensions are
     /// disabled. Use a fresh independent deadline for subsequent operations.
     pub fn open_websocket(self, request: Request, limit: usize, stop: Cancellation)
         -> Result[WebSocket, UpgradeError] can(Alloc, Block, Ffi) {
-        ensure(slice_eq(request.method, "GET") && request.body.is_empty() && request.media.is_empty()
+        return self.open_websocket_with_response(request, limit, stop, |status, fields| { return Ok(()); });
+    }
+
+    /// Observe the final HTTP head exactly once, including rejected upgrades.
+    /// https://websockets.spec.whatwg.org/#opening-handshake — step 11.
+    pub fn open_websocket_with_response[cap E](self, request: Request, limit: usize, stop: Cancellation,
+        response: inout scoped fn(u16, Slice[u8]) -> Result[(), HttpClientErr] can(E))
+        -> Result[WebSocket, UpgradeError] can(Alloc, Block, Ffi, E) {
+        ensure(!request.browser_headers && slice_eq(request.method, "GET") && request.body.is_empty() && request.media.is_empty()
             && request.max_redirects == 0u32 && limit > 0usize, UpgradeError.Http(HttpClientErr.Configure));
+        ensure(valid_protocols(request.websocket_protocols), UpgradeError.Http(HttpClientErr.InvalidHeader));
         let target = try Target.new(request) else |e| return Err(UpgradeError.Http(e));
         defer (move target).dispose();
         try each_header(request, |name, value| {
@@ -2593,22 +2955,29 @@ impl HttpPool {
         var key = [0u8; 24];
         let _ = try generate_client_key(nonce[..], key.as_mut_slice()) else |e| return Err(UpgradeError.Http(ws_error(e)));
         var cause: Option[TcpConnectErr] = None;
-        var stream = try self.begin(request, target, None, Negotiation.WebSocket(key[..]), stop, deadline, inout cause)
+        var stream = try self.begin(request, target, None, Negotiation.WebSocket(key[..]), true, stop, deadline, inout cause,|fields| {})
             else |e| return Err(UpgradeError.Http(e));
         errdefer (move stream).dispose();
         try stream.read_head(request.method, true, deadline, stop) else |e| return Err(UpgradeError.Http(e));
-        ensure(stream.status == 101u16, UpgradeError.Rejected(stream.status));
-        let _ = try parse_server_handshake(stream.raw.as_slice(), key[..]) else |e| return Err(UpgradeError.Http(ws_error(e)));
-        ensure(stream.header("Sec-WebSocket-Extensions") == None && stream.header("Sec-WebSocket-Protocol") == None,
-            UpgradeError.Http(HttpClientErr.InvalidResponse));
-        let scratch = try Vec::[u8].filled(max(limit, 125usize), 0u8) else |e| return Err(UpgradeError.Http(HttpClientErr.OutOfMemory));
+        try response(stream.status, stream.headers()) else |e| return Err(UpgradeError.Http(e));
+        if stream.is_http2() {
+            ensure(stream.status >= 200u16 && stream.status < 300u16,UpgradeError.Rejected(stream.status));
+        } else {
+            ensure(stream.status == 101u16, UpgradeError.Rejected(stream.status));
+            let _ = try parse_server_handshake(stream.raw.as_slice(), key[..]) else |e| return Err(UpgradeError.Http(ws_error(e)));
+        }
+        try check_ws_selection(stream.headers(), request.websocket_protocols) else |e| return Err(UpgradeError.Http(e));
         return Ok(WebSocket { stream: move stream, session: WsSession.new(WsRole.Client, limit),
-            scratch: move scratch, input: StrBuf.new(), cursor: 0usize, output: StrBuf.new(), limit: limit, waiting: false });
+            input: StrBuf.new(), cursor: 0usize, output: StrBuf.new(), limit: limit, waiting: false });
     }
 }
 
 impl WebSocket {
 
+    pub fn protocol(self) -> Slice[u8] { return self.stream.header("Sec-WebSocket-Protocol") ?? ""; }
+    /// Borrow handshake fields, preserving each Set-Cookie row.
+    pub fn headers(self) -> Slice[u8] { return self.stream.headers(); }
+    /// Message bytes or the UTF-8 reason following a Close status.
     pub fn payload(self) -> Slice[u8] { return self.session.payload(); }
 
     /// Borrow the descriptor for POLLIN after receive(false, ...) ran out of input.
@@ -2617,7 +2986,10 @@ impl WebSocket {
         return if self.waiting { Some(self.stream.socket.descriptor()) } else { None };
     }
 
-    fn flush(self, stop: Cancellation, deadline: Option[Instant]) -> Result[(), HttpClientErr] can(Block, Ffi) {
+    fn flush(inout self, stop: Cancellation, deadline: Option[Instant]) -> Result[(), HttpClientErr] can(Alloc,Block, Ffi) {
+        if self.stream.is_http2() {
+            return self.stream.h2_send(self.output.as_slice(),false,stop,deadline);
+        }
         return self.stream.socket.send(self.output.as_slice(), 0usize, stop, deadline);
     }
 
@@ -2631,6 +3003,51 @@ impl WebSocket {
         if binary { try self.session.send_binary(data, mask[..], inout self.output) else |e| return Err(ws_error(e)); }
         else { try self.session.send_text(data, mask[..], inout self.output) else |e| return Err(ws_error(e)); }
         return self.flush(stop, deadline);
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc6455#section-5.4
+    // https://www.rfc-editor.org/rfc/rfc8441#section-5
+    // Return the next offset in the same message, or None for a receive
+    // turn. Between fragments the caller can process Ping and Close without
+    // inserting a control frame in the middle of a masked payload.
+    pub fn send_part(inout self, data: Slice[u8], binary: bool, offset: usize, wait_for_input: bool,
+            stop: Cancellation, deadline: Option[Instant]) -> Result[Option[usize], HttpClientErr] can(Alloc,Block,Ffi) {
+        if !self.stream.is_http2() {
+            ensure(offset == 0usize,HttpClientErr.InvalidResponse);
+            try self.send(data,binary,stop,deadline);
+            return Ok(Some(data.len()));
+        }
+        try check_deadline(deadline,stop);
+        ensure(data.len() <= self.limit,HttpClientErr.ResponseTooLarge);
+        ensure(self.session.state() == WsState.Open && offset <= data.len(),HttpClientErr.InvalidResponse);
+        // RFC 9113 §§4.2, 6.9. Fit a masked fragment into one default
+        // DATA frame, including its extended length and fresh masking key.
+        let window = self.stream.h2.initial_window();
+        let size = if window < 16384usize { window } else { 16384usize };
+        let capacity = if size >= 134usize { size - 8usize }
+            else if size >= 131usize { 125usize } else if size > 6usize { size - 6usize } else { 1usize };
+        let remaining = data.len() - offset;
+        let count = if remaining < capacity { remaining } else { capacity };
+        let wire = count + (if count < 126usize { 6usize } else { 8usize });
+        if !self.stream.h2.can_send(wire) && (window >= wire || window == 0usize) {
+            // Read at most once. DATA may contain a Close instead of a
+            // WINDOW_UPDATE. Give buffered input priority over another read.
+            if wait_for_input {
+                ensure(!self.stream.h2.done,HttpClientErr.InvalidResponse);
+                try self.stream.h2_receive(stop,deadline);
+            }
+            return Ok(None);
+        }
+        if offset == 0usize && !binary { ensure(is_valid_utf8(data),HttpClientErr.InvalidResponse); }
+        let op = if offset != 0usize { OP_CONTINUATION } else if binary { OP_BINARY } else { OP_TEXT };
+        let next = offset + count;
+        var mask = [0u8; 4];
+        try fill_bytes(mask.as_mut_slice()) else |e| return Err(HttpClientErr.Wait(e));
+        self.output.clear();
+        try send_fragment(op,next == data.len(),data[offset..next],mask[..],inout self.output)
+            else |e| return Err(ws_error(e));
+        try self.flush(stop,deadline);
+        return Ok(Some(next));
     }
 
     pub fn send_close(inout self, code: u16, reason: Slice[u8], stop: Cancellation, deadline: Option[Instant])
@@ -2661,9 +3078,12 @@ impl WebSocket {
                     try fill_bytes(mask.as_mut_slice()) else |e| return Err(HttpClientErr.Wait(e));
                 }
                 self.output.clear();
-                let event = try self.session.step(src, self.scratch.as_mut_slice(), mask[..], inout self.output)
+                let event = try self.session.step_client(src, mask[..], inout self.output)
                     else |e| return Err(ws_error(e));
-                if !self.output.is_empty() { try self.flush(stop, deadline); }
+                if event.kind == WsEventKind.Close && self.stream.is_http2() {
+                    // RFC 8441 §5. Both Close frames have now been exchanged.
+                    try self.stream.h2_send(self.output.as_slice(),true,stop,deadline);
+                } else if !self.output.is_empty() { try self.flush(stop, deadline); }
                 self.cursor += event.consumed;
                 match event.kind {
                     WsEventKind.Text => return Ok(WebSocketMessage.Text),
@@ -2677,10 +3097,17 @@ impl WebSocket {
             if self.stream.cursor == self.stream.end {
                 self.stream.cursor = 0usize;
                 self.stream.end = 0usize;
-                let dst = self.stream.buffer.as_mut_slice();
-                if wait {
+                if self.stream.is_http2() {
+                    match try self.stream.h2_chunk(wait,stop,deadline) {
+                        BodyStep.Wait(_) => { self.waiting = true; return Ok(WebSocketMessage.Pending); }
+                        BodyStep.Data => self.stream.end = self.stream.chunk_len,
+                        BodyStep.Done => {},
+                    }
+                } else if wait {
+                    let dst = self.stream.buffer.as_mut_slice();
                     self.stream.end = try self.stream.socket.read(dst, stop, deadline);
                 } else {
+                    let dst = self.stream.buffer.as_mut_slice();
                     let result = match self.stream.socket {
                         Connection.Plain(s) => s.borrow().read(dst), Connection.Secure(s) => s.read(dst),
                         Connection.Buffered => return Err(HttpClientErr.Configure),
@@ -2702,6 +3129,138 @@ impl WebSocket {
             self.stream.cursor = self.stream.end;
         }
     }
+}
+
+@test
+fn first_informational_response_time() can(Alloc,Ffi,Block,Panic) {
+    let heads = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    var stream = try StreamingResponse.from_bytes(200u16,"",heads) else |e| panic("buffer");
+    defer (move stream).dispose();
+    stream.raw.clear();
+    assert(stream.first_interim_response_start_ns == 0u64);
+    assert(stream.read_head("GET",false,None,Cancellation.none()) == Ok(()));
+    assert(stream.status == 200u16 && stream.first_interim_response_start_ns != 0u64);
+}
+
+@test
+fn h2_first_informational_response_time() can(Alloc,Ffi,Block,Panic) {
+    var stream = try StreamingResponse.from_bytes(200u16,"","") else |e| panic("buffer");
+    defer (move stream).dispose();
+    stream.raw.clear();
+    assert(stream.h2.start() == Ok(()));
+    while try stream.h2.output() else |e| panic("preface") { stream.h2.wire.clear(); }
+    assert(stream.h2.input("\x00\x00\x00\x04\x00\x00\x00\x00\x00") == Ok(()));
+    assert(stream.h2.request("GET","example.org","/","",false,true) == Ok(()));
+    while try stream.h2.output() else |e| panic("request") { stream.h2.wire.clear(); }
+    assert(stream.h2.first_interim_ns == 0u64);
+    assert(stream.h2.input("\x00\x00\x05\x01\x04\x00\x00\x00\x01\x08\x03\x31\x30\x30") == Ok(()));
+    let first = stream.h2.first_interim_ns;
+    assert(first != 0u64 && !stream.h2.ready);
+    assert(stream.h2.input("\x00\x00\x05\x01\x04\x00\x00\x00\x01\x08\x03\x31\x30\x33\x00\x00\x01\x01\x05\x00\x00\x00\x01\x88") == Ok(()));
+    assert(stream.read_head("GET",false,None,Cancellation.none()) == Ok(()));
+    assert(stream.status == 200u16 && stream.first_interim_response_start_ns == first);
+}
+
+@test
+fn h2_blocking_read_flushes_credit_after_try_chunk() can(Alloc,Ffi,Block,Panic) {
+    let payload = [0u8; 16384];
+    var stream = try StreamingResponse.from_bytes(200u16,"",payload[..]) else |e| panic("buffer");
+    defer (move stream).dispose();
+    assert(stream.h2.start() == Ok(()));
+    while try stream.h2.output() else |e| panic("preface") { stream.h2.wire.clear(); }
+    assert(stream.h2.input("\x00\x00\x00\x04\x00\x00\x00\x00\x00") == Ok(()));
+    assert(stream.h2.request("GET","example.org","/","",false,true) == Ok(()));
+    while try stream.h2.output() else |e| panic("request") { stream.h2.wire.clear(); }
+    assert(stream.h2.input("\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88") == Ok(()));
+    // Feed complete frames so socket read boundaries cannot change when
+    // nghttp2 queues the updates at half the default receive window.
+    for i in 0usize..2usize {
+        assert(stream.h2.input("\x00\x40\x00\x00\x00\x00\x00\x00\x01") == Ok(()));
+        assert(stream.h2.input(payload[..]) == Ok(()));
+        assert(match stream.try_chunk() { Ok(BodyStep.Data) => true, _ => false });
+        assert(stream.chunk().len() == 16384usize);
+    }
+    let pair = try UnixStream.pair() else |e| panic("pair");
+    let UnixStreamPair { left, right } = move pair;
+    defer { let _ = (move right).close(); }
+    let old = replace(inout stream.socket,Connection.Plain((move left).into_fd()));
+    (move old).dispose();
+    // EOF makes a premature read deterministic. The peer can still receive
+    // the connection and stream WINDOW_UPDATE frames on its other half.
+    right.shutdown_write();
+    assert(stream.read_chunk(Cancellation.none(),1000u64) == Err(HttpClientErr.InvalidResponse));
+    assert(right.set_nonblocking(true) == Ok(()));
+    var frames = [0u8; 26];
+    var pos = 0usize;
+    while pos < frames.len() {
+        let n = try right.read(frames.as_mut_slice()[pos..]) else |e| panic("missing credit");
+        assert(n > 0usize);
+        pos += n;
+    }
+    assert(frames[3] == 8u8 && frames[16] == 8u8);
+    assert((frames[8] == 0u8 && frames[21] == 1u8) || (frames[8] == 1u8 && frames[21] == 0u8));
+}
+
+// https://www.rfc-editor.org/rfc/rfc8441#section-5
+// A peer may send Close instead of increasing the stream window.
+@test
+fn ws_h2_close_during_fragmented_write() can(Alloc,Ffi,Block,Panic) {
+    var stream = try StreamingResponse.from_bytes(200u16,"","") else |e| panic("buffer");
+    assert(stream.h2.start() == Ok(()));
+    while try stream.h2.output() else |e| panic("preface") { stream.h2.wire.clear(); }
+    // ENABLE_CONNECT_PROTOCOL and INITIAL_WINDOW_SIZE = 16.
+    assert(stream.h2.input("\x00\x00\x0c\x04\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x01\x00\x04\x00\x00\x00\x10") == Ok(()));
+    assert(stream.h2.request("GET","example.org","/","",true,false) == Ok(()));
+    while try stream.h2.output() else |e| panic("request") { stream.h2.wire.clear(); }
+    assert(stream.h2.input("\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88") == Ok(()));
+    // Masked non-final binary fragment, leaving just enough for a Close.
+    assert(stream.h2.submit("\x02\x82mask\x0c\x03",false) == Ok(()));
+    while try stream.h2.output() else |e| panic("fragment") { stream.h2.wire.clear(); }
+    var ws = WebSocket {stream:move stream, session:WsSession.new(WsRole.Client,32usize),
+        input:StrBuf.new(),cursor:0usize,output:StrBuf.new(),limit:32usize,waiting:false};
+    defer (move ws).dispose();
+    assert(ws.stream.h2.can_send(8usize) && !ws.stream.h2.can_send(9usize));
+    assert(ws.send_part("abcdefgh",true,2usize,false,Cancellation.none(),None) == Ok(None));
+    assert(!ws.stream.h2.sending && ws.output.is_empty());
+    assert(ws.stream.h2.input("\x00\x00\x04\x00\x01\x00\x00\x00\x01\x88\x02\x03\xe8") == Ok(()));
+    assert(ws.send_part("abcdefgh",true,2usize,false,Cancellation.none(),None) == Ok(None));
+    let event = try ws.session.step_client(ws.stream.h2.body.as_slice(),"mask",inout ws.output)
+        else |e| panic("close");
+    assert(event.kind == WsEventKind.Close && event.close_code == 1000u16);
+    assert(ws.stream.h2.submit(ws.output.as_slice(),true) == Ok(()));
+    assert(ws.stream.h2.output() == Ok(true));
+    assert(ws.stream.h2.wire.len() == 17usize && ws.stream.h2.wire.as_slice()[4] == 1u8);
+}
+
+@test
+fn ws_protocol_selection() can(Alloc, Ffi, Block, Panic) {
+    let offered = "chat, Chat";
+    assert(valid_protocols(offered) && valid_protocols(""));
+    for bad in ["chat, chat", "a,b", "a, ", ", a", "a b", "a\r\nX: b", "a,  b"] {
+        assert(!valid_protocols(bad));
+    }
+    assert(check_ws_selection("", "") == Ok(()));
+    assert(check_ws_selection("Sec-WebSocket-Protocol: chat", "") == Err(HttpClientErr.InvalidResponse));
+    for bad in ["", "Sec-WebSocket-Protocol:", "Sec-WebSocket-Protocol: CHAT",
+        "Sec-WebSocket-Protocol: chat, Chat", "Sec-WebSocket-Protocol: chat\r\nsec-websocket-protocol: chat",
+        "Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Extensions:"] {
+        assert(check_ws_selection(bad, offered) == Err(HttpClientErr.InvalidResponse));
+    }
+    let fields = "Set-Cookie: a=1\r\nsec-websocket-protocol: Chat\r\nSet-Cookie: b=2";
+    assert(check_ws_selection(fields, offered) == Ok(()));
+    let frames = [1u8, 1u8, 0xe2u8, 0x8au8, 0u8, 0x80u8, 2u8, 0x82u8, 0xacu8,
+        0x88u8, 5u8, 3u8, 232u8, 'b', 'y', 'e'];
+    let stream = try StreamingResponse.from_bytes(101u16, fields, frames[..]) else |e| panic("buffer");
+    var ws = WebSocket { stream: move stream, session: WsSession.new(WsRole.Client, 3usize),
+        input: StrBuf.new(), cursor: 0usize, output: StrBuf.new(), limit: 3usize, waiting: false };
+    defer (move ws).dispose();
+    assert(slice_eq(ws.protocol(), "Chat") && slice_eq(ws.headers(), fields));
+    assert(ws.receive(false, Cancellation.none(), None) == Ok(WebSocketMessage.Text));
+    assert(slice_eq(ws.payload(), "€"));
+    // Simulate an already sent Close so the buffered transport needs no write.
+    assert(ws.session.send_close(0u16, "", "mask", inout ws.output) == Ok(()));
+    assert(ws.receive(false, Cancellation.none(), None) == Ok(WebSocketMessage.Close(1000u16)));
+    assert(slice_eq(ws.payload(), "bye") && slice_eq(ws.headers(), fields));
 }
 
 @test

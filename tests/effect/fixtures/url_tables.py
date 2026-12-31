@@ -1,42 +1,85 @@
-"""Generate compact UTS 46 decomposition and NFC pair tables with ICU 78."""
-import ctypes as C
-from pathlib import Path
+"""Generate URL tables from Unicode 17.0.0 UCD.zip and IdnaMappingTable.txt."""
+import hashlib
 import json
-
-icu = C.CDLL("libicuuc.so.78")
-cp = C.c_int32
-ptr = C.c_void_p
-units = C.POINTER(C.c_uint16)
+from pathlib import Path
+import sys
+from zipfile import ZipFile
 
 
-def function(name, result, *args):
-    method = getattr(icu, name + "_78")
-    method.argtypes = args
-    method.restype = result
-    return method
+def verified(path, digest):
+    data = Path(path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"{path}: expected Unicode 17.0.0 data")
+    return data
 
 
-normalizer = function("unorm2_getInstance", ptr, ptr, C.c_char_p, cp, C.POINTER(cp))
-decompose = function("unorm2_getDecomposition", cp, ptr, cp, units, cp, C.POINTER(cp))
-raw_pair = function("unorm2_getRawDecomposition", cp, ptr, cp, units, cp, C.POINTER(cp))
-compose = function("unorm2_composePair", cp, ptr, cp, cp)
-ccc = function("u_getCombiningClass", C.c_uint8, cp)
-direction = function("u_charDirection", cp, cp)
-joining = function("u_getIntPropertyValue", cp, cp, cp)
-category = function("u_charType", C.c_int8, cp)
-error = cp()
-uts = normalizer(None, b"uts46", 0, C.byref(error))
-nfc = normalizer(None, b"nfc", 0, C.byref(error))
-assert error.value <= 0 and nfc and uts
-buffer = (C.c_uint16 * 64)()
+def properties(data):
+    for line in data.decode().splitlines():
+        content = line.partition("#")[0].strip()
+        if content:
+            span, *fields = map(str.strip, content.split(";"))
+            bounds = span.split("..")
+            yield range(int(bounds[0], 16), int(bounds[-1], 16) + 1), fields
 
 
-def decomposition(method, table, value):
-    count = method(table, value, buffer, len(buffer), C.byref(error))
-    assert error.value <= 0
-    if count < 0:
-        return None
-    return tuple(map(ord, bytes(buffer)[:2 * count].decode("utf-16-le")))
+def load(archive, mapping):
+    # UTS #46, non-transitional processing. Deviation characters retain
+    # their spelling. Offset 1 deletes an ignored scalar and 2 rejects it.
+    mapped = [None] * 0x110000
+    for span, fields in properties(mapping):
+        status = fields[0]
+        if status in ("valid", "deviation"):
+            continue
+        if status == "mapped":
+            target = tuple(int(cp, 16) for cp in fields[1].split())
+        elif status == "ignored":
+            target = ()
+        elif status == "disallowed":
+            target = (0xfffd,)
+        else:
+            raise ValueError(status)
+        mapped[span.start:span.stop] = [target] * len(span)
+
+    flags = [0] * len(mapped)
+    for name, shift, codes in [
+        ("DerivedJoiningType", 8, {"C": 1, "D": 2, "L": 3, "R": 4, "T": 5}),
+        ("DerivedBidiClass", 11, {"L": 1, "R": 2, "AL": 2, "EN": 3, "AN": 4, "NSM": 5}),
+    ]:
+        for span, fields in properties(archive.read(f"extracted/{name}.txt")):
+            bits = codes.get(fields[0], 0) << shift
+            for cp in span:
+                flags[cp] |= bits
+
+    excluded = set()
+    for span, fields in properties(archive.read("DerivedNormalizationProps.txt")):
+        if fields[0] == "Full_Composition_Exclusion":
+            excluded.update(span)
+    canonical = {}
+    pairs = []
+    for line in archive.read("UnicodeData.txt").decode().splitlines():
+        fields = line.split(";")
+        cp = int(fields[0], 16)
+        flags[cp] |= int(fields[3]) | (int(fields[2].startswith("M")) << 14)
+        if fields[5] and not fields[5].startswith("<"):
+            parts = tuple(int(part, 16) for part in fields[5].split())
+            canonical[cp] = parts
+            if len(parts) == 2 and cp not in excluded:
+                pairs.append((*parts, cp))
+
+    # UAX #15. Expand canonical decompositions after mapping. The runtime
+    # orders combining marks across input boundaries and composes Hangul
+    # algorithmically, so precomposed Hangul need not occupy table space.
+    def expand(cp):
+        if cp not in canonical:
+            return (cp,)
+        return tuple(ch for part in canonical[cp] for ch in expand(part))
+
+    for cp, target in enumerate(mapped):
+        if target is not None:
+            mapped[cp] = tuple(ch for part in target for ch in expand(part))
+        elif cp in canonical:
+            mapped[cp] = expand(cp)
+    return mapped, flags, pairs
 
 
 def digits(value, width):
@@ -56,31 +99,25 @@ def emit(output, name, entries):
 
 
 def generate():
-    ranges, pairs, replacements = [], [], []
+    ucd, idna = sys.argv[1:]
+    verified(ucd, "2066d1909b2ea93916ce092da1c0ee4808ea3ef8407c94b4f14f5b7eb263d28e")
+    mapping = verified(idna, "87f05505dc026fdb2bff16132bdc68a8014675836882a9a2b1844540ad3be382")
+    with ZipFile(ucd) as archive:
+        mappings, properties_by_cp, pairs = load(archive, mapping)
+    ranges, replacements = [], []
     locations = {None: 0, (): 1, (0xfffd,): 2}
     previous = None
-    for value in range(0x110000):
-        # Hangul is already composed and admits an arithmetic fast path.
-        hangul = 0xac00 <= value <= 0xd7a3
-        mapped = None if hangul else decomposition(decompose, uts, value)
+    for value, (mapped, flags) in enumerate(zip(mappings, properties_by_cp)):
         if mapped not in locations:
             assert len(replacements) + 3 < 1 << 16, "replacement offset exceeds 16 bits"
             locations[mapped] = len(replacements) + 3
             replacements.extend([len(mapped), *mapped])
-        # Pack general mark, bidi class, joining type and canonical class.
-        bidi = {0: 1, 1: 2, 13: 2, 2: 3, 5: 4, 17: 5}.get(direction(value), 0)
-        flags = (((category(value) in (6, 7, 8)) << 14) | (bidi << 11)
-                 | (joining(value, 0x1007) << 8) | ccc(value))
         state = (locations[mapped], flags)
         if state != previous:
             ranges.append(digits((value << 31) | (flags << 16) | state[0], 9))
             previous = state
-        if not hangul and mapped is not None:
-            pair = decomposition(raw_pair, nfc, value)
-            if pair and len(pair) == 2 and compose(nfc, *pair) == value:
-                pairs.append((pair[0], pair[1], value))
-    with (Path(__file__).resolve().parents[3] / "libs/ai/src/url_tables.derp").open("w") as out:
-        out.write("// Unicode 17.0, ICU 78. Generated by tests/effect/fixtures/url_tables.py.\n")
+    with (Path(__file__).resolve().parents[3] / "libs/url_idna/tables.derp").open("w") as out:
+        out.write("// Unicode 17.0.0. Generated by tests/effect/fixtures/url_tables.py.\n")
         out.write("// Entries use big-endian six-bit digits starting at ASCII 48, 128 entries per page.\n")
         emit(out, "mapping", ranges)
         emit(out, "replacement", [digits(value, 4) for value in replacements])
