@@ -36,6 +36,10 @@ fn load_config(path: Slice[u8]) -> Result[Buffer, IoErr] can(Alloc, Block) {
 
 A function can return a borrowed slice when its origin is unambiguous. A record marked `@view` can group borrowed fields for the lifetime of the borrow. Exclusive views also require disjoint access. Ordinary stored records and heap containers cannot retain local borrows. Guards marked `@scoped_guard` stay in their scope. See [the view rules](SPEC.md#33-second-class-lexical-borrows--aliasing-rules).
 
+A local slice such as `let bytes = files.at[i].text.as_slice();` keeps `files` borrowed through the last use of `bytes`. A method can also [return a slice from an element](tests/pass/subscript_return_view.derp) with `return self.items.at[i].bytes();`. The caller must finish using the slice before changing the vector.
+
+When a tuple or record only contains copied numbers, you can update the collection immediately after destructuring it. See [subscript initializers](tests/pass/subscript_initializer.derp). You can also update `next.at[i]` inside `while let Some(n) = next.at[i]` when `n` is a [copied index](tests/pass/subscript_match_copy.derp).
+
 ### SDK ownership and secrets
 
 The compiler requires `can(RawPtr)` on public pointer parameters, including C imports. It also checks local flows from public `usize` parameters into pointer casts. The SDK audit checks conventional address names and foreign parameters. Run `python3 -B tools/rawptr_audit.py` before committing binding changes. `getenv_str` takes a byte slice and returns an owned optional string. A caller that already has an output buffer can use `getenv_slice`.
@@ -80,6 +84,8 @@ fn test_uptime() {
 ```
 
 ### Owned records
+
+Use `..default` to fill omitted fields from their declarations. For example, `struct Width { preferred: f32 = -1.0f32 }` gives `Width { ..default }` a preferred width of `-1.0f32`. [Floating-point defaults](tests/pass/literal_precision.derp) also accept named literal constants and preserve negative zero. A non-generic enum can supply a [default with a payload](tests/pass/enum_defaults.derp), such as `word_spacing: Length = Length.Px(0.0f32)`. Each argument must be a compile-time value. A [record default](tests/pass/record_defaults.derp) can reuse another record’s defaults, as in `struct Style { family: Family = Family { ..default } }`.
 
 Use [Dispose](std/core/dispose.derp) when every resource has an infallible hook and declaration order is the desired cleanup order. The generator infers effects from the specialized field types. The caller still chooses when to release the record.
 
@@ -191,10 +197,12 @@ pub fn gauss_sum(n: u32) -> u32
 
 ### Official Packages (`libs/`)
 
+For HTML data URLs, percent-decode the body with `PercentMode.Literal` before calling [forgiving_base64_decode](std/codec/base64.derp). Use `base64_decode` for strict RFC 4648 input.
+
 - [AI services](libs/ai/README.md) cover OpenAI Responses and Chat Completions, Anthropic Messages, Google Gemini, multipart continuations, [tool approvals](libs/ai/docs/execution.md#approving-local-tools), typed tools, agent loops, structured generation, decisions with tool routing and batched embeddings with a per-source cache.
 - [SQL](libs/sql/README.md) provides composable statements, typed rows and transaction-aware batches. [Persistent queues](libs/persistence/README.md) and [durable workflows](libs/workflow/README.md) share the same database effect. A workflow can run [nested children](libs/workflow/docs/replay.md#child-workflows) and resume them after a restart.
 - [HTTP endpoints](libs/http_api/README.md) share path, query, header, [streaming body](libs/http_api/docs/endpoints.md#streaming-bodies) and status declarations between the client, server and OpenAPI. [Security middleware](libs/http_api/docs/routing.md#security-middleware) uses those declarations for outgoing and incoming calls. [RPC groups](libs/http_api/docs/rpc.md#rpc-groups) share handlers between HTTP and TCP. [Duplex RPC](libs/http_api/docs/transports.md#duplex-rpc-over-tcp) supports per-stream acknowledgements and cancellation over TCP. [OpenTelemetry](libs/opentelemetry/README.md) exports traces, metrics and logs over HTTP.
-- **Networking & Web:** `http_client`, `http_server` (TLS, WebSocket, worker-pool streaming, HTTP/WS proxy), `tls` (OpenSSL sockets and authenticated callback transports), `websocket`
+- **Networking & Web:** `http_client` (HTTP/1.1 streams expose the received status phrase with `StreamingResponse.reason()`), `http_server` (TLS, WebSocket, worker-pool streaming, HTTP/WS proxy), `tls` (OpenSSL sockets and authenticated callback transports), `websocket`
 - **Cryptography** — `crypto` (OpenSSL 3.5+ EVP signature verification and ML-KEM-768)
 - **Data & Text:** `sqlite`, `postgres`, `compress` (gzip/zlib/zstd/Brotli), `archive`, `regex`, `unicode`, [`shell`](libs/shell/shell.derp) (read-only pipelines)
 - **Desktop, Graphics & Media (Linux):** `wayland` (+ `tools/wayland_bindgen.py` pure-DerpL XML protocol codegen), `drm`, `input`, `dbus` (client RPC & server dispatch), `pipewire`, `image`, and `rune`
@@ -202,6 +210,8 @@ pub fn gauss_sum(n: u32) -> u32
 `libs/rune` is a native DerpL Linux port of **[anomalyco/rune](https://github.com/anomalyco/rune)** (MIT-licensed UI framework by Anomaly), targeting upstream revision [`26974aa`](https://github.com/anomalyco/rune/tree/26974aa9e879ee46073ca0c2ca6a2798a5beb0b9) with embedded SIL OFL [Inter](https://rsms.me/inter/). See [libs/rune/README.md](libs/rune/README.md) for upstream credits and licensing.
 
 For display, `image.decode_display` applies EXIF orientation to JPEG, PNG and WebP images. It converts embedded RGB profiles in JPEG APP2 and WebP ICCP to sRGB before rotation. Missing or unusable profiles leave decoded pixels unchanged. PNG uses libpng's simplified RGBA output. Use `image.decode_auto` when working in source coordinates or managing color separately.
+
+After a PNG decode failure, browser image loaders can explicitly call `image.png_recover_idat` for 8-bit non-interlaced RGB or RGBA. It tolerates IDAT CRC and Adler-32 errors only when the complete DEFLATE payload expands to exactly the required scanlines with valid filters. It returns raw pixels without color conversion or orientation. Keep the standard decoders for validation.
 
 ### Wayland server contracts
 

@@ -1,5 +1,30 @@
 # Testing DerpL projects
 
+## i686 Linux
+
+Use Clang with 32-bit glibc development files and an IA32-capable kernel.
+Build the provider separately to keep the C and stdcall boundaries visible.
+
+```sh
+mkdir -p target/i686
+bin/derp build --target i686-linux-gnu --obj --emit-h target/i686/provider.h tests/fixtures/i686/provider.derp -o target/i686/provider.o
+ar rcs target/i686/libprovider.a target/i686/provider.o
+bin/derp run --target i686-linux-gnu --release tests/fixtures/i686/client.derp -L target/i686 -l provider -l pthread
+objdump -d target/i686/provider.o
+```
+
+The client checks ILP32 layout and calls both arithmetic exports repeatedly.
+It also calls a separately compiled C void callback by address, passes a
+native initializer to pthread_once and tests scoped dispatch and stored unit.
+The C provider returns with `ret`. The stdcall provider returns with `ret $0x10`
+for two four-byte words and one eight-byte argument. Both commands below
+must reject the declaration with DL1003.
+
+```sh
+bin/derp check --target i686-linux-gnu tests/fixtures/i686/variadic.derp
+bin/derp check --target x86_64-linux-gnu tests/fixtures/i686/provider.derp
+```
+
 ## Cortex-M4F
 
 Build the SDK with `compiler/build.sh`. Clang must include its ARM backend.
@@ -193,10 +218,11 @@ in the outer SDK report still fails the push gate.
 
 ### Package test build settings (`[test]` in `derp.toml`)
 
-A package manifest may declare a `[test]` table with test-only C/linker inputs:
+A package manifest may declare test-only module roots and native build settings.
 
 ```toml
 [test]
+import_dirs = ["src"]
 c_sources = ["tests/mock_driver.c"]
 cflags = ["-DMOCK_MODE=1"]
 ldflags = ["-Wl,--export-dynamic"]
@@ -205,7 +231,9 @@ lib_dirs = ["tests/lib"]
 pkg_config = ["sqlite3"]
 ```
 
-These settings apply only to `derp test` builds and are hashed into the native test cache key. Normal `derp build` and `derp run` invocations ignore `[test]` completely. Unknown or invalid keys in `[test]` fail with `DL1003`.
+With `test = "tests/native/suite.derp"` in `[package]`, this lets the suite import `dom.tree` from `src/dom/tree.derp` even when you run `derp test path/to/package` from another directory. Each relative root starts at the manifest directory. The compiler tries explicit `-I` paths first, then the listed directories in order. Use `cflags` for C header searches.
+
+Test graph inspection uses the same module roots. Resolved module paths and contents participate in the native test cache key. Ordinary `derp build` and `derp run` ignore test settings. Unknown or invalid keys in `[test]` fail with `DL1003`.
 
 ### Named examples
 
@@ -585,7 +613,9 @@ queries and checks the executable's dynamic dependencies. The script runs
 the plain server suite, the separate [HTTPS package](tests/tls/https/derp.toml)
 and a client against a TLS peer with ephemeral trust roots.
 Run `bin/derp test libs/tls --sanitize` for provider-specific tests including
-mutual authentication and `bin/derp test libs/http_client --sanitize` for
+mutual authentication and stream termination. A close alert returns zero.
+An unexpected EOF between records returns `Reason.Eof`. Interrupted record
+headers and payloads return `Reason.Protocol`. Run `bin/derp test libs/http_client --sanitize` for
 client integration.
 
 The `tls.test_tls` module provides reusable TLS test fixtures for DerpL suites:

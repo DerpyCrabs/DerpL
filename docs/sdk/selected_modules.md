@@ -2,6 +2,26 @@
 
 > Extracted from [SPEC.md](../../SPEC.md#73-standard-library-modules). Covers storage/allocator contracts, explicit destruction, ordered collections, declarative CLI commands, typed configuration, finite-state model checking and fault injection, time/events/processes, SDK package contracts, Rune/Unicode packages, and selected `std.*` modules.
 
+## Unicode data
+
+The standard library uses [Unicode 17.0.0](https://www.unicode.org/versions/Unicode17.0.0/) for case conversion, normalization, regular expression properties, simple folding and emoji sequences. [The release manifest](../../tools/unicode_data.ts) pins the version and SHA-256 digests. Update them together when upgrading. Each generator rejects missing or mismatched inputs before writing its output.
+
+Extract [UCD.zip](https://www.unicode.org/Public/17.0.0/ucd/UCD.zip) into an external directory. Copy `emoji-sequences.txt` and `emoji-zwj-sequences.txt` from [the same release](https://www.unicode.org/Public/17.0.0/emoji/) to its root. Set `UCD` to that directory and run from the project root.
+
+```sh
+bun tools/unicode_case.ts "$UCD"
+bun tools/unicode_normalization.ts "$UCD"
+bun tools/unicode_sets.ts "$UCD"
+```
+
+## Unicode normalization
+
+`std.alloc.unicode_normalization.normalize(input: Slice[u32], form: NormalizationForm, inout out: Vec[u32]) -> Result[(),MemErr] can(Alloc)` appends one complete sequence. Pass Unicode code points in the range U+0000 through U+10FFFF. Unpaired surrogates remain unchanged and separate combining sequences. On allocation failure the original output length and contents are preserved.
+
+`NFD` recursively decomposes and stably orders combining characters. `NFC` also composes unblocked pairs. `NFKD` and `NFKC` include compatibility mappings. Normalize adjacent chunks together when characters may combine across their boundary. See [UAX #15](https://www.unicode.org/reports/tr15/).
+
+Run `bun tools/unicode_normalization.ts <ucd-directory>` with the [Unicode 17.0.0 UCD](https://www.unicode.org/Public/17.0.0/ucd/) to regenerate the tables. The generator verifies SHA-256 for UnicodeData.txt and DerivedNormalizationProps.txt before writing output. Run `bin/derp test tests/pass/unicode_normalization.derp` for native coverage.
+
 ## Storage contracts
 
 `std.core.storage.replace::[T](inout slot, move next)` installs a new owner and returns the previous one, including for a mutable field. The operation has no failure path and preserves the obligation to consume either linear value.
@@ -133,6 +153,10 @@ The `profile` is `no-alloc`, `freestanding` or `linux`. The index checks each mo
 
 For display, `image.decode_display` applies EXIF orientation to JPEG, PNG and WebP images. It converts embedded RGB profiles in JPEG APP2 and WebP ICCP to sRGB before rotation. Missing or unusable profiles leave decoded pixels unchanged. PNG uses libpng's simplified RGBA output. Use `image.decode_auto` when working in source coordinates or managing color separately.
 
+`image.gif_decode`, `image.decode_auto` and `image.decode_display` return the first [GIF87a or GIF89a](https://www.w3.org/Graphics/GIF/spec-gif89a.txt) image on its logical screen as straight-alpha RGBA8. Transparent and uncovered pixels remain clear. The native DerpL decoder handles global and local palettes, interlacing and LZW through 12-bit codes. It bounds output at 256 MiB and uses fixed dictionary and expansion buffers. `image.probe_dimensions` reads the logical screen header subject to the supplied pixel and byte budgets.
+
+`image.is_animated` checks for multiple image descriptors by scanning the block structure through the trailer. Only the first raster is decompressed. Playback, later frame disposal and plain text rendering are outside this API. Malformed blocks, invalid dictionary references, incomplete rasters and missing terminators produce `ImageErr.Invalid`. For web compatibility a complete raster may end with the low bits of the end code if only its final bit was omitted before a valid block terminator.
+
 ## Rune and Unicode packages
 
 Labels with `clip: true` intersect their own bounds with the inherited clip. `UiStyle.line_clamp` limits wrapped labels to the specified number of lines, with an ellipsis at a grapheme boundary on overflow. Zero disables the limit.
@@ -191,6 +215,9 @@ The independent `unicode` package uses utf8proc for grapheme boundaries, NFC and
   - `JsonDoc.parse_node` parses one complete UTF-8 JSON value as a detached subtree. Existing node IDs and the root remain valid. A parse failure discards new nodes and string data. Reborrow text slices after mutation.
   - `JsonDoc.kind` returns `JSON_INVALID` for a missing node. `set_root` returns false and keeps the previous root on an invalid index. `serialize` and `serialize_pretty` return `Result[(), JsonWriteError]`, with `Structure` for a missing node. `set_string` validates UTF-8 before mutation. An attached child cannot be inserted twice or create a cycle. Setting the same object property to its current child is idempotent. Removal and replacement detach the previous child. See [tree tests](../../tests/pass/json_tree.derp).
   - `json_quote`, typed JSON encoders, `JsonDoc.add_str`, `JsonDoc.obj_set` and `JsonWriter` report `JsonWriteError.InvalidUtf8(offset)` at the start of the first invalid sequence in the supplied text. `std.core.text.utf8_error_offset` returns the same byte position. `JsonWriteError.Storage` preserves the underlying memory error. The writer retains its first error through `completed` and `finish`. Raw fragments must contain exactly one complete JSON value. Use `json_quote_lossy` only for display text that permits U+FFFD replacement.
+  - Use `JsonDoc.parse_wtf8` or `NdjsonDecoder.new_wtf8` for ECMAScript data. Input bytes must be UTF-8. Keys and values expose WTF-8 bytes for isolated surrogate escapes. Adjacent pairs decode to a single scalar. Compact and pretty serialization escape isolated units again. `JsonDoc.parse`, `NdjsonDecoder.new` and `json_unescape` remain strict.
+  - `JsonWriter` allows 64 open containers by default. `JsonWriter.with_depth_limit(n)` sets the compact writer’s bound to 0–512 containers. A larger bound or exceeding the chosen depth sets `JsonWriteError.Depth`. Raw fragment validation and parsers retain independent limits.
+  - For ECMAScript strings, `JsonWriter.elem_wtf8`, both arguments of `field_wtf8` and the key of `field_raw_wtf8` accept WTF-8 and quote isolated surrogate code units as `\uXXXX`. The latter accepts one UTF-8 JSON fragment validated by `std.core.json.validate_json_code_units` under RFC 8259 §8.2, including escaped unpaired surrogates. Typed readers and ordinary raw fields still require paired escapes.
   - Decoding a float must yield a finite value after conversion to the target width. A payload-bearing enum requires exactly one property whose name identifies the variant. A fixed array requires the exact length and releases its initialized prefix on failure, including nested linear elements.
   - `@json(untagged)` selects a scalar enum representation. Each variant contains one `StrBuf`, boolean or number. Alternatives must have distinct JSON kinds. JSON Schema uses `anyOf` and TypeScript uses a scalar union.
   - A record marked `@json(tuple)` uses an array in declaration order. Each field occupies exactly one position. An optional field can contain null and still occupies a slot. Decoding releases the initialized prefix on failure. Validation uses numeric paths. Key renames and defaults are rejected. The schema describes fixed arity with `prefixItems` or Draft-07 tuple `items`, and the TypeScript projection is a tuple type. OpenRPC uses numeric positional names. Explicit `@rpc(deprecated = true)` and `false` on fields and result types control descriptor metadata independently of method deprecation.
